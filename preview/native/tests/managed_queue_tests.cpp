@@ -1,5 +1,6 @@
 #include "persistent_session.hpp"
 #include "managed_storage.hpp"
+#include "manual_tag_store.hpp"
 #include "queue_positions.hpp"
 #include "library_commands.hpp"
 #include "file_policy_commands.hpp"
@@ -240,6 +241,61 @@ private slots:
       const auto closed=service->close(std::chrono::steady_clock::now()+5s);QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased&&!closed.checkpointFailure);
       QCOMPARE(test::read(fixture.payload+'/'+fixture.files.front().relative),QByteArray{});
     }
+  }
+
+  void overlappingTagEventsReachTheRetainedQueueAdmission() {
+    test::OwnedEngineFixture fixture(false);
+    QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(), 30000);
+    for (const auto& file : fixture.files) { test::write(fixture.payload + '/' + file.relative, file.expected); }
+    const auto tagPath = fixture.profile + "/tag.config";
+    test::write(tagPath, QByteArray("d1:3d1:1d1:cd6:rl.fpsi1ee1:n5:Firste1:2d1:cd7:rl.nfpsi1ee1:n9:Not firsteee"));
+    auto lease = held(fixture);
+    auto startup = storage::TagManagerStartupMode::capture(lease);
+    QVERIFY(startup && startup->enabled());
+    auto tags = storage::ManualTagStore::open(lease);
+    QVERIFY(tags);
+    auto service = owner();
+    QVERIFY(service->configureTagManagerStartup(*startup));
+    auto queue = policy(1, 1);
+    queue.rankMode = core::QueueRankMode::None;
+    queue.firstPriorityShareRatio = 0;
+    queue.firstPriorityIgnoreZeroPeers = false;
+    queue.ignoreZeroPeers = false;
+    QVERIFY(service->configureQueuePolicy(queue));
+    const auto opened = service->startManaged(lease, {.hash = *fixture.hash});
+    QVERIFY2(opened, opened ? "" : opened.error().message.c_str());
+    const auto cleanup = qScopeGuard([&] { (void)service->close(std::chrono::steady_clock::now() + 5s); });
+    std::uint64_t admission = 0;
+    const auto priority = [&](bool first) {
+      if (!service->poll()) { return false; }
+      const auto value = status(*service, *fixture.hash);
+      if (!value || value->failure || !value->checked || !value->complete || !value->admission) { return false; }
+      if (!admission) { admission = value->admission; }
+      return value->admission == admission && value->firstPriority == first;
+    };
+    const auto apply = [&](const core::SavedTagEdit& edit) {
+      const auto snapshot = (*tags)->snapshot();
+      test::require(bool(snapshot), "Get the actual manual tag snapshot");
+      const auto result = (*tags)->apply(*snapshot, edit);
+      test::require(bool(result), result ? "" : result.error().message.c_str());
+      return result->changed;
+    };
+
+    QTRY_VERIFY_WITH_TIMEOUT(priority(false), 10000);
+    QVERIFY(apply(core::SavedTagAddMember{2, *fixture.hash, 105}));
+    QVERIFY(apply(core::SavedTagAddMember{1, *fixture.hash, 106}));
+    QTRY_VERIFY_WITH_TIMEOUT(priority(true), 10000);
+    const auto saved = test::read(tagPath);
+    QVERIFY(!apply(core::SavedTagAddMember{2, *fixture.hash, 107}));
+    QTRY_VERIFY_WITH_TIMEOUT(priority(false), 10000);
+    QCOMPARE(test::read(tagPath), saved);
+    QVERIFY(!apply(core::SavedTagAddMember{1, *fixture.hash, 108}));
+    QTRY_VERIFY_WITH_TIMEOUT(priority(true), 10000);
+    QVERIFY(apply(core::SavedTagRemoveMember{2, *fixture.hash}));
+    QTRY_VERIFY_WITH_TIMEOUT(priority(false), 10000);
+    QVERIFY((*tags)->close());
+    const auto closed = service->close(std::chrono::steady_clock::now() + 5s);
+    QVERIFY(closed.sessionJoined && closed.retirement.storageReleased && !closed.checkpointFailure);
   }
 
   void externalQueueUsesActualPauseAndAdmissionWithoutRunningItsLocalPlanner(){

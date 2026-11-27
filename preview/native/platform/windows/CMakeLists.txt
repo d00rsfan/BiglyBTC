@@ -47,6 +47,7 @@ if(WIN32)
     ../../adapters/durable_completion_receipt.cpp ../../adapters/durable_intake_receipt.cpp
     ../../adapters/history_reconstruction_receipt.cpp
     ../../adapters/manual_tag_store.cpp ../../adapters/prepared_tag_rate_source.cpp ../../adapters/state_directory_listing.cpp
+    ../../adapters/saved_download_tags_view.cpp
     ../../adapters/manual_tag_identity.cpp ../../adapters/original_identity_digest.cpp
     ../../adapters/library_commands.cpp
     ../../adapters/library_view.cpp ../../adapters/original_control.cpp ../../adapters/profile_metadata.cpp

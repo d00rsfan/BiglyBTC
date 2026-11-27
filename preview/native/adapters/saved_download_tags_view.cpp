@@ -45,6 +45,7 @@ std::shared_ptr<const core::SavedTagQueueRules> SavedTagQueueReader::read(
     const ProfileLease& lease, const ProfileSourceAccess& access) noexcept {
   const auto unavailable = [this]() -> std::shared_ptr<const core::SavedTagQueueRules> {
     stamps_.reset();
+    updates_.reset();
     priorities_.reset();
     return {};
   };
@@ -69,14 +70,24 @@ std::shared_ptr<const core::SavedTagQueueRules> SavedTagQueueReader::read(
     };
     const auto before = capture();
     if (!before || before->back()) { return unavailable(); }
-    if (stamps_ && same(*stamps_, *before)) { return priorities_; }
+    const auto updates = lease.ownership_->tagPriority;
+    if (stamps_ && updates_ == updates && same(*stamps_, *before)) { return priorities_; }
     const auto saved = readSavedDownloadTagsView(lease);
     if (!saved) { return unavailable(); }
-    auto priorities = std::make_shared<const core::SavedTagQueueRules>(
+    auto priorities = std::make_shared<core::SavedTagQueueRules>(
         saved->snapshot ? core::savedTagQueueRules(*saved->snapshot) : core::SavedTagQueueRules{});
+    if (updates && saved->recoverySource == RecoverySource::Primary && saved->snapshot
+        && updates->source->originalBytes() == saved->snapshot->source->originalBytes()) {
+      for (const auto& [hash, flags] : updates->subjects) {
+        auto& rule = priorities->at(hash);
+        rule.first = flags.first;
+        rule.notFirst = flags.notFirst;
+      }
+    }
     const auto after = capture();
     if (!after || !same(*before, *after)) { return unavailable(); }
     stamps_ = *after;
+    updates_ = updates;
     priorities_ = std::move(priorities);
     return priorities_;
   } catch (...) {

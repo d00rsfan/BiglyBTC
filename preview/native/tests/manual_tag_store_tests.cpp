@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "manual_tag_store.hpp"
+#include "saved_download_tags_view.hpp"
 #include "state_file_io.hpp"
 #include "tag_manager_startup.hpp"
 #include <array>
@@ -169,27 +170,77 @@ void actualConfiguredGroupMembershipRefusesWithoutPublication(){
   check(area.read("tag.config")==before&&stamp(area.root/"tag.config")==identity&&!std::filesystem::exists(area.root/"tag.config.bak")&&!std::filesystem::exists(area.root/"tag.config.saving")&&snapshot(*store).generation()==expected.generation(),"Group policy refusal wrote/rotated sources or changed lineage");
   check(bool(store->close()),"Actual grouped writer close");
 }
-void ordinaryMembershipPublishesExclusiveSeedPriority() {
+void overlappingMembershipPublishesSeedPriorityInEventOrder() {
   Area area;
-  const auto priority=[](std::string_view name,std::string_view key) {
-    return dict({{"n",bytes(name)},{"c",dict({{std::string(key),"i1e"}})}});
+  area.write("tag.config", dict({{"3", dict({
+      {"1", dict({{"n", bytes("First")}, {"c", dict({{"rl.fps", "i1e"}, {"rl.maxacd", "i2e"}})}})},
+      {"2", dict({{"n", bytes("Not first")}, {"c", dict({{"rl.nfps", "i1e"}})}})},
+      {"3", dict({{"n", bytes("Absent first")}, {"c", dict({{"rl.fps", "i1e"}})}})}
+  })}}));
+  auto store = opened(area);
+  s::SavedTagQueueReader queue;
+  const auto member = hash();
+  const auto key = member.hex();
+  const auto rules = [&] {
+    auto access = area.lease->sourceAccess();
+    check(bool(access), "Hold the profile source for the queue");
+    auto current = queue.read(*area.lease, *access);
+    check(bool(current), "Read the current queue rules");
+    return current->at(key);
   };
-  area.write("tag.config",dict({{"3",dict({{"1",priority("First","rl.fps")},
-      {"2",priority("Not first","rl.nfps")}})}}));
-  auto store=opened(area);
-  const auto key=hash().hex();
-  const auto rules=[&] { return c::savedTagQueueRules(*snapshot(*store).tags()); };
-  const auto first=apply(*store,c::SavedTagAddMember{1,hash(),100});
-  check(first.changed&&rules().at(key).first&&!rules().at(key).notFirst,"Exclusive first-priority assignment failed");
-  const auto before=area.read("tag.config");
-  refused(*store,first.snapshot,c::SavedTagAddMember{2,hash(),101},s::ErrorCode::Unsupported);
-  check(area.read("tag.config")==before&&snapshot(*store).generation()==first.snapshot.generation(),
-      "Overlapping priority rejection published membership");
-  check(apply(*store,c::SavedTagRemoveMember{1,hash()}).changed&&!rules().contains(key),
-      "Removing the priority tag left a forced priority rule");
-  const auto other=apply(*store,c::SavedTagAddMember{2,hash(),102});
-  check(other.changed&&!rules().at(key).first&&rules().at(key).notFirst,"Exclusive not-first-priority assignment failed");
-  check(bool(store->close()),"Exclusive priority membership close failed");
+  const auto expect = [&](bool first, bool notFirst, const char* message) {
+    const auto rule = rules();
+    check(rule.first == first && rule.notFirst == notFirst && rule.activityLimits.size() == 1
+        && rule.activityLimits.front().maximumSeeds == 2, message);
+  };
+
+  check(apply(*store, c::SavedTagAddMember{2, member, 100}).changed,
+      "Add the not-first-priority tag");
+  check(apply(*store, c::SavedTagAddMember{1, member, 101}).changed,
+      "Allow assignment of a second priority tag");
+  expect(true, false, "The latest assignment establishes both live flags");
+  const auto savedFlags = c::savedTagQueueRules(*snapshot(*store).tags()).at(key);
+  check(!savedFlags.first && savedFlags.notFirst, "The saved profile retains original initialization order");
+  const auto before = area.read("tag.config");
+  const auto backup = area.read("tag.config.bak");
+  const auto revision = area.lease->sourceRevision();
+  check(!apply(*store, c::SavedTagAddMember{2, member, 102}).changed,
+      "Re-adding existing membership preserves saved source");
+  expect(false, true, "A repeated assignment fires the original live effect");
+  check(area.lease->sourceRevision() > revision, "A source turn notices the live flag change");
+  check(!apply(*store, c::SavedTagRemoveMember{3, member}).changed,
+      "Removing absent membership preserves saved source");
+  expect(false, false, "Removing an absent priority membership clears the live flags");
+  check(!apply(*store, c::SavedTagAddMember{1, member, 104}).changed,
+      "Repeating first membership preserves saved source");
+  expect(true, false, "Another priority event can immediately establish its pair");
+  check(area.read("tag.config") == before && area.read("tag.config.bak") == backup,
+      "Transient-only events leave the original files byte-exact");
+  check(apply(*store, c::SavedTagRename{1, "Updated title"}).changed,
+      "Save unrelated tag properties");
+  expect(true, false, "An unrelated tag edit preserves live flags");
+
+  const auto newMember = c::TorrentHash::parse(std::string(20, 'b'));
+  check(bool(newMember), "Use a second original member for the group action");
+  check(apply(*store, c::SavedTagMemberBatch{2, {member, *newMember}, true, 105}).changed,
+      "Assign a mixture of existing and new members");
+  expect(false, true, "A group assignment fires for existing memberships");
+  check(apply(*store, c::SavedTagRemoveMember{2, member}).changed,
+      "Remove one of two overlapping priority memberships");
+  expect(false, false, "Removing either priority tag clears both live flags");
+  check(apply(*store, c::SavedTagAddMember{2, member, 103}).changed,
+      "Reapply one of the priority tags");
+  expect(false, true, "A subsequent assignment sets the selected tag's pair");
+  check(apply(*store, c::SavedTagRemove{2}).changed, "Delete a priority tag");
+  expect(false, false, "Deleting a priority tag clears both live flags for its members");
+
+  check(bool(store->close()), "Close the tag writer");
+  store.reset();
+  area.lease.reset();
+  auto reopened = s::ProfileLease::acquire(area.root);
+  check(bool(reopened), "Acquire a fresh profile lease");
+  area.lease.emplace(std::move(*reopened));
+  expect(true, false, "A fresh profile opens with the original saved membership order");
 }
 void actualConfiguredTagChangesRefuseButNoEventNoopsStayUnchanged(){
   for(const auto& config:{dict({{"rl.up","i1024e"}}),dict({{"rl.down","i512e"}}),dict({{"pp.2","i1e"}}),dict({{"pp.tracker_templates",list({bytes("apply:template")})}}),dict({{"pp.trackers",list({bytes("tracker")})},{"pp.constraint",list({bytes("size>0")})}}),dict({{"pp.trackers",list({"i1e"})}}),dict({{"pp.trackers",list({bytes("caf\xc3\xa9.test")})}}),dict({{"future-effect","i0e"}})}){
@@ -284,4 +335,4 @@ int main(){try{membershipPlanIsImmutableAndPublishesOnlyItsExactReplay();members
 #ifndef _WIN32
   uncertainSavePoisonsCounter();
 #endif
-  workerAndOfdLifetime();customLocaleBundleSuppressesStockLabels();actualConfiguredGroupMembershipRefusesWithoutPublication();actualConfiguredTagChangesRefuseButNoEventNoopsStayUnchanged();ordinaryMembershipPublishesExclusiveSeedPriority();actualGroupSaveNoopStaleAndReopenPreserveOriginalBytes();actualColourCanonicalSaveClearRefusalAndReopen();std::cout<<"PASS manual-tag store, immutable membership plans and profile locale\n";return 0;}catch(const std::exception& error){std::cerr<<"FAIL "<<error.what()<<'\n';return 1;}}
+  workerAndOfdLifetime();customLocaleBundleSuppressesStockLabels();actualConfiguredGroupMembershipRefusesWithoutPublication();actualConfiguredTagChangesRefuseButNoEventNoopsStayUnchanged();overlappingMembershipPublishesSeedPriorityInEventOrder();actualGroupSaveNoopStaleAndReopenPreserveOriginalBytes();actualColourCanonicalSaveClearRefusalAndReopen();std::cout<<"PASS manual-tag store, immutable membership plans and profile locale\n";return 0;}catch(const std::exception& error){std::cerr<<"FAIL "<<error.what()<<'\n';return 1;}}

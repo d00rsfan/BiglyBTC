@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "manual_tag_store.hpp"
+#include "saved_download_tags_view.hpp"
 #include "prepared_tag_rate_source.hpp"
 #include "tag_rate_capacity.hpp"
 #include "biglybtc/tag_rate_limits.hpp"
@@ -12,7 +13,6 @@
 #include <biglybtc/download_state_names.hpp>
 #include <algorithm>
 #include <new>
-#include <set>
 
 namespace biglybtc::storage {
 namespace {
@@ -28,35 +28,56 @@ bool supportedRateSubject(const core::SavedDownloadTags& tags,const core::Torren
   if(!supported(rate->upload)||!supported(rate->download)||++count>MaximumTagRateGroups){return false;}
  }return true;
 }
-bool savedSeedPriority(const core::Node& record) {
-  const auto* settings=record.find("c");
-  if (!settings) { return false; }
-  return std::ranges::any_of(std::array{"rl.fps","rl.nfps"},[&](const char* key) {
-    const auto* flag=settings->find(key);
-    return flag&&flag->type==core::Node::Type::Integer&&flag->integer==1;
-  });
+TagSeedPriority savedSeedPriority(const core::Node& record) {
+  const auto* settings = record.find("c");
+  const auto enabled = [settings](std::string_view key) {
+    const auto* flag = settings ? settings->find(key) : nullptr;
+    return flag && flag->type == core::Node::Type::Integer && flag->integer == 1;
+  };
+  return {enabled("rl.fps"), enabled("rl.nfps")};
 }
 
-bool overlapsSeedPriority(const core::SavedDownloadTags& before,const core::SavedDownloadTags& after,
-    std::int32_t selected,const core::Node& manual) {
-  const auto previous=std::ranges::find(before.tags,std::optional{selected},&core::SavedDownloadTag::id);
-  const auto updated=std::ranges::find(after.tags,std::optional{selected},&core::SavedDownloadTag::id);
-  if (previous==before.tags.end()||updated==after.tags.end()) { return true; }
-
-  std::set<std::string> changed;
-  for (const auto& hash:previous->uniqueHashes) { changed.insert(hash.hex()); }
-  for (const auto& hash:updated->uniqueHashes) {
-    auto key=hash.hex();
-    if (!changed.erase(key)) { changed.insert(std::move(key)); }
+void recordSeedPriority(RuntimeTagPriorityUpdates& updates, const core::Node& record,
+    const core::SavedTagEdit& action) {
+  const auto flags = savedSeedPriority(record);
+  if (!flags.first && !flags.notFirst) { return; }
+  if (const auto* add = std::get_if<core::SavedTagAddMember>(&action)) { updates.subjects[add->hash.hex()] = flags; }
+  if (const auto* remove = std::get_if<core::SavedTagRemoveMember>(&action)) { updates.subjects[remove->hash.hex()] = {}; }
+  if (const auto* batch = std::get_if<core::SavedTagMemberBatch>(&action)) {
+    for (const auto& hash : batch->hashes) { updates.subjects[hash.hex()] = batch->add ? flags : TagSeedPriority{}; }
   }
-  if (changed.empty()) { return false; }
-  for (const auto& tag:before.tags) {
-    if (tag.id==selected||!savedSeedPriority(manual.children[tag.sourceIndex*2+1])) { continue; }
-    if (std::ranges::any_of(tag.uniqueHashes,[&](const auto& hash){return changed.contains(hash.hex());})) {
-      return true;
+}
+
+void clearRemovedTagSeedPriority(RuntimeTagPriorityUpdates& updates, const core::SavedDownloadTags& before,
+    std::int32_t removed) {
+  const auto* type = before.source->find("3");
+  const auto* record = type ? type->find(std::to_string(removed)) : nullptr;
+  if (!record) { return; }
+  const auto flags = savedSeedPriority(*record);
+  if (!flags.first && !flags.notFirst) { return; }
+  const auto tag = std::ranges::find(before.tags, std::optional{removed}, &core::SavedDownloadTag::id);
+  if (tag == before.tags.end()) { return; }
+  for (const auto& hash : tag->uniqueHashes) { updates.subjects[hash.hex()] = {}; }
+}
+
+std::shared_ptr<const RuntimeTagPriorityUpdates> prepareRuntimeTagPriority(
+    RuntimeTagPriorityUpdates edits, const std::shared_ptr<const RuntimeTagPriorityUpdates>& current,
+    const core::SavedDownloadTags& before, const core::SavedDownloadTags& after) {
+  if (current && current->source->originalBytes() == before.source->originalBytes()) {
+    for (const auto& [hash, flags] : current->subjects) { edits.subjects.try_emplace(hash, flags); }
+  } else {
+    for (const auto& [hash, rule] : core::savedTagQueueRules(before)) {
+      if (rule.first || rule.notFirst) { edits.subjects.try_emplace(hash, TagSeedPriority{rule.first, rule.notFirst}); }
     }
   }
-  return false;
+  if (edits.subjects.empty()) { return {}; }
+  const auto settled = core::savedTagQueueRules(after);
+  std::erase_if(edits.subjects, [&](const auto& entry) { return !settled.contains(entry.first); });
+  if (edits.subjects.empty()) { return {}; }
+  if (current && current->source->originalBytes() == after.source->originalBytes()
+      && current->subjects == edits.subjects) { return current; }
+  edits.source = after.source;
+  return std::make_shared<const RuntimeTagPriorityUpdates>(std::move(edits));
 }
 
 constexpr std::array<const char*,3> Names{"tag.config","tag.config.bak","tag.config.saving"};
@@ -479,6 +500,7 @@ std::expected<ManualTagCommit,Error> ManualTagStore::applySequence(const ManualT
     auto loaded=load(*lease_,stop);if(!loaded){return std::unexpected(loaded.error());}
     if(loaded->candidates!=latest_->preimage){return std::unexpected(conflict());}
     std::optional<core::SavedTagEditResult> edited;
+    RuntimeTagPriorityUpdates priorityEdits;
     const auto* before=&loaded->tags;
     for(const auto& requested:requests){
       auto action=requested;
@@ -489,10 +511,10 @@ std::expected<ManualTagCommit,Error> ManualTagStore::applySequence(const ManualT
       auto candidate=core::editSavedDownloadTags(before->source->originalBytes(),action);
       if(!candidate){return std::unexpected(editError(candidate.error()));}
       if(stop.stop_requested()){return std::unexpected(cancelled());}
-      if(!candidate->changed){continue;}
       const auto memberId=std::get_if<core::SavedTagAddMember>(&action)?std::optional{std::get<core::SavedTagAddMember>(action).id}
           :std::get_if<core::SavedTagRemoveMember>(&action)?std::optional{std::get<core::SavedTagRemoveMember>(action).id}:std::get_if<core::SavedTagMemberBatch>(&action)?std::optional{std::get<core::SavedTagMemberBatch>(action).id}:std::nullopt;
-      if(const auto* rate=std::get_if<core::SavedTagSetRateLimit>(&action);rate&&rate->bytesPerSecond!=0){
+      if (const auto* rate = std::get_if<core::SavedTagSetRateLimit>(&action);
+          candidate->changed && rate && rate->bytesPerSecond != 0) {
         const auto selected=std::ranges::find_if(candidate->value.tags,[&](const auto& tag){return tag.id==rate->id;});
         if(selected==candidate->value.tags.end()||selected->membersMalformed||std::ranges::any_of(selected->members,[](const auto& member){return !member.hash||member.duplicate||member.hash->bytes().size()!=20||!member.rawId||member.rawId->size()!=32;})
             ||!std::ranges::all_of(selected->uniqueHashes,[&](const auto& hash){return supportedRateSubject(candidate->value,hash);})){
@@ -500,10 +522,12 @@ std::expected<ManualTagCommit,Error> ManualTagStore::applySequence(const ManualT
         }
       }
       if(memberId){const auto* type=before->source->find("3");const auto* record=type?type->find(std::to_string(*memberId)):nullptr;
-        if (record&&savedSeedPriority(*record)&&overlapsSeedPriority(*before,candidate->value,*memberId,*type)) {
-          return std::unexpected(Error{ErrorCode::Unsupported,"The selected download has overlapping seeding-priority tags"});
-        }
         const bool ordinary=record&&core::ordinarySavedTagMembershipEffects(*before,*record);
+        if (!candidate->changed) {
+          // TagWithState dispatches the original listener even if its member set is unchanged.
+          if (ordinary) { recordSeedPriority(priorityEdits, *record, action); }
+          continue;
+        }
         const bool lifecycle=lifecycleExecutor&&record&&core::lifecycleSavedTagMembershipEffects(*before,*record);
         const bool rateReady=(lifecycleExecutor||rateOnlyExecutor)&&record&&rates&&rates->matches(*lease_,*this,expected,*memberId)
             &&(rateOnlyExecutor?core::rateOnlySavedTagMembershipEffects(*before,*record):core::rateReadyLifecycleSavedTagMembershipEffects(*before,*record));
@@ -519,17 +543,36 @@ std::expected<ManualTagCommit,Error> ManualTagStore::applySequence(const ManualT
         if(record&&!ordinary&&!lifecycle&&!rateReady){
           return std::unexpected(Error{ErrorCode::Unsupported,"Configured tag or group membership effects are unavailable; original source was preserved"});
         }
+        if (record) { recordSeedPriority(priorityEdits, *record, action); }
+      }
+      if (!candidate->changed) { continue; }
+      if (const auto* remove = std::get_if<core::SavedTagRemove>(&action)) {
+        clearRemovedTagSeedPriority(priorityEdits, *before, remove->id);
       }
       edited=std::move(*candidate);before=&edited->value;
     }
     if(prepared&&*prepared!=before->source->originalBytes()){
       return std::unexpected(Error{ErrorCode::Conflict,"Membership plan replay differs from its captured value"});
     }
-    if(!edited||edited->value.source->originalBytes()==loaded->tags.source->originalBytes()){
+    const bool changed = edited && before->source->originalBytes() != loaded->tags.source->originalBytes();
+    if (!changed && priorityEdits.subjects.empty()) {
       return ManualTagCommit{ManualTagSnapshot(latest_),false,{},{}};
     }
     if(loaded->file&&(loaded->file->recoverySource()!=RecoverySource::Primary||loaded->candidates[2].bytes)){
       return std::unexpected(Error{ErrorCode::Conflict,"Manual-tag recovery candidates require explicit resolution before editing"});
+    }
+    // Runtime flags are overwritten by the original's last membership event.
+    // Bind them to the exact source read by the queue and publish only after CAS.
+    auto priorities = prepareRuntimeTagPriority(std::move(priorityEdits), lease_->ownership_->tagPriority,
+        loaded->tags, *before);
+    if (!changed) {
+      if (stop.stop_requested()) { return std::unexpected(cancelled()); }
+      if (lease_->ownership_->tagPriority != priorities) {
+        auto publication = lease_->sourceAccess(true, stop);
+        if (!publication) { return std::unexpected(publication.error()); }
+        lease_->ownership_->tagPriority = std::move(priorities);
+      }
+      return ManualTagCommit{ManualTagSnapshot(latest_),false,{},{}};
     }
     const bool swarm=requests.size()==1&&std::holds_alternative<core::SavedTagObserveSwarm>(requests.front());
     const bool internal=requests.size()==1&&
@@ -561,6 +604,7 @@ std::expected<ManualTagCommit,Error> ManualTagStore::applySequence(const ManualT
     auto next=std::make_shared<ManualTagSnapshot::Data>();next->generation=generation_+1;next->recovery=RecoverySource::Primary;next->writable=true;
     next->preimage=std::move(actual->candidates);next->tags=std::move(actual->tags);
     latest_=std::move(next);++generation_;
+    lease_->ownership_->tagPriority = std::move(priorities);
     if(edited->allocationCounter){(swarm?swarmCounter_:counter_)=edited->allocationCounter;}
     return ManualTagCommit{ManualTagSnapshot(latest_),true,edited->createdId,edited->createdUid};
   }catch(const std::bad_alloc&){if(attempted){poison();}return std::unexpected(Error{ErrorCode::Io,"Insufficient memory; manual-tag save may require explicit recovery"});}

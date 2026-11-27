@@ -8,6 +8,17 @@
 namespace biglybtc::core { struct QueueTorrentFacts; }
 
 namespace biglybtc::storage {
+struct TagSeedPriority {
+  bool first = false;
+  bool notFirst = false;
+  bool operator==(const TagSeedPriority&) const = default;
+};
+
+struct RuntimeTagPriorityUpdates {
+  std::shared_ptr<const core::Document> source;
+  std::map<std::string, TagSeedPriority, std::less<>> subjects;
+};
+
 struct SavedDownloadTagsView {
   std::optional<core::SavedDownloadTags> snapshot;
   std::optional<RecoverySource> recoverySource;
@@ -30,6 +41,7 @@ public:
 private:
   using Stamps = std::array<std::optional<detail::StateStamp>, 3>;
   std::optional<Stamps> stamps_;
+  std::shared_ptr<const RuntimeTagPriorityUpdates> updates_;
   std::shared_ptr<const core::SavedTagQueueRules> priorities_;
 };
 void applySavedTagQueueRules(const core::SavedTagQueueRules*, std::string_view hash,

@@ -31,6 +31,7 @@ struct Error {
 // No filesystem access occurs while reading its revision. Hostile external
 // pathname replacement still requires the existing held-FD/CAS checks.
 struct ParsedConfigCache;
+struct RuntimeTagPriorityUpdates;
 struct LibrarySubjectIndex;
 struct LibrarySubjectIndexStatistics {std::uint64_t validations=0,hits=0;std::size_t subjects=0;};
 struct ConfigReadCacheStatistics {
@@ -44,6 +45,7 @@ struct ProfileSourceState final {
   std::atomic<std::uint64_t> revision{1};
   std::shared_ptr<ParsedConfigCache> parsedConfigs;
   std::shared_ptr<LibrarySubjectIndex> librarySubjects;
+  std::shared_ptr<const RuntimeTagPriorityUpdates> tagPriority;
 };
 // A user control takes precedence over the next background DHT permission
 // scan. Existing permits still complete and release on their owning thread.
@@ -139,6 +141,8 @@ public:
   bool valid() const { return lock_.valid(); }
 private:
   friend class ConfigFile;
+  friend class ManualTagStore;
+  friend class SavedTagQueueReader;
   ProfileLease(platform::ProfileLock lock, std::shared_ptr<ProfileSourceState> ownership)
       : lock_(std::move(lock)), ownership_(std::move(ownership)) {}
   platform::ProfileLock lock_;
