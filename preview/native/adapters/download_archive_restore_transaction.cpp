@@ -88,6 +88,7 @@ struct PayloadRemoval {
   fs::path root;
   bool recycle;
   std::vector<PayloadAsset> files;
+  std::vector<PayloadAsset> directories{};
 };
 
 enum class Operation { Restore, Export, Discard };
@@ -115,6 +116,13 @@ std::string payloadStamp(const StateStamp& stamp) {
       +':'+std::to_string(stamp.owner)+':'+std::to_string(stamp.group)+':'+std::to_string(stamp.mode)
       +':'+std::to_string(stamp.modified.tv_sec)+':'+std::to_string(stamp.modified.tv_nsec)
       +':'+std::to_string(stamp.changed.tv_sec)+':'+std::to_string(stamp.changed.tv_nsec));
+}
+
+// Directory sizes, timestamps and link counts change as their own
+// planned children disappear, so replay checks the stable identity.
+std::string payloadDirectoryStamp(const StateStamp& stamp) {
+  return fileop::digest(stampId(stamp)+':'+std::to_string(stamp.owner)+':'+std::to_string(stamp.group)
+      +':'+std::to_string(stamp.mode));
 }
 
 bool within(const fs::path& parent,const fs::path& path) {
@@ -165,12 +173,18 @@ std::string encode(const Plan& plan) {
   }
   if (plan.payload) {
     const auto& removal=*plan.payload;
-    out += "7:payloadd5:filesl";
-    for(const auto& file:removal.files){
-      out += "d4:path"+bytes(platform::pathToUtf8(file.path))+"5:stamp"+bytes(file.stamp)+'e';
-    }
-    out += "e7:recyclei"+std::to_string(removal.recycle)+"e4:root"+bytes(platform::pathToUtf8(removal.root))+'e';
-    return out+"7:versioni7ee";
+    const auto writeEntries=[&](std::string_view key,const std::vector<PayloadAsset>& entries) {
+      out += bytes(key)+'l';
+      for (const auto& entry:entries) {
+        out += "d4:path"+bytes(platform::pathToUtf8(entry.path))+"5:stamp"+bytes(entry.stamp)+'e';
+      }
+      out += 'e';
+    };
+    out += "7:payloadd";
+    if (!removal.directories.empty()) { writeEntries("directories",removal.directories); }
+    writeEntries("files",removal.files);
+    out += "7:recyclei"+std::to_string(removal.recycle)+"e4:root"+bytes(platform::pathToUtf8(removal.root))+'e';
+    return out+(removal.directories.empty()?"7:versioni7ee":"7:versioni8ee");
   }
   if (plan.metainfo) { return out+(plan.metainfo->configuredDirectory?"7:versioni6ee":"7:versioni5ee"); }
   if (plan.operation == Operation::Discard) { return out + "7:versioni4ee"; }
@@ -217,7 +231,7 @@ Plan decode(const std::string& encoded) {
   require(document.has_value(), ErrorCode::InvalidFormat, "Archive restore journal is incomplete or unreadable");
   const auto& root = document->root();
   const auto* version = root.find("version");
-  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 7, ErrorCode::Unsupported,
+  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 8, ErrorCode::Unsupported,
       "Unknown archive restore journal version");
   const auto hash = core::TorrentHash::parse(value(root, "hash"));
   require(hash && hash->bytes().size() == 20, ErrorCode::InvalidFormat, "Invalid restore journal torrent identity");
@@ -265,7 +279,7 @@ Plan decode(const std::string& encoded) {
         "Missing archived metainfo intent");
     MetainfoRemoval removal{platform::pathFromUtf8(value(*metainfo,"leaf")),std::string(value(*metainfo,"id")),{}, {}};
     validateMetainfoLeaf(removal.leaf);
-    if (version->integer==6||(version->integer==7&&metainfo->find("directory"))) {
+    if (version->integer==6||(version->integer>=7&&metainfo->find("directory"))) {
       removal.configuredDirectory=platform::pathFromUtf8(value(*metainfo,"directory"));
       fileop::pathShape(*removal.configuredDirectory);
     }
@@ -280,24 +294,33 @@ Plan decode(const std::string& encoded) {
     }
     plan.metainfo=std::move(removal);
   }
-  if(version->integer==7){
+  if (version->integer>=7) {
     const auto* payload=root.find("payload");
     require(payload&&payload->type==Node::Type::Dictionary,ErrorCode::InvalidFormat,"Missing archived payload intent");
     const auto* recycle=payload->find("recycle");
-    const auto* entries=payload->find("files");
-    require(recycle&&recycle->type==Node::Type::Integer&&(recycle->integer==0||recycle->integer==1)
-        &&entries&&entries->type==Node::Type::List&&!entries->children.empty()&&entries->children.size()<=100000,
+    require(recycle&&recycle->type==Node::Type::Integer&&(recycle->integer==0||recycle->integer==1),
         ErrorCode::InvalidFormat,"Invalid archived payload journal geometry");
     PayloadRemoval removal{platform::pathFromUtf8(value(*payload,"root")),recycle->integer==1,{}};
     fileop::pathShape(removal.root);
-    std::set<fs::path> paths;
-    for(const auto& entry:entries->children){
-      auto path=platform::pathFromUtf8(value(entry,"path"));
-      fileop::pathShape(path);
-      const auto stamp=value(entry,"stamp");
-      require(within(removal.root,path)&&paths.insert(path).second&&stamp.size()==64,
-          ErrorCode::UnsafePath,"Invalid archived payload journal file");
-      removal.files.push_back({std::move(path),std::string(stamp)});
+    std::set<fs::path,FilesystemPathLess> paths;
+    const auto readEntries=[&](const char* key,std::size_t maximum,bool allowEmpty) {
+      const auto* entries=payload->find(key);
+      require(entries&&entries->type==Node::Type::List&&entries->children.size()<=maximum
+          &&(allowEmpty||!entries->children.empty()),ErrorCode::InvalidFormat,"Invalid archived payload journal entries");
+      std::vector<PayloadAsset> result;
+      for (const auto& entry:entries->children) {
+        auto path=platform::pathFromUtf8(value(entry,"path"));
+        fileop::pathShape(path);
+        const auto stamp=value(entry,"stamp");
+        require(within(removal.root,path)&&paths.insert(path).second&&stamp.size()==64,
+            ErrorCode::UnsafePath,"Invalid archived payload journal path");
+        result.push_back({std::move(path),std::string(stamp)});
+      }
+      return result;
+    };
+    removal.files=readEntries("files",100000,version->integer==8);
+    if (version->integer==8) {
+      removal.directories=readEntries("directories",MaximumArchivePayloadDirectories,false);
     }
     plan.payload=std::move(removal);
   }
@@ -589,9 +612,10 @@ void verifyMetainfoFiles(StateHandle directory, const MetainfoRemoval& removal, 
   verify(metainfoBackup(removal.leaf),removal.backup);
 }
 
-void verifyPayload(const ProfileLease& lease,const Plan& plan,bool catalogPublished,const ArchivePayloadRecycler& recycle) {
+ArchivePayloadSelection verifyPayload(const ProfileLease& lease,const Plan& plan,bool catalogPublished,
+    const ArchivePayloadRecycler& recycle) {
   const auto& payload=*plan.payload;
-  require(!payload.recycle||bool(recycle),ErrorCode::Unsupported,"The operating system trash is unavailable");
+  require(payload.files.empty()||!payload.recycle||bool(recycle),ErrorCode::Unsupported,"The operating system trash is unavailable");
   const auto profile=platform::pathFromUtf8(fileop::profilePath(lease));
   require(!within(profile,payload.root)&&!within(payload.root,profile),ErrorCode::UnsafePath,
       "Archived payload overlaps the saved profile");
@@ -603,7 +627,14 @@ void verifyPayload(const ProfileLease& lease,const Plan& plan,bool catalogPublis
         "An archived payload file changed before removal");
     named.files.push_back({file.path,*stamp});
   }
+  for (const auto& directory:payload.directories) {
+    const auto stamp=inspectArchivePayloadDirectory(directory.path);
+    if (stamp&&payloadDirectoryStamp(*stamp)==directory.stamp) {
+      named.directories.push_back({directory.path,*stamp});
+    }
+  }
   take(verifyArchivePayloadReferences(lease,plan.hash,named));
+  return named;
 }
 
 void applyPayload(const PayloadRemoval& payload,const ArchivePayloadRecycler& recycle) {
@@ -664,8 +695,9 @@ void applyDiscard(const ProfileLease& lease, StateHandle root, StateHandle archi
       && capture(root, DownloadArchiveFile).bytes == plan.catalog.after, ErrorCode::Conflict,
       "Archive catalog changed before removing archived state");
   if(plan.payload){
-    verifyPayload(lease,plan,true,recycle);
+    auto owned=verifyPayload(lease,plan,true,recycle);
     applyPayload(*plan.payload,recycle);
+    removeEmptyArchivePayloadDirectories(owned);
   }
   if (plan.metainfo) {
     const auto directory=metainfoDirectory(true);
@@ -868,11 +900,14 @@ Plan makeDiscardPlan(const ProfileLease& lease, DownloadArchiveDiscardEdits edit
   if(deletePayload){
     auto selection=take(selectArchivePayload(lease,source,stop));
     take(verifyArchivePayloadReferences(lease,hash,selection,stop));
-    if(!selection.files.empty()){
-      const auto recycleEnabled=take(payloadRecyclePreference(lease,stop));
+    if (!selection.files.empty()||!selection.directories.empty()) {
+      const auto recycleEnabled=!selection.files.empty()&&take(payloadRecyclePreference(lease,stop));
       require(!recycleEnabled||bool(recycle),ErrorCode::Unsupported,"The operating system trash is unavailable");
       PayloadRemoval removal{std::move(selection.root),recycleEnabled,{}};
       for(auto& file:selection.files){removal.files.push_back({std::move(file.path),payloadStamp(file.stamp)});}
+      for (auto& directory:selection.directories) {
+        removal.directories.push_back({std::move(directory.path),payloadDirectoryStamp(directory.stamp)});
+      }
       plan.payload=std::move(removal);
     }
   }

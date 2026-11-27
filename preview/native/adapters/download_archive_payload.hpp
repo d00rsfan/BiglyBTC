@@ -9,16 +9,21 @@
 
 namespace biglybtc::storage::detail {
 struct DownloadArchiveRestoreSource;
-struct ArchivedPayloadFile {
+inline constexpr std::size_t MaximumArchivePayloadDirectories = 4096;
+
+struct ArchivedPayloadEntry {
   std::filesystem::path path;
   StateStamp stamp;
 };
 struct ArchivePayloadSelection {
   std::filesystem::path root;
-  std::vector<ArchivedPayloadFile> files;
+  std::vector<ArchivedPayloadEntry> files;
+  std::vector<ArchivedPayloadEntry> directories{};
 };
 std::expected<ArchivePayloadSelection,Error> selectArchivePayload(
     const ProfileLease&,const DownloadArchiveRestoreSource&,std::stop_token={});
 std::expected<void,Error> verifyArchivePayloadReferences(
-    const ProfileLease&,const core::TorrentHash&,const ArchivePayloadSelection&,std::stop_token={});
+    const ProfileLease&,const core::TorrentHash&,ArchivePayloadSelection&,std::stop_token={});
+std::optional<StateStamp> inspectArchivePayloadDirectory(const std::filesystem::path&);
+void removeEmptyArchivePayloadDirectories(ArchivePayloadSelection&);
 }

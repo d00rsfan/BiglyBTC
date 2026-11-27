@@ -153,28 +153,37 @@ void verifyDiscard(const std::filesystem::path& root, const core::TorrentHash& h
       "Keep payload, unrelated torrent metadata and unrelated profile files");
 }
 
-void verifyDataDiscard(bool recycle,bool interrupt) {
+enum class ArchiveFolderCase { ForeignAtRoot, Empty, Protected, Replaced, LateForeign, AllFilesMissing };
+
+void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=ArchiveFolderCase::ForeignAtRoot) {
   namespace fs=std::filesystem;
   QTemporaryDir work;
   require(work.isValid(),"Create an isolated archive payload profile");
-  const fs::path base(work.path().toStdU16String());
+  const auto base=fs::canonical(fs::path(work.path().toStdU16String()));
   const auto profile=base/"profile",payload=base/"bundle",outside=base/"linked.bin";
   fs::create_directories(profile/"dlarchive");
   fs::create_directories(profile/"active");
-  fs::create_directories(payload);
+  fs::create_directories(payload/"empty"/"child");
+  fs::create_directories(payload/"part");
   write(payload/"one","1234");
-  write(payload/"two","56789");
-  write(payload/"unowned","unrelated");
+  write(payload/"part"/"two","56789");
+  if (folders==ArchiveFolderCase::ForeignAtRoot) { write(payload/"unowned","unrelated"); }
+  if (folders==ArchiveFolderCase::Protected) {
+    fs::create_directories(payload/"complete");
+    fs::create_directories(payload/"keep");
+    write(payload/"keep"/"unowned","unrelated");
+  }
   write(outside,"linked");
   write(profile/"downloads.config","d9:downloadslee");
-  write(profile/"biglybt.config",std::string("d")+encode("Move Deleted Data To Recycle Bin")+
-      (recycle?"i1e":"i0e")+"e");
-  const auto leaf=[](std::string_view name,int size){
-    return "d6:lengthi"+std::to_string(size)+"e4:pathl"+encode(name)+"ee";
+  const auto setting=std::string("d")+encode("Move Deleted Data To Recycle Bin")+(recycle?"i1e":"i0e");
+  write(profile/"biglybt.config",setting+"e");
+  const auto leaf=[](std::string_view name,int size,std::string_view parent={}){
+    return "d6:lengthi"+std::to_string(size)+"e4:pathl"
+        +(parent.empty()?std::string{}:encode(parent))+encode(name)+"ee";
   };
   const auto link="2\n"+platform::pathToUtf8(payload/"linked")+"\n"+platform::pathToUtf8(outside);
   const auto state="d10:attributesd10:filelinks2l"+encode(link)+"ee4:infod5:filesl"
-      +leaf("one",4)+leaf("two",5)+leaf("linked",6)+"e4:name6:bundle12:piece lengthi16384e6:pieces"+encode(std::string(20,'p'))+"ee";
+      +leaf("one",4)+leaf("two",5,"part")+leaf("linked",6)+"e4:name6:bundle12:piece lengthi16384e6:pieces"+encode(std::string(20,'p'))+"ee";
   const auto torrent=core::Document::parse(state);
   require(bool(torrent),"Build an original multi-file archive state");
   const auto identity=storage::digestOriginalTorrentIdentity(*torrent);
@@ -185,7 +194,8 @@ void verifyDataDiscard(bool recycle,bool interrupt) {
   write(statePath,state);
   const auto inventory="d8:save_dir"+encode(platform::pathToUtf8(base))+"9:save_file6:bundle5:statei70e7:torrent"
       +encode(platform::pathToUtf8(statePath))+"12:torrent_hash"+encode(raw)+"e";
-  const auto row="d5:filesld3:leni4e3:rel3:oneed3:leni5e3:rel3:twoed4:file"+encode(platform::pathToUtf8(outside))
+  const auto row="d5:filesld3:leni4e3:rel3:oneed3:leni5e3:rel"+encode(platform::pathToUtf8(fs::path("part")/"two"))
+      +"ed4:file"+encode(platform::pathToUtf8(outside))
       +"3:leni6eee2:gm"+inventory+"4:hash"+encode(raw)+"1:l"+encode(platform::pathToUtf8(payload))+"e";
   const auto archive="d5:stubsl"+row+"ee";
   write(profile/storage::DownloadArchiveFile,archive);
@@ -219,6 +229,9 @@ void verifyDataDiscard(bool recycle,bool interrupt) {
     require(!inUse&&inUse.error().code==storage::ErrorCode::Conflict&&!storage::hasPendingArchiveRestore(*lease)
         &&read(payload/"one")=="1234","Protect a payload also used by a different archived entry");
     write(profile/storage::DownloadArchiveFile,archive);
+    if (folders==ArchiveFolderCase::AllFilesMissing) {
+      require(fs::remove(payload/"one")&&fs::remove(payload/"part"/"two"),"Remove the generated payload before confirming");
+    }
     if(interrupt&&!recycle){interruptAfter=storage::DownloadArchiveRestoreStage::CatalogPublished;}
     const auto result=storage::removeArchivedDownload(*lease,identity->originalKey,{},
         interrupt&&!recycle?interruptRestore:nullptr,false,true,recycler,revision);
@@ -226,16 +239,48 @@ void verifyDataDiscard(bool recycle,bool interrupt) {
     require(storage::hasPendingArchiveRestore(*lease)==interrupt,"Keep the journal across partial archive data removal");
   }
   if(interrupt){
+    const auto journal=read(profile/"BiglyBTC.archive-restore");
+    const auto version=folders==ArchiveFolderCase::ForeignAtRoot?"7:versioni7ee":"7:versioni8ee";
+    require(journal.ends_with(version),"Keep legacy file-only journals readable and version directory intents");
     if(!recycle){require(fs::remove(payload/"one"),"Simulate one completed removal before an interrupted process");}
+    if (folders==ArchiveFolderCase::Replaced) {
+      fs::rename(payload/"empty",base/"retired-directory");
+      fs::create_directory(payload/"empty");
+    }
+    if (folders==ArchiveFolderCase::LateForeign) { write(payload/"unowned","unrelated"); }
+    if (folders==ArchiveFolderCase::Protected) {
+      write(profile/"biglybt.config",setting+encode("Default save path")+encode(platform::pathToUtf8(payload/"empty"))
+          +encode("Completed Files Directory")+encode(platform::pathToUtf8(payload/"complete"))+"e");
+    }
     auto lease=storage::ProfileLease::acquire(profile);
     require(bool(lease),"Reopen the generated profile before recovering payload removal");
     const auto result=storage::recoverArchiveRestore(*lease,recycler);
     require(result&&*result,result?"Missing recovered removal":result.error().message.c_str());
     require(!storage::hasPendingArchiveRestore(*lease),"Retire the payload journal after recovery");
   }
-  require(!fs::exists(payload/"one")&&!fs::exists(payload/"two")&&!fs::exists(statePath),
+  require(!fs::exists(payload/"one")&&!fs::exists(payload/"part"/"two")&&!fs::exists(statePath),
       "Retire the selected in-root archive payload and archived state");
-  require(read(payload/"unowned")=="unrelated"&&read(outside)=="linked","Preserve external links and unrelated directory files");
+  require(read(outside)=="linked","Preserve external links");
+  switch (folders) {
+    case ArchiveFolderCase::ForeignAtRoot:
+    case ArchiveFolderCase::LateForeign:
+      require(read(payload/"unowned")=="unrelated"&&fs::is_directory(payload/"part")&&fs::is_directory(payload/"empty"/"child"),
+          "Preserve unrelated root content and its directory tree");
+      break;
+    case ArchiveFolderCase::Empty:
+    case ArchiveFolderCase::AllFilesMissing:
+      require(!fs::exists(payload),"Retire the empty multi-file tree without touching its enclosing save folder");
+      break;
+    case ArchiveFolderCase::Protected:
+      require(read(payload/"keep"/"unowned")=="unrelated"&&fs::is_directory(payload/"empty")
+          &&!fs::exists(payload/"empty"/"child")&&fs::is_directory(payload/"complete")&&!fs::exists(payload/"part"),
+          "Honor the current default save and completed paths while retiring other empty subfolders");
+      break;
+    case ArchiveFolderCase::Replaced:
+      require(fs::is_directory(payload/"empty")&&fs::is_directory(base/"retired-directory"/"child")
+          &&!fs::exists(payload/"part"),"Leave replacement directories and remove the remaining original empty tree");
+      break;
+  }
   require(read(profile/storage::DownloadArchiveFile)=="d5:stubslee","Remove the chosen archived entry");
   if(recycle){
     require(recycled==2&&read(base/"trash-one")=="1234"&&read(base/"trash-two")=="56789",
@@ -598,6 +643,12 @@ int main(int argc, char** argv) try {
   verifyDataDiscard(false,false);
   verifyDataDiscard(false,true);
   verifyDataDiscard(true,true);
+  verifyDataDiscard(false,false,ArchiveFolderCase::Empty);
+  verifyDataDiscard(true,true,ArchiveFolderCase::Empty);
+  verifyDataDiscard(false,true,ArchiveFolderCase::Protected);
+  verifyDataDiscard(false,true,ArchiveFolderCase::Replaced);
+  verifyDataDiscard(false,true,ArchiveFolderCase::LateForeign);
+  verifyDataDiscard(false,false,ArchiveFolderCase::AllFilesMissing);
   verifyRestore({});
   verifyRestore({}, true);
   verifyRestore({},false,true);
