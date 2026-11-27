@@ -25,5 +25,6 @@ std::expected<ArchivePayloadSelection,Error> selectArchivePayload(
 std::expected<void,Error> verifyArchivePayloadReferences(
     const ProfileLease&,const core::TorrentHash&,ArchivePayloadSelection&,std::stop_token={});
 std::optional<StateStamp> inspectArchivePayloadDirectory(const std::filesystem::path&);
+std::optional<StateStamp> wholeArchivePayloadDirectory(const ArchivePayloadSelection&);
 void removeEmptyArchivePayloadDirectories(ArchivePayloadSelection&);
 }

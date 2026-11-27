@@ -312,7 +312,7 @@ std::expected<void,storage::Error> recycleArchivedPayload(const std::filesystem:
   const auto utf8=platform::pathToUtf8(path);
   QFile item(QString::fromUtf8(utf8.data(),static_cast<qsizetype>(utf8.size())));
   if(!item.moveToTrash()){
-    return std::unexpected(storage::Error{storage::ErrorCode::Io,"Could not move the archived file to the system trash"});
+    return std::unexpected(storage::Error{storage::ErrorCode::Io,"Could not move the archived data to the system trash"});
   }
   return {};
 }

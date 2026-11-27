@@ -637,7 +637,16 @@ ArchivePayloadSelection verifyPayload(const ProfileLease& lease,const Plan& plan
   return named;
 }
 
-void applyPayload(const PayloadRemoval& payload,const ArchivePayloadRecycler& recycle) {
+void applyPayload(const PayloadRemoval& payload,ArchivePayloadSelection& owned,const ArchivePayloadRecycler& recycle) {
+  if (payload.recycle&&owned.files.size()==payload.files.size()) {
+    const auto group=wholeArchivePayloadDirectory(owned);
+    if (group&&recycle(payload.root)) {
+      const auto current=inspectArchivePayloadDirectory(payload.root);
+      require(!current||!sameStateDirectory(*current,*group),ErrorCode::Conflict,
+          "The archived data directory did not move to the system trash");
+      return;
+    }
+  }
   for(const auto& file:payload.files){
     const auto stamp=fileop::inspect(file.path);
     if(!stamp){continue;}
@@ -650,6 +659,7 @@ void applyPayload(const PayloadRemoval& payload,const ArchivePayloadRecycler& re
       fileop::erase(file.path,*stamp);
     }
   }
+  removeEmptyArchivePayloadDirectories(owned);
 }
 
 void applyDiscard(const ProfileLease& lease, StateHandle root, StateHandle archive, const Plan& plan,
@@ -696,8 +706,7 @@ void applyDiscard(const ProfileLease& lease, StateHandle root, StateHandle archi
       "Archive catalog changed before removing archived state");
   if(plan.payload){
     auto owned=verifyPayload(lease,plan,true,recycle);
-    applyPayload(*plan.payload,recycle);
-    removeEmptyArchivePayloadDirectories(owned);
+    applyPayload(*plan.payload,owned,recycle);
   }
   if (plan.metainfo) {
     const auto directory=metainfoDirectory(true);

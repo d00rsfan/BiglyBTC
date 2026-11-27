@@ -153,7 +153,10 @@ void verifyDiscard(const std::filesystem::path& root, const core::TorrentHash& h
       "Keep payload, unrelated torrent metadata and unrelated profile files");
 }
 
-enum class ArchiveFolderCase { ForeignAtRoot, Empty, Protected, Replaced, LateForeign, AllFilesMissing };
+enum class ArchiveFolderCase {
+  ForeignAtRoot, Empty, Protected, Replaced, LateForeign, AllFilesMissing,
+  Group, GroupRefused, GroupAfterMove, ForeignNested, LateNested
+};
 
 void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=ArchiveFolderCase::ForeignAtRoot) {
   namespace fs=std::filesystem;
@@ -168,8 +171,8 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
   write(payload/"one","1234");
   write(payload/"part"/"two","56789");
   if (folders==ArchiveFolderCase::ForeignAtRoot) { write(payload/"unowned","unrelated"); }
-  if (folders==ArchiveFolderCase::Protected) {
-    fs::create_directories(payload/"complete");
+  if (folders==ArchiveFolderCase::Protected) { fs::create_directory(payload/"complete"); }
+  if (folders==ArchiveFolderCase::Protected||folders==ArchiveFolderCase::ForeignNested) {
     fs::create_directories(payload/"keep");
     write(payload/"keep"/"unowned","unrelated");
   }
@@ -200,9 +203,17 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
   const auto archive="d5:stubsl"+row+"ee";
   write(profile/storage::DownloadArchiveFile,archive);
 
-  unsigned recycled=0;
-  bool failSecond=recycle&&interrupt;
+  unsigned recycled=0,groupAttempts=0;
+  const bool movedBeforeRecovery=folders==ArchiveFolderCase::GroupAfterMove;
+  const bool interruptBeforeDeletion=interrupt&&(!recycle||movedBeforeRecovery||folders==ArchiveFolderCase::LateNested);
+  bool failSecond=recycle&&interrupt&&!interruptBeforeDeletion;
   const storage::ArchivePayloadRecycler recycler=[&](const fs::path& file)->std::expected<void,storage::Error>{
+    if (file==payload) {
+      ++groupAttempts;
+      if (folders==ArchiveFolderCase::GroupRefused||failSecond) {
+        return std::unexpected(storage::Error{storage::ErrorCode::Io,"Injected directory trash refusal"});
+      }
+    }
     if(failSecond&&file.filename()=="two"){
       failSecond=false;
       return std::unexpected(storage::Error{storage::ErrorCode::Io,"Injected system trash refusal"});
@@ -232,9 +243,9 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
     if (folders==ArchiveFolderCase::AllFilesMissing) {
       require(fs::remove(payload/"one")&&fs::remove(payload/"part"/"two"),"Remove the generated payload before confirming");
     }
-    if(interrupt&&!recycle){interruptAfter=storage::DownloadArchiveRestoreStage::CatalogPublished;}
+    if(interruptBeforeDeletion){interruptAfter=storage::DownloadArchiveRestoreStage::CatalogPublished;}
     const auto result=storage::removeArchivedDownload(*lease,identity->originalKey,{},
-        interrupt&&!recycle?interruptRestore:nullptr,false,true,recycler,revision);
+        interruptBeforeDeletion?interruptRestore:nullptr,false,true,recycler,revision);
     require(bool(result)!=interrupt,result?"Expected an interrupted operation":result.error().message.c_str());
     require(storage::hasPendingArchiveRestore(*lease)==interrupt,"Keep the journal across partial archive data removal");
   }
@@ -243,11 +254,13 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
     const auto version=folders==ArchiveFolderCase::ForeignAtRoot?"7:versioni7ee":"7:versioni8ee";
     require(journal.ends_with(version),"Keep legacy file-only journals readable and version directory intents");
     if(!recycle){require(fs::remove(payload/"one"),"Simulate one completed removal before an interrupted process");}
+    if (movedBeforeRecovery) { fs::rename(payload,base/"trash-bundle"); }
     if (folders==ArchiveFolderCase::Replaced) {
       fs::rename(payload/"empty",base/"retired-directory");
       fs::create_directory(payload/"empty");
     }
     if (folders==ArchiveFolderCase::LateForeign) { write(payload/"unowned","unrelated"); }
+    if (folders==ArchiveFolderCase::LateNested) { write(payload/"empty"/"child"/"unowned","unrelated"); }
     if (folders==ArchiveFolderCase::Protected) {
       write(profile/"biglybt.config",setting+encode("Default save path")+encode(platform::pathToUtf8(payload/"empty"))
           +encode("Completed Files Directory")+encode(platform::pathToUtf8(payload/"complete"))+"e");
@@ -269,7 +282,18 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
       break;
     case ArchiveFolderCase::Empty:
     case ArchiveFolderCase::AllFilesMissing:
+    case ArchiveFolderCase::Group:
+    case ArchiveFolderCase::GroupRefused:
+    case ArchiveFolderCase::GroupAfterMove:
       require(!fs::exists(payload),"Retire the empty multi-file tree without touching its enclosing save folder");
+      break;
+    case ArchiveFolderCase::LateNested:
+      require(read(payload/"empty"/"child"/"unowned")=="unrelated"&&!fs::exists(payload/"part"),
+          "Recheck nested files introduced after the removal was recorded");
+      break;
+    case ArchiveFolderCase::ForeignNested:
+      require(read(payload/"keep"/"unowned")=="unrelated"&&!fs::exists(payload/"part"),
+          "Use file-by-file recycling when an unrelated nested file remains");
       break;
     case ArchiveFolderCase::Protected:
       require(read(payload/"keep"/"unowned")=="unrelated"&&fs::is_directory(payload/"empty")
@@ -282,10 +306,18 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
       break;
   }
   require(read(profile/storage::DownloadArchiveFile)=="d5:stubslee","Remove the chosen archived entry");
-  if(recycle){
-    require(recycled==2&&read(base/"trash-one")=="1234"&&read(base/"trash-two")=="56789",
-        "Recycle the exact payload once and retain its contents");
-  }else{require(recycled==0,"Apply the saved permanent-delete preference");}
+  if (folders==ArchiveFolderCase::Group||movedBeforeRecovery) {
+    const unsigned calls=movedBeforeRecovery?0:1;
+    require(recycled==calls&&groupAttempts==calls&&read(base/"trash-bundle"/"one")=="1234"
+        &&read(base/"trash-bundle"/"part"/"two")=="56789"&&fs::is_directory(base/"trash-bundle"/"empty"/"child"),
+        "Move the exact archive folder once, preserving the original directory structure");
+  } else if (recycle) {
+    const unsigned expectedGroup=(folders==ArchiveFolderCase::GroupRefused||folders==ArchiveFolderCase::Empty)?1:0;
+    require(recycled==2&&groupAttempts==expectedGroup&&read(base/"trash-one")=="1234"&&read(base/"trash-two")=="56789",
+        "Recycle the exact files once when no complete owned group can be moved");
+  } else {
+    require(recycled==0&&groupAttempts==0,"Apply the saved permanent-delete preference");
+  }
 }
 
 void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt, bool existingMarker = false,
@@ -649,6 +681,11 @@ int main(int argc, char** argv) try {
   verifyDataDiscard(false,true,ArchiveFolderCase::Replaced);
   verifyDataDiscard(false,true,ArchiveFolderCase::LateForeign);
   verifyDataDiscard(false,false,ArchiveFolderCase::AllFilesMissing);
+  verifyDataDiscard(true,false,ArchiveFolderCase::Group);
+  verifyDataDiscard(true,false,ArchiveFolderCase::GroupRefused);
+  verifyDataDiscard(true,true,ArchiveFolderCase::GroupAfterMove);
+  verifyDataDiscard(true,false,ArchiveFolderCase::ForeignNested);
+  verifyDataDiscard(true,true,ArchiveFolderCase::LateNested);
   verifyRestore({});
   verifyRestore({}, true);
   verifyRestore({},false,true);

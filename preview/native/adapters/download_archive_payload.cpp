@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <ranges>
 #include <set>
 
@@ -349,6 +350,56 @@ std::optional<StateStamp> inspectArchivePayloadDirectory(const fs::path& path) t
   const auto stamp=stateStamp(directory.get());
   if (!stamp||!stamp->owned||!stamp->directory) { return {}; }
   return *stamp;
+} catch (const fileop::Failure&) {
+  return {};
+}
+
+std::optional<StateStamp> wholeArchivePayloadDirectory(const ArchivePayloadSelection& selection) try {
+  if (selection.files.empty()||selection.directories.empty()) { return {}; }
+  using Entries=std::map<fs::path,const StateStamp*,FilesystemPathLess>;
+  const auto index=[](const auto& entries) {
+    Entries result;
+    for (const auto& entry:entries) { result.emplace(entry.path,&entry.stamp); }
+    return result;
+  };
+  const auto files=index(selection.files);
+  const auto folders=index(selection.directories);
+  const auto selectedRoot=folders.find(selection.root);
+  if (selectedRoot==folders.end()) { return {}; }
+  const auto parent=fileop::directory(selection.root.parent_path(),false,true);
+  if (parent.get()==InvalidStateHandle) { return {}; }
+  const auto mount=stateMountId(parent.get());
+
+  std::size_t seenFiles=0,seenFolders=1; // The save root itself has no parent in the manifest.
+  for (const auto& entry:selection.directories) {
+    const auto directory=fileop::directory(entry.path,false,true);
+    if (directory.get()==InvalidStateHandle||!sameStateDirectory(take(stateStamp(directory.get())),entry.stamp)) {
+      return {};
+    }
+    if (mount) {
+      const auto childMount=stateMountId(directory.get());
+      if (!childMount||*childMount!=*mount) { return {}; }
+    }
+    const auto children=take(listPayloadDirectory(directory.get(),MaximumArchivePayloadDirectories));
+    for (const auto& name:children) {
+      const auto current=take(stateStampAt(directory.get(),name));
+      if (!current||!current->owned||current->device!=entry.stamp.device) { return {}; }
+      const auto path=entry.path/name;
+      if (current->directory) {
+        const auto planned=folders.find(path);
+        if (planned==folders.end()||!sameStateDirectory(*current,*planned->second)) { return {}; }
+        ++seenFolders;
+      } else {
+        const auto planned=files.find(path);
+        if (!current->regular||planned==files.end()||!sameStateSnapshot(*current,*planned->second)) { return {}; }
+        ++seenFiles;
+      }
+    }
+  }
+  if (seenFiles!=selection.files.size()||seenFolders!=selection.directories.size()) { return {}; }
+  return *selectedRoot->second;
+} catch (const Error&) {
+  return {};
 } catch (const fileop::Failure&) {
   return {};
 }
