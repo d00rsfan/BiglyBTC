@@ -2,11 +2,12 @@
 #pragma once
 
 #include "../i2p_dht/actor.hpp"
-#include "subscription_seed_values.hpp"
+#include "subscription_peer_metadata.hpp"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -25,7 +26,14 @@ public:
     std::string metainfo;
   };
 
+  struct PeerRoute {
+    i2cp::InitialChannel& channel;
+    std::uint16_t localPort, peerPort;
+    std::function<void(std::uint64_t)> retire;
+  };
+
   explicit SubscriptionVersionRead(dht::Actor& actor) noexcept : actor_(actor) {}
+  SubscriptionVersionRead(dht::Actor& actor,PeerRoute route) : actor_(actor),peerRoute_(std::move(route)) {}
   ~SubscriptionVersionRead();
   SubscriptionVersionRead(const SubscriptionVersionRead&)=delete;
   SubscriptionVersionRead& operator=(const SubscriptionVersionRead&)=delete;
@@ -34,7 +42,7 @@ public:
       const dht::Id& associationKey,Clock::time_point deadline);
   void advance();
   void cancel() noexcept;
-  bool active()const noexcept { return operation_!=0; }
+  bool active()const noexcept { return operation_!=0||peer_.has_value(); }
   std::optional<Outcome> take() noexcept { return std::exchange(outcome_,{}); }
 
 private:
@@ -42,7 +50,20 @@ private:
     dht::Contact reporter;
     search::SignedSubscriptionPresence presence;
   };
-  enum class Phase { Association, Presence, TorrentContacts, Metainfo };
+  struct PeerAttempt {
+    Hash destination;
+    Clock::time_point deadline;
+    std::uint64_t lookup=0,stream=0;
+    std::optional<SubscriptionPeerMetadata> metadata{};
+  };
+  enum class Phase { Association, Presence, TorrentContacts, Metainfo, PeerLookup, PeerExchange };
+
+  bool beginPeerLookup();
+  bool beginPeerExchange();
+  bool advancePeerExchange();
+  void clearPeer() noexcept;
+  void complete(search::SignedSubscriptionPresence,std::string);
+
 
   bool beginLookup(const dht::Id&,std::uint8_t maximum,Phase);
   bool beginMetainfo();
@@ -56,7 +77,7 @@ private:
   std::uint64_t operation_=0;
   std::uint32_t version_=0;
   Clock::time_point deadline_{};
-  Clock::time_point reporterDeadline_{};
+  Clock::time_point reporterDeadline_{},ddbDeadline_{};
   std::string publicKey_;
   dht::Id key_{};
   std::vector<Candidate> reporters_;
@@ -64,6 +85,10 @@ private:
   std::vector<search::SignedSubscriptionPresence> signedVersions_;
   std::size_t nextReporter_=0;
   std::size_t nextTorrentLookup_=0;
+  std::optional<PeerRoute> peerRoute_;
+  std::vector<Hash> peerCandidates_;
+  std::size_t nextPeerLookup_=0,nextPeer_=0;
+  std::optional<PeerAttempt> peer_;
   Phase phase_=Phase::Presence;
   std::optional<Outcome> outcome_;
 };

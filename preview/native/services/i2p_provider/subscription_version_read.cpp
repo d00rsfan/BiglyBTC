@@ -5,6 +5,7 @@
 #include <QCryptographicHash>
 
 #include <algorithm>
+#include <openssl/rand.h>
 #include <string_view>
 
 namespace biglybtc::services::i2p::provider {
@@ -39,7 +40,7 @@ bool SubscriptionVersionRead::startFromAssociation(std::string publicKey,std::ui
     const dht::Id& key,Clock::time_point deadline) {
   if (active()||outcome_||(publicKey.size()!=25&&publicKey.size()!=49)||
       currentVersion>=0x00ffffff) { return false; }
-  deadline_=deadline;
+  deadline_=ddbDeadline_=deadline;
   if (!beginLookup(key,30,Phase::Association)) { return false; }
   publicKey_=std::move(publicKey);
   version_=currentVersion;
@@ -47,7 +48,7 @@ bool SubscriptionVersionRead::startFromAssociation(std::string publicKey,std::ui
 }
 
 bool SubscriptionVersionRead::beginLookup(const dht::Id& key,std::uint8_t maximum,Phase phase) {
-  const auto time=remaining(deadline_,120000);
+  const auto time=remaining(phase==Phase::TorrentContacts?ddbDeadline_:deadline_,120000);
   if (!time) { return false; }
   const auto operation=actor_.lookupAzureusValues(key,{maximum,0},time);
   if (!operation) { return false; }
@@ -75,8 +76,9 @@ bool SubscriptionVersionRead::selectVersion(const dht::Snapshot& snapshot) {
 
 void SubscriptionVersionRead::selectReporters(const dht::Snapshot& snapshot) {
   const auto now=Clock::now();
-  reporterDeadline_=deadline_-std::min((deadline_-now)/3,
-      std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(30)));
+  const auto reserve=std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(30));
+  if (peerRoute_) { ddbDeadline_=deadline_-std::min((deadline_-now)/3,reserve); }
+  reporterDeadline_=ddbDeadline_-std::min((ddbDeadline_-now)/3,reserve);
   std::vector<std::optional<search::SignedSubscriptionPresence>> verified;
   verified.reserve(snapshot.azureusValues.size());
   for (const auto& value:snapshot.azureusValues) {
@@ -149,7 +151,7 @@ void SubscriptionVersionRead::selectTorrentReporters(const dht::Snapshot& snapsh
 bool SubscriptionVersionRead::beginMetainfo() {
   static const auto handler=sha1(engine::SubscriptionSeedTransferType);
   while (nextReporter_<reporters_.size()) {
-    const auto time=remaining(nextTorrentLookup_?deadline_:reporterDeadline_,30000);
+    const auto time=remaining(nextTorrentLookup_?ddbDeadline_:reporterDeadline_,30000);
     if (!time) { break; }
     const auto& selected=reporters_[nextReporter_++];
     attempted_.push_back(selected);
@@ -165,9 +167,106 @@ bool SubscriptionVersionRead::beginMetainfo() {
   return false;
 }
 
+bool SubscriptionVersionRead::beginPeerLookup() {
+  if (!peerRoute_||!peerRoute_->retire||!peerRoute_->localPort||!peerRoute_->peerPort) { return false; }
+  while (nextPeerLookup_<signedVersions_.size()) {
+    const auto time=remaining(deadline_,12000);
+    if (!time) { return false; }
+    const auto& hash=signedVersions_[nextPeerLookup_++].publicationHash;
+    std::ranges::transform(hash,key_.begin(),[](char value){return static_cast<unsigned char>(value);});
+    const auto operation=actor_.lookupPeers(key_,false,time);
+    if (!operation) { continue; }
+    operation_=*operation;
+    phase_=Phase::PeerLookup;
+    return true;
+  }
+  return false;
+}
+
+bool SubscriptionVersionRead::beginPeerExchange() {
+  const auto local=peerRoute_->channel.ownedLeaseDestination();
+  if (!local) { return false; }
+  while (nextPeer_<peerCandidates_.size()&&Clock::now()<deadline_) {
+    const auto& hash=peerCandidates_[nextPeer_++];
+    if (hash==local->hash) { continue; }
+    const auto end=std::min(deadline_,Clock::now()+std::chrono::seconds(12));
+    peer_.emplace(PeerAttempt{hash,end});
+    operation_=0;
+    phase_=Phase::PeerExchange;
+    return true;
+  }
+  return false;
+}
+
+bool SubscriptionVersionRead::advancePeerExchange() {
+  if (!peer_||Clock::now()>=peer_->deadline) { return false; }
+  auto& current=*peer_;
+  auto& channel=peerRoute_->channel;
+  if (!current.lookup&& !current.stream) {
+    const auto active=channel.destinationLookupObservation();
+    if (active&&active->phase==i2cp::InitialChannel::LookupPhase::Pending) { return true; }
+    const auto lookup=channel.lookupDestination(current.destination,remaining(current.deadline,5000));
+    if (!lookup) { return false; }
+    current.lookup=*lookup;
+    return true;
+  }
+  if (!current.stream) {
+    const auto observed=channel.destinationLookupObservation(current.lookup);
+    if (!observed) { return false; }
+    if (observed->phase==i2cp::InitialChannel::LookupPhase::Pending) { return true; }
+    if (observed->phase!=i2cp::InitialChannel::LookupPhase::Resolved||!observed->destination
+        ||observed->destination->hash!=current.destination) { return false; }
+    std::array<char,20> id{};
+    if (RAND_bytes(reinterpret_cast<unsigned char*>(id.data()),static_cast<int>(id.size()))!=1) { return false; }
+    current.metadata.emplace(signedVersions_[nextPeerLookup_-1],id);
+    const auto time=static_cast<int>(remaining(current.deadline,12000));
+    const auto stream=channel.connectStream(observed->destination->wire,{peerRoute_->localPort,peerRoute_->peerPort,time});
+    if (!stream) { return false; }
+    current.stream=*stream;
+    return true;
+  }
+
+  const auto observed=channel.managedStreamObservation(current.stream);
+  if (!observed) { return false; }
+  const auto& stream=observed->stream;
+  if (stream.phase==streaming::Phase::Connecting) { return true; }
+  if (stream.phase!=streaming::Phase::Established&&!stream.queuedRx) { return false; }
+  const auto outgoing=current.metadata->takeOutgoing();
+  if (!outgoing.empty()&&!channel.writeStream(current.stream,
+      {reinterpret_cast<const Byte*>(outgoing.data()),outgoing.size()})) { return false; }
+  if (stream.queuedRx) {
+    const auto chunk=channel.takeStreamBytes(current.stream,4096);
+    if (!chunk||!current.metadata->feed({reinterpret_cast<const char*>(chunk->data()),chunk->size()})) { return false; }
+    if (auto result=current.metadata->takeMetainfo()) {
+      complete(signedVersions_[nextPeerLookup_-1],std::move(*result));
+    }
+  }
+  return true;
+}
+
+void SubscriptionVersionRead::clearPeer() noexcept {
+  auto retiring=std::exchange(peer_,{});
+  if (!retiring) { return; }
+  try {
+    if (retiring->lookup) { peerRoute_->channel.cancelDestinationLookup(retiring->lookup); }
+    if (retiring->stream) { peerRoute_->retire(retiring->stream); }
+  } catch (...) { }
+}
+
+void SubscriptionVersionRead::complete(search::SignedSubscriptionPresence presence,std::string metainfo) {
+  cancel();
+  outcome_=Outcome{std::move(presence),std::move(metainfo)};
+}
+
 void SubscriptionVersionRead::advance() try {
   if (!active()) { return; }
   if (Clock::now()>=deadline_) { cancel();return; }
+  if (phase_==Phase::PeerExchange) {
+    if (advancePeerExchange()) { return; }
+    clearPeer();
+    if (!beginPeerExchange()&&!beginPeerLookup()) { cancel(); }
+    return;
+  }
   if (phase_==Phase::Metainfo) {
     const auto observed=actor_.metainfoObservation();
     if (observed.operation!=operation_) { cancel();return; }
@@ -176,9 +275,7 @@ void SubscriptionVersionRead::advance() try {
       auto& presence=reporters_[nextReporter_-1].presence;
       const std::string_view bytes(reinterpret_cast<const char*>(observed.data.data()),observed.data.size());
       if (auto metainfo=search::openSubscriptionSeedDdbResponse(bytes,presence)) {
-        Outcome result{std::move(presence),std::move(*metainfo)};
-        cancel();
-        outcome_=std::move(result);
+        complete(std::move(presence),std::move(*metainfo));
         return;
       }
     }
@@ -191,15 +288,26 @@ void SubscriptionVersionRead::advance() try {
       if (!selectVersion(observed)) { cancel(); }
       return;
     }
+    if (phase_==Phase::PeerLookup) {
+      nextPeer_=0;
+      peerCandidates_.clear();
+      for (const auto& peer:observed.peers) {
+        if (peerCandidates_.size()==4) { break; }
+        if (std::ranges::find(peerCandidates_,peer.hash)==peerCandidates_.end()) { peerCandidates_.push_back(peer.hash); }
+      }
+      if (!beginPeerExchange()&&!beginPeerLookup()) { cancel(); }
+      return;
+    }
     if (phase_==Phase::Presence) { selectReporters(observed); }
     else { selectTorrentReporters(observed); }
   }
-  if (!beginMetainfo()&&!beginTorrentContactLookup()) { cancel(); }
+  if (!beginMetainfo()&&!beginTorrentContactLookup()&&!beginPeerLookup()) { cancel(); }
 } catch (...) {
   cancel();
 }
 
 void SubscriptionVersionRead::cancel() noexcept {
+  clearPeer();
   if (const auto operation=std::exchange(operation_,0)) { static_cast<void>(actor_.cancel(operation)); }
   version_=0;
   publicKey_.clear();
@@ -208,6 +316,8 @@ void SubscriptionVersionRead::cancel() noexcept {
   signedVersions_.clear();
   nextReporter_=0;
   nextTorrentLookup_=0;
+  nextPeerLookup_=nextPeer_=0;
+  peerCandidates_.clear();
   phase_=Phase::Presence;
   outcome_.reset();
 }

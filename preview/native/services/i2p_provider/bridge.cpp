@@ -128,6 +128,7 @@ struct Bridge::Impl {
   std::optional<UpgradeSource> upgradeSource;
   std::unique_ptr<SubscriptionVersionRead> upgradeReader;
   std::optional<SubscriptionVersionRead::Outcome> upgradeResult;
+  bool upgradeRetirementFailed=false;
   struct PublicationTransport {
     std::unique_ptr<i2cp::InitialChannel> channel;
     std::unique_ptr<dht::Actor> actor;
@@ -585,7 +586,10 @@ struct Bridge::Impl {
       const auto& selected=probe->associations[job.nextUpgradeAssociation%probe->associations.size()];
       dht::Id key{};
       std::ranges::copy(selected,key.begin());
-      auto reader=std::make_unique<SubscriptionVersionRead>(*discovery);
+      auto reader=std::make_unique<SubscriptionVersionRead>(*discovery,
+          SubscriptionVersionRead::PeerRoute{*channel,ports.localPeer,ports.peer,[this](std::uint64_t operation){
+            if (!retireManagedStream(operation)) { upgradeRetirementFailed=true; }
+          }});
       if (reader->startFromAssociation(probe->publicKey,probe->minimumVersion,key,now+std::chrono::minutes(2))) {
         auto child=std::get<std::shared_ptr<SubscriptionSource>>(job.source);
         upgradeSource.emplace(UpgradeSource{std::move(child),std::move(probe),job.admission});
@@ -700,21 +704,28 @@ struct Bridge::Impl {
     try{const QPointer<Bridge> owner(q);ok=QMetaObject::invokeMethod(q,[owner]{if(!owner){return;}owner->impl_->notifyQueued=false;emit owner->changed();},Qt::QueuedConnection);}catch(...){ok=false;}
     if(!ok){notifyQueued=false;close();}
   }
+  bool retireManagedStream(std::uint64_t operation) {
+    if (!channel||!operation) { return true; }
+    channel->cancelStream(operation);
+    if (phase==Phase::Withdrawn||!channel) { return true; }
+    const auto terminal=channel->managedStreamObservation(operation);
+    if (executing&&current()&&terminal&&terminal->stream.phase==streaming::Phase::Closed&&terminal->stream.queuedRx) {
+      static_cast<void>(channel->takeStreamBytes(operation,streaming::MaximumBuffered));
+      if (phase==Phase::Withdrawn||!channel) { return true; }
+    }
+    const bool released=channel->releaseStream(operation);
+    if (phase==Phase::Withdrawn||!channel||released||!channel->managedStreamObservation(operation)
+        ||std::ranges::find(retired,operation)!=retired.end()) { return true; }
+    std::erase_if(retired,[this](const auto old){return !channel->managedStreamObservation(old);});
+    if (retired.size()>=capacity.streams) { return false; }
+    retired.push_back(operation);
+    return true;
+  }
   void discard(std::size_t index){
     auto& item=sockets[index];if(!item){return;}
     if(!item->authenticated&&rejectedClients!=std::numeric_limits<std::uint64_t>::max()){++rejectedClients;}
-    const auto operation=item->operation;
-    if(channel&&operation){
-      channel->cancelStream(operation);if(phase==Phase::Withdrawn||!item||!channel){return;}
-      const auto terminal=channel->managedStreamObservation(operation);
-      if(executing&&current()&&terminal&&terminal->stream.phase==streaming::Phase::Closed&&terminal->stream.queuedRx){
-        static_cast<void>(channel->takeStreamBytes(operation,streaming::MaximumBuffered));if(phase==Phase::Withdrawn||!item||!channel){return;}
-      }
-      const bool released=channel->releaseStream(operation);if(phase==Phase::Withdrawn||!item||!channel){return;}
-      if(!released&&channel->managedStreamObservation(operation)&&std::find(retired.begin(),retired.end(),operation)==retired.end()){
-        if(retired.size()>=capacity.streams){close("I2P retired stream bound exhausted");return;}retired.push_back(operation);
-      }
-    }
+    if (item->operation&&!retireManagedStream(item->operation)) { close("I2P retired stream bound exhausted");return; }
+    if (phase==Phase::Withdrawn||!item) { return; }
     if(channel&&item->lookup){channel->cancelDestinationLookup(item->lookup);if(phase==Phase::Withdrawn||!item){return;}}
     if(control&&*control==index){close("I2P control connection ended");return;}
     QObject::disconnect(item->tcp.get(),nullptr,q,nullptr);item->tcp->abort();item.reset();
@@ -954,6 +965,7 @@ struct Bridge::Impl {
       // The fresh observation may have withdrawn a subscription while its
       // announce was queued. Cancel its Actor tickets before I2CP can flush.
       withdrawRetiredDiscoveries();
+      if (upgradeSource&&!currentUpgrade()) { clearUpgrade(); }
       pumpPublisher();
       if(!current()||!channel->resumeAuthorizedEffects()){close("I2P bridge effect authority refused");executing=false;return;}
       if(phase==Phase::Preparing){
@@ -973,7 +985,9 @@ struct Bridge::Impl {
         struct Wipe {decltype(policy)& value;~Wipe(){OPENSSL_cleanse(value.capability.data(),value.capability.size());}} wipe{policy};
         auto apply=std::move(install);if(!current()||!apply(&policy)||!current()){close("I2P provider installation refused");executing=false;return;}
       }
-      pumpDiscovery();if(phase==Phase::Withdrawn){executing=false;return;}releaseRetired();if(phase==Phase::Withdrawn){executing=false;return;}acceptSockets();
+      pumpDiscovery();
+      if (upgradeRetirementFailed) { close("I2P retired stream bound exhausted"); }
+      if(phase==Phase::Withdrawn){executing=false;return;}releaseRetired();if(phase==Phase::Withdrawn){executing=false;return;}acceptSockets();
       for(std::size_t i=0;i<sockets.size()&&phase==Phase::Ready;++i){if(sockets[i]&&(!current()||!pumpSocket(i))){discard(i);}}
       if(current()){channel->resumeAuthorizedEffects();}arm();
     }catch(...){close("I2P bridge operation failed");}

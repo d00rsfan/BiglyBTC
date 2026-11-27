@@ -9,6 +9,7 @@
 #include "bridge.hpp"
 #include "subscription_version_read.hpp"
 #include "biglybtc/bencode.hpp"
+#include <QtEndian>
 #include <sys/inotify.h>
 #include <cstring>
 #include <future>
@@ -69,11 +70,19 @@ class InboundActorTests final:public QObject {
 private slots:
   void readsMetainfoFromTheExpectedSignedDestination_data() {
     QTest::addColumn<bool>("peerReplies");
-    QTest::newRow("azureus-only")<<false;
-    QTest::newRow("with-peer-replies")<<true;
+    QTest::addColumn<int>("peerFallback");
+    QTest::newRow("azureus-only")<<false<<0;
+    QTest::newRow("with-peer-replies")<<true<<0;
+#if defined(BIGLYBTC_TEST_LIVE_I2P_BRIDGE)
+    QTest::newRow("signed-peer-fallback-can-be-revoked")<<true<<1;
+    QTest::newRow("signed-peer-fallback-uses-owned-stream")<<true<<2;
+#endif
   }
   void readsMetainfoFromTheExpectedSignedDestination() {
     QFETCH(bool,peerReplies);
+#if defined(BIGLYBTC_TEST_LIVE_I2P_BRIDGE)
+    QFETCH(int,peerFallback);
+#endif
     owned_i2p_test::Fixture fixture;
     auto source=provider::ProfileSource::open(*fixture.lease,fixture.hash);
     QVERIFY(source);
@@ -340,7 +349,23 @@ private slots:
     const auto signedWire=search::encodeSubscriptionPresence(signedVersion,501);
     const auto encodedMetainfo=search::subscriptionSeedDdbResponse(*fixtureSeed);
     QVERIFY(signedWire&&encodedMetainfo);
-    provider::SubscriptionVersionRead reader(actor);
+    if (peerFallback==2) {
+      bool enabled=false;
+      QTRY_VERIFY(enabled||(enabled=channel.enableStreamManager({})));
+    }
+    unsigned retiredStreams=0;
+    std::optional<provider::SubscriptionVersionRead> readerHolder;
+    if (peerFallback) {
+      readerHolder.emplace(actor,provider::SubscriptionVersionRead::PeerRoute{channel,6881,6881,
+          [&](std::uint64_t operation){
+            ++retiredStreams;
+            channel.cancelStream(operation);
+            channel.releaseStream(operation);
+          }});
+    } else {
+      readerHolder.emplace(actor);
+    }
+    auto& reader=*readerHolder;
     const auto publicKey=std::string(row.find("public_key")->bytes);
     const auto associationDhtKey=search::subscriptionAssociationDhtKey(fixture.hash);
     QVERIFY(associationDhtKey);
@@ -416,11 +441,173 @@ private slots:
     }));
     auto data=*dataRequest;
     data.type=d::AzureusReadPacketType::Reply;
-    data.length=data.total=static_cast<std::int32_t>(encodedMetainfo->size());
-    data.fragment.assign(encodedMetainfo->begin(),encodedMetainfo->end());
+    if (peerFallback) {
+      data.length=data.total=1;
+      data.fragment={0};
+    } else {
+      data.length=data.total=static_cast<std::int32_t>(encodedMetainfo->size());
+      data.fragment.assign(encodedMetainfo->begin(),encodedMetainfo->end());
+    }
     send(remote,*remoteId,std::move(data),11);
     QTRY_COMPARE(actor.metainfoObservation().phase,d::Phase::Complete);
     reader.advance();
+    if (peerFallback) {
+      const auto takeQuery=[&]()->std::optional<d::Message> {
+        const auto packet=cp::decodeDhtSendDatagram(router.take());
+        if (!packet||packet->recipient.wire!=remote.destination()->wire) { return {}; }
+        const auto mux=cp::decodeDhtMuxDatagram(packet->payload);
+        if (!mux||mux->protocol!=17) { return {}; }
+        const auto wrapped=i2p::decode1(mux->datagram);
+        if (!wrapped) { return {}; }
+        const auto message=d::decode(wrapped->payload);
+        return message?std::optional{*message}:std::nullopt;
+      };
+      const auto reply=[&](d::Message answer,unsigned id) {
+        const auto wire=d::encode(answer);
+        QVERIFY(wire);
+        const auto mux=cp::encodeDhtMuxDatagram({18,10002,10001,*wire},cp::GzipMode::Deflate);
+        QVERIFY(mux);
+        const auto packet=cp::encodeMessagePayload({7,id,*mux});
+        QVERIFY(packet&&router.send(*packet));
+      };
+
+      QTRY_VERIFY(router.next());
+      const auto searchTorrent=takeQuery();
+      QVERIFY(searchTorrent&&searchTorrent->azureus&&searchTorrent->method==d::Method::AzureusFindValue);
+      const auto publication=QByteArrayView(signedVersion.publicationHash.data(),signedVersion.publicationHash.size());
+      const auto digest=QCryptographicHash::hash(publication,QCryptographicHash::Sha1);
+      const auto* torrentRequest=std::get_if<d::AzureusFindValue>(&searchTorrent->azureus->payload);
+      QVERIFY(torrentRequest&&std::ranges::equal(digest,torrentRequest->key,[](char a,auto b){
+        return static_cast<unsigned char>(a)==b;
+      }));
+      hit.transaction=searchTorrent->transaction;
+      hit.azureus=d::AzureusMessage{100,0,std::vector<d::AzureusContact>{}};
+      reply(hit,1100);
+      QTRY_COMPARE(actor.observation().phase,d::Phase::Complete);
+      reader.advance();
+
+      QTRY_VERIFY(router.next());
+      const auto searchPeer=takeQuery();
+      QVERIFY(searchPeer&&searchPeer->method==d::Method::GetPeers);
+      QVERIFY(std::ranges::equal(signedVersion.publicationHash,searchPeer->target,[](char a,auto b){
+        return static_cast<unsigned char>(a)==b;
+      }));
+      d::Message peerReply;
+      peerReply.kind=d::Kind::Reply;peerReply.id=*remoteId;peerReply.transaction=searchPeer->transaction;
+      peerReply.hasPeers=true;peerReply.peers={{(*source)->destination().hash,true},{remote.destination()->hash,true}};
+      reply(peerReply,1101);
+      QTRY_COMPARE(actor.observation().phase,d::Phase::Complete);
+      reader.advance();
+      QVERIFY(reader.active());
+      reader.advance();
+
+      QTRY_VERIFY(router.next());
+      const auto peerLookup=cp::decodeHostLookup(router.take());
+      QVERIFY(peerLookup&&peerLookup->hash==remote.destination()->hash);
+      const auto resolved=cp::encodeHostReply({7,peerLookup->request,0,*remote.destination()});
+      QVERIFY(resolved);
+      if (peerFallback==1) {
+        reader.cancel();
+        QVERIFY(router.send(*resolved));
+        QTest::qWait(100);
+        reader.advance();
+        QVERIFY(!reader.active()&&!reader.take()&&!router.next());
+        QCOMPARE(retiredStreams,0U);
+      } else {
+        namespace stream=i2p::streaming;
+        QVERIFY(router.send(*resolved));
+        QTRY_VERIFY(channel.destinationLookupObservation(peerLookup->request)
+            &&channel.destinationLookupObservation(peerLookup->request)->phase==Channel::LookupPhase::Resolved);
+        reader.advance();
+
+        const auto takeStreaming=[&]()->std::optional<stream::Packet> {
+          if (!router.next()) { return {}; }
+          const auto packet=cp::decodeSendDatagram(router.take());
+          if (!packet||packet->recipient.wire!=remote.destination()->wire) { return {}; }
+          const auto mux=stream::decodeMux(packet->payload);
+          if (!mux||mux->fromPort!=6881||mux->toPort!=6881) { return {}; }
+          const auto decoded=stream::decode(mux->packet,(*source)->destination());
+          return decoded?std::optional{*decoded}:std::nullopt;
+        };
+        const auto sendStreaming=[&](stream::Packet packet,unsigned id) {
+          const auto authenticated=stream::encode(packet,remote);
+          QVERIFY(authenticated);
+          const auto multiplexed=stream::encodeMux({6881,6881,*authenticated});
+          QVERIFY(multiplexed);
+          const auto inbound=cp::encodeMessagePayload({7,id,*multiplexed});
+          QVERIFY(inbound&&router.send(*inbound));
+        };
+        std::optional<stream::Packet> syn;
+        QTRY_VERIFY(syn||(syn=takeStreaming()));
+        QVERIFY((syn->flags&stream::Syn)&&syn->receive!=0);
+        stream::Packet response;
+        response.send=syn->receive;response.receive=301;
+        response.flags=stream::Syn|stream::From|stream::Signature|stream::MaxSize;
+        response.from=*remote.destination();
+        response.maxSize=stream::DefaultSegment;
+        sendStreaming(response,1102);
+
+        const auto payload=[&]()->std::optional<stream::Packet> {
+          reader.advance();
+          const auto outgoing=takeStreaming();
+          return outgoing&&!outgoing->payload.empty()?outgoing:std::nullopt;
+        };
+        std::optional<stream::Packet> handshake;
+        QTRY_VERIFY(handshake||(handshake=payload()));
+        const std::string hello(handshake->payload.begin(),handshake->payload.end());
+        QVERIFY(hello.size()==68&&hello.substr(1,19)=="BitTorrent protocol");
+        QCOMPARE(hello.substr(28,20),std::string(signedVersion.publicationHash.data(),20));
+
+        const auto appendExtended=[](std::string& wire,char extension,std::string_view body) {
+          std::array<char,4> prefix{};
+          qToBigEndian(static_cast<quint32>(body.size()+2),prefix.data());
+          wire.append(prefix.data(),prefix.size());
+          wire+=char(20);
+          wire+=extension;
+          wire+=body;
+        };
+        const auto torrent=biglybtc::core::Document::parse(fixtureSeed->metainfo);
+        QVERIFY(torrent&&torrent->find("info"));
+        const auto* info=torrent->find("info");
+        const auto rawInfo=torrent->originalBytes().substr(info->begin,info->end-info->begin);
+
+        std::string replyWire=hello.substr(0,48)+std::string(20,'P');
+        appendExtended(replyWire,0,"d1:md11:ut_metadatai3ee13:metadata_sizei"+std::to_string(rawInfo.size())+"ee");
+        response.sequence=1;response.ackThrough=handshake->sequence;
+        response.flags=stream::Signature;response.from.reset();response.maxSize=0;
+        response.payload.assign(replyWire.begin(),replyWire.end());
+        sendStreaming(response,1103);
+
+        std::optional<stream::Packet> request;
+        const auto acquireRequest=[&] {
+          const auto sent=payload();
+          if (!sent) { return false; }
+          const std::string data(sent->payload.begin(),sent->payload.end());
+          if (data.find("d8:msg_typei0e5:piecei0ee")==std::string::npos) { return false; }
+          request=sent;
+          return true;
+        };
+        QTRY_VERIFY(request||acquireRequest());
+        std::string piece;
+        appendExtended(piece,1,"d8:msg_typei1e5:piecei0e10:total_sizei"+std::to_string(rawInfo.size())+"ee"+rawInfo);
+        response.sequence=2;response.ackThrough=request->sequence;
+        response.payload.assign(piece.begin(),piece.end());
+        sendStreaming(response,1104);
+
+        const auto done=[&] { reader.advance();return !reader.active(); };
+        QTRY_VERIFY(done());
+        const auto metadata=reader.take();
+        QVERIFY(metadata&&metadata->presence.publicationHash==signedVersion.publicationHash);
+        const auto received=biglybtc::core::Document::parse(metadata->metainfo);
+        QVERIFY(received&&received->find("info"));
+        QCOMPARE(received->originalBytes().substr(received->find("info")->begin,
+            received->find("info")->end-received->find("info")->begin),rawInfo);
+        QCOMPARE(retiredStreams,1U);
+        QTRY_COMPARE(channel.streamManagerObservation().streams,std::size_t(0));
+      }
+      actor.close();
+      return;
+    }
     const auto acquired=reader.take();
     QVERIFY(acquired&&!reader.active());
     QCOMPARE(acquired->presence.publicationHash,signedVersion.publicationHash);
