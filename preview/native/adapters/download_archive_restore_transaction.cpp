@@ -89,6 +89,7 @@ struct PayloadRemoval {
   bool recycle;
   std::vector<PayloadAsset> files;
   std::vector<PayloadAsset> directories{};
+  std::vector<PayloadAsset> ignored{};
 };
 
 enum class Operation { Restore, Export, Discard };
@@ -181,9 +182,11 @@ std::string encode(const Plan& plan) {
       out += 'e';
     };
     out += "7:payloadd";
-    if (!removal.directories.empty()) { writeEntries("directories",removal.directories); }
+    if (!removal.directories.empty()||!removal.ignored.empty()) { writeEntries("directories",removal.directories); }
     writeEntries("files",removal.files);
+    if (!removal.ignored.empty()) { writeEntries("ignored",removal.ignored); }
     out += "7:recyclei"+std::to_string(removal.recycle)+"e4:root"+bytes(platform::pathToUtf8(removal.root))+'e';
+    if (!removal.ignored.empty()) { return out+"7:versioni9ee"; }
     return out+(removal.directories.empty()?"7:versioni7ee":"7:versioni8ee");
   }
   if (plan.metainfo) { return out+(plan.metainfo->configuredDirectory?"7:versioni6ee":"7:versioni5ee"); }
@@ -231,7 +234,7 @@ Plan decode(const std::string& encoded) {
   require(document.has_value(), ErrorCode::InvalidFormat, "Archive restore journal is incomplete or unreadable");
   const auto& root = document->root();
   const auto* version = root.find("version");
-  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 8, ErrorCode::Unsupported,
+  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 9, ErrorCode::Unsupported,
       "Unknown archive restore journal version");
   const auto hash = core::TorrentHash::parse(value(root, "hash"));
   require(hash && hash->bytes().size() == 20, ErrorCode::InvalidFormat, "Invalid restore journal torrent identity");
@@ -318,9 +321,12 @@ Plan decode(const std::string& encoded) {
       }
       return result;
     };
-    removal.files=readEntries("files",100000,version->integer==8);
-    if (version->integer==8) {
-      removal.directories=readEntries("directories",MaximumArchivePayloadDirectories,false);
+    removal.files=readEntries("files",100000,version->integer>=8);
+    if (version->integer>=8) {
+      removal.directories=readEntries("directories",MaximumArchivePayloadDirectories,version->integer==9);
+    }
+    if (version->integer==9) {
+      removal.ignored=readEntries("ignored",MaximumArchivePayloadDirectories,false);
     }
     plan.payload=std::move(removal);
   }
@@ -633,6 +639,10 @@ ArchivePayloadSelection verifyPayload(const ProfileLease& lease,const Plan& plan
       named.directories.push_back({directory.path,*stamp});
     }
   }
+  for (const auto& file:payload.ignored) {
+    const auto stamp=inspectIgnoredArchivePayloadFile(file.path);
+    if (stamp&&payloadStamp(*stamp)==file.stamp) { named.ignored.push_back({file.path,*stamp}); }
+  }
   take(verifyArchivePayloadReferences(lease,plan.hash,named));
   return named;
 }
@@ -909,13 +919,16 @@ Plan makeDiscardPlan(const ProfileLease& lease, DownloadArchiveDiscardEdits edit
   if(deletePayload){
     auto selection=take(selectArchivePayload(lease,source,stop));
     take(verifyArchivePayloadReferences(lease,hash,selection,stop));
-    if (!selection.files.empty()||!selection.directories.empty()) {
+    if (!selection.files.empty()||!selection.directories.empty()||!selection.ignored.empty()) {
       const auto recycleEnabled=!selection.files.empty()&&take(payloadRecyclePreference(lease,stop));
       require(!recycleEnabled||bool(recycle),ErrorCode::Unsupported,"The operating system trash is unavailable");
       PayloadRemoval removal{std::move(selection.root),recycleEnabled,{}};
       for(auto& file:selection.files){removal.files.push_back({std::move(file.path),payloadStamp(file.stamp)});}
       for (auto& directory:selection.directories) {
         removal.directories.push_back({std::move(directory.path),payloadDirectoryStamp(directory.stamp)});
+      }
+      for (auto& file:selection.ignored) {
+        removal.ignored.push_back({std::move(file.path),payloadStamp(file.stamp)});
       }
       plan.payload=std::move(removal);
     }

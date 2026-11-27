@@ -107,31 +107,109 @@ std::expected<Paths,Error> listPayloadDirectory(StateHandle directory,std::size_
   return names;
 }
 
+std::string foldedIgnoreName(std::string_view name,bool turkic) {
+  std::string result;
+  result.reserve(name.size());
+  while (!name.empty()) {
+    const char character=name.front();
+    if (turkic&&character=='I') {
+      result += "\xc4\xb1"; // U+0131, dotless i
+    } else if (turkic&&name.starts_with("\xc4\xb0")) {
+      result += 'i'; // U+0130, dotted I
+      name.remove_prefix(1);
+    } else {
+      result += character>='A'&&character<='Z'?static_cast<char>(character-'A'+'a'):character;
+    }
+    name.remove_prefix(1);
+  }
+  return result;
+}
+
+struct ArchiveCleanupPolicy {
+  Paths protectedPaths;
+  std::set<std::string> ignoredNames;
+  bool turkic=false;
+};
+
+std::optional<ArchiveCleanupPolicy> archiveCleanupPolicy(const ProfileLease& lease) {
+  const auto saving=stateStampAt(lease.directoryHandle(),"biglybt.config.saving");
+  if (!saving||*saving) { return {}; }
+  auto config=ConfigFile::load(lease,"biglybt.config");
+  if ((!config&&config.error().code!=ErrorCode::Missing)
+      ||(config&&config->recoverySource()!=RecoverySource::Primary)) { return {}; }
+
+  ArchiveCleanupPolicy policy;
+  if (config) {
+    const auto* locale=config->document().find("locale");
+    if (locale&&locale->type==core::Node::Type::Bytes) {
+      const auto language=locale->bytes.substr(0,locale->bytes.find_first_of("_-"));
+      policy.turkic=language=="tr"||language=="az";
+    }
+    for (const auto* key:{"Default save path","Completed Files Directory"}) {
+      const auto* field=config->document().find(key);
+      if (!field) { continue; }
+      if (field->type!=core::Node::Type::Bytes) { return {}; }
+      if (field->bytes.empty()) { continue; }
+      const auto path=platform::pathFromUtf8(field->bytes);
+      std::error_code error;
+      auto canonical=fs::weakly_canonical(path,error);
+      policy.protectedPaths.push_back(path.lexically_normal());
+      if (!error) { policy.protectedPaths.push_back(std::move(canonical)); }
+    }
+  }
+  const auto* ignored=config?config->document().find("File.Torrent.IgnoreFiles"):nullptr;
+  if (ignored&&ignored->type!=core::Node::Type::Bytes) { return policy; }
+  auto names=ignored?std::string_view(ignored->bytes):compat::OriginalDefaultIgnoredTorrentFiles;
+  while (!names.empty()) {
+    const auto boundary=names.find(';');
+    auto name=names.substr(0,boundary);
+    while (!name.empty()&&static_cast<unsigned char>(name.front())<=32) { name.remove_prefix(1); }
+    while (!name.empty()&&static_cast<unsigned char>(name.back())<=32) { name.remove_suffix(1); }
+    if (!name.empty()) { policy.ignoredNames.insert(foldedIgnoreName(name,policy.turkic)); }
+    if (boundary==std::string_view::npos) { break; }
+    names.remove_prefix(boundary+1);
+  }
+  return policy;
+}
+
+bool ignoredByPolicy(const fs::path& leaf,const ArchiveCleanupPolicy& policy) {
+  return policy.ignoredNames.contains(foldedIgnoreName(platform::pathToUtf8(leaf),policy.turkic));
+}
+
 void collectDirectories(StateHandle directory,const fs::path& path,const StateStamp& own,
     std::optional<std::uint64_t> mount,std::size_t depth,std::size_t& remaining,
-    const std::set<fs::path,FilesystemPathLess>& removing,std::vector<ArchivedPayloadEntry>& directories,
-    std::stop_token stop) {
+    const std::set<fs::path,FilesystemPathLess>& removing,const ArchiveCleanupPolicy& policy,
+    ArchivePayloadSelection& selection,std::stop_token stop) {
   checkStop(stop);
   if (depth > MaximumDirectoryDepth) { return; }
   fileop::pathShape(path);
   const auto names=take(listPayloadDirectory(directory,remaining,stop));
   remaining-=names.size();
-  directories.push_back({path,own});
+  bool foreignAtRoot=false;
+  std::vector<ArchivedPayloadEntry> children;
   for (const auto& name:names) {
     checkStop(stop);
     const auto info=stateStampAt(directory,name);
-    if (!info||!*info||!(**info).directory) {
-      // The original leaves the nested tree alone when a foreign file
-      // remains in the top-level save folder.
-      if (depth==0&&!removing.contains(path/name)) {
-        directories.clear();
-        return;
-      }
+    const auto childPath=path/name;
+    if (info&&*info&&(**info).directory) {
+      children.push_back({name,**info});
+    } else if (removing.contains(childPath)) {
       continue;
+    } else if (info&&*info&&(**info).regular&&(**info).owned&&(**info).links==1&&ignoredByPolicy(name,policy)) {
+      fileop::pathShape(childPath);
+      selection.ignored.push_back({childPath,**info});
+    } else if (depth==0) {
+      foreignAtRoot=true;
     }
-    const auto& expected=**info;
+  }
+  // Java removes ignored files in the root before checking whether a
+  // foreign file should prevent descent into the nested tree.
+  if (foreignAtRoot) { return; }
+  selection.directories.push_back({path,own});
+  for (const auto& entry:children) {
+    const auto& expected=entry.stamp;
     if (!expected.owned||expected.device!=own.device) { continue; }
-    auto child=openDirectoryAt(directory,name);
+    auto child=openDirectoryAt(directory,entry.path);
     if (!child) { continue; }
     const auto held=take(stateStamp(child->get()));
     if (!sameStateDirectory(held,expected)) { continue; }
@@ -139,11 +217,13 @@ void collectDirectories(StateHandle directory,const fs::path& path,const StateSt
       const auto childMount=stateMountId(child->get());
       if (!childMount||*childMount!=*mount) { continue; }
     }
-    collectDirectories(child->get(),path/name,held,mount,depth+1,remaining,removing,directories,stop);
+    collectDirectories(child->get(),path/entry.path,held,mount,depth+1,remaining,removing,policy,selection,stop);
   }
 }
 
-void collectPayloadDirectories(ArchivePayloadSelection& selection,std::stop_token stop) try {
+void collectPayloadDirectories(const ProfileLease& lease,ArchivePayloadSelection& selection,std::stop_token stop) try {
+  const auto policy=archiveCleanupPolicy(lease);
+  if (!policy) { return; }
   const auto parent=fileop::directory(selection.root.parent_path(),false,true);
   if (parent.get()==InvalidStateHandle) { return; }
   auto directory=openDirectoryAt(parent.get(),selection.root.filename());
@@ -158,45 +238,31 @@ void collectPayloadDirectories(ArchivePayloadSelection& selection,std::stop_toke
     if (!parentMount||*parentMount!=*mount) { return; }
   }
   std::set<fs::path,FilesystemPathLess> removing;
-  for (const auto& file:selection.files) {
-    if (samePath(file.path.parent_path(),selection.root)) { removing.insert(file.path); }
-  }
+  for (const auto& file:selection.files) { removing.insert(file.path); }
   auto remaining=MaximumArchivePayloadDirectories-1;
   collectDirectories(directory->get(),selection.root,held,mount?std::optional{*mount}:std::nullopt,
-      0,remaining,removing,selection.directories,stop);
+      0,remaining,removing,*policy,selection,stop);
 } catch (const Error& error) {
   if (error.code==ErrorCode::Cancelled) { throw; }
   selection.directories.clear();
+  selection.ignored.clear();
 } catch (const fileop::Failure&) {
   selection.directories.clear();
+  selection.ignored.clear();
 }
 
-void protectConfiguredDirectories(const ProfileLease& lease,ArchivePayloadSelection& selection) {
-  if (selection.directories.empty()) { return; }
-  const auto saving=stateStampAt(lease.directoryHandle(),"biglybt.config.saving");
-  if (!saving||*saving) { selection.directories.clear();return; }
-  const auto config=ConfigFile::load(lease,"biglybt.config");
-  if (!config) {
-    if (config.error().code!=ErrorCode::Missing) { selection.directories.clear(); }
-    return;
-  }
-  if (config->recoverySource()!=RecoverySource::Primary) {
+void protectConfiguredCleanup(const ProfileLease& lease,ArchivePayloadSelection& selection) {
+  if (selection.directories.empty()&&selection.ignored.empty()) { return; }
+  const auto policy=archiveCleanupPolicy(lease);
+  if (!policy) {
     selection.directories.clear();
+    selection.ignored.clear();
     return;
   }
-  for (const auto* key:{"Default save path","Completed Files Directory"}) {
-    const auto* field=config->document().find(key);
-    if (!field) { continue; }
-    if (field->type!=core::Node::Type::Bytes) { selection.directories.clear();return; }
-    if (field->bytes.empty()) { continue; }
-    const auto path=platform::pathFromUtf8(field->bytes);
-    std::error_code error;
-    const auto canonical=fs::weakly_canonical(path,error);
-    const auto normalized=path.lexically_normal();
-    std::erase_if(selection.directories,[&](const auto& directory){
-      return beneath(directory.path,normalized)||(!error&&beneath(directory.path,canonical));
-    });
-  }
+  std::erase_if(selection.directories,[&](const auto& directory){
+    return std::ranges::any_of(policy->protectedPaths,[&](const auto& path){return beneath(directory.path,path);});
+  });
+  std::erase_if(selection.ignored,[&](const auto& file){return !ignoredByPolicy(file.path.filename(),*policy);});
 }
 
 bool rootContainsOnlyDirectories(const fs::path& root) {
@@ -276,7 +342,7 @@ std::expected<ArchivePayloadSelection,Error> selectArchivePayload(
       result.files.push_back({path,*stamp});
     }
   }
-  collectPayloadDirectories(result,stop);
+  collectPayloadDirectories(lease,result,stop);
   return result;
 } catch(const Error& error){
   return std::unexpected(error);
@@ -290,12 +356,13 @@ std::expected<ArchivePayloadSelection,Error> selectArchivePayload(
 
 std::expected<void,Error> verifyArchivePayloadReferences(
     const ProfileLease& lease,const core::TorrentHash& removed,ArchivePayloadSelection& selection,std::stop_token stop) try {
-  protectConfiguredDirectories(lease,selection);
-  if(selection.files.empty()&&selection.directories.empty()){return {};}
+  protectConfiguredCleanup(lease,selection);
+  if(selection.files.empty()&&selection.directories.empty()&&selection.ignored.empty()){return {};}
   const auto protect=[&](const fs::path& path){
     require(std::ranges::none_of(selection.files,[&](const auto& file){return overlaps(file.path,path);}),
         ErrorCode::Conflict,"An archived payload file is still used by a different download");
     std::erase_if(selection.directories,[&](const auto& directory){return overlaps(directory.path,path);});
+    std::erase_if(selection.ignored,[&](const auto& file){return overlaps(file.path,path);});
   };
 
   const auto current=take(readDownloadArchive(lease,stop));
@@ -332,16 +399,24 @@ std::expected<void,Error> verifyArchivePayloadReferences(
   }
   return {};
 } catch(const Error& error){
-  if (selection.files.empty()&&error.code!=ErrorCode::Cancelled) { selection.directories.clear();return {}; }
+  if (selection.files.empty()&&error.code!=ErrorCode::Cancelled) { selection.directories.clear();selection.ignored.clear();return {}; }
   return std::unexpected(error);
 } catch(const fileop::Failure& failure){
-  if (selection.files.empty()) { selection.directories.clear();return {}; }
+  if (selection.files.empty()) { selection.directories.clear();selection.ignored.clear();return {}; }
   return std::unexpected(failure.error);
 } catch(const std::filesystem::filesystem_error&){
-  if (selection.files.empty()) { selection.directories.clear();return {}; }
+  if (selection.files.empty()) { selection.directories.clear();selection.ignored.clear();return {}; }
   return std::unexpected(Error{ErrorCode::UnsafePath,"Invalid saved payload reference"});
 } catch(const std::bad_alloc&){
   return std::unexpected(Error{ErrorCode::Io,"Cannot verify archived payload ownership"});
+}
+
+std::optional<StateStamp> inspectIgnoredArchivePayloadFile(const fs::path& path) try {
+  auto stamp=fileop::inspect(path);
+  if (!stamp||!stamp->owned||stamp->links!=1) { return {}; }
+  return stamp;
+} catch (const fileop::Failure&) {
+  return {};
 }
 
 std::optional<StateStamp> inspectArchivePayloadDirectory(const fs::path& path) try {
@@ -405,7 +480,16 @@ std::optional<StateStamp> wholeArchivePayloadDirectory(const ArchivePayloadSelec
 }
 
 void removeEmptyArchivePayloadDirectories(ArchivePayloadSelection& selection) try {
-  if (selection.directories.empty()||!rootContainsOnlyDirectories(selection.root)) { return; }
+  const auto removeIgnored=[&](bool atRoot) {
+    for (const auto& entry:selection.ignored) {
+      if (samePath(entry.path.parent_path(),selection.root)!=atRoot) { continue; }
+      try { fileop::erase(entry.path,entry.stamp); }
+      catch (const fileop::Failure&) { }
+    }
+  };
+  removeIgnored(true);
+  if ((selection.directories.empty()&&selection.ignored.empty())||!rootContainsOnlyDirectories(selection.root)) { return; }
+  removeIgnored(false);
   const FilesystemPathLess less;
   std::ranges::sort(selection.directories,[&](const auto& left,const auto& right){return less(right.path,left.path);});
   for (const auto& directory:selection.directories) {

@@ -35,6 +35,7 @@ std::expected<OriginalLayout, LayoutError> originalLayout(const core::Document& 
 // The held-profile adapter supplies the exact saved UTF8 conversion string;
 // this pure function performs no config/filesystem probing or info rewriting.
 inline constexpr std::string_view OriginalDefaultFilenameConversions="\"='";
+inline constexpr std::string_view OriginalDefaultIgnoredTorrentFiles=".DS_Store;Thumbs.db;desktop.ini";
 std::expected<OriginalLayout, LayoutError> originalLayout(const core::Document&,
     std::size_t maximumFiles,std::string_view filenameConversions);
 // ShowAll is an explicit held-profile capability; IBM866 stays unregistered by default.

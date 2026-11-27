@@ -155,7 +155,8 @@ void verifyDiscard(const std::filesystem::path& root, const core::TorrentHash& h
 
 enum class ArchiveFolderCase {
   ForeignAtRoot, Empty, Protected, Replaced, LateForeign, AllFilesMissing,
-  Group, GroupRefused, GroupAfterMove, ForeignNested, LateNested
+  Group, GroupRefused, GroupAfterMove, ForeignNested, LateNested,
+  IgnoreDefault, IgnoreCustomTop, IgnoreChanged, IgnoreReplaced, IgnoreTurkish
 };
 
 void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=ArchiveFolderCase::ForeignAtRoot) {
@@ -171,6 +172,21 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
   write(payload/"one","1234");
   write(payload/"part"/"two","56789");
   if (folders==ArchiveFolderCase::ForeignAtRoot) { write(payload/"unowned","unrelated"); }
+  const bool customIgnore=folders==ArchiveFolderCase::IgnoreCustomTop||folders==ArchiveFolderCase::IgnoreChanged
+      ||folders==ArchiveFolderCase::IgnoreReplaced;
+  if (folders==ArchiveFolderCase::IgnoreDefault) {
+    write(payload/".DS_Store","finder");
+    write(payload/"empty"/"child"/"ThUmBs.Db","thumbnail");
+  }
+  if (folders==ArchiveFolderCase::IgnoreTurkish) {
+    write(payload/"DESKTOP.INI","foreign in Turkish");
+    write(payload/"Thumbs.DB","matching default ignore");
+  }
+  if (customIgnore) {
+    write(payload/"Scrap.TMP","original ignored");
+    write(payload/"empty"/"child"/"Scrap.TMP","nested ignored");
+  }
+  if (folders==ArchiveFolderCase::IgnoreCustomTop) { write(payload/"unowned","unrelated"); }
   if (folders==ArchiveFolderCase::Protected) { fs::create_directory(payload/"complete"); }
   if (folders==ArchiveFolderCase::Protected||folders==ArchiveFolderCase::ForeignNested) {
     fs::create_directories(payload/"keep");
@@ -179,7 +195,10 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
   write(outside,"linked");
   write(profile/"downloads.config","d9:downloadslee");
   const auto setting=std::string("d")+encode("Move Deleted Data To Recycle Bin")+(recycle?"i1e":"i0e");
-  write(profile/"biglybt.config",setting+"e");
+  const auto ignoredSetting=encode("File.Torrent.IgnoreFiles");
+  const auto localeSetting=folders==ArchiveFolderCase::IgnoreTurkish?encode("locale")+encode("tr_TR"):std::string{};
+  write(profile/"biglybt.config",setting+localeSetting
+      +(customIgnore?ignoredSetting+encode("  scrap.tmp ; ;  other.BAK "):std::string{})+"e");
   const auto leaf=[](std::string_view name,int size,std::string_view parent={}){
     return "d6:lengthi"+std::to_string(size)+"e4:pathl"
         +(parent.empty()?std::string{}:encode(parent))+encode(name)+"ee";
@@ -251,7 +270,8 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
   }
   if(interrupt){
     const auto journal=read(profile/"BiglyBTC.archive-restore");
-    const auto version=folders==ArchiveFolderCase::ForeignAtRoot?"7:versioni7ee":"7:versioni8ee";
+    const auto version=customIgnore?"7:versioni9ee":
+        folders==ArchiveFolderCase::ForeignAtRoot?"7:versioni7ee":"7:versioni8ee";
     require(journal.ends_with(version),"Keep legacy file-only journals readable and version directory intents");
     if(!recycle){require(fs::remove(payload/"one"),"Simulate one completed removal before an interrupted process");}
     if (movedBeforeRecovery) { fs::rename(payload,base/"trash-bundle"); }
@@ -261,6 +281,13 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
     }
     if (folders==ArchiveFolderCase::LateForeign) { write(payload/"unowned","unrelated"); }
     if (folders==ArchiveFolderCase::LateNested) { write(payload/"empty"/"child"/"unowned","unrelated"); }
+    if (folders==ArchiveFolderCase::IgnoreChanged) {
+      write(profile/"biglybt.config",setting+ignoredSetting+encode("")+"e");
+    }
+    if (folders==ArchiveFolderCase::IgnoreReplaced) {
+      fs::rename(payload/"Scrap.TMP",base/"retired-ignored");
+      write(payload/"Scrap.TMP","new ignored");
+    }
     if (folders==ArchiveFolderCase::Protected) {
       write(profile/"biglybt.config",setting+encode("Default save path")+encode(platform::pathToUtf8(payload/"empty"))
           +encode("Completed Files Directory")+encode(platform::pathToUtf8(payload/"complete"))+"e");
@@ -285,7 +312,27 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
     case ArchiveFolderCase::Group:
     case ArchiveFolderCase::GroupRefused:
     case ArchiveFolderCase::GroupAfterMove:
+    case ArchiveFolderCase::IgnoreDefault:
       require(!fs::exists(payload),"Retire the empty multi-file tree without touching its enclosing save folder");
+      break;
+    case ArchiveFolderCase::IgnoreCustomTop:
+      require(!fs::exists(payload/"Scrap.TMP")&&read(payload/"unowned")=="unrelated"
+          &&read(payload/"empty"/"child"/"Scrap.TMP")=="nested ignored",
+          "Remove a configured ignored root file and keep nested data under a root with foreign files");
+      break;
+    case ArchiveFolderCase::IgnoreTurkish:
+      require(read(payload/"DESKTOP.INI")=="foreign in Turkish"&&!fs::exists(payload/"Thumbs.DB"),
+          "Preserve the dotless-I filename under the original Turkish case rule");
+      break;
+    case ArchiveFolderCase::IgnoreChanged:
+      require(read(payload/"Scrap.TMP")=="original ignored"
+          &&read(payload/"empty"/"child"/"Scrap.TMP")=="nested ignored",
+          "An ignore setting withdrawn before recovery preserves both files");
+      break;
+    case ArchiveFolderCase::IgnoreReplaced:
+      require(read(payload/"Scrap.TMP")=="new ignored"&&read(base/"retired-ignored")=="original ignored"
+          &&read(payload/"empty"/"child"/"Scrap.TMP")=="nested ignored",
+          "Preserve a replacement ignored file and its foreign root");
       break;
     case ArchiveFolderCase::LateNested:
       require(read(payload/"empty"/"child"/"unowned")=="unrelated"&&!fs::exists(payload/"part"),
@@ -686,6 +733,11 @@ int main(int argc, char** argv) try {
   verifyDataDiscard(true,true,ArchiveFolderCase::GroupAfterMove);
   verifyDataDiscard(true,false,ArchiveFolderCase::ForeignNested);
   verifyDataDiscard(true,true,ArchiveFolderCase::LateNested);
+  verifyDataDiscard(true,false,ArchiveFolderCase::IgnoreDefault);
+  verifyDataDiscard(false,true,ArchiveFolderCase::IgnoreCustomTop);
+  verifyDataDiscard(false,true,ArchiveFolderCase::IgnoreChanged);
+  verifyDataDiscard(false,true,ArchiveFolderCase::IgnoreReplaced);
+  verifyDataDiscard(false,false,ArchiveFolderCase::IgnoreTurkish);
   verifyRestore({});
   verifyRestore({}, true);
   verifyRestore({},false,true);
