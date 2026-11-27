@@ -179,15 +179,20 @@ struct Policy {
   }
   std::uint16_t primaryPort() const {return primary==Transport::Https&&tls?tls->port:endpoint.port;}
   detail::WirePolicy wire;
-  std::optional<TorrentCredentials> credentials;
+  std::optional<TorrentCredentials> credentials, webCredentials;
+  bool webHttpsOnly = false;
   std::optional<TlsPolicy> tls;
-  bool operator==(const Policy& p)const{return endpoint.numericBind==p.endpoint.numericBind&&endpoint.port==p.endpoint.port&&http==p.http&&nat==p.nat&&udp==p.udp&&primary==p.primary&&credentials==p.credentials&&tls==p.tls&&wire.interval==p.wire.interval&&wire.minInterval==p.wire.minInterval&&wire.scrapeInterval==p.wire.scrapeInterval&&wire.maxPeers==p.wire.maxPeers&&wire.compact==p.wire.compact&&wire.sendPeerIds==p.wire.sendPeerIds&&wire.keyEnabled==p.wire.keyEnabled&&wire.fullScrape==p.wire.fullScrape;}
+  bool operator==(const Policy& p)const{return endpoint.numericBind==p.endpoint.numericBind&&endpoint.port==p.endpoint.port&&http==p.http&&nat==p.nat&&udp==p.udp&&primary==p.primary&&credentials==p.credentials&&webCredentials==p.webCredentials&&webHttpsOnly==p.webHttpsOnly&&tls==p.tls&&wire.interval==p.wire.interval&&wire.minInterval==p.wire.minInterval&&wire.scrapeInterval==p.wire.scrapeInterval&&wire.maxPeers==p.wire.maxPeers&&wire.compact==p.wire.compact&&wire.sendPeerIds==p.wire.sendPeerIds&&wire.keyEnabled==p.wire.keyEnabled&&wire.fullScrape==p.wire.fullScrape;}
 };
 Policy policy(const storage::ProfileLease& lease,bool active){auto source=config(lease,"biglybt.config");auto d=doc(source?source->document().originalBytes():"de");const auto& root=d.root();Policy out;out.endpoint.numericBind=text(root,"Bind IP for Tracker");const auto port=num(root,"Tracker Port",6969);require(port>=0&&port<=65535,Code::Unsupported,"Unsupported tracker port");out.endpoint.port=static_cast<std::uint16_t>(port);out.http=flag(root,"Tracker Port Enable",false);out.primary=sharingTrackerTransport(text(root,"Sharing Protocol"));out.nat=flag(root,"Tracker NAT Check Enable",true);
-  for(const auto key:{"Tracker Password Enable Web","Tracker I2P Enable","Tracker Tor Enable","Tracker Public Enable","Tracker Server Support Experimental Extensions","Tracker Port Force External","Enable.Proxy","Proxy.Data.Enable"}){require(!flag(root,key,false),Code::Unsupported,"Advanced tracker/auth/proxy/overlay setting is unsupported");}
+  for(const auto key:{"Tracker I2P Enable","Tracker Tor Enable","Tracker Public Enable","Tracker Server Support Experimental Extensions","Tracker Port Force External","Enable.Proxy","Proxy.Data.Enable"}){require(!flag(root,key,false),Code::Unsupported,"Advanced tracker/auth/proxy/overlay setting is unsupported");}
   for(const auto key:{"Tracker Port Backups","Tracker Port SSL Backups","Tracker Server Not Found Redirect","Tracker Banned Clients"}){require(text(root,key).empty(),Code::Unsupported,"Advanced tracker endpoint policy unsupported");}
   if (flag(root,"Tracker Password Enable Torrent",false)) {
     out.credentials=torrentCredentials(root);
+  }
+  if (flag(root, "Tracker Password Enable Web", false)) {
+    out.webCredentials = out.credentials ? *out.credentials : torrentCredentials(root);
+    out.webHttpsOnly = flag(root, "Tracker Password Web HTTPS Only", false);
   }
   out.udp=flag(root,"Tracker Port UDP Enable",false);
   if(flag(root,"Tracker Port SSL Enable",false)){
@@ -213,6 +218,7 @@ struct Incoming {
   std::string raw;
   QHostAddress address;
   quint16 udpPort=0;
+  bool tls=false;
 };
 
 class UdpTrackerTokens {
@@ -306,19 +312,19 @@ struct Network {
           }
         });
       }
-      const auto attach=[&](QTcpServer* listener){
-      QObject::connect(listener,&QTcpServer::newConnection,&context,[shared,listener,&context]{while(listener->hasPendingConnections()){
+      const auto attach=[&](QTcpServer* listener, bool protectedByTls){
+      QObject::connect(listener,&QTcpServer::newConnection,&context,[shared,listener,&context,protectedByTls]{while(listener->hasPendingConnections()){
         auto* socket=listener->nextPendingConnection();if(!socket){continue;}++shared->connections;const auto id=++shared->requestSequence;
         {std::lock_guard guard(shared->mutex);if(shared->sockets.size()>=32||shared->stopping){socket->abort();socket->deleteLater();continue;}shared->sockets.emplace(id,socket);}
         auto wire=std::make_shared<QByteArray>();auto queued=std::make_shared<bool>(false);auto sent=std::make_shared<std::size_t>(0);
-        QObject::connect(socket,&QTcpSocket::readyRead,&context,[shared,socket,id,wire,queued]{if(shared->stopping||*queued){socket->abort();return;}*wire+=socket->readAll();if(wire->size()>8192){socket->abort();return;}if(!wire->contains("\r\n\r\n")){return;}*queued=true;Incoming request{id, wire->toStdString(), socket->peerAddress()};bool full=false;{std::lock_guard guard(shared->mutex);full=shared->incoming.size()>=32;if(!full){shared->incoming.push_back(std::move(request));}}if(full){socket->abort();}});
+        QObject::connect(socket,&QTcpSocket::readyRead,&context,[shared,socket,id,wire,queued,protectedByTls]{if(shared->stopping||*queued){socket->abort();return;}*wire+=socket->readAll();if(wire->size()>8192){socket->abort();return;}if(!wire->contains("\r\n\r\n")){return;}*queued=true;Incoming request{id, wire->toStdString(), socket->peerAddress(), 0, protectedByTls};bool full=false;{std::lock_guard guard(shared->mutex);full=shared->incoming.size()>=32;if(!full){shared->incoming.push_back(std::move(request));}}if(full){socket->abort();}});
         QObject::connect(socket,&QTcpSocket::bytesWritten,&context,[shared,id,sent](qint64 count){if(count<=0){return;}*sent+=static_cast<std::size_t>(count);std::lock_guard guard(shared->mutex);shared->sent.push_back({id,static_cast<std::size_t>(count),false});});
         QObject::connect(socket,&QTcpSocket::disconnected,&context,[shared,id,socket]{std::lock_guard guard(shared->mutex);shared->sockets.erase(id);shared->sent.push_back({id,0,true});socket->deleteLater();});
         QTimer::singleShot(10000,socket,[socket]{socket->abort();});
       }});
       };
-      if(httpEnabled){attach(&server);}
-      if(tls){attach(&tlsServer);}
+      if(httpEnabled){attach(&server,false);}
+      if(tls){attach(&tlsServer,true);}
       QTimer stop;QObject::connect(&stop,&QTimer::timeout,&context,[shared,&loop]{if(shared->stopping){loop.quit();}});stop.start(10);
       {std::lock_guard guard(shared->mutex);shared->port=httpEnabled?server.serverPort():(udpEnabled?datagrams.localPort():0);
         if(tls){shared->tlsPort=tlsServer.serverPort();}shared->bound=true;shared->ready.notify_one();}
@@ -503,6 +509,16 @@ std::expected<void,Error> EmbeddedTrackerService::poll(const storage::ProfileLea
     }
     const auto decoded=detail::parseTrackerRequest(request.raw);
     ++impl_->completedRequests;
+    if (decoded && decoded->web) {
+      if (expected.webCredentials && expected.webHttpsOnly && !request.tls) {
+        impl_->network->reply(request.id, "HTTP/1.1 403 BAD\r\nContent-Length: 15\r\nConnection: close\r\n\r\nAccess Denied\r\n", current);
+      } else if (expected.webCredentials && !authenticate(*expected.webCredentials, decoded->authorization)) {
+        impl_->network->reply(request.id, unauthorized(), current);
+      } else {
+        impl_->network->reply(request.id, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", current);
+      }
+      continue;
+    }
     if (expected.credentials && (!decoded || !authenticate(*expected.credentials,decoded->authorization))) {
       impl_->network->reply(request.id,unauthorized(),current);
       continue;

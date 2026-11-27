@@ -109,7 +109,7 @@ private slots:
  void rawBinaryCodecAndMalformedRequests_data(){
   QTest::addColumn<QByteArray>("request");QTest::addColumn<bool>("valid");const std::string hash("\0+%\xff" "abcdefghijklmnop",20),peer("\0+%\xfe" "0123456789abcdef",20);const auto good=announce(hash,peer,1234);
   QTest::newRow("raw-binary-and-percent-plus")<<good<<true;QTest::newRow("dictionary-no-peer-id")<<announce(hash,peer,1234,"started",1,0,0,"&compact=0&no_peer_id=1")<<true;QTest::newRow("multi-scrape")<<http("/scrape?info_hash="+encoded(hash)+"&info_hash="+encoded(std::string(20,'z'))) <<true;
-  QTest::newRow("full-scrape")<<http("/scrape")<<true;QTest::newRow("non-GET")<<QByteArray("POST /announce HTTP/1.1\r\n\r\n")<<false;QTest::newRow("unknown-path")<<http("/other")<<false;QTest::newRow("missing-peer")<<http("/announce?info_hash="+encoded(hash))<<false;QTest::newRow("short-hash")<<announce(std::string(19,'x'),peer,1234)<<false;QTest::newRow("short-peer")<<announce(hash,std::string(19,'p'),1234)<<false;QTest::newRow("zero-port")<<announce(hash,peer,0)<<false;QTest::newRow("negative-counter")<<announce(hash,peer,1234,"started",-1)<<false;QTest::newRow("duplicate-port")<<announce(hash,peer,1234,"started",1,0,0,"&port=99")<<false;QTest::newRow("duplicate-announce-hash")<<announce(hash,peer,1234,"started",1,0,0,"&info_hash="+encoded(hash))<<false;QTest::newRow("malformed-percent")<<http("/scrape?info_hash=%QZ")<<false;QTest::newRow("raw-key-not-percent-decoded")<<http("/scrape?%69nfo_hash="+encoded(hash))<<false;QTest::newRow("advanced-compact")<<announce(hash,peer,1234,"started",1,0,0,"&compact=2")<<false;QTest::newRow("counter-overflow")<<announce(hash,peer,1234,"started",1,0,0,"&numwant=9999999999999999999999")<<false;QTest::newRow("body-or-pipeline")<<(good+"x")<<false;QTest::newRow("header-oversize")<<(good+QByteArray(8192,'a'))<<false;QTest::newRow("duplicate-header")<<QByteArray("GET /scrape HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")<<false;
+  QTest::newRow("full-scrape")<<http("/scrape")<<true;QTest::newRow("non-GET")<<QByteArray("POST /announce HTTP/1.1\r\n\r\n")<<false;QTest::newRow("web-path")<<http("/other")<<true;QTest::newRow("missing-peer")<<http("/announce?info_hash="+encoded(hash))<<false;QTest::newRow("short-hash")<<announce(std::string(19,'x'),peer,1234)<<false;QTest::newRow("short-peer")<<announce(hash,std::string(19,'p'),1234)<<false;QTest::newRow("zero-port")<<announce(hash,peer,0)<<false;QTest::newRow("negative-counter")<<announce(hash,peer,1234,"started",-1)<<false;QTest::newRow("duplicate-port")<<announce(hash,peer,1234,"started",1,0,0,"&port=99")<<false;QTest::newRow("duplicate-announce-hash")<<announce(hash,peer,1234,"started",1,0,0,"&info_hash="+encoded(hash))<<false;QTest::newRow("malformed-percent")<<http("/scrape?info_hash=%QZ")<<false;QTest::newRow("raw-key-not-percent-decoded")<<http("/scrape?%69nfo_hash="+encoded(hash))<<false;QTest::newRow("advanced-compact")<<announce(hash,peer,1234,"started",1,0,0,"&compact=2")<<false;QTest::newRow("counter-overflow")<<announce(hash,peer,1234,"started",1,0,0,"&numwant=9999999999999999999999")<<false;QTest::newRow("body-or-pipeline")<<(good+"x")<<false;QTest::newRow("header-oversize")<<(good+QByteArray(8192,'a'))<<false;QTest::newRow("duplicate-header")<<QByteArray("GET /scrape HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")<<false;
  }
  void rawBinaryCodecAndMalformedRequests(){QFETCH(QByteArray,request);QFETCH(bool,valid);auto parsed=wire::parseTrackerRequest(request.toStdString());QCOMPARE(bool(parsed),valid);if(parsed&&parsed->announce){QCOMPARE(parsed->hashes[0].size(),std::size_t{20});QCOMPARE(parsed->peerId.size(),std::size_t{20});QCOMPARE(parsed->hashes[0][0],'\0');QCOMPARE(parsed->hashes[0][1],'+');}}
  void purePeerKeyCompactFullScrapeAndExpiryValues(){
@@ -446,6 +446,91 @@ private slots:
   QVERIFY(!bytes(area.path+"/biglybt.config").contains(password));
   QVERIFY(owner->close().leaseReleased);
  }
+ void configuredWebPasswordIsIndependentOfTorrentPassword_data() {
+  QTest::addColumn<bool>("httpsOnly");
+  QTest::newRow("HTTP-and-HTTPS") << false;
+  QTest::newRow("HTTPS-required") << true;
+ }
+ void configuredWebPasswordIsIndependentOfTorrentPassword() {
+  QFETCH(bool, httpsOnly);
+  Profile area;
+  auto owner = service(area);
+  QVERIFY(owner->configure(*area.lease, 501, {"127.0.0.1", 0}, {}));
+  const auto fixture = generateTrackerCertificate();
+  write(area.path + "/.keystore", fixture.keyStore);
+  auto saved = storage::ConfigFile::load(*area.lease, "biglybt.config");
+  QVERIFY(saved);
+  QVERIFY(saved->document().replaceValue("Tracker Port SSL Enable", "i1e"));
+  QVERIFY(saved->document().replaceValue("Tracker Port SSL", "i0e"));
+  QVERIFY(saved->document().replaceValue("Tracker Password Enable Web", "i1e"));
+  QVERIFY(saved->document().replaceValue("Tracker Password Web HTTPS Only", httpsOnly ? "i1e" : "i0e"));
+  QVERIFY(saved->document().replaceValue("Tracker Username", "6:keeper"));
+  const QByteArray password("only-web:password");
+  const auto digest = QCryptographicHash::hash(password, QCryptographicHash::Sha1);
+  QVERIFY(saved->document().replaceValue("Tracker Password", b(digest).toStdString()));
+  QVERIFY(saved->save(*area.lease));
+  const auto endpoint = owner->startListener(*area.lease, 501, {});
+  QVERIFY2(endpoint, endpoint ? "" : endpoint.error().message.c_str());
+  const auto& description = endpoint->description();
+  auto catalog = owner->catalog(*area.lease, 501);
+  QVERIFY(catalog && owner->start(*area.lease, 501, catalog->rows[0].key, {}));
+
+  const auto web = http("/unregistered");
+  const auto authenticated = [&](const QByteArray& userAndPassword) {
+    auto request = web;
+    request.insert(request.size() - 2, "Authorization: Basic " + userAndPassword.toBase64() + "\r\n");
+    return request;
+  };
+  const auto authorizedWeb = authenticated("Keeper:" + password);
+  const auto webReply = exchange(area, *owner, description.port, authorizedWeb);
+  if (httpsOnly) {
+    QVERIFY(webReply.startsWith("HTTP/1.1 403"));
+    auto forwarded = authorizedWeb;
+    forwarded.insert(forwarded.size() - 2, "X-Forwarded-Proto: https\r\n");
+    QVERIFY(exchange(area, *owner, description.port, forwarded).startsWith("HTTP/1.1 403"));
+  } else {
+    QVERIFY(webReply.startsWith("HTTP/1.1 404"));
+    QVERIFY(exchange(area, *owner, description.port, web).startsWith("HTTP/1.1 401"));
+  }
+  const auto announced = body(exchange(area, *owner, description.port,
+      announce(area.hash, std::string(20, 's'), 5059, "started", 0)));
+  QVERIFY(announced.find("complete") && announced.find("complete")->integer == 1);
+  const QUrl url(QString::fromStdString(description.httpsAnnounceUrl));
+  const auto tls = [&](const QByteArray& request) {
+    QSslSocket socket;
+    auto secure = QSslConfiguration::defaultConfiguration();
+    secure.setCaCertificates({fixture.leaf});
+    secure.setPeerVerifyMode(QSslSocket::VerifyPeer);
+    socket.setSslConfiguration(secure);
+    socket.connectToHostEncrypted(url.host(), static_cast<quint16>(url.port()));
+    QElapsedTimer elapsed;
+    elapsed.start();
+    bool written = false;
+    QByteArray response;
+    while (elapsed.elapsed() < 5000) {
+      QTest::qWait(2);
+      if (!written && socket.isEncrypted()) {
+        must(socket.peerCertificate() == fixture.leaf, "Wrong real HTTPS tracker identity");
+        must(socket.write(request) == request.size(), "Cannot send HTTPS tracker request");
+        written = true;
+      }
+      must(bool(owner->poll(*area.lease, 501)), "Actual HTTPS tracker poll failed");
+      response += socket.readAll();
+      if (written && socket.state() == QAbstractSocket::UnconnectedState) { return response; }
+    }
+    throw std::runtime_error("Private HTTPS tracker exchange timed out");
+  };
+  QVERIFY(tls(web).startsWith("HTTP/1.1 401"));
+  QVERIFY(tls(authenticated("keeper:incorrect")).startsWith("HTTP/1.1 401"));
+  QVERIFY(tls(authorizedWeb).startsWith("HTTP/1.1 404"));
+
+  auto current = storage::ConfigFile::load(*area.lease, "biglybt.config");
+  QVERIFY(current && current->document().replaceValue("Tracker Password", b(QByteArray(20, 'q')).toStdString())
+      && current->save(*area.lease));
+  QVERIFY(!owner->poll(*area.lease, 501));
+  QVERIFY(!endpoint->current(*area.lease, 501));
+  QVERIFY(owner->close().leaseReleased);
+ }
  void importedTorrentPasswordProtectsAnnounceAndScrape() {
   Profile area;
   const auto setup=storage::ConfigFile::load(*area.lease,"biglybt.config");
@@ -529,7 +614,7 @@ private slots:
  void indeterminateSettingsSaveStopsListenerAndRefusesBlindRetry(){
   Profile area(false);auto owner=service(area);QVERIFY(owner->configure(*area.lease,501,{"127.0.0.1",0},{}));syncCalls=0;failSync=3;auto endpoint=owner->startListener(*area.lease,501,{});failSync=0;QVERIFY(!endpoint);auto catalog=owner->catalog(*area.lease,501);QVERIFY(catalog&&catalog->needsReview&&!catalog->listener.running&&catalog->listener.joined);auto actual=document(bytes(area.path+"/biglybt.config"));QCOMPARE(actual.find("Tracker Port Enable")->integer,std::int64_t{1});QVERIFY(actual.find("Tracker Port")->integer>0);const auto before=bytes(area.path+"/biglybt.config");QVERIFY(!owner->startListener(*area.lease,501,{}));QCOMPARE(bytes(area.path+"/biglybt.config"),before);auto closed=owner->close();QVERIFY(closed.listenerJoined&&closed.leaseReleased);area.lease.reset();QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
  }
- void unsupportedSettingsRefuseBeforeListener_data(){QTest::addColumn<QString>("key");for(const auto* key:{"Tracker Port SSL Enable","Tracker Password Enable Web","Tracker Public Enable","Tracker NAT Check Enable"}){QTest::newRow(key)<<QString::fromLatin1(key);}}
+ void unsupportedSettingsRefuseBeforeListener_data(){QTest::addColumn<QString>("key");for(const auto* key:{"Tracker Port SSL Enable","Tracker Public Enable","Tracker NAT Check Enable"}){QTest::newRow(key)<<QString::fromLatin1(key);}}
  void unsupportedSettingsRefuseBeforeListener(){QFETCH(QString,key);Profile area(false);auto owner=service(area);QVERIFY(owner->configure(*area.lease,501,{"127.0.0.1",0},{}));auto config=storage::ConfigFile::load(*area.lease,"biglybt.config");QVERIFY(config&&config->document().replaceValue(key.toStdString(),"i1e")&&config->save(*area.lease));const auto before=bytes(area.path+"/biglybt.config");QVERIFY(!owner->startListener(*area.lease,501,{}));auto observed=owner->catalog(*area.lease,501);QVERIFY(observed&&!observed->listener.running&&observed->listener.joined);QCOMPARE(bytes(area.path+"/biglybt.config"),before);QVERIFY(owner->close().leaseReleased);}
  void partialConnectionStopJoinsAndReleasesAllAliases(){Profile area(false);auto owner=service(area);auto endpoint=startEndpoint(area,*owner);QTcpSocket socket;socket.connectToHost(QHostAddress::LocalHost,endpoint.description().port);QTRY_COMPARE_WITH_TIMEOUT(socket.state(),QAbstractSocket::ConnectedState,5000);QVERIFY(socket.write("GET /announce?info_hash=%00")>0);socket.flush();QVERIFY(owner->stopListener(*area.lease,501,{}));QTRY_COMPARE_WITH_TIMEOUT(socket.state(),QAbstractSocket::UnconnectedState,5000);QVERIFY(socket.readAll().isEmpty());QVERIFY(!endpoint.current(*area.lease,501));const auto closed=owner->close();QVERIFY(closed.listenerJoined&&closed.connectionsJoined&&closed.leaseReleased);area.lease.reset();QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));}
 };

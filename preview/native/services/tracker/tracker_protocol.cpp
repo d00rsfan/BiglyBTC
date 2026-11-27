@@ -52,7 +52,11 @@ std::expected<WireRequest,std::string> parseTrackerRequest(std::string_view raw)
   std::set<std::string> headerKeys;for(std::size_t at=line+2;at<end;){const auto next=raw.find("\r\n",at);need(next!=raw.npos,"Malformed HTTP header");const auto header=raw.substr(at,next-at);const auto colon=header.find(':');need(colon!=header.npos&&colon>0,"Malformed HTTP header");const auto key=lower(header.substr(0,colon));need(headerKeys.insert(key).second,"Duplicate HTTP header");auto value=header.substr(colon+1);while(!value.empty()&&value.front()==' '){value.remove_prefix(1);}need(key!="transfer-encoding"&&(key!="content-length"||value=="0"),"Tracker request bodies unsupported");
     if(key=="authorization"){out.authorization=value;}
     at=next+2;}
-  std::string_view query;if(target.starts_with("/announce?")){out.announce=true;query=target.substr(10);}else if(target.starts_with("/scrape?")){query=target.substr(8);}else if(target=="/scrape"){out.fullScrape=true;return out;}else{throw Invalid{"Tracker only supports announce and scrape"};}
+  std::string_view query;if(target.starts_with("/announce?")){out.announce=true;query=target.substr(10);}else if(target.starts_with("/scrape?")){query=target.substr(8);}else if(target=="/scrape"){out.fullScrape=true;return out;}else{
+    need(target.starts_with('/'),"Invalid tracker request target");
+    out.web=true;
+    return out;
+  }
   std::set<std::string> seen;unsigned fields=0;for(std::size_t at=0;at<query.size();){need(++fields<=64,"Too many tracker fields");const auto amp=query.find('&',at);const auto field=query.substr(at,amp==query.npos?amp:amp-at);const auto equal=field.find('=');need(equal!=field.npos&&equal>0,"Malformed tracker query field");const auto key=lower(field.substr(0,equal));const auto value=decoded(field.substr(equal+1));if(key=="info_hash"){need(value.size()==20&&out.hashes.size()<32,"Tracker requires a20-byte info_hash");out.hashes.push_back(value);}else{
     need(seen.insert(key).second,"Duplicate tracker field");
     if(key=="peer_id"){need(value.size()==20,"Tracker requires a20-byte peer_id");out.peerId=value;}
@@ -130,6 +134,7 @@ std::string udpTrackerResponse(const UdpRequest& request,const WireResponse& val
 std::string trackerFailure(std::string_view reason){return dictionary({{"failure reason",bytes(reason.substr(0,256))}});}
 std::string trackerHttpResponse(std::string_view body){return "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "+std::to_string(body.size())+"\r\nConnection: close\r\n\r\n"+std::string(body);}
 WireResponse trackerResponse(const WireRequest& request,const QHostAddress& address,std::map<std::string,WireTorrent>& registry,const WirePolicy& policy,std::chrono::steady_clock::time_point now){try{
+  need(!request.web, "A web request cannot read tracker state");
   need(policy.interval>=60&&policy.interval<=3600&&policy.maxPeers<=200,"Unsupported tracker response policy");for(auto& [hash,t]:registry){(void)hash;for(auto i=t.peers.begin();i!=t.peers.end();){if(now-i->second.seen>std::chrono::seconds(policy.interval*3)){i=t.peers.erase(i);}else{++i;}}counts(t);}
   if(request.fullScrape||!request.announce){need(!request.fullScrape||policy.fullScrape,"Full scrape disabled");std::string files="d";std::set<std::string> hashes(request.hashes.begin(),request.hashes.end());if(request.fullScrape){for(const auto& [hash,t]:registry){if(t.serving){hashes.insert(hash);}}}need(hashes.size()<=128,"Scrape exceeds tracker bound");std::optional<std::string> account;
     WireResponse output;

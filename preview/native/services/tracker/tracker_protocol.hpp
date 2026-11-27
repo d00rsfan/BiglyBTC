@@ -12,7 +12,7 @@ struct WirePolicy {
   bool compact=true,sendPeerIds=true,keyEnabled=true,fullScrape=true;
 };
 struct WireRequest {
-  bool announce=false,fullScrape=false,compact=false,noPeerId=false,udp=false;
+  bool announce=false,fullScrape=false,compact=false,noPeerId=false,udp=false,web=false;
   std::vector<std::string> hashes;
   std::string peerId,event,key;
   std::optional<std::string> ip;
