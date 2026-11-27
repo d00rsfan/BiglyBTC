@@ -9,6 +9,7 @@
 #include "owned_engine_fixture.hpp"
 #include "torrent_intake.hpp"
 #include <QAction>
+#include <QFile>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
@@ -50,11 +51,14 @@ class PublicationBridgeTests final:public QObject {
 private slots:
  void actualConfigureCreatePublishStopAndReopen_data(){
   QTest::addColumn<bool>("originalNonpersistent");
-  QTest::newRow("persistent")<<false;
-  QTest::newRow("compatible-nonpersistent")<<true;
+  QTest::addColumn<bool>("missingCache");
+  QTest::newRow("persistent")<<false<<false;
+  QTest::newRow("compatible-nonpersistent")<<true<<false;
+  QTest::newRow("rebuild-missing-nonpersistent-cache")<<true<<true;
  }
  void actualConfigureCreatePublishStopAndReopen(){
   QFETCH(bool,originalNonpersistent);
+  QFETCH(bool,missingCache);
   Profile area;app::SessionBridge bridge;ui::LibraryWindow window;wire(bridge,window);window.resize(1280,800);window.show();QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),packets(&bridge,&app::SessionBridge::publicationReady),catalogs(&bridge,&app::SessionBridge::publicationCatalogReady),closed(&bridge,&app::SessionBridge::sessionClosed);QSignalSpy catalogRequests(&window,&ui::LibraryWindow::publicationCatalogRequested);QSignalSpy librarySnapshots(&bridge,&app::SessionBridge::snapshotReady);
   QVERIFY(bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);navigate(window,ui::PublicationKind::Tracker);QTRY_VERIFY(!bridge.busy()&&button(window,ui::PublicationKind::Tracker,"tracker-configure-http")->isEnabled());auto initial=qvariant_cast<ui::PublicationCatalogPresentation>(catalogs.last()[0]);QVERIFY(!initial->listenerRunning);QVERIFY(initial->rows.empty());
   button(window,ui::PublicationKind::Tracker,"tracker-configure-http")->click();QTRY_VERIFY(!bridge.busy()&&last(packets)&&last(packets)->state==ui::PublicationState::ReviewReady);auto* dialog=window.findChild<ui::PublicationReviewDialog*>();QVERIFY(dialog&&dialog->isVisible());QVERIFY(dialog->findChild<QPlainTextEdit*>()->toPlainText().contains("NAT"));QVERIFY(!QFileInfo::exists(area.path+"/biglybt.config.saving"));const auto before=test::read(area.path+"/biglybt.config");dialog->reject();QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),5000);QCOMPARE(last(packets)->state,ui::PublicationState::Cancelled);QCOMPARE(test::read(area.path+"/biglybt.config"),before);
@@ -70,14 +74,31 @@ private slots:
     test::write(config,bytes);
     return true;
   };
+  QString missingPath;
   if(originalNonpersistent){
     QVERIFY(markNonpersistent());
+    if (missingCache) {
+      const auto stored=core::Document::parse(test::read(config).toStdString());
+      QVERIFY(stored && stored->find("resources") && stored->find("resources")->children.size()==1);
+      const auto* cache=stored->find("resources")->children.front().find("ifile");
+      QVERIFY(cache);
+      missingPath=area.path+"/shares/"+QString::fromUtf8(cache->bytes);
+      QVERIFY(QFile::remove(missingPath));
+    }
     button(window,ui::PublicationKind::Shares,"publication-refresh")->click();
     QTRY_VERIFY(!bridge.busy()&&button(window,ui::PublicationKind::Shares,"publication-refresh")->isEnabled());
     selectShare(window);
     QTRY_VERIFY(button(window,ui::PublicationKind::Shares,"share-publish")->isEnabled());
   }
   for(int attempt=0;attempt<3;++attempt){packets.clear();button(window,ui::PublicationKind::Shares,"share-publish")->click();QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),20000);QVERIFY2(last(packets)->backgroundAccepted,qPrintable(diagnostic(packets)));QVERIFY(QFileInfo::exists(area.source));
+   if (missingCache && attempt==0) {
+     const auto rebuilt=core::Document::parse(test::read(config).toStdString());
+     QVERIFY(rebuilt && rebuilt->find("resources") && rebuilt->find("resources")->children.size()==1);
+     const auto* cache=rebuilt->find("resources")->children.front().find("ifile");
+     QVERIFY(cache && QFileInfo::exists(area.path+"/shares/"+QString::fromUtf8(cache->bytes)));
+     QVERIFY(!QFileInfo::exists(missingPath));
+     QVERIFY(!QFileInfo::exists(area.path+"/BiglyBTC.sharing-intent"));
+   }
    navigate(window,ui::PublicationKind::Tracker);QTRY_VERIFY(!bridge.busy()&&button(window,ui::PublicationKind::Tracker,"publication-refresh")->isEnabled());const auto oldCatalogCount=catalogs.size(),requestsBefore=catalogRequests.size();button(window,ui::PublicationKind::Tracker,"publication-refresh")->click();QCOMPARE(catalogRequests.size(),requestsBefore+1);const auto expected=qvariant_cast<ui::PublicationCatalogKey>(catalogRequests.last()[0]);QCOMPARE(expected.kind,ui::PublicationKind::Tracker);QCOMPARE(expected.page,window.publicationControls(ui::PublicationKind::Tracker)->page());
    const auto matchingTracker=[&]()->ui::PublicationCatalogPresentation{for(qsizetype i=oldCatalogCount;i<catalogs.size();++i){const auto p=qvariant_cast<ui::PublicationCatalogPresentation>(catalogs[i][0]);if(p&&p->key==expected){return p;}}return {};};
    const auto serving=[&]{const auto p=matchingTracker();return p&&p->listenerRunning&&p->rows.size()==1&&p->rows.front().canStop;};

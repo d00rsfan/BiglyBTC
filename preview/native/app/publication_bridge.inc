@@ -63,8 +63,35 @@ bool SessionBridge::publicationCommand(ui::PublicationCommand command){
      host_->retiringShares.erase(owned->first);host_->publishingShare=std::move(owned->second);host_->publishedShares.erase(owned);host_->publicationCommand=command;host_->publicationSelected=row.selected;host_->publicationShareGeneration=host_->shareCatalog->generation;host_->publicationStopping=true;host_->publicationRemove=command.key.action==A::RemoveShare;
      savedMutationEntered=true;static_cast<void>(take(host_->libraryCommand(host_->publishingShare->description().hash,core::DownloadAction::Stop)));p->committed=true;if(host_->engine){take(host_->engine->stopManaged(host_->publishingShare->description().hash));}p->state=ui::PublicationState::Started;p->message=tr("Stopping the owned sharing admission before changing saved records. Payload data is kept.");
     }
-   }else{if(!row.available){throw Failure{{storage::ErrorCode::Unsupported,row.refusal}};}auto actual=take(host_->sharing().retainShare(host_->lease,command.key.session,row.selected,host_->shareCatalog->generation));const auto& descriptor=actual.description();
-   if(command.key.action==A::PublishShare){if(!host_->engine||!host_->engine->managedAvailable()){throw Failure{{storage::ErrorCode::Unsupported,"The actual managed seed owner is unavailable"}};}auto endpoint=take(host_->tracker().endpoint(host_->lease,command.key.session));static_cast<void>(endpoint);const auto library=take(storage::readLibraryView(host_->lease));const auto existing=std::ranges::find_if(library.items,[&](const auto& v){return v.saved.hash&&*v.saved.hash==descriptor.hash;});std::optional<storage::ExistingStoppedPublicSubscriptionTarget> stoppedTarget;if(existing!=library.items.end()){stoppedTarget.emplace(take(storage::ExistingStoppedPublicSubscriptionTarget::captureSharingVerified(host_->lease,actual.metadata(),descriptor.intakeDestination,command.key.session,token)));}
+   }else if(command.key.action==A::PublishShare){
+    if(!row.available){throw Failure{{storage::ErrorCode::Unsupported,row.refusal}};}
+    if(!host_->engine||!host_->engine->managedAvailable()){throw Failure{{storage::ErrorCode::Unsupported,"The actual managed seed owner is unavailable"}};}
+    const auto endpoint=take(host_->tracker().endpoint(host_->lease,command.key.session));
+    auto selected=row.selected;
+    auto generation=host_->shareCatalog->generation;
+    auto retained=host_->sharing().retainShare(host_->lease,command.key.session,selected,generation);
+    if (!retained && retained.error().code==storage::ErrorCode::Missing) {
+      const auto live=std::ranges::any_of(host_->publishedShares,[&](const auto& item) {
+        return item.second->description().selected.file==selected.file;
+      });
+      if(live){throw Failure{{storage::ErrorCode::Conflict,"Stop the live share before rebuilding its missing cache"}};}
+      const auto repaired=take(host_->sharing().repairMissingShare(host_->lease,command.key.session,selected,generation,endpoint,token));
+      if (repaired) {
+        if (repaired->truth==sharing::ShareMutationTruth::Uncertain) {
+          savedMutationEntered=true;
+          throw Failure{{storage::ErrorCode::Conflict,repaired->message}};
+        }
+        p->committed=true;
+        host_->publicationImported=true;
+        host_->shareCatalogUi=0;
+        selected=*repaired->selected;
+        generation=take(host_->sharing().catalog(host_->lease,command.key.session)).generation;
+        retained=host_->sharing().retainShare(host_->lease,command.key.session,selected,generation);
+      }
+    }
+    auto actual=take(std::move(retained));
+    const auto& descriptor=actual.description();
+    const auto library=take(storage::readLibraryView(host_->lease));const auto existing=std::ranges::find_if(library.items,[&](const auto& v){return v.saved.hash&&*v.saved.hash==descriptor.hash;});std::optional<storage::ExistingStoppedPublicSubscriptionTarget> stoppedTarget;if(existing!=library.items.end()){stoppedTarget.emplace(take(storage::ExistingStoppedPublicSubscriptionTarget::captureSharingVerified(host_->lease,actual.metadata(),descriptor.intakeDestination,command.key.session,token)));}
 
     const auto controllersAvailable=[&]{
      if(!stoppedTarget){take(host_->subscriptionTargetAvailable(descriptor.hash));return;}
@@ -95,7 +122,7 @@ bool SessionBridge::publicationCommand(ui::PublicationCommand command){
      }
     }
     checkpoint(token);take(actual.current(host_->lease,command.key.session));take(host_->startPublic({.hash=descriptor.hash,.verifyExisting=true}));host_->publishingShare=std::make_unique<sharing::SavedShareHandle>(std::move(actual));host_->publicationCommand=command;host_->publicationStopping=false;host_->publicationRemove=false;p->state=ui::PublicationState::Started;p->committed=p->committed||host_->publicationImported;p->message=tr("Share imported stopped; the actual engine is checking existing payload before seeding and tracker registration.");
-   }else{throw Failure{{storage::ErrorCode::Unsupported,"Unsupported share action"}};}}
+   }else{throw Failure{{storage::ErrorCode::Unsupported,"Unsupported share action"}};}
   }else{if(!host_->trackerCatalog||!command.row||command.row>host_->trackerCatalog->rows.size()){throw Failure{{storage::ErrorCode::Conflict,"The selected tracker key is stale"}};}const auto row=host_->trackerCatalog->rows[static_cast<std::size_t>(command.row-1)].key;if(command.key.action==A::StartHost){static_cast<void>(take(host_->tracker().start(host_->lease,command.key.session,row,token)));}else if(command.key.action==A::StopHost){static_cast<void>(take(host_->tracker().stop(host_->lease,command.key.session,row,token)));}else if(command.key.action==A::RemoveHost){static_cast<void>(take(host_->tracker().remove(host_->lease,command.key.session,row,token)));}else{throw Failure{{storage::ErrorCode::Unsupported,"Unsupported tracker action"}};}p->state=ui::PublicationState::Completed;p->message=tr("Actual tracker registration updated.");}
  }catch(const Failure& e){p->state=e.error.code==storage::ErrorCode::Cancelled?ui::PublicationState::Cancelled:ui::PublicationState::Rejected;p->message=text(e.error.message);if(p->committed){p->message=tr("Accepted saved library/share changes are retained. This action did not finish: %1").arg(p->message);}notePublicationUncertainty(*p);}catch(...){p->message=tr("Owned publication action failed; inspect recovery state before retrying.");}
  if(p->state==ui::PublicationState::Rejected||p->state==ui::PublicationState::Cancelled||p->state==ui::PublicationState::NeedsReview){

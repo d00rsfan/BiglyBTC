@@ -32,6 +32,9 @@ public:
       core::SavedShareKind,const tracker::OwnedTrackerEndpoint&,std::stop_token receiver={});
   std::expected<ShareMutationOutcome,storage::Error> confirmCreate(
       storage::ProfileLease&,std::uint64_t,ShareCreateKey,engine::CreateProgressCallback={},std::stop_token dispatchStop={});
+  std::expected<std::optional<ShareMutationOutcome>,storage::Error> repairMissingShare(
+      storage::ProfileLease&,std::uint64_t,const SavedShareSelector&,std::uint64_t catalogGeneration,
+      const tracker::OwnedTrackerEndpoint&,std::stop_token={});
   std::expected<SavedShareHandle,storage::Error> retainShare(
       const storage::ProfileLease&,std::uint64_t,const SavedShareSelector&,std::uint64_t catalogGeneration);
   std::expected<ShareMutationOutcome,storage::Error> remove(
@@ -40,6 +43,10 @@ public:
   void cancel()noexcept;
   std::expected<void,storage::Error> close();
 private:
+  std::expected<ShareCreateReview,storage::Error> prepareCreation(
+      const storage::ProfileLease&,std::uint64_t,const std::filesystem::path&,
+      core::SavedShareKind,const tracker::OwnedTrackerEndpoint&,std::stop_token,
+      const std::optional<SavedShareSelector>& replacement);
   struct Impl;explicit SavedSharingService(std::shared_ptr<Impl>)noexcept;std::shared_ptr<Impl> impl_;
 };
 } // namespace biglybtc::sharing

@@ -80,6 +80,31 @@ std::expected<std::string,E> appendPersistentShare(const SharingValues& values,c
  writableShape(values);require(kind==core::SavedShareKind::File||kind==core::SavedShareKind::Directory,E::Unsupported);require(supportedShareCacheName(cache)&&fingerprint.size()==16&&!file.empty()&&file.find('\0')==file.npos&&platform::pathFromUtf8(file).is_absolute(),E::Malformed);if(const auto* entries=resources(values)){for(const auto& entry:entries->children){const auto* actualFile=entry.find("file"),*actualCache=entry.find("ifile");require(!actualFile||actualFile->type!=N::Type::Bytes||actualFile->bytes!=file,E::Ambiguous);require(!actualCache||actualCache->type!=N::Type::Bytes||actualCache->bytes!=cache,E::Ambiguous);}}
  const auto row="d10:attributesde4:file"+b(file)+"5:ifile"+b(cache)+"5:ihash"+b(fingerprint)+"5:propsd10:persistent4:truee4:typei"+std::to_string(kind==core::SavedShareKind::File?1:2)+"ee";std::string list="l";for(std::size_t i=0;i<values.rows.size();++i){list+=raw(values,i);}list+=row;list+='e';return rewrite(values,std::move(list));
 }catch(const Failure& e){return std::unexpected(e.error);}catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
+std::expected<std::string,E> refreshNonPersistentShare(const SharingValues& values,
+    const SavedShareSelector& selected,std::string_view cache,std::string_view fingerprint) try {
+  writableShape(values);
+  require(selected.sourceIndex<values.rows.size()&&values.rows[selected.sourceIndex].selected==selected,E::Ambiguous);
+  const auto& row=values.rows[selected.sourceIndex];
+  const auto& saved=values.source->records[selected.sourceIndex];
+  require(row.removable&&saved.persistent==false,E::Unsupported);
+  require(supportedShareCacheName(cache)&&fingerprint.size()==16,E::Malformed);
+  for (const auto& neighbor:values.rows) {
+    require(neighbor.selected.sourceIndex==selected.sourceIndex||neighbor.selected.cacheFile!=cache,E::Ambiguous);
+  }
+  auto entry=core::Document::parse(raw(values,selected.sourceIndex),Limits);
+  require(bool(entry),E::Malformed);
+  require(bool(entry->replaceValue("ifile",b(cache)))&&bool(entry->replaceValue("ihash",b(fingerprint))),E::Malformed);
+  std::string list="l";
+  for (std::size_t index=0;index<values.rows.size();++index) {
+    list+=index==selected.sourceIndex?entry->serialize():raw(values,index);
+  }
+  list+='e';
+  return rewrite(values,std::move(list));
+} catch (const Failure& failure) {
+  return std::unexpected(failure.error);
+} catch (const std::bad_alloc&) {
+  return std::unexpected(E::Memory);
+}
 std::expected<std::string,E> eraseShare(const SharingValues& values,const SavedShareSelector& selected){try{
  writableShape(values);require(selected.sourceIndex<values.rows.size()&&values.rows[selected.sourceIndex].selected==selected,E::Ambiguous);require(values.rows[selected.sourceIndex].removable,E::Unsupported);std::string list="l";for(std::size_t i=0;i<values.rows.size();++i){if(i!=selected.sourceIndex){list+=raw(values,i);}}list+='e';return rewrite(values,std::move(list));
 }catch(const Failure& e){return std::unexpected(e.error);}catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}

@@ -24,11 +24,21 @@ std::size_t cacheEntries(detail::StateHandle directory) {
   const auto entries = take(std::move(names));
   return std::ranges::count_if(entries, [](const auto& name) { return name != "." && name != ".."; });
 }
+bool cacheMissing(const storage::ProfileLease& lease, std::string_view name) {
+  using namespace detail;
+  try {
+    static_cast<void>(cache(lease, name));
+    return false;
+  } catch (const Failure& failure) {
+    if (failure.error.code != Code::Missing) { throw; }
+    return true;
+  }
+}
 core::SavedShareKind kind(unsigned value){return value==1?core::SavedShareKind::File:core::SavedShareKind::Directory;}
 }
 struct SavedSharingService::Impl {
  std::shared_ptr<const storage::ProfileLease> lease;std::filesystem::path profile;std::uint64_t session=0,generation=0;SharingMode mode=SharingMode::ReadOnlyPreview;std::thread::id worker;bool closed=false;std::stop_source lifetime;std::string catalogBytes;std::vector<std::weak_ptr<SavedShareHandle::Impl>> issued;
- struct Plan {ShareCreateReview review;tracker::OwnedTrackerEndpoint endpoint;detail::Payload payload;detail::SharePolicy policy;std::string catalog;bool primary=false;std::stop_token receiver;std::stop_source cancel;};std::optional<Plan> plan;
+ struct Plan {ShareCreateReview review;tracker::OwnedTrackerEndpoint endpoint;detail::Payload payload;detail::SharePolicy policy;std::string catalog;std::optional<SavedShareSelector> replacement;std::stop_token receiver;std::stop_source cancel;};std::optional<Plan> plan;
  void check(const storage::ProfileLease& caller,std::uint64_t sid,bool normal=false)const{using namespace detail;require(!closed&&lease&&worker==std::this_thread::get_id()&&sid==session&&caller.sharesOwnership(*lease),Code::Conflict,"Sharing service belongs to another worker/session/profile");require(!normal||mode==SharingMode::Normal,Code::Unsupported,"Preview cannot mutate sharing state");actualProfile(caller,profile);}
  std::uint64_t catalogToken(const detail::CatalogRead& read,bool pending){std::string bytes=read.values.source->source->originalBytes()+std::to_string(read.sourceKind?static_cast<int>(*read.sourceKind):-1)+(pending?"pending":"");if(!generation||catalogBytes!=bytes){catalogBytes=std::move(bytes);++generation;}return generation;}
 };
@@ -69,17 +79,112 @@ std::expected<ShareCatalog,storage::Error> SavedSharingService::catalog(const st
   return result;
 }catch(const detail::Failure& error){return std::unexpected(error.error);}
 catch(const std::bad_alloc&){return std::unexpected(storage::Error{storage::ErrorCode::Io,"Sharing catalog memory limit"});}
-std::expected<ShareCreateReview,storage::Error> SavedSharingService::prepareCreatePersistent(const storage::ProfileLease& lease,std::uint64_t sid,const std::filesystem::path& source,core::SavedShareKind kind,const tracker::OwnedTrackerEndpoint& endpoint,std::stop_token receiver){try{using namespace detail;auto state=impl_;state->check(lease,sid,true);require(!(kind==core::SavedShareKind::Directory&&within(state->profile,source))&&!within(source,state->profile/"shares"),Code::UnsafePath,"Sharing source overlaps its profile/cache publication tree");require(!(source.parent_path()==state->profile&&(platform::pathToUtf8(source.filename()).starts_with("sharing.config")||platform::pathToUtf8(source.filename()).starts_with("biglybt.config")||platform::pathToUtf8(source.filename()).starts_with(IntentName))),Code::UnsafePath,"Sharing source is an owned configuration/transaction file");require(!receiver.stop_requested()&&!state->lifetime.stop_requested(),Code::Cancelled,"Share creation cancelled");take(endpoint.current(lease,sid));auto retained=take(endpoint.retainedCopy(lease,sid));SharePolicy selected;std::string catalog;bool primary=false;{auto access=take(lease.sourceAccess());require(access.observationsAllowed()&&!intentPresent(lease),Code::Conflict,"Sharing recovery is pending");auto read=loadCatalog(lease);require(!read.needsRecovery,Code::Conflict,"Sharing catalog needs recovery");for(const auto& row:read.values.rows){require(row.selected.file!=platform::pathToUtf8(source),Code::Conflict,"This source is already shared");}selected=policy(lease);catalog=read.values.source->source->originalBytes();primary=read.sourceKind.has_value();require(selected.announce==endpoint.description().announceUrl,Code::Conflict,"Sharing policy does not match actual owned HTTP endpoint");}auto observed=payload(source,kind,selected,receiver);take(endpoint.current(lease,sid));{auto access=take(lease.sourceAccess());auto current=loadCatalog(lease);require(!current.needsRecovery&&current.values.source->source->originalBytes()==catalog&&policy(lease)==selected,Code::Conflict,"Sharing sources changed during preparation");}state->check(lease,sid,true);if(state->plan){state->plan->cancel.request_stop();state->plan.reset();}const auto request=requests.fetch_add(1);require(request!=0,Code::Unsupported,"Sharing request counter exhausted");ShareCreateReview review{{sid,request},source,kind,selected.announce};state->plan.emplace(Impl::Plan{review,std::move(retained),std::move(observed),std::move(selected),std::move(catalog),primary,receiver,{}});return review;}catch(const detail::Failure& e){return std::unexpected(e.error);}catch(const std::bad_alloc&){return std::unexpected(storage::Error{storage::ErrorCode::Io,"Sharing plan memory limit"});}}
+std::expected<ShareCreateReview,storage::Error> SavedSharingService::prepareCreatePersistent(
+    const storage::ProfileLease& lease, std::uint64_t sid, const std::filesystem::path& source,
+    core::SavedShareKind kind, const tracker::OwnedTrackerEndpoint& endpoint, std::stop_token receiver) {
+  return prepareCreation(lease, sid, source, kind, endpoint, receiver, std::nullopt);
+}
+
+std::expected<ShareCreateReview,storage::Error> SavedSharingService::prepareCreation(
+    const storage::ProfileLease& lease, std::uint64_t sid, const std::filesystem::path& source,
+    core::SavedShareKind kind, const tracker::OwnedTrackerEndpoint& endpoint, std::stop_token receiver,
+    const std::optional<SavedShareSelector>& replacement) try {
+  using namespace detail;
+  auto state = impl_;
+  state->check(lease, sid, true);
+  require(!(kind == core::SavedShareKind::Directory && within(state->profile, source)) &&
+      !within(source, state->profile/"shares"), Code::UnsafePath, "Sharing source overlaps its profile/cache publication tree");
+  const auto leaf = platform::pathToUtf8(source.filename());
+  require(source.parent_path() != state->profile ||
+      !(leaf.starts_with("sharing.config") || leaf.starts_with("biglybt.config") || leaf.starts_with(IntentName)),
+      Code::UnsafePath, "Sharing source is an owned configuration/transaction file");
+  require(!receiver.stop_requested() && !state->lifetime.stop_requested(), Code::Cancelled, "Share creation cancelled");
+  auto retained = take(endpoint.retainedCopy(lease, sid));
+  SharePolicy selected;
+  std::string catalog;
+  std::optional<std::string> savedFingerprint;
+  {
+    auto access = take(lease.sourceAccess());
+    require(access.observationsAllowed() && !intentPresent(lease), Code::Conflict, "Sharing recovery is pending");
+    const auto read = loadCatalog(lease);
+    require(!read.needsRecovery, Code::Conflict, "Sharing catalog needs recovery");
+    const auto file = platform::pathToUtf8(source);
+    const auto row = std::ranges::find_if(read.values.rows, [&](const auto& item) { return item.selected.file == file; });
+    if (replacement) {
+      require(row != read.values.rows.end() && row->selected == *replacement && row->removable &&
+          row->kind == kind && read.values.source->records[row->selected.sourceIndex].persistent == false &&
+          cacheMissing(lease, row->selected.cacheFile), Code::Conflict, "Selected share no longer needs a cache repair");
+      savedFingerprint = read.values.source->records[row->selected.sourceIndex].fingerprint;
+    } else {
+      require(row == read.values.rows.end(), Code::Conflict, "This source is already shared");
+    }
+    selected = policy(lease);
+    catalog = read.values.source->source->originalBytes();
+    require(selected.announce == endpoint.description().announceUrl, Code::Conflict, "Sharing policy does not match actual owned HTTP endpoint");
+  }
+  auto observed = payload(source, kind, selected, receiver);
+  require(!replacement || savedFingerprint == observed.fingerprint, Code::Conflict, "The non-persistent share payload changed");
+  take(endpoint.current(lease, sid));
+  {
+    auto access = take(lease.sourceAccess());
+    const auto current = loadCatalog(lease);
+    require(!current.needsRecovery && current.values.source->source->originalBytes() == catalog &&
+        policy(lease) == selected, Code::Conflict, "Sharing sources changed during preparation");
+  }
+  state->check(lease, sid, true);
+  cancel();
+  const auto request = requests.fetch_add(1);
+  require(request != 0, Code::Unsupported, "Sharing request counter exhausted");
+  ShareCreateReview review{{sid, request}, source, kind, selected.announce};
+  state->plan.emplace(Impl::Plan{review, std::move(retained), std::move(observed), std::move(selected),
+      std::move(catalog), replacement, receiver, {}});
+  return review;
+} catch (const detail::Failure& failure) {
+  return std::unexpected(failure.error);
+} catch (const std::bad_alloc&) {
+  return std::unexpected(storage::Error{storage::ErrorCode::Io, "Sharing plan memory limit"});
+}
+
+std::expected<std::optional<ShareMutationOutcome>,storage::Error> SavedSharingService::repairMissingShare(
+    storage::ProfileLease& lease, std::uint64_t sid, const SavedShareSelector& selector,
+    std::uint64_t generation, const tracker::OwnedTrackerEndpoint& endpoint, std::stop_token stop) try {
+  using namespace detail;
+  auto state = impl_;
+  state->check(lease, sid, true);
+  core::SavedShareKind kind;
+  {
+    auto access = take(lease.sourceAccess());
+    require(access.observationsAllowed() && !intentPresent(lease), Code::Conflict, "Sharing recovery is pending");
+    const auto read = loadCatalog(lease);
+    require(!read.needsRecovery && state->catalogToken(read, false) == generation, Code::Conflict, "Displayed sharing catalog is stale");
+    const auto row = std::ranges::find(read.values.rows, selector, &SharingValueRow::selected);
+    require(row != read.values.rows.end() && row->removable, Code::Unsupported, "Selected saved share is unavailable");
+    if (row->available || !cacheMissing(lease, selector.cacheFile)) { return std::nullopt; }
+    require(!state->plan, Code::Conflict, "A reviewed share creation is still pending");
+    kind = *row->kind;
+  }
+  const auto review = take(prepareCreation(lease, sid, platform::pathFromUtf8(selector.file), kind,
+      endpoint, stop, selector));
+  return take(confirmCreate(lease, sid, review.key, {}, stop));
+} catch (const detail::Failure& failure) {
+  return std::unexpected(failure.error);
+} catch (const std::bad_alloc&) {
+  return std::unexpected(storage::Error{storage::ErrorCode::Io, "Sharing repair memory limit"});
+}
+
 std::expected<ShareMutationOutcome,storage::Error> SavedSharingService::confirmCreate(storage::ProfileLease& lease,std::uint64_t sid,ShareCreateKey key,engine::CreateProgressCallback progress,std::stop_token dispatch){auto state=impl_;bool began=false;try{
- using namespace detail;state->check(lease,sid,true);require(state->plan&&state->plan->review.key==key,Code::Conflict,"No matching owned share creation plan");auto plan=std::move(*state->plan);state->plan.reset();std::stop_source combined;const auto stop=[&]{combined.request_stop();};std::stop_callback requestStop(plan.receiver,stop),dispatchStop(dispatch,stop),ownerStop(state->lifetime.get_token(),stop),cancelStop(plan.cancel.get_token(),stop);require(!combined.stop_requested(),Code::Cancelled,"Share creation cancelled before effects");take(plan.endpoint.current(lease,sid));require(samePayload(plan.payload,payload(plan.review.source,plan.review.kind,plan.policy,combined.get_token())),Code::Conflict,"Share source changed since review");Intent intent;intent.op="create";intent.source=platform::pathToUtf8(plan.review.source);intent.kind=plan.review.kind==core::SavedShareKind::File?1:2;intent.fingerprint=plan.payload.fingerprint;intent.policy=encodedPolicy(plan.policy);intent.request=key.request;std::string owner;std::optional<ShareMutationOutcome> success;
- {auto gate=take(lease.sourceAccess(true));require(!intentPresent(lease),Code::Conflict,"Sharing recovery is pending");auto current=loadCatalog(lease);require(!current.needsRecovery&&current.values.source->source->originalBytes()==plan.catalog&&policy(lease)==plan.policy,Code::Conflict,"Sharing sources changed since review");auto before=family(lease);intent.beforePresent=before.primary.present;intent.before=before.primary.bytes;intent.backupPresent=before.backup.present;intent.backup=before.backup.bytes;owner=encodeIntent(intent);began=true;persistIntent(lease,{},owner);auto shares=directoryAt(lease.directoryHandle(),"shares",true);const auto sharesStamp=take(io::stateStamp(shares.get()));intent.sharesDev=sharesStamp.device;intent.sharesIno=sharesStamp.inode;
+ using namespace detail;state->check(lease,sid,true);require(state->plan&&state->plan->review.key==key,Code::Conflict,"No matching owned share creation plan");auto plan=std::move(*state->plan);state->plan.reset();std::stop_source combined;const auto stop=[&]{combined.request_stop();};std::stop_callback requestStop(plan.receiver,stop),dispatchStop(dispatch,stop),ownerStop(state->lifetime.get_token(),stop),cancelStop(plan.cancel.get_token(),stop);require(!combined.stop_requested(),Code::Cancelled,"Share creation cancelled before effects");take(plan.endpoint.current(lease,sid));require(samePayload(plan.payload,payload(plan.review.source,plan.review.kind,plan.policy,combined.get_token())),Code::Conflict,"Share source changed since review");Intent intent;intent.op=plan.replacement?"refresh":"create";intent.source=platform::pathToUtf8(plan.review.source);intent.kind=plan.review.kind==core::SavedShareKind::File?1:2;intent.fingerprint=plan.payload.fingerprint;intent.policy=encodedPolicy(plan.policy);intent.request=key.request;std::string owner;std::optional<ShareMutationOutcome> success;
+ {auto gate=take(lease.sourceAccess(true));require(!intentPresent(lease),Code::Conflict,"Sharing recovery is pending");auto current=loadCatalog(lease);require(!current.needsRecovery&&current.values.source->source->originalBytes()==plan.catalog&&policy(lease)==plan.policy,Code::Conflict,"Sharing sources changed since review");if(plan.replacement){require(cacheMissing(lease,plan.replacement->cacheFile),Code::Conflict,"The original share cache returned since review");}auto before=family(lease);intent.beforePresent=before.primary.present;intent.before=before.primary.bytes;intent.backupPresent=before.backup.present;intent.backup=before.backup.bytes;owner=encodeIntent(intent);began=true;persistIntent(lease,{},owner);auto shares=directoryAt(lease.directoryHandle(),"shares",true);const auto sharesStamp=take(io::stateStamp(shares.get()));intent.sharesDev=sharesStamp.device;intent.sharesIno=sharesStamp.inode;
   auto stage=take(io::createStateDirectory(shares.get(), StageName));const auto stageStamp=take(io::stateStamp(stage.get()));
   intent.stageDev=stageStamp.device;intent.stageIno=stageStamp.inode;intent.phase=1;const auto refined=encodeIntent(intent);persistIntent(lease,owner,refined);owner=refined;}
  engine::CreateOptions options;options.source=plan.review.source;options.output=state->profile/"shares"/StageName/"created.torrent";options.trackerTiers={{plan.policy.announce}};options.comment=plan.policy.comment;options.extraHashes=plan.policy.extraHashes;options.dhtBackup=plan.policy.dhtBackup;options.filenameConversions=plan.policy.conversions;auto created=engine::createTorrent(options,std::move(progress),combined.get_token());if(!created){auto gate=take(lease.sourceAccess(true));auto store=::biglybtc::sharing::store(lease,intent,false);retireStage(store,intent);clearIntent(lease,owner);began=false;throw Failure{{created.error().code==engine::CreateErrorCode::Cancelled?Code::Cancelled:Code::Io,created.error().message}};}
  state->check(lease,sid,true);take(plan.endpoint.current(lease,sid));require(samePayload(plan.payload,payload(plan.review.source,plan.review.kind,plan.policy)),Code::Conflict,"Share source changed while hashing");
- {auto gate=take(lease.sourceAccess(true));require(!combined.stop_requested(),Code::Cancelled,"Share creation cancelled before durable row acceptance");auto current=loadCatalog(lease);require(!current.needsRecovery&&current.values.source->source->originalBytes()==plan.catalog&&policy(lease)==plan.policy,Code::Conflict,"Sharing sources changed while hashing");auto store=::biglybtc::sharing::store(lease,intent,false);auto staged=named(store.stage.get(),"created.torrent",32*1024*1024);require(staged.present,Code::Conflict,"Created share torrent missing");intent.data=staged.bytes;intent.fileDev=staged.identity.device;intent.fileIno=staged.identity.inode;
-  for(unsigned part=1;part<=1000&&intent.cache.empty();++part){const auto name="cache"+std::to_string(part);auto directory=directoryAt(store.shares.get(),name,true);if(cacheEntries(directory.get())>=1000){continue;}std::uint64_t random=0;require(platform::fillSystemEntropy(&random, sizeof(random)),Code::Io,"Cannot allocate share cache name");random&=0x7fffffffffffffffULL;const auto leaf=std::to_string(random)+".torrent";if(!named(directory.get(),leaf,32*1024*1024).present){const auto stamp=take(io::stateStamp(directory.get()));intent.cache=name+"/"+leaf;intent.cacheDev=stamp.device;intent.cacheIno=stamp.inode;}}
-  require(!intent.cache.empty(),Code::Conflict,"No safe share cache slot");auto after=appendPersistentShare(current.values,plan.review.kind,intent.source,intent.cache,intent.fingerprint);require(bool(after),Code::Conflict,"Cannot preserve sharing catalog while appending row");intent.after=std::move(*after);intent.phase=2;auto finalValues=readSharingValues(intent.after);require(bool(finalValues),Code::Conflict,"Invalid planned sharing result");const auto finalRow=std::find_if(finalValues->rows.begin(),finalValues->rows.end(),[&](const auto& row){return row.selected.file==intent.source&&row.selected.cacheFile==intent.cache;});require(finalRow!=finalValues->rows.end(),Code::Conflict,"Planned share row missing");success.emplace(ShareMutationOutcome{ShareMutationTruth::Committed,finalRow->selected,"Persistent share created; publish separately to verify and seed"});const auto ready=encodeIntent(intent);persistIntent(lease,owner,ready);owner=ready;if(created->publication!=engine::CreatePublication::Durable){return ShareMutationOutcome{ShareMutationTruth::Uncertain,std::nullopt,"Created torrent needs explicit sharing recovery after publication warning"};}
+ {auto gate=take(lease.sourceAccess(true));require(!combined.stop_requested(),Code::Cancelled,"Share creation cancelled before durable row acceptance");auto current=loadCatalog(lease);require(!current.needsRecovery&&current.values.source->source->originalBytes()==plan.catalog&&policy(lease)==plan.policy,Code::Conflict,"Sharing sources changed while hashing");auto store=::biglybtc::sharing::store(lease,intent,false);
+  auto staged=named(store.stage.get(),"created.torrent",32*1024*1024);require(staged.present,Code::Conflict,"Created share torrent missing");intent.data=staged.bytes;intent.fileDev=staged.identity.device;intent.fileIno=staged.identity.inode;
+  for(unsigned part=1;part<=1000&&intent.cache.empty();++part){const auto name="cache"+std::to_string(part);auto directory=directoryAt(store.shares.get(),name,true);if(cacheEntries(directory.get())>=1000){continue;}std::uint64_t random=0;require(platform::fillSystemEntropy(&random, sizeof(random)),Code::Io,"Cannot allocate share cache name");random&=0x7fffffffffffffffULL;const auto leaf=std::to_string(random)+".torrent";if((!plan.replacement||plan.replacement->cacheFile!=name+"/"+leaf)&&!named(directory.get(),leaf,32*1024*1024).present){const auto stamp=take(io::stateStamp(directory.get()));intent.cache=name+"/"+leaf;intent.cacheDev=stamp.device;intent.cacheIno=stamp.inode;}}
+  require(!intent.cache.empty(),Code::Conflict,"No safe share cache slot");auto after=plan.replacement?refreshNonPersistentShare(current.values,*plan.replacement,intent.cache,intent.fingerprint)
+      :appendPersistentShare(current.values,plan.review.kind,intent.source,intent.cache,intent.fingerprint);
+  require(bool(after),Code::Conflict,"Cannot preserve the sharing catalog while saving the row");intent.after=std::move(*after);intent.phase=2;auto finalValues=readSharingValues(intent.after);require(bool(finalValues),Code::Conflict,"Invalid planned sharing result");const auto finalRow=std::find_if(finalValues->rows.begin(),finalValues->rows.end(),[&](const auto& row){return row.selected.file==intent.source&&row.selected.cacheFile==intent.cache;});require(finalRow!=finalValues->rows.end(),Code::Conflict,"Planned share row missing");success.emplace(ShareMutationOutcome{ShareMutationTruth::Committed,finalRow->selected,plan.replacement?"Missing share torrent rebuilt":"Persistent share created; publish separately to verify and seed"});const auto ready=encodeIntent(intent);persistIntent(lease,owner,ready);owner=ready;if(created->publication!=engine::CreatePublication::Durable){return ShareMutationOutcome{ShareMutationTruth::Uncertain,std::nullopt,"Created torrent needs explicit sharing recovery after publication warning"};}
   store.stage = {};
   auto readyStore=::biglybtc::sharing::store(lease,intent,false);
   moveStaged(readyStore, intent);
@@ -98,7 +203,7 @@ std::expected<void,storage::Error> SavedSharingService::recover(storage::Profile
   }
  }if(intent.stageIno){auto s=store(lease,intent,true);require(!s.staged.present,Code::Conflict,"Unsealed completed creation requires review; its file is not cleanup authority");retireStage(s,intent);}clearIntent(lease,owner);return {};}
  const auto config=configStage(family(lease),intent);auto s=store(lease,intent,intent.op=="remove"||config==3);
- if(intent.op=="create"){
+ if(writesTorrent(intent)){
   if(config!=3){auto selectedPolicy=policy(lease);require(encodedPolicy(selectedPolicy)==intent.policy,Code::Conflict,"Sharing policy changed before committed creation");const auto observed=payload(platform::pathFromUtf8(intent.source),kind(intent.kind),selectedPolicy);require(observed.fingerprint==intent.fingerprint,Code::Conflict,"Shared source changed before recovery");}
   if(s.target.present){ownedFile(s.target,intent);require(!s.staged.present,Code::Conflict,"Duplicate owned share cache paths");}else{require(config!=3&&s.stage.get()!=InvalidStateHandle,Code::Conflict,"Committed sharing cache disappeared");ownedFile(s.staged,intent);moveStaged(s, intent);}
   s.stage = {};

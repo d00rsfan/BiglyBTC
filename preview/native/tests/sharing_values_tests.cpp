@@ -59,6 +59,30 @@ private slots:
   QVERIFY(appended->find(originalRow)!=std::string::npos);QVERIFY(appended->find("14:unknown.futured6:opaqueli-7e3:rawee")!=std::string::npos);
   const auto restored=sharing::eraseShare(*reparsed,reparsed->rows.back().selected);QVERIFY(restored);QCOMPARE(*restored,original);
  }
+ void refreshReplacesOnlyTheNonPersistentShareItem() {
+  auto source=row("/owned/original.bin","cache2/8.torrent","14:future.private6:opaque");
+  const auto persistence=source.find("4:true");
+  QVERIFY(persistence!=source.npos);
+  source.replace(persistence,6,"5:false");
+  const auto neighbor=row("/owned/neighbor.bin","cache1/12.torrent");
+  const auto original=inventory(source+neighbor);
+  const auto values=sharing::readSharingValues(original);
+  QVERIFY(values&&values->rows.size()==2&&values->rows[0].removable);
+  const auto selected=values->rows[0].selected;
+  const auto rebuilt=sharing::refreshNonPersistentShare(*values,selected,"cache3/9.torrent",std::string(16,'x'));
+  QVERIFY(rebuilt&&rebuilt->find(neighbor)!=rebuilt->npos);
+  QVERIFY(rebuilt->find("14:future.private6:opaque")!=rebuilt->npos);
+  QVERIFY(rebuilt->find("14:unknown.futured6:opaqueli-7e3:rawee")!=rebuilt->npos);
+  const auto reparsed=sharing::readSharingValues(*rebuilt);
+  QVERIFY(reparsed&&reparsed->source->records[0].persistent==false);
+  QCOMPARE(reparsed->rows[0].selected.file,selected.file);
+  QCOMPARE(reparsed->rows[0].selected.cacheFile,std::string("cache3/9.torrent"));
+  QCOMPARE(reparsed->source->records[0].fingerprint.value(),std::string(16,'x'));
+  QVERIFY(!sharing::refreshNonPersistentShare(*reparsed,selected,"cache3/10.torrent",std::string(16,'x')));
+  QVERIFY(!sharing::refreshNonPersistentShare(*values,values->rows[1].selected,"cache3/9.torrent",std::string(16,'x')));
+  QVERIFY(!sharing::refreshNonPersistentShare(*values,selected,"cache1/12.torrent",std::string(16,'x')));
+  QVERIFY(!sharing::refreshNonPersistentShare(*values,selected,"../foreign.torrent",std::string(16,'x')));
+ }
  void duplicateAndStaleSelectorsCannotMutate(){
   auto values=sharing::readSharingValues(inventory(row()));QVERIFY(values);
   QVERIFY(!sharing::appendPersistentShare(*values,core::SavedShareKind::File,"/owned/payload.bin","cache2/8.torrent",std::string(16,'x')));

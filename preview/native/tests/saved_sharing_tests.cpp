@@ -32,7 +32,7 @@ std::unique_ptr<sh::SavedSharingService> openSharing(Area& a,sh::SharingMode mod
 tr::OwnedTrackerEndpoint endpoint(Area& a,tr::EmbeddedTrackerService& owner){must(bool(owner.configure(*a.lease,Session,{"127.0.0.1",0},{})),"Actual HTTP configuration failed");auto actual=owner.startListener(*a.lease,Session,{});must(bool(actual),"Actual owned tracker endpoint failed");return std::move(*actual);}
 std::expected<sh::ShareMutationOutcome,storage::Error> create(Area& a,sh::SavedSharingService& owner,const tr::OwnedTrackerEndpoint& actual,const QString& source,bool directory=false){auto plan=owner.prepareCreatePersistent(*a.lease,Session,source.toStdString(),directory?core::SavedShareKind::Directory:core::SavedShareKind::File,actual);if(!plan){return std::unexpected(plan.error());}return owner.confirmCreate(*a.lease,Session,plan->key);}
 bool failureAt(int fd){
- if(fault<0||tripped||faultProfile.isEmpty()){return false;}const auto owner=bytes(faultProfile+"/BiglyBTC.sharing-intent");auto doc=core::Document::parse(owner.toStdString());if(!doc){return false;}const auto* phase=doc->find("phase"),*operation=doc->find("op");if(!phase||!operation||operation->bytes!="create"){return false;}if(fault==5&&phase->integer==1){write(faultProfile+"/shares/.BiglyBTC-sharing-create/created.torrent","foreign staging bytes");tripped=true;return false;}if(phase->integer!=2){return false;}
+ if(fault<0||tripped||faultProfile.isEmpty()){return false;}const auto owner=bytes(faultProfile+"/BiglyBTC.sharing-intent");auto doc=core::Document::parse(owner.toStdString());if(!doc){return false;}const auto* phase=doc->find("phase"),*operation=doc->find("op");if(!phase||!operation||(operation->bytes!="create"&&operation->bytes!="refresh")){return false;}if(fault==5&&phase->integer==1){write(faultProfile+"/shares/.BiglyBTC-sharing-create/created.torrent","foreign staging bytes");tripped=true;return false;}if(phase->integer!=2){return false;}
  const auto* cache=doc->find("cache"),*after=doc->find("after");if(!cache||!after){return false;}const auto target=faultProfile+"/shares/"+QString::fromUtf8(cache->bytes.data(),static_cast<qsizetype>(cache->bytes.size()));const bool cachePresent=QFile::exists(target);struct stat held{},profile{};const auto name=faultProfile.toUtf8();const bool root=::fstat(fd,&held)==0&&::stat(name.constData(),&profile)==0&&held.st_dev==profile.st_dev&&held.st_ino==profile.st_ino;
  if(fault==0&&root&&!cachePresent&&!QFile::exists(faultProfile+"/BiglyBTC.sharing-intent.saving")){return true;}if(fault==1&&cachePresent&&bytes(faultProfile+"/sharing.config").toStdString()!=after->bytes){return true;}if(fault==2&&root&&QFile::exists(faultProfile+"/sharing.config.saving")){return true;}return fault==3&&root&&bytes(faultProfile+"/sharing.config").toStdString()==after->bytes;
 }
@@ -127,6 +127,76 @@ private slots:
  void actualSourceGuardRejectsMutation_data(){QTest::addColumn<int>("mode");QTest::newRow("cache-symlink")<<0;QTest::newRow("effective-overlay-policy")<<1;QTest::newRow("selected-row-unknown-edit")<<2;}
  void actualSourceGuardRejectsMutation(){
   QFETCH(int,mode);Area area;auto trackerOwner=openTracker(area);auto actualEndpoint=endpoint(area,*trackerOwner);auto owner=openSharing(area);auto made=create(area,*owner,actualEndpoint,area.source);QVERIFY2(made,qPrintable(failure(made)));auto catalog=owner->catalog(*area.lease,Session);QVERIFY(catalog);auto retained=owner->retainShare(*area.lease,Session,catalog->rows[0].selected,catalog->generation);QVERIFY(retained);if(mode==0){const auto cache=area.path+"/shares/"+QString::fromStdString(catalog->rows[0].selected.cacheFile);QVERIFY(QFile::rename(cache,cache+".original"));QVERIFY(QFile::link(cache+".original",cache));}if(mode==1){auto settings=storage::ConfigFile::load(*area.lease,"biglybt.config");QVERIFY(settings&&settings->document().replaceValue("Network Selection Default.I2P","i1e")&&settings->save(*area.lease));}if(mode==2){auto config=storage::ConfigFile::load(*area.lease,"sharing.config");QVERIFY(config);const auto* list=config->document().find("resources");QVERIFY(list&&list->children.size()==1);auto encoded=core::encodeValue(list->children[0]);QVERIFY(encoded);auto row=core::Document::parse(*encoded);QVERIFY(row&&row->replaceValue("future","7:changed"));QVERIFY(config->document().replaceValue("resources","l"+row->serialize()+"e")&&config->save(*area.lease));}QVERIFY(!retained->current(*area.lease,Session));QVERIFY(owner->close());QVERIFY(trackerOwner->close().leaseReleased);
+ }
+ void rebuildMissingNonpersistentCache_data(){
+  QTest::addColumn<int>("cut");
+  QTest::newRow("whole-directory-missing-cache-parent") << -2;
+  QTest::newRow("file-missing-cache") << -1;
+  QTest::newRow("replay-from-ready-intent") << 0;
+  QTest::newRow("replay-after-cache-renamed") << 1;
+  QTest::newRow("replay-after-config-saving") << 2;
+  QTest::newRow("replay-after-config-replaced") << 3;
+ }
+ void rebuildMissingNonpersistentCache(){
+  QFETCH(int, cut);
+  const bool directory=cut==-2;
+  Area area(directory);
+  auto trackerOwner=openTracker(area);
+  auto actualEndpoint=endpoint(area,*trackerOwner);
+  auto owner=openSharing(area);
+  const auto made=create(area,*owner,actualEndpoint,area.source,directory);
+  QVERIFY2(made,qPrintable(failure(made)));
+  QVERIFY(made->selected);
+  const QString config=area.path+"/sharing.config";
+  const auto missing=area.path+"/shares/"+QString::fromStdString(made->selected->cacheFile);
+  const auto persistent=owner->catalog(*area.lease,Session);
+  QVERIFY(persistent);
+  const auto initial=owner->retainShare(*area.lease,Session,*made->selected,persistent->generation);
+  QVERIFY(initial);
+  const auto hash=initial->description().hash;
+  QVERIFY(QFile::remove(missing));
+  if (directory) { QVERIFY(QDir().rmdir(QFileInfo(missing).absolutePath())); }
+  const auto skipped=owner->repairMissingShare(*area.lease,Session,*made->selected,persistent->generation,actualEndpoint);
+  QVERIFY(skipped && !*skipped);
+  auto original=bytes(config);
+  QCOMPARE(original.count("10:persistent4:true"),1);
+  original.replace("10:persistent4:true","10:persistent5:false");
+  write(config,original);
+  const auto catalog=owner->catalog(*area.lease,Session);
+  QVERIFY(catalog && catalog->rows.size()==1 && catalog->rows.front().available);
+  QVERIFY(!owner->retainShare(*area.lease,Session,*made->selected,catalog->generation));
+  faultProfile=area.path;
+  tripped=false;
+  fault=cut;
+  const auto rebuilt=owner->repairMissingShare(*area.lease,Session,*made->selected,catalog->generation,actualEndpoint);
+  fault=-1;
+  QVERIFY2(rebuilt,qPrintable(failure(rebuilt)));
+  QVERIFY(*rebuilt);
+  if (cut>=0) {
+    QVERIFY(tripped);
+    QCOMPARE((*rebuilt)->truth,sh::ShareMutationTruth::Uncertain);
+    write(missing,"cache restored independently during recovery");
+    QVERIFY(owner->close());
+    owner=openSharing(area);
+    const auto recovered=owner->recover(*area.lease,Session);
+    QVERIFY2(recovered,qPrintable(failure(recovered)));
+    QCOMPARE(bytes(missing),QByteArray("cache restored independently during recovery"));
+  } else {
+    QCOMPARE((*rebuilt)->truth,sh::ShareMutationTruth::Committed);
+    QVERIFY(!QFile::exists(missing));
+  }
+  const auto after=owner->catalog(*area.lease,Session);
+  QVERIFY(after && !after->needsRecovery && after->rows.size()==1);
+  QVERIFY(after->rows.front().selected.cacheFile!=made->selected->cacheFile);
+  QVERIFY(after->source->records.front().persistent==false);
+  const auto retained=owner->retainShare(*area.lease,Session,after->rows.front().selected,after->generation);
+  QVERIFY2(retained,qPrintable(failure(retained)));
+  QCOMPARE(retained->description().hash,hash);
+  QVERIFY(retained->current(*area.lease,Session));
+  QVERIFY(!QFile::exists(area.path+"/BiglyBTC.sharing-intent"));
+  QVERIFY(!QFile::exists(area.path+"/shares/.BiglyBTC-sharing-create"));
+  QVERIFY(owner->close());
+  QVERIFY(trackerOwner->close().leaseReleased);
  }
  void realFsyncCutsRecoverKnownStatesAndPreserveForeignCache_data(){QTest::addColumn<int>("cut");QTest::newRow("ready-intent")<<0;QTest::newRow("cache-renamed")<<1;QTest::newRow("config-saving-synced")<<2;QTest::newRow("config-primary-renamed")<<3;QTest::newRow("foreign-cache-retained-for-review")<<4;QTest::newRow("foreign-unsealed-stage-retained")<<5;}
  void realFsyncCutsRecoverKnownStatesAndPreserveForeignCache(){

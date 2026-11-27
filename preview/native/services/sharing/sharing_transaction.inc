@@ -10,6 +10,21 @@ struct Intent {
  bool beforePresent=false,backupPresent=false;unsigned phase=0,kind=1;
  std::uint64_t request=0,stageDev=0,stageIno=0,fileDev=0,fileIno=0,sharesDev=0,sharesIno=0,cacheDev=0,cacheIno=0;
 };
+bool writesTorrent(const Intent& intent) { return intent.op != "remove"; }
+
+const SharingValueRow& refreshRow(const SharingValues& values, const Intent& intent) {
+  using namespace detail;
+  const auto it = std::ranges::find_if(values.rows, [&](const auto& row) {
+    return row.selected.file == intent.source;
+  });
+  const auto kind = intent.kind == 1 ? core::SavedShareKind::File : core::SavedShareKind::Directory;
+  require(it != values.rows.end() && it->removable && it->kind == kind &&
+      values.source->records[it->selected.sourceIndex].persistent == false &&
+      values.source->records[it->selected.sourceIndex].fingerprint == intent.fingerprint &&
+      it->selected.cacheFile != intent.cache, Code::Conflict, "Sharing repair recipe differs from the saved share");
+  return *it;
+}
+
 std::string encodedPolicy(const detail::SharePolicy& p){return dictionary({{"announce",enc(p.announce)},{"comment",enc(p.comment)},{"conversions",enc(p.conversions)},{"ignore",enc(p.ignore)},{"extra",p.extraHashes?"i1e":"i0e"},{"dht",p.dhtBackup?"i1e":"i0e"}});}
 std::string encodeIntent(const Intent& x){
  const auto u=[](std::uint64_t n){return enc(std::to_string(n));};
@@ -20,8 +35,16 @@ Intent parseIntent(const std::string& bytes){
  std::set<std::string_view> allowed{"schema","op","source","before","beforePresent","backup","backupPresent","after","cache","data","fingerprint","policy","phase","kind","request","stageDev","stageIno","fileDev","fileIno","sharesDev","sharesIno","cacheDev","cacheIno"},seen;for(std::size_t at=0;at<root.children.size();at+=2){require(at+1<root.children.size()&&allowed.contains(root.children[at].bytes)&&seen.insert(root.children[at].bytes).second,Code::Conflict,"Unknown or duplicate sharing intent field");}require(seen.size()==allowed.size(),Code::Conflict,"Incomplete sharing intent");
  const auto text=[&](std::string_view k){const auto* n=root.find(k);require(n&&n->type==core::Node::Type::Bytes,Code::Conflict,"Invalid sharing intent bytes");return std::string(n->bytes);};const auto number=[&](std::string_view k,unsigned maximum){const auto* n=root.find(k);require(n&&n->type==core::Node::Type::Integer&&n->integer>=0&&static_cast<std::uint64_t>(n->integer)<=maximum,Code::Conflict,"Invalid sharing intent integer");return static_cast<unsigned>(n->integer);};const auto u=[&](std::string_view k){const auto value=text(k);std::uint64_t n=0;const auto parsed=std::from_chars(value.data(),value.data()+value.size(),n);require(!value.empty()&&parsed.ec==std::errc{}&&parsed.ptr==value.data()+value.size(),Code::Conflict,"Invalid sharing inode value");return n;};
  require(text("schema")=="BiglyBTC.ShareTransaction.V1",Code::Conflict,"Unknown sharing intent schema");Intent out;out.op=text("op");out.source=text("source");out.before=text("before");out.backup=text("backup");out.after=text("after");out.cache=text("cache");out.data=text("data");out.fingerprint=text("fingerprint");out.policy=text("policy");out.beforePresent=number("beforePresent",1);out.backupPresent=number("backupPresent",1);out.phase=number("phase",2);out.kind=number("kind",2);out.request=u("request");out.stageDev=u("stageDev");out.stageIno=u("stageIno");out.fileDev=u("fileDev");out.fileIno=u("fileIno");out.sharesDev=u("sharesDev");out.sharesIno=u("sharesIno");out.cacheDev=u("cacheDev");out.cacheIno=u("cacheIno");
- require((out.op=="create"||out.op=="remove")&&out.request&&(out.kind==1||out.kind==2)&&platform::pathFromUtf8(out.source).is_absolute()&&out.source.find('\0')==out.source.npos,Code::Conflict,"Invalid closed sharing recipe");require(out.beforePresent||out.before.empty(),Code::Conflict,"Absent sharing beforeimage contains bytes");require(out.backupPresent||out.backup.empty(),Code::Conflict,"Absent sharing backup contains bytes");require(out.fingerprint.size()==16,Code::Conflict,"Invalid sharing fingerprint");
- if(out.phase<2){require(out.op=="create"&&out.cache.empty()&&out.data.empty()&&out.after.empty()&&!out.fileIno&&!out.cacheIno,Code::Conflict,"Impossible hashing sharing state");}else{require(supportedShareCacheName(out.cache)&&!out.data.empty()&&!out.after.empty()&&out.fileIno&&out.cacheIno&&out.sharesIno,Code::Conflict,"Incomplete ready sharing state");auto values=readSharingValues(out.beforePresent?out.before:"d9:resourceslee");require(bool(values),Code::Conflict,"Invalid sharing before values");std::expected<std::string,ShareValueError> planned=std::unexpected(ShareValueError::Malformed);if(out.op=="create"){planned=appendPersistentShare(*values,out.kind==1?core::SavedShareKind::File:core::SavedShareKind::Directory,out.source,out.cache,out.fingerprint);}else{const auto found=std::find_if(values->rows.begin(),values->rows.end(),[&](const auto& row){return row.selected.file==out.source&&row.selected.cacheFile==out.cache;});require(found!=values->rows.end(),Code::Conflict,"Removed sharing row not in beforeimage");planned=eraseShare(*values,found->selected);}require(bool(planned)&&*planned==out.after,Code::Conflict,"Sharing afterimage does not match closed recipe");}
+ require((out.op=="create"||out.op=="refresh"||out.op=="remove")&&out.request&&(out.kind==1||out.kind==2)&&platform::pathFromUtf8(out.source).is_absolute()&&out.source.find('\0')==out.source.npos,Code::Conflict,"Invalid closed sharing recipe");require(out.beforePresent||out.before.empty(),Code::Conflict,"Absent sharing beforeimage contains bytes");require(out.backupPresent||out.backup.empty(),Code::Conflict,"Absent sharing backup contains bytes");require(out.fingerprint.size()==16,Code::Conflict,"Invalid sharing fingerprint");
+ if (out.op == "refresh") {
+   require(out.beforePresent, Code::Conflict, "Sharing repair is missing its beforeimage");
+   const auto values = readSharingValues(out.before);
+   require(bool(values), Code::Conflict, "Invalid sharing repair beforeimage");
+   static_cast<void>(refreshRow(*values, out));
+ }
+ if(out.phase<2){require(writesTorrent(out)&&out.cache.empty()&&out.data.empty()&&out.after.empty()&&!out.fileIno&&!out.cacheIno,Code::Conflict,"Impossible hashing sharing state");}else{require(supportedShareCacheName(out.cache)&&!out.data.empty()&&!out.after.empty()&&out.fileIno&&out.cacheIno&&out.sharesIno,Code::Conflict,"Incomplete ready sharing state");auto values=readSharingValues(out.beforePresent?out.before:"d9:resourceslee");require(bool(values),Code::Conflict,"Invalid sharing before values");std::expected<std::string,ShareValueError> planned=std::unexpected(ShareValueError::Malformed);if(out.op=="create"){planned=appendPersistentShare(*values,out.kind==1?core::SavedShareKind::File:core::SavedShareKind::Directory,out.source,out.cache,out.fingerprint);}else if(out.op=="refresh"){
+   planned=refreshNonPersistentShare(*values,refreshRow(*values,out).selected,out.cache,out.fingerprint);
+ }else{const auto found=std::find_if(values->rows.begin(),values->rows.end(),[&](const auto& row){return row.selected.file==out.source&&row.selected.cacheFile==out.cache;});require(found!=values->rows.end(),Code::Conflict,"Removed sharing row not in beforeimage");planned=eraseShare(*values,found->selected);}require(bool(planned)&&*planned==out.after,Code::Conflict,"Sharing afterimage does not match closed recipe");}
  require(encodeIntent(out)==bytes,Code::Conflict,"Noncanonical sharing intent");return out;
 }
 bool intentPresent(const storage::ProfileLease& lease) {
@@ -108,7 +131,7 @@ Store store(const storage::ProfileLease& lease, const Intent& intent, bool allow
   out.shares = directoryAt(lease.directoryHandle(), "shares");
   const auto shares = take(io::stateStamp(out.shares.get()));
   require(shares.device == intent.sharesDev && shares.inode == intent.sharesIno, Code::Conflict, "Sharing store namespace changed");
-  if (intent.op == "create") {
+  if (writesTorrent(intent)) {
     const auto label = take(io::stateStampAt(out.shares.get(), StageName));
     if (label) {
       require(intent.stageIno && label->device == intent.stageDev && label->inode == intent.stageIno,
