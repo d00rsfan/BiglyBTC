@@ -15,10 +15,9 @@ std::string decoded(std::string_view raw){std::string out;need(raw.size()<=4096,
 std::int64_t number(std::string_view value){need(!value.empty()&&value.size()<=20,"Malformed tracker integer");if(value.starts_with('+')){value.remove_prefix(1);need(!value.empty(),"Malformed tracker integer");}std::int64_t out=0;const auto p=std::from_chars(value.data(),value.data()+value.size(),out);need(p.ec==std::errc{}&&p.ptr==value.data()+value.size(),"Malformed tracker integer");return out;}
 std::string bytes(std::string_view s){return std::to_string(s.size())+':'+std::string(s);}
 std::string integer(std::int64_t n){return 'i'+std::to_string(n)+'e';}
-std::string dictionary(std::initializer_list<std::pair<std::string,std::string>> values){std::map<std::string,std::string> sorted(values.begin(),values.end());std::string out="d";for(const auto& [k,v]:sorted){out+=bytes(k)+v;}return out+'e';}
+std::string dictionary(const std::map<std::string,std::string>& values){std::string out="d";for(const auto& [key,value]:values){out+=bytes(key)+value;}return out+'e';}
 void add(std::int64_t& value,std::int64_t amount){need(value>=0&&amount>=0&&amount<=std::numeric_limits<std::int64_t>::max()-value,"Tracker counter exceeds bound");value+=amount;}
 void counts(WireTorrent& torrent){torrent.stats.seeds=torrent.stats.leechers=0;for(const auto& [id,p]:torrent.peers){(void)id;if(p.left==0){++torrent.stats.seeds;}else{++torrent.stats.leechers;}}}
-std::string ip(std::array<unsigned char,4> a){return std::to_string(a[0])+'.'+std::to_string(a[1])+'.'+std::to_string(a[2])+'.'+std::to_string(a[3]);}
 std::string scrapeEntry(const WireTorrent* torrent){return dictionary({{"complete",integer(torrent?torrent->stats.seeds:0)},{"downloaded",integer(torrent?torrent->stats.completed:0)},{"incomplete",integer(torrent?torrent->stats.leechers:0)}});}
 constexpr std::uint64_t TrackerConnectMagic = 0x41727101980;
 std::uint64_t networkInteger(std::string_view bytes,std::size_t offset,std::size_t width) {
@@ -29,6 +28,16 @@ std::uint64_t networkInteger(std::string_view bytes,std::size_t offset,std::size
 void appendNetworkInteger(std::string& out,std::uint64_t value,int bytes) {
   for (int position=bytes-1;position>=0;--position) { out.push_back(static_cast<char>((value>>(position*8))&0xff)); }
 }
+void appendCompactPeer(std::string& out, const WirePeer& peer) {
+  if (peer.address.protocol() == QAbstractSocket::IPv6Protocol) {
+    const auto address = peer.address.toIPv6Address();
+    out.append(reinterpret_cast<const char*>(address.c), sizeof(address.c));
+  } else {
+    appendNetworkInteger(out, peer.address.toIPv4Address(), 4);
+  }
+  appendNetworkInteger(out, peer.port, 2);
+}
+
 std::string udpHeader(UdpAction action,std::uint32_t transaction) {
   std::string out;
   appendNetworkInteger(out,static_cast<std::uint32_t>(action),4);
@@ -88,11 +97,7 @@ std::optional<UdpRequest> parseUdpTrackerRequest(std::string_view raw) {
   constexpr std::array<std::string_view,4> events{"","completed","started","stopped"};
   request.event=events[event];
   const auto overridden=networkInteger(raw,84,4);
-  if (overridden) {
-    std::array<unsigned char,4> bytes{};
-    for (std::size_t index=0;index<bytes.size();++index) { bytes[index]=static_cast<unsigned char>(raw[84+index]); }
-    request.ip=ip(bytes);
-  }
+  if (overridden) { request.ip = QHostAddress(static_cast<quint32>(overridden)).toString().toStdString(); }
   request.key=std::to_string(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(networkInteger(raw,88,4))));
   request.numWant=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(networkInteger(raw,92,4)));
   request.port=static_cast<std::uint16_t>(networkInteger(raw,96,2));
@@ -124,7 +129,7 @@ std::string udpTrackerResponse(const UdpRequest& request,const WireResponse& val
 }
 std::string trackerFailure(std::string_view reason){return dictionary({{"failure reason",bytes(reason.substr(0,256))}});}
 std::string trackerHttpResponse(std::string_view body){return "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "+std::to_string(body.size())+"\r\nConnection: close\r\n\r\n"+std::string(body);}
-WireResponse trackerResponse(const WireRequest& request,std::array<unsigned char,4> address,std::map<std::string,WireTorrent>& registry,const WirePolicy& policy,std::chrono::steady_clock::time_point now){try{
+WireResponse trackerResponse(const WireRequest& request,const QHostAddress& address,std::map<std::string,WireTorrent>& registry,const WirePolicy& policy,std::chrono::steady_clock::time_point now){try{
   need(policy.interval>=60&&policy.interval<=3600&&policy.maxPeers<=200,"Unsupported tracker response policy");for(auto& [hash,t]:registry){(void)hash;for(auto i=t.peers.begin();i!=t.peers.end();){if(now-i->second.seen>std::chrono::seconds(policy.interval*3)){i=t.peers.erase(i);}else{++i;}}counts(t);}
   if(request.fullScrape||!request.announce){need(!request.fullScrape||policy.fullScrape,"Full scrape disabled");std::string files="d";std::set<std::string> hashes(request.hashes.begin(),request.hashes.end());if(request.fullScrape){for(const auto& [hash,t]:registry){if(t.serving){hashes.insert(hash);}}}need(hashes.size()<=128,"Scrape exceeds tracker bound");std::optional<std::string> account;
     WireResponse output;
@@ -146,7 +151,7 @@ WireResponse trackerResponse(const WireRequest& request,std::array<unsigned char
     output.accountingHash=std::move(account);
     return output;
   }
-  const auto found=registry.find(request.hashes.front());need(found!=registry.end()&&found->second.serving,"Torrent unauthorised");auto& actual=found->second;auto next=actual;need(!request.ip||*request.ip==ip(address),"IP override unsupported");need(!request.compact||policy.compact||request.udp,"Compact replies disabled");auto old=next.peers.find(request.peerId);
+  const auto found=registry.find(request.hashes.front());need(found!=registry.end()&&found->second.serving,"Torrent unauthorised");auto& actual=found->second;auto next=actual;need(!request.ip||QHostAddress(QString::fromStdString(*request.ip))==address,"IP override unsupported");need(!request.compact||policy.compact||request.udp,"Compact replies disabled");auto old=next.peers.find(request.peerId);
   if(old!=next.peers.end()){need(old->second.address==address&&(!policy.keyEnabled||old->second.key==request.key),"Peer identity or key changed");}
   const bool existed=old!=next.peers.end();const bool completed=existed&&old->second.completed;
   if(existed){add(next.stats.uploaded,delta(request.uploaded,old->second.uploaded,now-old->second.seen));add(next.stats.downloaded,delta(request.downloaded,old->second.downloaded,now-old->second.seen));}
@@ -155,8 +160,27 @@ WireResponse trackerResponse(const WireRequest& request,std::array<unsigned char
     need(existed||next.peers.size()<4096,"Tracker peer bound reached");
     for(auto i=next.peers.begin();i!=next.peers.end();){if(i->first!=request.peerId&&i->second.address==address&&i->second.port==request.port){i=next.peers.erase(i);}else{++i;}}
     const bool isComplete=completed||request.event=="completed";if(request.event=="completed"&&!completed){add(next.stats.completed,1);}next.peers.insert_or_assign(request.peerId,WirePeer{request.peerId,request.key,address,request.port,request.uploaded,request.downloaded,request.left,isComplete,now});
-  }counts(next);std::string peers=request.compact?"":"l";const auto wanted=request.event=="stopped"?0:std::min<unsigned>(policy.maxPeers,request.numWant<0?policy.maxPeers:static_cast<unsigned>(request.numWant));unsigned sent=0;
-  for(const auto& [id,peer]:next.peers){if(id==request.peerId||sent==wanted){continue;}if(request.compact){for(const auto c:peer.address){peers+=static_cast<char>(c);}peers+=static_cast<char>(peer.port>>8);peers+=static_cast<char>(peer.port&255);}else{std::map<std::string,std::string> fields{{"ip",bytes(ip(peer.address))},{"port",integer(peer.port)}};if(policy.sendPeerIds&&!request.noPeerId){fields.emplace("peer id",bytes(peer.id));}std::string encoded="d";for(const auto& [key,value]:fields){encoded+=bytes(key)+value;}peers+=encoded+'e';}++sent;}
+  }
+  counts(next);
+  std::string peers = request.compact ? "" : "l";
+  std::string peers6;
+  const auto wanted = request.event == "stopped" ? 0 : std::min<unsigned>(
+      policy.maxPeers, request.numWant < 0 ? policy.maxPeers : static_cast<unsigned>(request.numWant));
+  unsigned sent = 0;
+  for (const auto& [id, peer] : next.peers) {
+    if (sent == wanted) { break; }
+    const auto family = peer.address.protocol();
+    if (id == request.peerId || (request.udp && family != address.protocol())) { continue; }
+    if (request.compact) {
+      appendCompactPeer(!request.udp && family == QAbstractSocket::IPv6Protocol ? peers6 : peers, peer);
+    } else {
+      std::map<std::string, std::string> fields{
+          {"ip", bytes(peer.address.toString().toStdString())}, {"port", integer(peer.port)}};
+      if (policy.sendPeerIds && !request.noPeerId) { fields.emplace("peer id", bytes(peer.id)); }
+      peers += dictionary(fields);
+    }
+    ++sent;
+  }
   if (request.udp) {
     const auto leechers=next.stats.leechers;
     const auto seeders=next.stats.seeds;
@@ -165,7 +189,14 @@ WireResponse trackerResponse(const WireRequest& request,std::array<unsigned char
     output.udpAnnounce=UdpAnnounceValues{policy.interval,leechers,seeders,std::move(peers)};
     return output;
   }
-  if(request.compact){peers=bytes(peers);}else{peers+='e';}actual=std::move(next);return {dictionary({{"complete",integer(actual.stats.seeds)},{"incomplete",integer(actual.stats.leechers)},{"interval",integer(policy.interval)},{"min interval",integer(policy.minInterval)},{"peers",peers}}),request.hashes.front()};
+  if (request.compact) { peers = bytes(peers); }
+  else { peers += 'e'; }
+  actual = std::move(next);
+  std::map<std::string, std::string> fields{
+      {"complete", integer(actual.stats.seeds)}, {"incomplete", integer(actual.stats.leechers)},
+      {"interval", integer(policy.interval)}, {"min interval", integer(policy.minInterval)}, {"peers", std::move(peers)}};
+  if (!peers6.empty()) { fields.emplace("peers6", bytes(peers6)); }
+  return {dictionary(fields), request.hashes.front()};
 }catch(const Invalid& e){
   if (request.udp) { WireResponse output;output.udpFailure=e.text;return output; }
   return {trackerFailure(e.text),std::nullopt};

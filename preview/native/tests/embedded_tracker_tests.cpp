@@ -44,7 +44,8 @@ struct Profile {
 };
 std::unique_ptr<t::EmbeddedTrackerService> service(Profile& p,t::TrackerServiceMode mode=t::TrackerServiceMode::Normal){auto result=t::EmbeddedTrackerService::open(*p.lease,p.path.toStdString(),501,mode);must(bool(result),"Cannot open actual tracker service");return std::move(*result);}
 t::OwnedTrackerEndpoint startEndpoint(Profile& p,t::EmbeddedTrackerService& s){must(bool(s.configure(*p.lease,501,{"127.0.0.1",0},{})),"Cannot configure actual HTTP tracker");auto endpoint=s.startListener(*p.lease,501,{});must(bool(endpoint),"Cannot start actual private listener");return std::move(*endpoint);}
-QByteArray exchange(Profile& p,t::EmbeddedTrackerService& s,quint16 port,const QByteArray& request){QTcpSocket socket;socket.connectToHost(QHostAddress::LocalHost,port);QElapsedTimer clock;clock.start();bool written=false;QByteArray response;while(clock.elapsed()<5000){QCoreApplication::processEvents();if(!written&&socket.state()==QAbstractSocket::ConnectedState){must(socket.write(request)==request.size(),"Private HTTP request failed");written=true;}must(bool(s.poll(*p.lease,501)),"Actual tracker poll failed");response+=socket.readAll();if(written&&socket.state()==QAbstractSocket::UnconnectedState){must(bool(s.poll(*p.lease,501)),"Actual tracker byte receipts failed");return response;}QTest::qWait(1);}throw std::runtime_error("Private tracker exchange timed out");}
+QByteArray exchange(Profile& p,t::EmbeddedTrackerService& s,quint16 port,const QByteArray& request,
+    const QHostAddress& address = QHostAddress::LocalHost){QTcpSocket socket;socket.connectToHost(address,port);QElapsedTimer clock;clock.start();bool written=false;QByteArray response;while(clock.elapsed()<5000){QCoreApplication::processEvents();if(!written&&socket.state()==QAbstractSocket::ConnectedState){must(socket.write(request)==request.size(),"Private HTTP request failed");written=true;}must(bool(s.poll(*p.lease,501)),"Actual tracker poll failed");response+=socket.readAll();if(written&&socket.state()==QAbstractSocket::UnconnectedState){must(bool(s.poll(*p.lease,501)),"Actual tracker byte receipts failed");return response;}QTest::qWait(1);}throw std::runtime_error("Private tracker exchange timed out");}
 struct GeneratedTrackerCertificate {QByteArray keyStore;QSslCertificate leaf;};
 GeneratedTrackerCertificate generateTrackerCertificate() {
   const std::unique_ptr<EVP_PKEY,decltype(&EVP_PKEY_free)> key(EVP_PKEY_Q_keygen(nullptr,nullptr,"RSA",2048),&EVP_PKEY_free);
@@ -86,8 +87,8 @@ QByteArray udpPrefix(quint64 token,quint32 action,quint32 transaction) {
   return request;
 }
 QByteArray exchangeUdp(Profile& profile,t::EmbeddedTrackerService& owner,QUdpSocket& socket,quint16 port,
-    const QByteArray& request,int timeout=2000) {
-  must(socket.writeDatagram(request,QHostAddress::LocalHost,port)==request.size(),"Cannot send loopback tracker datagram");
+    const QByteArray& request,int timeout=2000,const QHostAddress& address = QHostAddress::LocalHost) {
+  must(socket.writeDatagram(request,address,port)==request.size(),"Cannot send loopback tracker datagram");
   QElapsedTimer wait;wait.start();
   while(wait.elapsed()<timeout&&!socket.hasPendingDatagrams()){
     must(bool(owner.poll(*profile.lease,501)),"Owned tracker stopped during UDP exchange");
@@ -112,10 +113,10 @@ private slots:
  }
  void rawBinaryCodecAndMalformedRequests(){QFETCH(QByteArray,request);QFETCH(bool,valid);auto parsed=wire::parseTrackerRequest(request.toStdString());QCOMPARE(bool(parsed),valid);if(parsed&&parsed->announce){QCOMPARE(parsed->hashes[0].size(),std::size_t{20});QCOMPARE(parsed->peerId.size(),std::size_t{20});QCOMPARE(parsed->hashes[0][0],'\0');QCOMPARE(parsed->hashes[0][1],'+');}}
  void purePeerKeyCompactFullScrapeAndExpiryValues(){
-  const std::string hash(20,'h'),first(20,'a'),second(20,'b');std::map<std::string,wire::WireTorrent> registry;registry[hash].serving=true;wire::WirePolicy policy;const auto now=std::chrono::steady_clock::now();auto request=wire::parseTrackerRequest(announce(hash,first,1111,"started",0).toStdString());QVERIFY(request);auto initial=wire::trackerResponse(*request,{127,0,0,1},registry,policy,now);QVERIFY(!document(QByteArray::fromStdString(initial.body)).find("failure reason"));QCOMPARE(registry[hash].stats.completed,std::int64_t{0});
-  request=wire::parseTrackerRequest(announce(hash,second,2222,"started",2,0,0,"&compact=0&key=real").toStdString());QVERIFY(request);auto listed=wire::trackerResponse(*request,{127,0,0,1},registry,policy,now);auto list=document(QByteArray::fromStdString(listed.body));QCOMPARE(list.find("peers")->type,core::Node::Type::List);QCOMPARE(list.find("peers")->children.size(),std::size_t{1});QCOMPARE(registry[hash].stats.seeds,std::uint32_t{1});QCOMPARE(registry[hash].stats.leechers,std::uint32_t{1});
-  request->key="foreign";const auto before=registry[hash].stats.announces;auto rejected=wire::trackerResponse(*request,{127,0,0,1},registry,policy,now);QVERIFY(document(QByteArray::fromStdString(rejected.body)).find("failure reason"));QCOMPARE(registry[hash].stats.announces,before);request->key="real";request->event="completed";request->left=0;wire::trackerResponse(*request,{127,0,0,1},registry,policy,now+std::chrono::seconds(1));wire::trackerResponse(*request,{127,0,0,1},registry,policy,now+std::chrono::seconds(2));QCOMPARE(registry[hash].stats.completed,std::int64_t{1});
-  wire::WireRequest scrape;scrape.fullScrape=true;policy.fullScrape=false;QVERIFY(document(QByteArray::fromStdString(wire::trackerResponse(scrape,{127,0,0,1},registry,policy,now).body)).find("failure reason"));policy.fullScrape=true;auto expired=wire::trackerResponse(scrape,{127,0,0,1},registry,policy,now+std::chrono::seconds(policy.interval*3+3));QVERIFY(!document(QByteArray::fromStdString(expired.body)).find("failure reason"));QVERIFY(registry[hash].peers.empty());QCOMPARE(registry[hash].stats.seeds,std::uint32_t{0});
+  const std::string hash(20,'h'),first(20,'a'),second(20,'b');std::map<std::string,wire::WireTorrent> registry;registry[hash].serving=true;wire::WirePolicy policy;const auto now=std::chrono::steady_clock::now();auto request=wire::parseTrackerRequest(announce(hash,first,1111,"started",0).toStdString());QVERIFY(request);auto initial=wire::trackerResponse(*request,QHostAddress::LocalHost,registry,policy,now);QVERIFY(!document(QByteArray::fromStdString(initial.body)).find("failure reason"));QCOMPARE(registry[hash].stats.completed,std::int64_t{0});
+  request=wire::parseTrackerRequest(announce(hash,second,2222,"started",2,0,0,"&compact=0&key=real").toStdString());QVERIFY(request);auto listed=wire::trackerResponse(*request,QHostAddress::LocalHost,registry,policy,now);auto list=document(QByteArray::fromStdString(listed.body));QCOMPARE(list.find("peers")->type,core::Node::Type::List);QCOMPARE(list.find("peers")->children.size(),std::size_t{1});QCOMPARE(registry[hash].stats.seeds,std::uint32_t{1});QCOMPARE(registry[hash].stats.leechers,std::uint32_t{1});
+  request->key="foreign";const auto before=registry[hash].stats.announces;auto rejected=wire::trackerResponse(*request,QHostAddress::LocalHost,registry,policy,now);QVERIFY(document(QByteArray::fromStdString(rejected.body)).find("failure reason"));QCOMPARE(registry[hash].stats.announces,before);request->key="real";request->event="completed";request->left=0;wire::trackerResponse(*request,QHostAddress::LocalHost,registry,policy,now+std::chrono::seconds(1));wire::trackerResponse(*request,QHostAddress::LocalHost,registry,policy,now+std::chrono::seconds(2));QCOMPARE(registry[hash].stats.completed,std::int64_t{1});
+  wire::WireRequest scrape;scrape.fullScrape=true;policy.fullScrape=false;QVERIFY(document(QByteArray::fromStdString(wire::trackerResponse(scrape,QHostAddress::LocalHost,registry,policy,now).body)).find("failure reason"));policy.fullScrape=true;auto expired=wire::trackerResponse(scrape,QHostAddress::LocalHost,registry,policy,now+std::chrono::seconds(policy.interval*3+3));QVERIFY(!document(QByteArray::fromStdString(expired.body)).find("failure reason"));QVERIFY(registry[hash].peers.empty());QCOMPARE(registry[hash].stats.seeds,std::uint32_t{0});
  }
  void emptyProfileExplicitEndpointAndBackgroundLifetime(){
   {Profile saved;auto initial=document(bytes(saved.path+"/tracker.config"));auto row=document(QByteArray::fromStdString(raw(initial,initial.find("torrents")->children[0])));QVERIFY(row.replaceValue("torrent_file",b((saved.path+"/missing-parent/unavailable.torrent").toLatin1()).toStdString()));QVERIFY(initial.replaceValue("torrents","l"+row.serialize()+"e"));write(saved.path+"/tracker.config",QByteArray::fromStdString(initial.serialize()));const auto original=bytes(saved.path+"/tracker.config");auto preview=service(saved,t::TrackerServiceMode::Preview);auto observed=preview->catalog(*saved.lease,501);QVERIFY(observed&&observed->saved&&observed->rows.size()==1&&!observed->rows[0].eligible&&!observed->rows[0].runtime&&!observed->listener.running);QCOMPARE(observed->rows[0].reason,std::string("Read-only preview: saved record only; no metadata path inspection"));QCOMPARE(bytes(saved.path+"/tracker.config"),original);QVERIFY(!QFile::exists(saved.path+"/missing-parent"));QVERIFY(preview->close().leaseReleased);}
@@ -271,10 +272,81 @@ private slots:
   QVERIFY(exchangeUdp(area,*owner,seeder,port,connect,100).isEmpty());
   QVERIFY(owner->close().leaseReleased);
  }
+ void realIpv6TrackerSharesUdpAndHttpPeers() {
+  const QHostAddress loopback = QHostAddress::LocalHostIPv6;
+  QUdpSocket seed, peer;
+  if (!seed.bind(loopback, 0)) { QSKIP("IPv6 loopback is unavailable"); }
+  QVERIFY(peer.bind(loopback, 0));
+  Profile area;
+  auto owner = service(area);
+  QVERIFY(owner->configure(*area.lease, 501, {"::1", 0}, {}));
+  auto config = storage::ConfigFile::load(*area.lease, "biglybt.config");
+  QVERIFY(config && config->document().replaceValue("Tracker Port UDP Enable", "i1e") && config->save(*area.lease));
+  auto endpoint = owner->startListener(*area.lease, 501, {});
+  QVERIFY2(endpoint, endpoint ? "" : endpoint.error().message.c_str());
+  auto catalog = owner->catalog(*area.lease, 501);
+  QVERIFY(catalog && owner->start(*area.lease, 501, catalog->rows[0].key, {}));
+  const auto port = endpoint->description().port;
+  QCOMPARE(endpoint->description().httpAnnounceUrl, "http://[::1]:" + std::to_string(port) + "/announce");
+  QCOMPARE(endpoint->description().udpAnnounceUrl, "udp://[::1]:" + std::to_string(port) + "/announce");
+
+  const auto connect = udpPrefix(0x41727101980, 0, 31);
+  const auto udp = [&](QUdpSocket& socket, const QByteArray& packet) {
+    return exchangeUdp(area, *owner, socket, port, packet, 2000, loopback);
+  };
+  const auto first = udp(seed, connect);
+  const auto second = udp(peer, connect);
+  QCOMPARE(first.size(), 16);
+  QCOMPARE(second.size(), 16);
+  const auto seedToken = qFromBigEndian<quint64>(first.constData() + 8);
+  const auto peerToken = qFromBigEndian<quint64>(second.constData() + 8);
+  QVERIFY(seedToken != peerToken);
+  const auto udpAnnounce = [&](quint64 token, char id, int advertisedPort, int left) {
+    auto packet = udpPrefix(token, 1, 32) + QByteArray::fromStdString(area.hash) + QByteArray(20, id);
+    udpInteger(packet, 0, 8); udpInteger(packet, left, 8); udpInteger(packet, 0, 8);
+    udpInteger(packet, 2, 4); udpInteger(packet, 0, 4); udpInteger(packet, 9, 4);
+    udpInteger(packet, 0xffffffff, 4); udpInteger(packet, advertisedPort, 2);
+    return packet;
+  };
+  const auto firstRequest = udpAnnounce(seedToken, 's', 5051, 0);
+  QCOMPARE(udp(peer, firstRequest).mid(8), QByteArray("Connection ID mismatch"));
+  QCOMPARE(udp(seed, firstRequest).size(), 20);
+  auto compact = QByteArray(15, '\0') + char(1);
+  udpInteger(compact, 5051, 2);
+  const auto leecher = udp(peer, udpAnnounce(peerToken, 'l', 5052, 8));
+  QCOMPARE(leecher.size(), 38);
+  QCOMPARE(leecher.mid(20), compact);
+  QCOMPARE(qFromBigEndian<quint32>(leecher.constData() + 12), quint32(1));
+  QCOMPARE(qFromBigEndian<quint32>(leecher.constData() + 16), quint32(1));
+  const auto httpAnnounce = announce(area.hash, std::string(20, 'h'), 5053);
+  const auto httpPeers = body(exchange(area, *owner, port, httpAnnounce, loopback));
+  QVERIFY(httpPeers.find("peers") && httpPeers.find("peers")->bytes.empty() && httpPeers.find("peers6"));
+  const auto peers6 = httpPeers.find("peers6")->bytes;
+  QCOMPARE(peers6.size(), std::size_t(36));
+  QCOMPARE(peers6.substr(18), std::string_view(compact.constData(), 18));
+  const auto stats = udp(peer, udpPrefix(peerToken, 2, 33) + QByteArray::fromStdString(area.hash));
+  QCOMPARE(stats.size(), 20);
+  QCOMPARE(qFromBigEndian<quint32>(stats.constData() + 8), quint32(1));
+  QCOMPARE(qFromBigEndian<quint32>(stats.constData() + 16), quint32(2));
+  QVERIFY(owner->stopListener(*area.lease, 501, {}));
+  QVERIFY(owner->close().leaseReleased);
+ }
+ void realUdpOnlyDoesNotBindHttp_data() {
+  QTest::addColumn<bool>("ipv6");
+  QTest::newRow("IPv4") << false;
+  QTest::newRow("IPv6") << true;
+ }
  void realUdpOnlyDoesNotBindHttp() {
+  QFETCH(bool, ipv6);
+  const QHostAddress loopback = ipv6 ? QHostAddress::LocalHostIPv6 : QHostAddress::LocalHost;
+  QUdpSocket sender;
+  if (!sender.bind(loopback, 0)) {
+    if (ipv6) { QSKIP("IPv6 loopback is unavailable"); }
+    QFAIL("Cannot bind the IPv4 loopback fixture");
+  }
   Profile area;
   auto owner=service(area);
-  QVERIFY(owner->configure(*area.lease,501,{"127.0.0.1",0},{}));
+  QVERIFY(owner->configure(*area.lease,501,{loopback.toString().toStdString(),0},{}));
   auto config=storage::ConfigFile::load(*area.lease,"biglybt.config");
   QVERIFY(config&&config->document().replaceValue("Sharing Protocol","3:UDP"));
   QVERIFY(config->document().replaceValue("Tracker Port UDP Enable","i1e")&&config->save(*area.lease));
@@ -282,6 +354,9 @@ private slots:
   QVERIFY2(endpoint,endpoint?"":endpoint.error().message.c_str());
   const auto description=endpoint->description();
   QCOMPARE(description.announceUrl,description.udpAnnounceUrl);
+  const auto expected = std::string(ipv6 ? "udp://[::1]:" : "udp://127.0.0.1:")
+      + std::to_string(description.port) + "/announce";
+  QCOMPARE(description.announceUrl, expected);
   auto shares=biglybtc::sharing::SavedSharingService::open(*area.lease,area.path.toStdString(),501,
       biglybtc::sharing::SharingMode::Normal);
   QVERIFY(shares);
@@ -294,16 +369,18 @@ private slots:
   const auto created=(*shares)->confirmCreate(*area.lease,501,review->key);
   QVERIFY2(created,created?"":created.error().message.c_str());
   QCOMPARE(created->truth,biglybtc::sharing::ShareMutationTruth::Committed);
+  QVERIFY(created->selected);
+  const auto metainfo = document(bytes(area.path + "/shares/" + QString::fromStdString(created->selected->cacheFile)));
+  QVERIFY(metainfo.find("announce"));
+  QCOMPARE(metainfo.find("announce")->bytes, std::string_view(expected));
   QVERIFY((*shares)->close());
   QVERIFY(description.httpAnnounceUrl.empty()&&description.httpsAnnounceUrl.empty());
   QVERIFY(description.port>0);
   QTcpSocket tcp;
-  tcp.connectToHost(QHostAddress::LocalHost,description.port);
+  tcp.connectToHost(loopback,description.port);
   QTRY_COMPARE(tcp.error(),QAbstractSocket::ConnectionRefusedError);
-  QUdpSocket sender;
-  QVERIFY(sender.bind(QHostAddress::LocalHost,0));
   const auto connect=udpPrefix(0x41727101980,0,0x10203040);
-  const auto connected=exchangeUdp(area,*owner,sender,description.port,connect);
+  const auto connected=exchangeUdp(area,*owner,sender,description.port,connect,2000,loopback);
   QCOMPARE(connected.size(),16);
   QCOMPARE(qFromBigEndian<quint32>(connected.constData()),quint32{0});
   const auto token=qFromBigEndian<quint64>(connected.constData()+8);
@@ -313,7 +390,7 @@ private slots:
   for(int index=0;index<3;++index){udpInteger(request,0,8);}
   for(quint32 argument:{2U,0U,9U,0xffffffffU}){udpInteger(request,argument,4);}
   udpInteger(request,5001,2);
-  const auto announced=exchangeUdp(area,*owner,sender,description.port,request);
+  const auto announced=exchangeUdp(area,*owner,sender,description.port,request,2000,loopback);
   QCOMPARE(announced.size(),20);
   QCOMPARE(qFromBigEndian<quint32>(announced.constData()+16),quint32{1});
   QVERIFY(owner->stopListener(*area.lease,501,{}));

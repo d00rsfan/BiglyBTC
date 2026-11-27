@@ -37,6 +37,15 @@ namespace biglybtc::tracker {
 namespace {
 using Error=storage::Error;using Code=storage::ErrorCode;using Node=core::Node;namespace fs=std::filesystem;
 namespace state=storage::detail;
+bool concreteTrackerAddress(const QHostAddress& address) {
+  const auto family = address.protocol();
+  if (address.isNull() || address.isMulticast() || !address.scopeId().isEmpty()) { return false; }
+  if (family == QAbstractSocket::IPv4Protocol) { return address != QHostAddress::AnyIPv4; }
+  if (family != QAbstractSocket::IPv6Protocol || address == QHostAddress::AnyIPv6) { return false; }
+  static const QHostAddress mappedPrefix(QStringLiteral("::ffff:0:0"));
+  return !address.isInSubnet(mappedPrefix, 96);
+}
+
 struct Failure{Error error;};
 void require(bool ok,Code code,const char* text){if(!ok){throw Failure{{code,text}};}}
 template<class T>T take(std::expected<T,Error> value){if(!value){throw Failure{value.error()};}return std::move(*value);}
@@ -192,26 +201,17 @@ Policy policy(const storage::ProfileLease& lease,bool active){auto source=config
   require(minimum<=3600&&maximum>=minimum&&maximum<=3600&&peers>=0&&peers<=200&&pct>=100&&pct<=1000,Code::Unsupported,"Tracker response limits unsupported");out.wire.interval=static_cast<unsigned>(minimum);out.wire.minInterval=static_cast<unsigned>(minimum);out.wire.scrapeInterval=static_cast<unsigned>(minimum*pct/100);out.wire.maxPeers=static_cast<unsigned>(peers);
   if(active){
     const QHostAddress bind(QString::fromStdString(out.endpoint.numericBind));
-    require(out.supportsPrimary()&&!out.nat&&bind.protocol()==QAbstractSocket::IPv4Protocol&&!bind.isNull()
-        &&!bind.isMulticast()&&bind!=QHostAddress::AnyIPv4,Code::Unsupported,"Configure an enabled numeric tracker without NAT probing first");
+    require(out.supportsPrimary() && !out.nat && concreteTrackerAddress(bind), Code::Unsupported,
+        "Configure an enabled numeric tracker without NAT probing first");
     require(out.primaryPort()||bind.isLoopback(),Code::Unsupported,"Random tracker port requires explicit loopback review");
     require(text(root,"Tracker IP")==out.endpoint.numericBind,Code::Unsupported,"Saved tracker/share addresses differ");
   }
   return out;
 }
-std::array<unsigned char,4> addressBytes(quint32 address) {
-  return {static_cast<unsigned char>(address>>24),static_cast<unsigned char>(address>>16),
-      static_cast<unsigned char>(address>>8),static_cast<unsigned char>(address)};
-}
-quint32 addressNumber(const std::array<unsigned char,4>& bytes) {
-  quint32 result=0;
-  for (auto byte:bytes) { result=(result<<8)|byte; }
-  return result;
-}
 struct Incoming {
   std::uint64_t id;
   std::string raw;
-  std::array<unsigned char,4> address;
+  QHostAddress address;
   quint16 udpPort=0;
 };
 
@@ -219,13 +219,13 @@ class UdpTrackerTokens {
   std::array<unsigned char,32> secret_{};
 
   std::uint64_t connection(const Incoming& request,std::uint64_t minute) const {
-    std::array<unsigned char,14> input{};
-    std::copy(request.address.begin(),request.address.end(),input.begin());
-    input[4]=static_cast<unsigned char>(request.udpPort>>8);
-    input[5]=static_cast<unsigned char>(request.udpPort);
-    for (int index=13;index>=6;--index) { input[index]=static_cast<unsigned char>(minute);minute>>=8; }
+    auto input = request.address.toString().toUtf8();
+    input.append('\0');
+    input.append(static_cast<char>(request.udpPort >> 8));
+    input.append(static_cast<char>(request.udpPort));
+    for (int shift = 56; shift >= 0; shift -= 8) { input.append(static_cast<char>(minute >> shift)); }
     const auto digest=QMessageAuthenticationCode::hash(
-        QByteArrayView(reinterpret_cast<const char*>(input.data()),input.size()),
+        input,
         QByteArrayView(reinterpret_cast<const char*>(secret_.data()),secret_.size()),QCryptographicHash::Sha256);
     require(digest.size()>=8,Code::Io,"Could not authenticate the UDP tracker source");
     std::uint64_t value=0;
@@ -297,12 +297,11 @@ struct Network {
               char discarded;datagrams.readDatagram(&discarded,1);continue;
             }
             const auto packet=datagrams.receiveDatagram(2048);
-            bool ipv4=false;
-            const auto sender=packet.senderAddress().toIPv4Address(&ipv4);
-            if (!ipv4||packet.senderPort()<=0||packet.data().size()<16) { continue; }
+            const auto sender = packet.senderAddress();
+            if (sender.isNull() || packet.senderPort() <= 0 || packet.data().size() < 16) { continue; }
             std::lock_guard guard(shared->mutex);
             if (shared->incoming.size()>=64) { continue; }
-            shared->incoming.push_back({++shared->requestSequence,packet.data().toStdString(),addressBytes(sender),
+            shared->incoming.push_back({++shared->requestSequence,packet.data().toStdString(),sender,
                 static_cast<quint16>(packet.senderPort())});
           }
         });
@@ -312,7 +311,7 @@ struct Network {
         auto* socket=listener->nextPendingConnection();if(!socket){continue;}++shared->connections;const auto id=++shared->requestSequence;
         {std::lock_guard guard(shared->mutex);if(shared->sockets.size()>=32||shared->stopping){socket->abort();socket->deleteLater();continue;}shared->sockets.emplace(id,socket);}
         auto wire=std::make_shared<QByteArray>();auto queued=std::make_shared<bool>(false);auto sent=std::make_shared<std::size_t>(0);
-        QObject::connect(socket,&QTcpSocket::readyRead,&context,[shared,socket,id,wire,queued]{if(shared->stopping||*queued){socket->abort();return;}*wire+=socket->readAll();if(wire->size()>8192){socket->abort();return;}if(!wire->contains("\r\n\r\n")){return;}*queued=true;const auto value=socket->peerAddress().toIPv4Address();Incoming request{id,wire->toStdString(),{static_cast<unsigned char>(value>>24),static_cast<unsigned char>(value>>16),static_cast<unsigned char>(value>>8),static_cast<unsigned char>(value)}};bool full=false;{std::lock_guard guard(shared->mutex);full=shared->incoming.size()>=32;if(!full){shared->incoming.push_back(std::move(request));}}if(full){socket->abort();}});
+        QObject::connect(socket,&QTcpSocket::readyRead,&context,[shared,socket,id,wire,queued]{if(shared->stopping||*queued){socket->abort();return;}*wire+=socket->readAll();if(wire->size()>8192){socket->abort();return;}if(!wire->contains("\r\n\r\n")){return;}*queued=true;Incoming request{id, wire->toStdString(), socket->peerAddress()};bool full=false;{std::lock_guard guard(shared->mutex);full=shared->incoming.size()>=32;if(!full){shared->incoming.push_back(std::move(request));}}if(full){socket->abort();}});
         QObject::connect(socket,&QTcpSocket::bytesWritten,&context,[shared,id,sent](qint64 count){if(count<=0){return;}*sent+=static_cast<std::size_t>(count);std::lock_guard guard(shared->mutex);shared->sent.push_back({id,static_cast<std::size_t>(count),false});});
         QObject::connect(socket,&QTcpSocket::disconnected,&context,[shared,id,socket]{std::lock_guard guard(shared->mutex);shared->sockets.erase(id);shared->sent.push_back({id,0,true});socket->deleteLater();});
         QTimer::singleShot(10000,socket,[socket]{socket->abort();});
@@ -345,7 +344,7 @@ struct Network {
         bytes=std::move(bytes),epoch] {
       qint64 count=0;
       if (shared->udp&&!shared->stopping&&shared->lease->sourceRevision()==epoch) {
-        count=shared->udp->writeDatagram(bytes.data(),static_cast<qint64>(bytes.size()),QHostAddress(addressNumber(address)),port);
+        count=shared->udp->writeDatagram(bytes.data(),static_cast<qint64>(bytes.size()),address,port);
       }
       std::lock_guard guard(shared->mutex);
       shared->sent.push_back({id,count>0?static_cast<std::size_t>(count):0,true});
@@ -391,21 +390,20 @@ struct EmbeddedTrackerService::Impl {
     fs::path file;if(row.passive.value_or(false)&&row.torrentFile){file=platform::pathFromUtf8(QString::fromLatin1(row.torrentFile->bytes.data(),static_cast<qsizetype>(row.torrentFile->bytes.size())).toUtf8().toStdString());}else{const auto library=take(storage::readLibraryView(*lease));const auto expected=core::TorrentHash::parse(key);for(const auto& item:library.items){if(expected&&item.saved.hash==*expected){require(file.empty(),Code::Conflict,"Tracker library identity ambiguous");file=item.saved.torrentFile;}}}require(!file.empty(),Code::Missing,"Actual owned tracker metainfo is unavailable");auto hash=core::TorrentHash::parse(key);require(bool(hash),Code::InvalidFormat,"Invalid tracker hash");return {file,metadata(*lease,path,file,*hash),std::nullopt};}
   void writeRow(std::size_t index,std::optional<std::string> row,std::stop_token stop={},std::uint64_t epoch=0){auto gate=take(lease->sourceAccess());require(!epoch||gate.revision()==epoch,Code::Conflict,"Tracker source changed before row save");auto before=config(*lease,"tracker.config");auto document=doc(before?before->document().originalBytes():"de");require((before?before->document().originalBytes():std::string{})==trackerBytes,Code::Conflict,"Tracker records changed before save");put(document,"torrents",rowChange(document,index,std::move(row)));stopped(stop);saveFile(*lease,"tracker.config",before,std::move(document));trackerBytes=before->document().originalBytes();saved=take(core::readSavedHosting(before->document()).transform_error([](auto){return Error{Code::InvalidFormat,"Cannot project saved tracker afterimage"};}));sourceKind=storage::RecoverySource::Primary;++generation;}
   void checkpoint(){if(needsReview||!saved){return;}auto gate=take(lease->sourceAccess());auto before=config(*lease,"tracker.config");require(before&&before->document().originalBytes()==trackerBytes,Code::Conflict,"Tracker checkpoint source changed");auto document=doc(trackerBytes);const auto* list=document.find("torrents");if(!list){return;}std::string rows="l";bool changed=false;for(const auto& record:list->children){auto value=doc(raw(document,record));const auto* hash=value.find("hash");const auto found=hash&&hash->type==Node::Type::Bytes?torrents.find(std::string(hash->bytes)):torrents.end();if(found!=torrents.end()){const auto after=statsEncoded(value.find("stats"),value,found->second.stats);const auto previous=value.find("stats");if(!previous||raw(value,*previous)!=after){put(value,"stats",after);changed=true;}}rows+=value.serialize();}rows+='e';if(!changed){return;}put(document,"torrents",rows);saveFile(*lease,"tracker.config",before,std::move(document));trackerBytes=before->document().originalBytes();saved=take(core::readSavedHosting(before->document()).transform_error([](auto){return Error{Code::InvalidFormat,"Cannot project tracker checkpoint"};}));sourceKind=storage::RecoverySource::Primary;++generation;}
-  TrackerCatalog view(){TrackerCatalog out;out.generation=generation;out.saved=saved;out.sourceKind=sourceKind;out.needsReview=needsReview;out.failure=failure;try{const auto savedPolicy=policy(*lease,false);const TrackerEndpointReview configured{savedPolicy.endpoint.numericBind,savedPolicy.primaryPort()};const QHostAddress address(QString::fromStdString(configured.numericBind));if(address.protocol()==QAbstractSocket::IPv4Protocol&&!address.isNull()&&!address.isMulticast()&&address!=QHostAddress::AnyIPv4&&(configured.port||address.isLoopback())){out.configuredEndpoint=configured;}}catch(...){out.configuredEndpoint.reset();}out.listener.running=bool(network)&&endpoint&&endpoint->active;out.listener.joined=!network;out.listener.completedRequests=completedRequests;out.listener.acceptedConnections=retiredConnections;if(network){out.listener.acceptedConnections+=network->box->connections;}if(out.listener.running){out.listener.endpoint=endpoint->description;}if(saved){for(const auto& row:saved->records){TrackerRuntimeRow r;r.key={generation,row.sourceIndex};r.reason="Saved record requires current owned metainfo";if(mode==TrackerServiceMode::Preview){r.reason="Read-only preview: saved record only; no metadata path inspection";}else if(sourceKind!=storage::RecoverySource::Primary){r.reason="Resolve tracker source recovery first";}else if(row.status&&*row.status==3){r.reason="Published remote-scrape monitoring is unsupported";}else if(row.hash&&row.hash->size()==20&&!row.duplicateIdentity&&row.persistent.value_or(false)){try{(void)authenticate(row);r.eligible=true;r.reason.clear();}catch(const Failure& e){r.reason=e.error.message;}const auto t=torrents.find(*row.hash);r.registered=t!=torrents.end();r.serving=r.registered&&t->second.serving&&out.listener.running;if(r.registered){r.runtime=t->second.stats;}}out.rows.push_back(std::move(r));}}return out;}
+  TrackerCatalog view(){TrackerCatalog out;out.generation=generation;out.saved=saved;out.sourceKind=sourceKind;out.needsReview=needsReview;out.failure=failure;try{const auto savedPolicy=policy(*lease,false);const TrackerEndpointReview configured{savedPolicy.endpoint.numericBind,savedPolicy.primaryPort()};const QHostAddress address(QString::fromStdString(configured.numericBind));if(concreteTrackerAddress(address)&&(configured.port||address.isLoopback())){out.configuredEndpoint=configured;}}catch(...){out.configuredEndpoint.reset();}out.listener.running=bool(network)&&endpoint&&endpoint->active;out.listener.joined=!network;out.listener.completedRequests=completedRequests;out.listener.acceptedConnections=retiredConnections;if(network){out.listener.acceptedConnections+=network->box->connections;}if(out.listener.running){out.listener.endpoint=endpoint->description;}if(saved){for(const auto& row:saved->records){TrackerRuntimeRow r;r.key={generation,row.sourceIndex};r.reason="Saved record requires current owned metainfo";if(mode==TrackerServiceMode::Preview){r.reason="Read-only preview: saved record only; no metadata path inspection";}else if(sourceKind!=storage::RecoverySource::Primary){r.reason="Resolve tracker source recovery first";}else if(row.status&&*row.status==3){r.reason="Published remote-scrape monitoring is unsupported";}else if(row.hash&&row.hash->size()==20&&!row.duplicateIdentity&&row.persistent.value_or(false)){try{(void)authenticate(row);r.eligible=true;r.reason.clear();}catch(const Failure& e){r.reason=e.error.message;}const auto t=torrents.find(*row.hash);r.registered=t!=torrents.end();r.serving=r.registered&&t->second.serving&&out.listener.running;if(r.registered){r.runtime=t->second.stats;}}out.rows.push_back(std::move(r));}}return out;}
 };
 EmbeddedTrackerService::EmbeddedTrackerService(std::unique_ptr<Impl> value)noexcept:impl_(std::move(value)){}
 EmbeddedTrackerService::~EmbeddedTrackerService(){(void)close();}
 std::expected<std::unique_ptr<EmbeddedTrackerService>,Error> EmbeddedTrackerService::open(const storage::ProfileLease& lease,fs::path path,std::uint64_t session,TrackerServiceMode mode){try{require(session&&profile(lease,path),Code::UnsafePath,"Tracker requires actual canonical held profile/session");auto impl=std::make_unique<Impl>();impl->lease=take(lease.retain());impl->path=std::move(path);impl->session=session;impl->mode=mode;impl->reload();return std::unique_ptr<EmbeddedTrackerService>(new EmbeddedTrackerService(std::move(impl)));}catch(const Failure& e){return std::unexpected(e.error);}catch(...){return std::unexpected(Error{Code::Io,"Cannot open owned tracker source"});}}
 std::expected<TrackerCatalog,Error> EmbeddedTrackerService::catalog(const storage::ProfileLease& lease,std::uint64_t session){try{impl_->guard(lease,session);impl_->reload();return impl_->view();}catch(const Failure& e){return std::unexpected(e.error);}catch(...){return std::unexpected(Error{Code::Io,"Cannot read tracker catalog"});}}
-std::expected<TrackerCatalog,Error> EmbeddedTrackerService::configure(const storage::ProfileLease& lease,std::uint64_t session,TrackerEndpointReview review,std::stop_token stop){try{impl_->guard(lease,session,true);stopped(stop);require(!impl_->network,Code::Busy,"Stop owned tracker before reconfiguration");QHostAddress address(QString::fromStdString(review.numericBind));require(address.protocol()==QAbstractSocket::IPv4Protocol&&address.toString().toStdString()==review.numericBind&&!address.isMulticast()&&address!=QHostAddress::AnyIPv4&&(review.port||address.isLoopback()),Code::Unsupported,"Review one concrete numeric IPv4 tracker endpoint");{auto gate=take(lease.sourceAccess());auto before=config(lease,"biglybt.config");auto document=doc(before?before->document().originalBytes():"de");for(const auto& [key,value]:std::initializer_list<std::pair<const char*,std::string>>{{"Bind IP for Tracker",b(review.numericBind)},{"Tracker IP",b(review.numericBind)},{"Tracker Port",integer(review.port)},{"Tracker Port Enable","i0e"},{"Tracker NAT Check Enable","i0e"},{"Sharing Protocol",b("HTTP")}}){put(document,key,value);}stopped(stop);impl_->saveFile(lease,"biglybt.config",before,std::move(document));impl_->needsReview=false;impl_->failure.clear();}impl_->reload();return impl_->view();}catch(const Failure& e){return std::unexpected(impl_->effectFailure(e.error));}catch(...){impl_->needsReview=true;impl_->failure="Tracker configure save may require review";impl_->retire();return std::unexpected(Error{Code::Io,impl_->failure});}}
+std::expected<TrackerCatalog,Error> EmbeddedTrackerService::configure(const storage::ProfileLease& lease,std::uint64_t session,TrackerEndpointReview review,std::stop_token stop){try{impl_->guard(lease,session,true);stopped(stop);require(!impl_->network,Code::Busy,"Stop owned tracker before reconfiguration");QHostAddress address(QString::fromStdString(review.numericBind));require(concreteTrackerAddress(address)&&address.toString().toStdString()==review.numericBind&&(review.port||address.isLoopback()),Code::Unsupported,"Review one concrete numeric tracker endpoint");{auto gate=take(lease.sourceAccess());auto before=config(lease,"biglybt.config");auto document=doc(before?before->document().originalBytes():"de");for(const auto& [key,value]:std::initializer_list<std::pair<const char*,std::string>>{{"Bind IP for Tracker",b(review.numericBind)},{"Tracker IP",b(review.numericBind)},{"Tracker Port",integer(review.port)},{"Tracker Port Enable","i0e"},{"Tracker NAT Check Enable","i0e"},{"Sharing Protocol",b("HTTP")}}){put(document,key,value);}stopped(stop);impl_->saveFile(lease,"biglybt.config",before,std::move(document));impl_->needsReview=false;impl_->failure.clear();}impl_->reload();return impl_->view();}catch(const Failure& e){return std::unexpected(impl_->effectFailure(e.error));}catch(...){impl_->needsReview=true;impl_->failure="Tracker configure save may require review";impl_->retire();return std::unexpected(Error{Code::Io,impl_->failure});}}
 std::expected<OwnedTrackerEndpoint,Error> EmbeddedTrackerService::startListener(const storage::ProfileLease& lease,std::uint64_t session,std::stop_token stop){try{impl_->guard(lease,session,true);stopped(stop);require(!impl_->network&&!impl_->needsReview,Code::Busy,"Owned tracker is running or needs review");auto before=config(lease,"biglybt.config");auto document=doc(before?before->document().originalBytes():"de");require(!flag(document.root(),"Tracker NAT Check Enable",true),Code::Unsupported,"Explicitly configure sharing without NAT probing");
     const auto oldBytes=before?before->document().originalBytes():std::string{};
     auto requested=policy(lease,false);
     if(requested.primary==Transport::Http){requested.http=true;put(document,"Tracker Port Enable","i1e");}
     require(requested.supportsPrimary(),Code::Unsupported,"Enable the saved sharing tracker protocol first");
     const QHostAddress address(QString::fromStdString(requested.endpoint.numericBind));
-    require(address.protocol()==QAbstractSocket::IPv4Protocol&&!address.isMulticast()&&address!=QHostAddress::AnyIPv4
-        &&text(document.root(),"Tracker IP")==requested.endpoint.numericBind,Code::Unsupported,"Configure one numeric owned tracker endpoint first");
+    require(concreteTrackerAddress(address) && text(document.root(),"Tracker IP")==requested.endpoint.numericBind,Code::Unsupported,"Configure one numeric owned tracker endpoint first");
     require((!requested.http&&!requested.udp)||requested.endpoint.port||address.isLoopback(),
         Code::Unsupported,"Random HTTP or UDP port requires explicit loopback review");
     const auto epoch=lease.sourceRevision();
