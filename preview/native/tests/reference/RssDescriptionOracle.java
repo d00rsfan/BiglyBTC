@@ -25,6 +25,9 @@ public final class RssDescriptionOracle {
       <item><title>magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</title></item>
       <item><title>Release [MAGNET:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB&amp;dn=Example]</title></item>
       <item><title>magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB</title><enclosure type="application/x-bittorrent" url="/complete.torrent"/></item>
+      <item><title>0123456789ABCDEF 0123456789ABCDEF 01234567</title></item>
+      <item><title>Tagged (AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)</title></item>
+      <item><title>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</title></item>
       </channel></rss>
       """;
 
@@ -58,7 +61,7 @@ public final class RssDescriptionOracle {
       Result[] results = engine.search(new SearchParameter[0], new HashMap<>(), 16, 16, null, null);
       long[][] expected = {{7, -1, 23, 1572864}, {4, 8, 6, 2049}, {1, 5, -1, -1},
           {9, 8, -1, -1}, {-1, -1, -1, -1}, {-1, 12, -1, -1}};
-      if (results.length != expected.length + 3) throw new AssertionError("Unexpected result count " + results.length);
+      if (results.length != expected.length + 6) throw new AssertionError("Unexpected result count " + results.length);
       for (int index = 0; index < expected.length; ++index) {
         Result item = results[index];
         long[] values = {item.getNbSeeds(), item.getNbPeers(), item.getNbCompleted(), item.getSize()};
@@ -69,7 +72,9 @@ public final class RssDescriptionOracle {
       }
       String[] expectedLinks = { "magnet:?xt=urn:btih:" + "A".repeat(32),
           "MAGNET:?xt=urn:btih:" + "B".repeat(32) + "&dn=Example",
-          "http://127.0.0.1:" + server.getAddress().getPort() + "/complete.torrent" };
+          "http://127.0.0.1:" + server.getAddress().getPort() + "/complete.torrent",
+          "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "magnet:?xt=urn:btih:" + "0".repeat(40),
+          "magnet:?xt=urn:btmh:1220" + "0".repeat(64) };
       for (int index = 0; index < expectedLinks.length; ++index) {
         String link = results[expected.length + index].getDownloadLink();
         if (!expectedLinks[index].equals(link)) throw new AssertionError("Unexpected fallback link " + link);

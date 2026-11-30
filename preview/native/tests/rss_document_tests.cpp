@@ -66,6 +66,17 @@ void embeddedTitleMagnetIsFallback(){
   check(doc.results[0].torrentLink==QStringLiteral("MAGNET:?xt=urn:btih:")+QString(32,u'B')+QStringLiteral("&dn=Example")
       &&doc.results[0].hash==QString(32,u'B'),"Match the Original embedded magnet character set and retain scheme spelling");
   check(doc.results[1].torrentLink==QStringLiteral("https://feed.invalid/complete.torrent"),"Explicit enclosure wins over a title magnet");
+  const auto hashes=read(R"(<rss><channel>
+    <item><title>0123456789ABCDEF 0123456789ABCDEF 01234567</title></item>
+    <item><title>Tagged (AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)</title></item>
+    <item><title>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</title></item>
+    </channel></rss>)");
+  check(hashes.results[0].torrentLink==QStringLiteral("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"),
+      "Recover a standalone SHA-1 title containing spaces");
+  check(hashes.results[1].torrentLink==QStringLiteral("magnet:?xt=urn:btih:")+QString(40,u'0'),
+      "Recover embedded Base32 SHA-1 with the original hexadecimal magnet spelling");
+  check(hashes.results[2].torrentLink==QStringLiteral("magnet:?xt=urn:btmh:1220")+QString(64,u'0')&&!hashes.results[2].hash,
+      "Preserve the full SHA-256 link without assigning a truncated v1 identity");
 }
 void inferredMagnetHashRequiresSettledDownloadLink(){
   const auto conditional=read(R"(<rss><channel><item><link>https://feed.invalid/page</link><torrent><magnetURI>magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</magnetURI></torrent></item></channel></rss>)");

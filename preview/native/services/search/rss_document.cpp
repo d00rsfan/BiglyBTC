@@ -112,6 +112,50 @@ std::optional<QString> normalizedHash(QString value){
   if(value.size()!=40||!QRegularExpression(QStringLiteral("^[0-9A-Fa-f]{40}$")).match(value).hasMatch()){return {};}
   return base32(QByteArray::fromHex(value.toLatin1()));
 }
+QString magnetFromTitleHash(const QString& value) {
+  QByteArray hash;
+  if (value.size()==40||value.size()==64) {
+    hash=QByteArray::fromHex(value.toLatin1());
+  } else {
+    constexpr QByteArrayView alphabet("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567");
+    unsigned pending=0,bits=0;
+    for (const auto character:value) {
+      const auto digit=alphabet.indexOf(static_cast<char>(character.toUpper().unicode()));
+      pending=(pending<<5)|static_cast<unsigned>(digit);
+      bits+=5;
+      if (bits>=8) { bits-=8; hash+=static_cast<char>((pending>>bits)&255); }
+    }
+  }
+  if (hash.size()==32) { return QStringLiteral("magnet:?xt=urn:btmh:1220")+QString::fromLatin1(hash.toHex().toUpper()); }
+  return QStringLiteral("magnet:?xt=urn:btih:")+QString::fromLatin1(hash.toHex());
+}
+
+std::optional<QString> titleHashMagnet(const QString& title,bool embedded) {
+  static const QRegularExpression whitespace(QStringLiteral("[ \\t\\n\\x0b\\f\\r]+"));
+  static const QRegularExpression sha1Hex(QStringLiteral("\\A[a-fA-F0-9]{40}\\z"));
+  static const QRegularExpression sha256Hex(QStringLiteral("\\A[a-fA-F0-9]{64}\\z"));
+  static const QRegularExpression sha256Base32(QStringLiteral("\\A[a-zA-Z2-7]{52}\\z"));
+  if (embedded) {
+    static const std::array<QRegularExpression,4> patterns{
+      QRegularExpression(QStringLiteral("(?:^|[^a-zA-Z2-7])([a-zA-Z2-7]{32})(?:$|[^a-zA-Z2-7])")),
+      QRegularExpression(QStringLiteral("(?:^|[^a-fA-F0-9])([a-fA-F0-9]{40})(?:$|[^a-fA-F0-9])")),
+      QRegularExpression(QStringLiteral("(?:^|[^a-zA-Z2-7])([a-zA-Z2-7]{52})(?:$|[^a-zA-Z2-7])")),
+      QRegularExpression(QStringLiteral("(?:^|[^a-fA-F0-9])([a-fA-F0-9]{64})(?:$|[^a-fA-F0-9])")),
+    };
+    for (const auto& pattern:patterns) {
+      const auto hash=pattern.match(title);
+      if (hash.hasMatch()) { return magnetFromTitleHash(hash.captured(1)); }
+    }
+    return {};
+  }
+  auto compact=title;
+  compact.remove(whitespace);
+  if (sha1Hex.match(compact).hasMatch()) { return magnetFromTitleHash(compact); }
+  if (canonical32(title)) { return magnetFromTitleHash(title); }
+  if (sha256Hex.match(compact).hasMatch()) { return magnetFromTitleHash(compact); }
+  if (sha256Base32.match(title).hasMatch()) { return magnetFromTitleHash(title); }
+  return {};
+}
 bool absoluteUrl(QString value){
   // Validation only. Preserve original strings; Qt never resolves/rewrites it.
   if(!ascii(value)||value.contains(QRegularExpression(QStringLiteral("[\\x00-\\x20<>\\\\]")))){return false;}
@@ -289,6 +333,8 @@ struct Reader {
       const auto& titleText=*result.title;
       if (titleText.startsWith(QStringLiteral("magnet:"))) {
         download=xmlUnescape(titleText);
+      } else if (const auto hash=titleHashMagnet(titleText,false)) {
+        download=*hash;
       } else if (const auto magnet=magnetInTitle.match(titleText);magnet.hasMatch()) {
         download=xmlUnescape(magnet.captured());
       } else if (titleText.contains(QStringLiteral("maggot:"),Qt::CaseInsensitive)
@@ -296,6 +342,8 @@ struct Reader {
           ||titleText.contains(QStringLiteral("bctp://task/"),Qt::CaseInsensitive)) {
         fallbackUnknown=true;
         issue(QStringLiteral("title link fallback"),RssIssueCode::UnsupportedFallback);
+      } else if (const auto hash=titleHashMagnet(titleText,true)) {
+        download=*hash;
       }
     }
     if(reconstructedDownload().isEmpty()){download=details?reconstruct(*details,context):QString{};}
