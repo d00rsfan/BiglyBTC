@@ -289,7 +289,7 @@ void configuredPerTagEffectsRemainDataOnlyUntilActualExecutor(){
     }
   }
 
-  for(const auto& config:{dict({{"rl.up","i1024e"}}),dict({{"rl.down","i512e"}}),dict({{"rl.fps","i1e"}}),dict({{"rl.maxadl",bytes("two")}}),dict({{"pp.2","i1e"}}),dict({{"pp.tracker_templates",list({bytes("apply:template")})}}),dict({{"future-effect","i0e"}}),dict({{"pub",bytes("yes")}}),dict({{"pub","i2e"}})}){
+  for(const auto& config:{dict({{"rl.up","i1024e"}}),dict({{"rl.down","i512e"}}),dict({{"rl.fps","i2e"}}),dict({{"rl.maxadl",bytes("two")}}),dict({{"pp.2","i1e"}}),dict({{"pp.tracker_templates",list({bytes("apply:template")})}}),dict({{"future-effect","i0e"}}),dict({{"pub",bytes("yes")}}),dict({{"pub","i2e"}})}){
     const auto before=dict({{"3",dict({{"1",dict({{"n",bytes("Configured")},{"c",config}})}})}});
     const auto data=edited(before,c::SavedTagAddMember{1,hash(20),1});check(data.changed,"Value-only membership projection unexpectedly became runtime permission");
     const auto* row=data.value.source->find("3")->find("1");check(!c::ordinarySavedTagMembershipEffects(data.value,*row),"Configured effect was treated as a supported executor");
@@ -297,7 +297,7 @@ void configuredPerTagEffectsRemainDataOnlyUntilActualExecutor(){
   }
   // These families now have qualified normal owners; source support is
   // distinct from executing effects in this value-only editor.
-  for(const auto& config:{dict({{"pp.trackers",list({bytes("tracker")})}}),dict({{"pp.untagged","i1e"}}),dict({{"rl.maxadl","i2e"},{"rl.maxacd","i3e"},{"rl.als","i0e"}})}){
+  for(const auto& config:{dict({{"pp.trackers",list({bytes("tracker")})}}),dict({{"pp.untagged","i1e"}}),dict({{"rl.fps","i1e"},{"rl.nfps","i0e"}}),dict({{"rl.maxadl","i2e"},{"rl.maxacd","i3e"},{"rl.als","i0e"}})}){
     auto tags=c::readSavedDownloadTags(dict({{"3",dict({{"1",dict({{"n",bytes("Owned property")},{"c",config}})}})}}));
     check(bool(tags)&&c::ordinarySavedTagMembershipEffects(*tags,*tags->source->find("3")->find("1")),"Qualified membership property was refused");
   }
