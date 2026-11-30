@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "download_archive_dialog.hpp"
 #include "download_archive.hpp"
+#include "encoded_document.hpp"
 #include "biglybtc/library.hpp"
 #include "original_identity_digest.hpp"
 #include "biglybtc/saved_download_tags.hpp"
@@ -9,6 +10,7 @@
 
 #include <QApplication>
 #include <QAction>
+#include <QByteArray>
 #include <QCheckBox>
 #include <QDir>
 #include <QItemSelectionModel>
@@ -371,6 +373,93 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
 enum class MovedMetainfo { None, Valid, Foreign, OriginalStillPresent };
 enum class ArchiveLifecycle { None, ForceLast, ClearLast, Queue };
 enum class ArchiveMembership { None, Assign, Pause, Resume, Stop, Queue };
+
+void verifyArchiveOptionTemplates(std::optional<storage::DownloadArchiveRestoreStage> interruption, bool gzip) {
+  QTemporaryDir work;
+  require(work.isValid(), "Create an isolated options-template restore profile");
+  const std::filesystem::path root(work.path().toStdU16String());
+  const auto wire = QByteArray::fromBase64(
+      "H4sIAAAAAAAC/22OWRLCQAhEy5vkBFYmm8ptiHQiZTIZZ7FyfHH5lK/m0TSIq4lzjjqWjCQ9TQvPSWsYDxx5RUZMcqGV92OA"
+      "aW0x0Bb4UdDTHTCIjtRPmwy0wM/5picj3nado0n3XCKOo3rXUFBcUf1cbmjPnYV9YGrs4J+yeUQqK6Qj4cximV9QvVtH"
+      "h56evKios0fwAiuxBAzQAAAA").toStdString();
+  const auto before = storage::EncodedDocument::parse(wire);
+  require(before && before->compressed(), "Read the original gzip archive fixture");
+  const auto hash = storage::digestOriginalTorrentIdentity(before->document()).value().originalKey;
+  const auto digest = hash.bytes();
+  const auto identifier = encode({reinterpret_cast<const char*>(digest.data()), digest.size()});
+  const auto archived = root / "dlarchive" / (hash.hex() + ".dat");
+  const auto active = root / "active" / (hash.hex() + ".dat");
+  const auto source = gzip ? wire : before->document().originalBytes();
+  std::filesystem::create_directory(archived.parent_path());
+  std::filesystem::create_directory(active.parent_path());
+  write(archived, source);
+  write(root / "fixture.bin", "payload");
+  write(root / "downloads.config", "d9:downloadslee");
+  const auto row = "d5:maxdli100e5:maxuli200e8:save_dir" + encode(platform::pathToUtf8(root))
+      + "9:save_file11:fixture.bin5:statei70e7:torrent" + encode(platform::pathToUtf8(root / "saved.torrent"))
+      + "12:torrent_hash" + identifier + 'e';
+  const auto catalog = "d5:stubsld2:gm" + row + "4:hash" + identifier + "1:l" + encode(platform::pathToUtf8(root / "fixture.bin"))
+      + "1:tl5:First6:Second8:Disabledeeee";
+  write(root / "dlarchive.config", catalog);
+
+  const auto tag = [](int id, std::string_view name, std::string_view configuration) {
+    return encode(std::to_string(id)) + "d1:c" + std::string(configuration) + "1:n" + encode(name) + "1:olee";
+  };
+  const auto tags = "d1:3d" + tag(1, "First", "d6:eos.atl" + encode(std::to_string((3LL << 32) | 4))
+      + "e6:eos.otd8:gen_downi1000e6:gen_upi5500e9:max.peersi17ee6:pp.256i1e7:pp.2048i1ee")
+      + tag(2, "Second", "d6:eos.otd8:gen_downi2222e9:max.peersi19e11:max.uploadsi6ee6:pp.256i1ee")
+      + tag(3, "Disabled", "d6:eos.otd6:gen_upi1ee6:pp.256i0ee")
+      + tag(4, "Cascaded", "d6:eos.otd6:futurei72e6:gen_upi6700e9:max.peersi23e30:max.peers.when.seeding.enabledi1ee6:pp.256i1ee") + "ee";
+  write(root / "tag.config", tags);
+  {
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value(), "Own the original options-template restore profile");
+    const auto mode = storage::TagManagerStartupMode::capture(*lease);
+    require(mode.has_value(), "Read the saved tag manager mode");
+    if (interruption) { interruptAfter = *interruption; }
+    const auto result = storage::restoreArchivedDownload(*lease, hash, {}, interruption ? interruptRestore : nullptr, &*mode);
+    require(result.has_value() != interruption.has_value(), result ? "Expected an interrupted options restore" : result.error().message.c_str());
+    require(storage::hasPendingArchiveRestore(*lease) == interruption.has_value(), "Find the original archive intent after interruption");
+  }
+  if (interruption) {
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value(), "Reacquire the options-template profile");
+    require(read(archived) == source, "Keep the exact archived state until the restore commits");
+    auto conflict = source;
+    conflict.back() ^= 1;
+    write(archived, conflict);
+    const auto denied = storage::recoverArchiveRestore(*lease);
+    require(!denied && denied.error().code == storage::ErrorCode::Conflict && read(archived) == conflict,
+        "The archive state preimage must match even after interruption");
+    write(archived, source);
+    const auto restored = storage::recoverArchiveRestore(*lease);
+    require(restored && *restored, restored ? "No options restore was recovered" : restored.error().message.c_str());
+  }
+  const auto inventory = core::Document::parse(read(root / "downloads.config"));
+  require(inventory && inventory->find("downloads") && inventory->find("downloads")->children.size() == 1,
+      "Publish exactly one row with the template rates");
+  const auto& restored = inventory->find("downloads")->children.front();
+  require(restored.find("maxul") && restored.find("maxul")->integer == 6700
+      && restored.find("maxdl") && restored.find("maxdl")->integer == 2222, "Apply only enabled templates in dispatcher order");
+  const auto after = storage::EncodedDocument::parse(read(active));
+  require(after && after->compressed() == gzip, "Keep the original archive state encoding");
+  const auto& body = after->document();
+  const auto* attributes = body.find("attributes");
+  const auto* parameters = attributes ? attributes->find("parameters") : nullptr;
+  require(parameters && parameters->find("max.peers") && parameters->find("max.peers")->integer == 23
+      && parameters->find("max.uploads") && parameters->find("max.uploads")->integer == 6
+      && parameters->find("max.peers.when.seeding.enabled") && parameters->find("max.peers.when.seeding.enabled")->integer == 1
+      && parameters->find("opaque") && parameters->find("opaque")->bytes == "keepe" && !parameters->find("future"),
+      "Apply known parameters in the same cascade and retain unrelated settings");
+  require(body.find("resume") && before->document().find("resume") && storage::digestOriginalTorrentIdentity(body).value().originalKey == hash
+      && core::encodeValue(*body.find("resume")).value() == core::encodeValue(*before->document().find("resume")).value()
+      && !std::filesystem::exists(archived) && read(root / "fixture.bin") == "payload",
+      "Preserve the torrent identity, resume data, and payload through options restore");
+  const auto restoredTags = core::readSavedDownloadTags(read(root / "tag.config"));
+  require(restoredTags && restoredTags->tags.size() == 4 && std::ranges::all_of(restoredTags->tags, [&](const auto& tag) {
+    return tag.uniqueHashes == std::vector<core::TorrentHash>{hash};
+  }), "Restore all manual memberships including the cascade and disabled template tag");
+}
 
 void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt, bool existingMarker = false,
     bool deleteMetainfo = false, bool externalMetainfo = false, MovedMetainfo moved = MovedMetainfo::None,
@@ -848,6 +937,9 @@ int main(int argc, char** argv) try {
   verifyDataDiscard(false,true,ArchiveFolderCase::IgnoreReplaced);
   verifyDataDiscard(false,false,ArchiveFolderCase::IgnoreTurkish);
   verifyRestore({});
+  verifyArchiveOptionTemplates({}, false);
+  verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::StatePublished, true);
+  verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::InventoryPublished, false);
   verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::ForceLast);
   verifyRestore(storage::DownloadArchiveRestoreStage::InventoryPublished, false, false, false,
       MovedMetainfo::None, ArchiveLifecycle::ClearLast);

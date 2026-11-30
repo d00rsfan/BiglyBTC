@@ -5,13 +5,21 @@
 #include "library_commands.hpp"
 #include "profile.hpp"
 #include "tag_manager_startup.hpp"
+#include <map>
 
 namespace biglybtc::storage::detail {
+
+struct ArchiveTagOptions {
+  std::optional<std::int32_t> uploadRate, downloadRate;
+  std::map<std::string, std::int32_t> parameters;
+  bool empty() const { return !uploadRate && !downloadRate && parameters.empty(); }
+};
 
 struct ArchiveTagRestore {
   std::optional<ConfigFile> original;
   std::string after;
   std::optional<ArchiveTagLifecycle> lifecycle;
+  ArchiveTagOptions options;
 };
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease&,

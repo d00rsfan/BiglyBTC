@@ -43,6 +43,7 @@ struct DownloadArchiveRestoreEdits {
   std::optional<ConfigFile> inventory;
   std::string inventoryAfter;
   std::string archiveAfter;
+  std::optional<std::string> stateAfter;
   std::optional<ArchiveTagRestore> tags;
   std::optional<ArchiveLifecycleStart> start;
 };

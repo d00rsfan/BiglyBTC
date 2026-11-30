@@ -104,7 +104,7 @@ struct Plan {
   Asset state;
   std::vector<Asset> auxiliary;
   Operation operation = Operation::Restore;
-  std::string activeStateDigest;
+  std::string sourceStateDigest;
   std::optional<Asset> sourceBackup;
   std::map<std::string, Image> cache;
   std::optional<Image> tags;
@@ -159,7 +159,7 @@ std::string encode(const Plan& plan) {
       + bytes({reinterpret_cast<const char*>(hash.data()), hash.size()});
   if (plan.operation != Operation::Discard) { out += "9:inventory" + image(plan.inventory); }
   out += "7:profile" + bytes(plan.profileId) + "5:state" + asset(plan.state);
-  if (plan.operation == Operation::Export) { out += "11:stateDigest" + bytes(plan.activeStateDigest); }
+  if (!plan.sourceStateDigest.empty()) { out += "11:stateDigest" + bytes(plan.sourceStateDigest); }
   if (plan.tags) { out += "4:tags" + image(*plan.tags); }
   if (plan.metainfo) {
     const auto& removal=*plan.metainfo;
@@ -191,6 +191,7 @@ std::string encode(const Plan& plan) {
   }
   if (plan.metainfo) { return out+(plan.metainfo->configuredDirectory?"7:versioni6ee":"7:versioni5ee"); }
   if (plan.operation == Operation::Discard) { return out + "7:versioni4ee"; }
+  if (plan.operation == Operation::Restore && !plan.sourceStateDigest.empty()) { return out + "7:versioni10ee"; }
   out += plan.tags ? "7:versioni3ee" : plan.operation == Operation::Export ? "7:versioni2ee" : "7:versioni1ee";
   return out;
 }
@@ -234,7 +235,7 @@ Plan decode(const std::string& encoded) {
   require(document.has_value(), ErrorCode::InvalidFormat, "Archive restore journal is incomplete or unreadable");
   const auto& root = document->root();
   const auto* version = root.find("version");
-  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 9, ErrorCode::Unsupported,
+  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 10, ErrorCode::Unsupported,
       "Unknown archive restore journal version");
   const auto hash = core::TorrentHash::parse(value(root, "hash"));
   require(hash && hash->bytes().size() == 20, ErrorCode::InvalidFormat, "Invalid restore journal torrent identity");
@@ -247,7 +248,8 @@ Plan decode(const std::string& encoded) {
   const auto* state = root.find("state");
   require(tree && tree->type == Node::Type::List && tree->children.size() <= MaximumAssets && state,
       ErrorCode::InvalidFormat, "Invalid archive restore state manifest");
-  const auto operation = version->integer >= 4 ? Operation::Discard
+  const bool restoreWithStateEdit = version->integer == 10;
+  const auto operation = version->integer >= 4 && !restoreWithStateEdit ? Operation::Discard
       : version->integer == 2 ? Operation::Export : Operation::Restore;
   const bool discard = operation == Operation::Discard;
   Plan plan{*hash, std::string(value(root, "profile")), discard ? std::string{} : std::string(value(root, "active")),
@@ -262,16 +264,19 @@ Plan decode(const std::string& encoded) {
           "Archive journal has an invalid source backup");
     }
   }
+  if (operation == Operation::Export || restoreWithStateEdit) {
+    plan.sourceStateDigest = value(root, "stateDigest");
+    require(plan.sourceStateDigest.size() == 64 && plan.sourceStateDigest.find_first_not_of("0123456789abcdef") == std::string::npos,
+        ErrorCode::InvalidFormat, "Archive journal has no source state digest");
+  }
   if (operation == Operation::Export) {
-    plan.activeStateDigest = value(root, "stateDigest");
-    require(plan.activeStateDigest.size() == 64, ErrorCode::InvalidFormat, "Archive journal has no primary-state preimage digest");
     const auto* cache = root.find("cache");
     require(cache && cache->type == Node::Type::Dictionary, ErrorCode::InvalidFormat, "Invalid archive journal cache edits");
     for (const auto* leaf : {"cache.dat", "cache.dat.bak"}) {
       if (cache->find(leaf)) { plan.cache.emplace(leaf, image(*cache, leaf)); }
     }
   }
-  if (version->integer == 3) {
+  if (version->integer == 3 || restoreWithStateEdit) {
     plan.tags = image(root, "tags");
     const auto savedTags = core::readSavedDownloadTags(plan.tags->after);
     require(savedTags && savedTags->issues.empty(), ErrorCode::InvalidFormat, "Invalid archived tag postimage");
@@ -297,7 +302,7 @@ Plan decode(const std::string& encoded) {
     }
     plan.metainfo=std::move(removal);
   }
-  if (version->integer>=7) {
+  if (operation == Operation::Discard && version->integer >= 7) {
     const auto* payload=root.find("payload");
     require(payload&&payload->type==Node::Type::Dictionary,ErrorCode::InvalidFormat,"Missing archived payload intent");
     const auto* recycle=payload->find("recycle");
@@ -412,12 +417,12 @@ void verifyFile(const ProfileFileSnapshot& snapshot, const Asset& expected, bool
 }
 
 void verifySourceState(const ProfileFileSnapshot& snapshot, const Plan& plan) {
-  if (plan.operation != Operation::Export) {
+  if (plan.sourceStateDigest.empty()) {
     verifyFile(snapshot, plan.state, true);
     return;
   }
-  require(snapshot.stamp && stampId(*snapshot.stamp) == plan.state.sourceId && digest(snapshot.bytes) == plan.activeStateDigest,
-      ErrorCode::Conflict, "Original active state changed before archiving");
+  require(snapshot.stamp && stampId(*snapshot.stamp) == plan.state.sourceId && digest(snapshot.bytes) == plan.sourceStateDigest,
+      ErrorCode::Conflict, "Original torrent state changed during the archive transaction");
 }
 
 using DirectoryMap = std::map<fs::path, StateDescriptor, FilesystemPathLess>;
@@ -834,11 +839,13 @@ void apply(const ProfileLease& lease, const Plan& plan, DownloadArchiveRestoreOb
 Plan makePlan(const ProfileLease& lease, DownloadArchiveRestoreEdits edits) {
   auto& source = edits.source;
   const auto hash = source.identity.originalKey;
+  auto previous = edits.stateAfter ? digest(source.state.bytes) : std::string{};
+  auto state = edits.stateAfter ? std::move(edits.stateAfter) : std::move(source.state.bytes);
   Plan plan{hash, stampId(take(stateStamp(lease.directoryHandle()))), stampId(edits.activeDirectoryStamp),
       stampId(source.archiveDirectoryStamp),
       {edits.inventory ? fileop::digest(edits.inventory->document().originalBytes()) : std::string{}, std::move(edits.inventoryAfter)},
       {fileop::digest(source.configuration.document().originalBytes()), std::move(edits.archiveAfter)},
-      {hash.hex() + ".dat", stampId(*source.state.stamp), std::move(source.state.bytes)}, {}, Operation::Restore, {}, {}, {}, {}};
+      {hash.hex() + ".dat", stampId(*source.state.stamp), std::move(state)}, {}, Operation::Restore, std::move(previous), {}, {}, {}};
   for (auto& entry : source.auxiliary) {
     plan.auxiliary.push_back({std::move(entry.relativePath), stampId(entry.stamp),
         entry.file ? std::move(entry.file->bytes) : std::nullopt});

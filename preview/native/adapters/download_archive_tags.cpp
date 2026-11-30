@@ -6,6 +6,7 @@
 #include "state_file_io.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <deque>
 #include <limits>
@@ -134,6 +135,34 @@ struct MembershipAction {
   bool add;
 };
 
+ArchiveTagOptions readOptionsTemplate(const core::Node& record) {
+  const auto* settings = record.find("c");
+  const auto* values = settings ? settings->find("eos.ot") : nullptr;
+  ArchiveTagOptions options;
+  if (!values || values->type != core::Node::Type::Dictionary) { return options; }
+  const auto javaInt = [](const core::Node& value) -> std::int32_t {
+    if (value.type != core::Node::Type::Integer) { return 0; }
+    return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value.integer));
+  };
+  if (const auto* up = values->find("gen_up")) { options.uploadRate = javaInt(*up); }
+  if (const auto* down = values->find("gen_down")) { options.downloadRate = javaInt(*down); }
+  // DownloadManagerState.PARAMETERS determines which template keys Java applies.
+  constexpr std::string_view integerParameters[] = {
+    "max.peers", "max.peers.when.seeding", "max.seeds", "max.uploads", "max.uploads.when.seeding",
+    "stats.download.added.time", "stats.download.file.completed.time", "stats.download.completed.time",
+    "stats.download.last.active.time", "max.upload.when.busy", "dndflags", "rand", "up.pri", "sr.min", "sr.max",
+  };
+  for (const auto name : integerParameters) {
+    if (const auto* value = values->find(name)) { options.parameters.emplace(name, javaInt(*value)); }
+  }
+  for (const auto* name : {"max.peers.when.seeding.enabled", "max.uploads.when.seeding.enabled", "stats.counted"}) {
+    if (const auto* value = values->find(name)) {
+      options.parameters.emplace(name, value->type == core::Node::Type::Integer && value->integer == 1 ? 1 : 0);
+    }
+  }
+  return options;
+}
+
 } // namespace
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease& lease,
@@ -160,7 +189,8 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   std::optional<std::int32_t> allocationCounter;
   namespace assignment = core::tags::assignment;
   const auto initialLifecycle = lifecycle;
-  std::deque<std::variant<assignment::Effect, MembershipAction>> pending;
+  std::deque<std::variant<assignment::Effect, ArchiveTagOptions, MembershipAction>> pending;
+  ArchiveTagOptions options;
   // Cyclic assignment and removal can keep re-adding the same member.
   std::size_t remainingActions = 32768;
   const auto readTags = [&] {
@@ -204,6 +234,10 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
         pending.insert(pending.end(), effects->effects().begin(), effects->effects().end());
       }
     }
+    if (enabled & assignment::ApplyOptionsTemplate) {
+      auto applied = readOptionsTemplate(record);
+      if (!applied.empty()) { pending.emplace_back(std::move(applied)); }
+    }
     scheduleMembershipActions(tags, record, enabled);
   };
   const auto restoreName = [&](std::string_view name, bool marker, bool allocateOnly = false) {
@@ -242,10 +276,16 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   // assignments and removals it has already received from other tags.
   while (!pending.empty()) {
     require(!stop.stop_requested(), ErrorCode::Cancelled, "Archive tag restoration cancelled");
-    const auto next = pending.front();
+    auto next = std::move(pending.front());
     pending.pop_front();
     if (const auto* effect = std::get_if<assignment::Effect>(&next)) {
       lifecycle->apply(*effect);
+      continue;
+    }
+    if (const auto* applied = std::get_if<ArchiveTagOptions>(&next)) {
+      if (applied->uploadRate) { options.uploadRate = applied->uploadRate; }
+      if (applied->downloadRate) { options.downloadRate = applied->downloadRate; }
+      for (const auto& [name, value] : applied->parameters) { options.parameters.insert_or_assign(name, value); }
       continue;
     }
     const auto action = std::get<MembershipAction>(next);
@@ -265,9 +305,9 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
     }
   }
   if (lifecycle == initialLifecycle) { lifecycle.reset(); }
-  if (current == original && !lifecycle) { return std::nullopt; }
+  if (current == original && !lifecycle && options.empty()) { return std::nullopt; }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
-      std::move(current), lifecycle};
+      std::move(current), lifecycle, std::move(options)};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {

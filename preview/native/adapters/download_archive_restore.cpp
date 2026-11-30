@@ -39,6 +39,42 @@ std::string_view raw(const core::Document& document, const core::Node& value) {
   return std::string_view(document.originalBytes()).substr(value.begin, value.end - value.begin);
 }
 
+core::Document archiveOptionsDictionary(const core::Document& parent, std::string_view key) {
+  const auto* node = parent.find(key);
+  const auto bytes = node ? raw(parent, *node) : std::string_view("de");
+  auto parsed = core::Document::parse(std::string(bytes), compatibleConfigLimits());
+  require(parsed && parsed->root().type == core::Node::Type::Dictionary, ErrorCode::InvalidFormat,
+      "Invalid original torrent options dictionary");
+  return std::move(*parsed);
+}
+
+std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& source, const ArchiveTagOptions& options) {
+  const auto integer = [](std::int32_t value) { return 'i' + std::to_string(value) + 'e'; };
+  for (const auto& [key, rate] : {std::pair{"maxul", options.uploadRate}, std::pair{"maxdl", options.downloadRate}}) {
+    if (rate) {
+      require(source.inventoryRow.replaceValue(key, integer(*rate)).has_value(), ErrorCode::InvalidFormat,
+          "Cannot apply the archived tag rate limit");
+    }
+  }
+  if (options.parameters.empty()) { return std::nullopt; }
+
+  auto state = EncodedDocument::parse(*source.state.bytes, compatibleConfigLimits());
+  require(state.has_value(), ErrorCode::InvalidFormat, "Cannot read archived state for tag options");
+  auto attributes = archiveOptionsDictionary(state->document(), "attributes");
+  auto parameters = archiveOptionsDictionary(attributes, "parameters");
+  for (const auto& [key, value] : options.parameters) {
+    require(parameters.replaceValue(key, integer(value)).has_value(), ErrorCode::InvalidFormat,
+        "Cannot apply the archived tag parameter");
+  }
+  require(attributes.replaceValue("parameters", parameters.serialize()).has_value() &&
+      state->replaceValue("attributes", attributes.serialize()).has_value(), ErrorCode::InvalidFormat,
+      "Cannot save archived torrent options");
+  auto changed = state->serialize();
+  require(changed.has_value(), ErrorCode::Io, "Cannot encode restored torrent options");
+  if (*changed == *source.state.bytes) { return std::nullopt; }
+  return std::move(*changed);
+}
+
 std::pair<core::Document, core::SavedDownload> readInventoryRow(const core::Document& catalog, const core::Node& stub,
     const core::TorrentHash& hash) {
   const auto* row = stub.find("gm");
@@ -363,6 +399,7 @@ std::expected<DownloadArchiveRestoreEdits, Error> prepareDownloadArchiveRestore(
   checkCache(active.get(), source.identity);
   restoreRelocatedArchiveMetainfo(lease, source);
   std::optional<ArchiveTagRestore> tags;
+  std::optional<std::string> stateAfter;
   std::optional<ArchiveLifecycleStart> start;
   std::optional<bool> pausedForceStart;
   if (tagMode) {
@@ -372,6 +409,7 @@ std::expected<DownloadArchiveRestoreEdits, Error> prepareDownloadArchiveRestore(
     }
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     tags = take(prepareArchiveTagRestore(lease, *tagMode, hash, source.manualTags, seconds, markRestored, lifecycle, stop));
+    if (tags && !tags->options.empty()) { stateAfter = applyArchiveTagOptions(source, tags->options); }
     if (tags && tags->lifecycle) {
       const auto& state = *tags->lifecycle;
       const auto written = writeArchiveTagLifecycle(source.inventoryRow, source.saved, state);
@@ -390,7 +428,7 @@ std::expected<DownloadArchiveRestoreEdits, Error> prepareDownloadArchiveRestore(
       "Active state directory changed during restore preparation");
   checkCancellation(stop);
   return DownloadArchiveRestoreEdits{std::move(source), std::move(active), stamp, std::move(inventory),
-      std::move(inventoryAfter), std::move(archiveAfter), std::move(tags), start};
+      std::move(inventoryAfter), std::move(archiveAfter), std::move(stateAfter), std::move(tags), start};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {
