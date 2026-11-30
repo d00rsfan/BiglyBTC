@@ -4180,6 +4180,7 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
       for (const auto& hash : selected) {
         checkpoint(stop);
         std::optional<storage::ArchiveLifecycleStart> lifecycleStart;
+        std::vector<storage::Error> tagMoveWarnings;
         const auto changed = owner.publishTarget(hash, [&] {
           if (removing) {
             const auto confirmedRow = confirmedRows.value(text(hash.hex())).toStdString();
@@ -4191,11 +4192,15 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
                 deletePayload, recycleArchivedPayload, confirmedRow);
           }
           return storage::restoreArchivedDownload(owner.lease, hash, stop, nullptr,
-              owner.tagManagerAtOpen ? &*owner.tagManagerAtOpen : nullptr, true, replayLifecycle ? &lifecycleStart : nullptr);
+              owner.tagManagerAtOpen ? &*owner.tagManagerAtOpen : nullptr, true, replayLifecycle ? &lifecycleStart : nullptr,
+              &tagMoveWarnings);
         });
         if (changed) {
           if (!removing) { restoredHashes.push_back(text(hash.hex())); }
           if (lifecycleStart) { lifecycleStarts.emplace_back(hash, *lifecycleStart); }
+          for (const auto& warning : tagMoveWarnings) {
+            problems.push_back(tr("Restored %1. A tag could not move its data. %2").arg(text(hash.hex()), text(warning.message)));
+          }
           continue;
         }
         const auto problem = removing ? tr("Could not remove %1 from the archive. %2") : tr("Could not restore %1. %2");

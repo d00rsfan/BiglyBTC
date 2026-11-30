@@ -2,6 +2,7 @@
 #include "download_archive_dialog.hpp"
 #include "download_archive.hpp"
 #include "encoded_document.hpp"
+#include "file_operations.hpp"
 #include "biglybtc/library.hpp"
 #include "original_identity_digest.hpp"
 #include "biglybtc/saved_download_tags.hpp"
@@ -373,6 +374,109 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
 enum class MovedMetainfo { None, Valid, Foreign, OriginalStillPresent };
 enum class ArchiveLifecycle { None, ForceLast, ClearLast, Queue };
 enum class ArchiveMembership { None, Assign, Pause, Resume, Stop, Queue };
+
+enum class TagMoveTest { Complete, CompletedStep, StagedCheckpoint, Relocation, ForeignRelocation };
+
+void interruptRelocation(storage::FileOperationStage stage) {
+  if (stage == storage::FileOperationStage::DestinationPublished) { throw std::runtime_error("Interrupted tag relocation"); }
+}
+
+void verifyArchiveTagMoves(TagMoveTest test) {
+  QTemporaryDir work;
+  require(work.isValid(), "Create the isolated archive tag move fixture");
+  const std::filesystem::path base(work.path().toStdU16String());
+  const auto root = base / "profile";
+  const auto source = base / "source";
+  const auto first = base / "new" / "first";
+  const auto blocked = base / "blocked";
+  const auto ignored = base / "disabled";
+  const auto last = base / "final";
+  const auto foreign = base / "foreign";
+  constexpr auto name = "fixture.bin";
+  for (const auto& path : {root / "active", root / "dlarchive", source, blocked}) { std::filesystem::create_directories(path); }
+  write(source / name, "payload");
+  write(blocked / name, "existing unrelated bytes");
+  const auto state = "d10:attributesd5:flagsi0e10:storetypesl1:Lee4:infod6:lengthi7e4:name11:fixture.bin"
+      "12:piece lengthi16384e6:pieces20:" + std::string(20, 'p') + "ee";
+  const auto document = core::Document::parse(state);
+  require(document.has_value(), "Read the archive tag move identity");
+  const auto hash = storage::digestOriginalTorrentIdentity(*document).value().originalKey;
+  const auto digest = hash.bytes();
+  const auto identifier = encode({reinterpret_cast<const char*>(digest.data()), digest.size()});
+  const auto archived = root / "dlarchive" / (hash.hex() + ".dat");
+  write(archived, state);
+  const auto row = "d8:save_dir" + encode(platform::pathToUtf8(source)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
+      + encode(platform::pathToUtf8(root / "saved.torrent")) + "12:torrent_hash" + identifier + 'e';
+  write(root / "dlarchive.config", "d5:stubsld2:gm" + row + "4:hash" + identifier + "1:l"
+      + encode(platform::pathToUtf8(source / name)) + "1:tl5:First7:Blocked8:Disabledeeee");
+  write(root / "downloads.config", "d9:downloadslee");
+  const auto tag = [&](int id, std::string_view title, const auto& location, bool enabled, std::string_view other = {}) {
+    return encode(std::to_string(id)) + "d1:cd7:fl.init" + encode(platform::pathToUtf8(location)) + "7:pp.1024i"
+        + (enabled ? "1e" : "0e") + std::string(other) + "e1:n" + encode(title) + "1:olee";
+  };
+  const auto cascade = "6:eos.atl" + encode(std::to_string((3LL << 32) | 4))
+      + "e6:eos.otd6:gen_upi600e9:max.peersi22ee6:pp.256i1e7:pp.2048i1e";
+  write(root / "tag.config", "d1:3d" + tag(1, "First", first, true, cascade) + tag(2, "Blocked", blocked, true)
+      + tag(3, "Disabled", ignored, false) + tag(4, "Cascaded", last, true) + "ee");
+
+  const bool interrupted = test != TagMoveTest::Complete;
+  const bool nested = test == TagMoveTest::Relocation || test == TagMoveTest::ForeignRelocation;
+  {
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value(), "Open the archive tag move profile");
+    const auto mode = storage::TagManagerStartupMode::capture(*lease);
+    require(mode.has_value(), "Load the saved tag settings");
+    interruptAfter = nested ? storage::DownloadArchiveRestoreStage::TagMovesReady : storage::DownloadArchiveRestoreStage::TagMoveCompleted;
+    std::vector<storage::Error> warnings;
+    const auto result = storage::restoreArchivedDownload(*lease, hash, {}, interrupted ? interruptRestore : nullptr,
+        &*mode, false, nullptr, &warnings);
+    require(result.has_value() != interrupted, result ? "Expected an interrupted tag move" : result.error().message.c_str());
+    if (!interrupted) { require(warnings.size() == 1, "Report the collision and finish the later assignment move"); }
+    require(storage::hasPendingArchiveRestore(*lease) == interrupted, "Retain the unfinished tag move step");
+  }
+  if (interrupted) {
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value(), "Reopen the archive tag move profile");
+    if (nested) {
+      const auto target = test == TagMoveTest::ForeignRelocation ? foreign : first;
+      std::filesystem::create_directories(target);
+      auto prepared = storage::prepareFileOperation(*lease, {hash, storage::FileOperationKind::Relocate, target});
+      require(prepared.has_value(), prepared ? "Prepared tag relocation" : prepared.error().message.c_str());
+      const auto approved = storage::confirmFileOperation(*prepared, prepared->preview().approvalScopeDigest, false);
+      require(approved.has_value(), "Confirm the isolated relocation fixture");
+      require(!storage::applyFileOperation(*lease, std::move(*prepared), *approved, interruptRelocation)
+          && storage::hasPendingFileOperation(*lease), "Retain the relocation journal after destination publication");
+      if (test == TagMoveTest::ForeignRelocation) {
+        const auto rejected = storage::recoverArchiveRestore(*lease);
+        require(!rejected && rejected.error().code == storage::ErrorCode::Conflict && std::filesystem::exists(source / name),
+            "Archive recovery must refuse an unrelated relocation even for the same torrent");
+        require(storage::recoverFileOperation(*lease).has_value(), "Settle the explicitly scoped test relocation");
+      }
+    } else {
+      require(read(first / name) == "payload" && !std::filesystem::exists(source / name), "Commit the first move before interruption");
+      if (test == TagMoveTest::StagedCheckpoint) {
+        auto cursor = read(root / "BiglyBTC.archive-restore");
+        const auto next = cursor.find("4:nexti0e");
+        require(next != std::string::npos, "Find the last durable step in the tag move journal");
+        cursor[next + 7] = '1';
+        write(root / "BiglyBTC.archive-restore.saving", cursor);
+      }
+    }
+    const auto recovered = storage::recoverArchiveRestore(*lease);
+    require(recovered && *recovered && !storage::hasPendingArchiveRestore(*lease) && !storage::hasPendingFileOperation(*lease),
+        recovered ? "Complete both journals after recovery" : recovered.error().message.c_str());
+  }
+  require(read(last / name) == "payload" && read(blocked / name) == "existing unrelated bytes"
+      && !std::filesystem::exists(ignored) && !std::filesystem::exists(first / name) && !std::filesystem::exists(source / name)
+      && !std::filesystem::exists(archived), "Move the saved data in assignment order and preserve the occupied destination");
+  const auto inventory = core::Document::parse(read(root / "downloads.config"));
+  require(inventory && inventory->find("downloads") && inventory->find("downloads")->children.size() == 1,
+      "Publish one original library row after all tag effects");
+  const auto& restored = inventory->find("downloads")->children.front();
+  require(restored.find("save_dir") && restored.find("save_dir")->bytes == platform::pathToUtf8(last)
+      && restored.find("maxul") && restored.find("maxul")->integer == 600,
+      "Keep the template rates and point the saved download at the final move destination");
+}
 
 void verifyArchiveOptionTemplates(std::optional<storage::DownloadArchiveRestoreStage> interruption, bool gzip) {
   QTemporaryDir work;
@@ -940,6 +1044,8 @@ int main(int argc, char** argv) try {
   verifyArchiveOptionTemplates({}, false);
   verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::StatePublished, true);
   verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::InventoryPublished, false);
+  for (const auto test : {TagMoveTest::Complete, TagMoveTest::CompletedStep, TagMoveTest::StagedCheckpoint,
+      TagMoveTest::Relocation, TagMoveTest::ForeignRelocation}) { verifyArchiveTagMoves(test); }
   verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::ForceLast);
   verifyRestore(storage::DownloadArchiveRestoreStage::InventoryPublished, false, false, false,
       MovedMetainfo::None, ArchiveLifecycle::ClearLast);

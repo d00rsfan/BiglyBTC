@@ -301,6 +301,9 @@ static bool membershipEffectsPolicy(const SavedDownloadTags& tags,const Node& re
     if (archiveActions) {
       if ((key == "pp.256" || key == "pp.2048" || key == "pp.16384") && value.type == Node::Type::Integer) { continue; }
       if (key == "eos.ot" && value.type == Node::Type::Dictionary) { continue; }
+      if (key == "pp.1024" && value.type == Node::Type::Integer) { continue; }
+      if (key == "fl.init" && value.type == Node::Type::Bytes && value.bytes.size() <= 32768 && utf8(value.bytes)) { continue; }
+      if (key == "fl.init.o" && value.type == Node::Type::Integer) { continue; }
       if ((key == "eos.at" || key == "eos.rt") && value.type == Node::Type::List
           && std::ranges::all_of(value.children, [](const Node& uid) { return uid.type == Node::Type::Bytes; })) { continue; }
     }

@@ -20,6 +20,7 @@ struct ArchiveTagRestore {
   std::string after;
   std::optional<ArchiveTagLifecycle> lifecycle;
   ArchiveTagOptions options;
+  std::vector<std::string> dataMoveDirectories;
 };
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease&,

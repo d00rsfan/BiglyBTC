@@ -1086,13 +1086,29 @@ bool keepDataRemovalNeedsReview(const ProfileLease& lease) noexcept {
     const auto raw=read(profile/JournalName,MaximumJournal);return raw.bytes&&journalIsKeepData(raw);
   }catch(...){return true;}
 }
-std::expected<std::optional<FileOperationResult>,Error> recoverFileOperation(const ProfileLease& lease,void(*observer)(FileOperationStage)){
+namespace {
+std::expected<std::optional<FileOperationResult>,Error> recoverFileOperationImpl(const ProfileLease& lease,
+    void(*observer)(FileOperationStage),const core::TorrentHash* archiveHash=nullptr,
+    const fs::path* archiveDestination=nullptr){
   return guarded([&]()->std::expected<std::optional<FileOperationResult>,Error>{acquisitionAvailable(lease);require(!hasPendingOriginalCompaction(lease),ErrorCode::Conflict,"Recover pending explicit compaction before file-operation recovery");const auto profile=pathFromUtf8(profilePath(lease));auto raw=read(profile/JournalName,MaximumJournal);if(!raw.bytes){require(!hasPendingFileOperation(lease),ErrorCode::Conflict,"Unpublished file-operation journal requires explicit review");return std::nullopt;}require(!journalIsKeepData(raw),ErrorCode::Conflict,"Interrupted Keep Data removal requires explicit review; no files were replayed");auto p=decode(raw,profile);profileIdentity(lease,p);validateLegacyNaming(lease,p);validateCurrentIndependence(lease,p);
+    if(archiveHash){require(p.preview.kind==FileOperationKind::Relocate&&p.preview.hash==*archiveHash&&
+        p.destinationParent==*archiveDestination,ErrorCode::Conflict,"File operation does not belong to the pending archive tag move");}
     // Check every affected document before any further data mutation. Sparse
     // target row/pauses/cache merges tolerate unrelated owner checkpoints.
     for(const auto& e:p.edits){const auto now=read(e.path,MaximumDocument);if(e.after){static_cast<void>(mergedDocument(p,e,now));}else if(now.bytes){require(now.bytes==e.before.bytes&&now.stamp&&e.before.stamp&&unchanged(*now.stamp,*e.before.stamp),ErrorCode::Conflict,"Removal state changed during recovery");}}
     return std::optional<FileOperationResult>{execute(lease,p,true,observer)};
   });
+}
+}
+std::expected<std::optional<FileOperationResult>,Error> recoverFileOperation(const ProfileLease& lease,void(*observer)(FileOperationStage)){
+  return recoverFileOperationImpl(lease,observer);
+}
+std::expected<void,Error> detail::recoverArchiveTagRelocation(const ProfileLease& lease,const core::TorrentHash& hash,
+    const fs::path& destinationParent){
+  const auto recovered=recoverFileOperationImpl(lease,nullptr,&hash,&destinationParent);
+  if(!recovered){return std::unexpected(recovered.error());}
+  if(!*recovered){return std::unexpected(Error{ErrorCode::Conflict,"The archive tag move journal disappeared"});}
+  return {};
 }
 #include "selection_group_handoff.inc"
 } // namespace biglybtc::storage

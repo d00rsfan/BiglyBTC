@@ -22,7 +22,8 @@ std::expected<DownloadArchive, Error> readDownloadArchive(const ProfileLease&, s
 std::string archiveRowRevision(const ConfigFile&, std::size_t);
 std::string archiveRestoredTagName(const TagManagerStartupMode&);
 
-enum class DownloadArchiveRestoreStage { JournalSynced, StatePublished, InventoryPublished, CatalogPublished, TagsPublished };
+enum class DownloadArchiveRestoreStage { JournalSynced, StatePublished, InventoryPublished, CatalogPublished, TagsPublished,
+  TagMovesReady, TagMoveCompleted };
 using DownloadArchiveRestoreObserver = void (*)(DownloadArchiveRestoreStage);
 
 struct ArchiveLifecycleStart {
@@ -36,7 +37,8 @@ struct ArchiveLifecycleStart {
 // start intent after the transaction publishes both the inventory and tags.
 std::expected<void, Error> restoreArchivedDownload(const ProfileLease&, const core::TorrentHash&,
     std::stop_token = {}, DownloadArchiveRestoreObserver = nullptr, const TagManagerStartupMode* = nullptr,
-    bool markRestored = false, std::optional<ArchiveLifecycleStart>* = nullptr);
+    bool markRestored = false, std::optional<ArchiveLifecycleStart>* = nullptr,
+    std::vector<Error>* tagMoveWarnings = nullptr);
 std::expected<void, Error> archiveStoppedDownload(const ProfileLease&, const core::TorrentHash&,
     std::int64_t archivedMillis, std::span<const std::string> manualTags = {}, std::stop_token = {},
     DownloadArchiveRestoreObserver = nullptr);

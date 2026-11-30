@@ -191,6 +191,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   const auto initialLifecycle = lifecycle;
   std::deque<std::variant<assignment::Effect, ArchiveTagOptions, MembershipAction>> pending;
   ArchiveTagOptions options;
+  std::vector<std::string> dataMoves;
   // Cyclic assignment and removal can keep re-adding the same member.
   std::size_t remainingActions = 32768;
   const auto readTags = [&] {
@@ -237,6 +238,15 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
     if (enabled & assignment::ApplyOptionsTemplate) {
       auto applied = readOptionsTemplate(record);
       if (!applied.empty()) { pending.emplace_back(std::move(applied)); }
+    }
+    if (enabled & assignment::MoveInitialSaveLocation) {
+      const auto* settings = record.find("c");
+      const auto* path = settings->find("fl.init");
+      const auto* flags = settings->find("fl.init.o");
+      if (path && !path->bytes.empty() && (!flags || (flags->integer & 1))) {
+        require(dataMoves.size() < 4096, ErrorCode::Unsupported, "Too many archived tag move actions");
+        dataMoves.emplace_back(path->bytes);
+      }
     }
     scheduleMembershipActions(tags, record, enabled);
   };
@@ -305,9 +315,9 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
     }
   }
   if (lifecycle == initialLifecycle) { lifecycle.reset(); }
-  if (current == original && !lifecycle && options.empty()) { return std::nullopt; }
+  if (current == original && !lifecycle && options.empty() && dataMoves.empty()) { return std::nullopt; }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
-      std::move(current), lifecycle, std::move(options)};
+      std::move(current), lifecycle, std::move(options), std::move(dataMoves)};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {

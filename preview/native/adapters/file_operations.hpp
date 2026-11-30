@@ -142,4 +142,8 @@ bool hasPendingFileOperation(const ProfileLease&) noexcept;
 bool keepDataRemovalNeedsReview(const ProfileLease&) noexcept;
 std::expected<std::optional<FileOperationResult>,Error> recoverFileOperation(
     const ProfileLease&,void(*observer)(FileOperationStage) = nullptr);
+namespace detail {
+std::expected<void,Error> recoverArchiveTagRelocation(const ProfileLease&,const core::TorrentHash&,
+    const std::filesystem::path& destinationParent);
+}
 }
