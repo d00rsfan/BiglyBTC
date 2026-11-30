@@ -77,6 +77,25 @@ void trackerCountsAndFieldPrecedence(){
   const auto overflow=read(R"(<rss><channel><item><torrent><trackers><g><tracker seeds="2147483647" peers="1"/><tracker seeds="1" peers="1"/></g></trackers></torrent></item></channel></rss>)");
   check(overflow.results[0].seeds==1&&overflow.results[0].peers==1,"Original signed32 total wrap changed");
 }
+void descriptionCountsAndSize(){
+  const auto doc=read(R"(<rss><channel>
+    <item><description><![CDATA[<b>7 Seeder(s)</b>, 9&#160;leechers, completed: 23; 1.5 MiB]]></description></item>
+    <item><description>Leechers: 8; Seeders: 4; Complete: 3; 2 KB</description><completed>6</completed><size>2049</size></item>
+    <item><description>1 seederS; Leechers: 123</description><attr name="peers" value="5"/></item>
+    <item><description>11 seeders; 16 leechers; completed: 21; 1 MiB</description><seeds>9</seeds><leechers>8</leechers></item>
+    <item><description>Preview of the media</description></item>
+    </channel></rss>)");
+  check(doc.results[0].seeds==7&&!doc.results[0].peers&&doc.results[0].completed==23&&doc.results[0].size==1572864,
+      "Description uses original HTML removal and literal entity handling");
+  check(doc.results[1].seeds==4&&doc.results[1].peers==8&&doc.results[1].completed==6&&doc.results[1].size==2049,
+      "Label-first description counts preserve explicit completed and size values");
+  check(doc.results[2].seeds==1&&doc.results[2].peers==5,"Description pattern order or explicit peer replacement changed");
+  check(doc.results[3].seeds==9&&doc.results[3].peers==8&&!doc.results[3].completed&&!doc.results[3].size,
+      "A structured count pair bypasses description fallback");
+  check(!doc.results[4].seeds&&!doc.results[4].peers&&doc.issues.empty(),"Unmatched prose needs no fallback issue");
+  const auto nbsp=read(R"(<rss><channel><item><description>12&#160;leechers</description></item></channel></rss>)");
+  check(nbsp.results[0].peers==12,"Recognize Java Unicode separator class after XML decoding");
+}
 void owningLimitsAndForbiddenXml(){
   QByteArray bytes("<rss><channel><item><title>kept</title></item></channel></rss>");auto parsed=s::parseRssDocument(bytes);check(bool(parsed),"Owned parser input refused");bytes.fill('x');check(parsed->results[0].title==QStringLiteral("kept")&&parsed->source.startsWith("<rss>"),"Borrowed XML/result lifetime");
   const auto dtd=s::parseRssDocument(QByteArray(R"(<!DOCTYPE rss [<!ENTITY external SYSTEM "file:///not-a-fixture">]><rss/>)"));check(!dtd&&dtd.error()==s::RssError::ForbiddenDtd,"DTD accepted or resolved");
@@ -86,4 +105,4 @@ void owningLimitsAndForbiddenXml(){
   limits={};++limits.bytes;check(!s::parseRssDocument(QByteArray("<rss/>"),{},limits),"Raised cap accepted");
 }
 }
-int main(){try{originalNodeAndHtmlValues();originalRelativeAndOrderedLinks();reconstructedNestedLinkConditions();realHeadDependencyIsUnavailable();dependentDetailUrlRemainsUnavailable();inferredMagnetHashRequiresSettledDownloadLink();trackerCountsAndFieldPrecedence();owningLimitsAndForbiddenXml();std::cout<<"PASS bounded original RSS document values\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}
+int main(){try{originalNodeAndHtmlValues();originalRelativeAndOrderedLinks();reconstructedNestedLinkConditions();realHeadDependencyIsUnavailable();dependentDetailUrlRemainsUnavailable();inferredMagnetHashRequiresSettledDownloadLink();trackerCountsAndFieldPrecedence();descriptionCountsAndSize();owningLimitsAndForbiddenXml();std::cout<<"PASS bounded original RSS document values\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

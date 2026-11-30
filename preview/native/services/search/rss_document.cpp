@@ -139,6 +139,35 @@ struct Reader {
     if(const auto value=size(text);value&&*value>=minimum){result.size=value;}
     else if(!value){issue(QStringLiteral("size"),RssIssueCode::InvalidNumber);}
   }
+  void readDescription(const QString& input,RssResult& result,std::optional<std::int32_t>& completed,
+      std::optional<QString>& descriptionSize){
+    static const QString whitespace=QStringLiteral("(?:\\s|\\p{Z})+");
+    static const QRegularExpression numberFirst(QStringLiteral("([0-9]+)")+whitespace+QStringLiteral("(seed|seeder|leech|leecher)s"));
+    static const QRegularExpression nameFirst(QStringLiteral("(seed|seeder|leech|leecher)s")+whitespace+QStringLiteral("([0-9]+)"));
+    static const QRegularExpression completedPattern(QStringLiteral("(?:complete|completed)")+whitespace+QStringLiteral("([0-9]+)"));
+    static const QRegularExpression sizePattern(QStringLiteral("([0-9.]+)")+whitespace+QStringLiteral("(b|kb|kib|mb|mib|gb|gib|tb|tib)"));
+    auto description=trim(input);
+    description.replace(QStringLiteral("(s)"),QStringLiteral("s"));
+    description.replace(u':',u' ');
+    description=plain(std::move(description));
+    // Java's CASE_INSENSITIVE patterns fold ASCII keywords only.
+    for (auto character=description.begin();character!=description.end();++character) {
+      if (*character>=u'A'&&*character<=u'Z') { *character=character->toLower(); }
+    }
+    auto matches=numberFirst.globalMatch(description);
+    const bool countFirst=matches.hasNext();
+    if (!countFirst) { matches=nameFirst.globalMatch(description); }
+    while (matches.hasNext()) {
+      const auto match=matches.next();
+      const auto number=match.captured(countFirst?1:2);
+      const bool seed=match.captured(countFirst?2:1).startsWith(u's');
+      count(seed?result.seeds:result.peers,number,seed?QStringLiteral("seeds"):QStringLiteral("peers"));
+    }
+    if (const auto match=completedPattern.match(description);match.hasMatch()) { completed=integer(match.captured(1)); }
+    if (const auto match=sizePattern.match(description);match.hasMatch()) {
+      descriptionSize=match.captured(1)+u' '+match.captured(2);
+    }
+  }
   void push(RssResult result){
     require(output.results.size()<limits.items,RssError::Limit);
     for(const auto* text:{&result.title,&result.uid,&result.publicationText,&result.detailsLink,&result.torrentLink,&result.hash}){
@@ -152,7 +181,8 @@ struct Reader {
     if(const auto* date=tree.child(node,output.atom?u"published":u"pubdate")){result.publicationText=date->value;}
     if(const auto* uid=tree.child(node,output.atom?u"id":u"guid");uid&&!trim(uid->value).isEmpty()){result.uid=trim(uid->value);}
     std::optional<QString> details,download,potentialDetails,itemHash,itemMagnet;bool gotPair=false,headUnknown=false,fallbackUnknown=false;
-    std::optional<std::int32_t> seeds,peers,completed;
+    std::optional<std::int32_t> seeds,peers,completed,descriptionCompleted;
+    std::optional<QString> descriptionSize;
     const auto setLink=[&](QString value){download=xmlUnescape(std::move(value));headUnknown=false;};
     const auto reconstructedDownload=[&](){return download?reconstruct(*download,context):QString{};};
     const auto setHash=[&](const QString& value){
@@ -213,10 +243,9 @@ struct Reader {
       else if(local==QStringLiteral("magneturi")){itemMagnet=value;}
     }
     if(!gotPair&&seeds&&peers&&*seeds>=0&&*peers>=0){result.seeds=seeds;result.peers=peers;gotPair=true;}
-    // Description regex fallbacks are not replaced by approximate HTML parsing.
-    // They remain an explicit gap even while exact structured fields are useful.
-    const auto* description=tree.child(node,u"description");
-    if(!gotPair&&description&&!trim(description->value).isEmpty()){issue(QStringLiteral("description heuristics"),RssIssueCode::UnsupportedFallback);}
+    if (const auto* description=tree.child(node,u"description");!gotPair&&description) {
+      readDescription(description->value,result,descriptionCompleted,descriptionSize);
+    }
     if(const auto* torrent=tree.child(node,u"torrent")){
       if(!result.size||*result.size<=0){if(const auto* length=tree.child(*torrent,u"contentLength")){
         bool ok=false;const auto raw=trim(length->value);const auto number=raw.toLongLong(&ok);if(ok&&ascii(raw)){setSize(result,QString::number(number)+QStringLiteral(" B"),0);}
@@ -251,8 +280,10 @@ struct Reader {
       else if(*name==QStringLiteral("magneturl")&&!itemMagnet){itemMagnet=*value;}
     }
     if(!result.size||*result.size<=0){if(const auto* value=tree.child(node,u"size")){setSize(result,trim(value->value),0);}}
+    if ((!result.size||*result.size<=0)&&descriptionSize) { setSize(result,*descriptionSize,0); }
     if(itemHash&&!result.hash){setHash(*itemHash);}if(itemMagnet&&(!download||download->isEmpty())){download=xmlUnescape(*itemMagnet);}
     if(completed&&*completed>=0){result.completed=completed;}
+    else if (descriptionCompleted) { result.completed=descriptionCompleted; }
     if(reconstructedDownload().isEmpty()&&result.title&&result.title->contains(QStringLiteral("magnet:"),Qt::CaseInsensitive)){fallbackUnknown=true;issue(QStringLiteral("title magnet fallback"),RssIssueCode::UnsupportedFallback);}
     if(reconstructedDownload().isEmpty()){download=details?reconstruct(*details,context):QString{};}
     const auto dlink=download?reconstruct(*download,context):QString{};const auto cdp=details?reconstruct(*details,context):QString{};
