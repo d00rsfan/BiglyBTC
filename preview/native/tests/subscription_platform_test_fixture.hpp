@@ -18,7 +18,7 @@ public:
   LoopbackSocks(QSslConfiguration tls,QByteArray form,QByteArray response)
       :body(std::move(response)),tls_(std::move(tls)),form_(std::move(form)) { setProxy(QNetworkProxy::NoProxy); }
 
-  QByteArray body,status="200 OK",headers;
+  QByteArray body,status="200 OK",headers,unavailableForm;
   QList<QByteArray> destinations,requests;
   bool hold=false;
 
@@ -34,11 +34,14 @@ protected:
       if (socket->isEncrypted()) {
         const auto eoh=input.indexOf("\r\n\r\n");
         if (eoh<0||input.size()<eoh+4+form_.size()) { return; }
+        const auto unavailable=!unavailableForm.isEmpty()&&input.endsWith(unavailableForm);
         requests.push_back(std::move(input));
         if (!hold) {
-          socket->write("HTTP/1.1 "+status+"\r\n"+headers+"Connection: close\r\nContent-Length: "+
-              QByteArray::number(body.size())+"\r\n\r\n");
-          socket->write(body);
+          const QByteArray replyStatus=unavailable?"503 Service Unavailable":status;
+          const QByteArray replyBody=unavailable?QByteArray{}:body;
+          socket->write("HTTP/1.1 "+replyStatus+"\r\n"+headers+"Connection: close\r\nContent-Length: "+
+              QByteArray::number(replyBody.size())+"\r\n\r\n");
+          socket->write(replyBody);
           socket->disconnectFromHost();
         }
       } else if (!greeted) {
@@ -74,6 +77,7 @@ struct SignedPlatformReply {
   QByteArray form;
   QByteArray response;
   std::string body;
+  SubscriptionSeed seed;
 };
 
 inline SignedPlatformReply signedPlatformReply(const QString& fixturePath) {
@@ -87,13 +91,13 @@ inline SignedPlatformReply signedPlatformReply(const QString& fixturePath) {
   const auto* rows=config?config->find("subs"):nullptr;
   require(rows&&rows->children.size()==1,"Read the Java subscription configuration");
   const auto payload=entry->find("payload")->bytes;
-  const auto signedSeed=makeSubscriptionSeed(rows->children.front(),std::string(payload),1000);
+  auto signedSeed=makeSubscriptionSeed(rows->children.front(),std::string(payload),1000);
   require(signedSeed&&signedSeed->presence&&signedSeed->anonymous,"Authenticate the I2P subscription fixture");
   constexpr std::string_view prefix="subscription:publish:";
   const auto& presence=*signedSeed->presence;
   require(presence.applicationKey.starts_with(prefix),"Read the signed subscription publication key");
   const auto sid=QByteArray::fromHex(QByteArray::fromStdString(presence.applicationKey.substr(prefix.size(),20)));
-  SignedPlatformReply result{{},presence.version,{}, {},std::string(payload)};
+  SignedPlatformReply result{{},presence.version,{}, {},std::string(payload),std::move(*signedSeed)};
   require(sid.size()==static_cast<qsizetype>(result.shortId.size()),"Decode the signed short identifier");
   std::ranges::copy(sid,result.shortId.begin());
   result.form=makeI2pSubscriptionPlatformRequest(result.shortId).form;

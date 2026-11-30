@@ -2,6 +2,7 @@
 #pragma once
 
 #include "subscription_platform_test_fixture.hpp"
+#include "subscription_i2p_peer_fixture.hpp"
 #include "../services/i2cp_datagram/messages.hpp"
 #include "../services/i2p_dht/dht.hpp"
 #include "../services/i2p_datagram/datagram.hpp"
@@ -10,6 +11,7 @@
 #include <QDateTime>
 #include <QPointer>
 #include <QtEndian>
+#include <deque>
 
 namespace biglybtc::search::test {
 
@@ -25,11 +27,10 @@ public:
     setProxy(QNetworkProxy::NoProxy);
     const auto key=subscriptionAssociationDhtKey(hash);
     const auto id=dht::makeNodeId(contact_.hash, ContactPort, i2p::Bytes(14,0x42));
-    const auto hint=encodeSubscriptionAssociationHint({fixture.shortId, fixture.version, 11});
-    require(key&&id&&hint,"Build the controlled association reply");
+    require(key&&id,"Build the controlled association reply");
     std::ranges::copy(*key, association_.begin());
     node_=*id;
-    hint_.bytes.assign(hint->begin(),hint->end());
+    prependAssociation({fixture.shortId,fixture.version,11});
   }
 
   app::I2pServiceOptions options() const {
@@ -44,7 +45,45 @@ public:
     return result;
   }
 
+  void prependAssociation(const SubscriptionAssociationHint& hint) {
+    const auto encoded=encodeSubscriptionAssociationHint(hint);
+    update::test::require(encoded.has_value(),"Encode the first association hint");
+    dht::AzureusValue value;
+    value.bytes.assign(encoded->begin(),encoded->end());
+    hints_.insert(hints_.begin(),std::move(value));
+  }
+
+  void serveSubscriptionBody(const i2p::ClientIdentity& remote,const SubscriptionSeed& seed,
+      std::string_view body) {
+    remote_=&remote;
+    bodyKey_=seed.publicationHash;
+    body_=body;
+  }
+
+  struct PeerFrames {
+    AssociationRouter& router;
+    std::deque<cp::Frame> queued;
+    bool next() const { return !queued.empty(); }
+    cp::Frame take() {
+      auto frame=std::move(queued.front());
+      queued.pop_front();
+      return frame;
+    }
+    bool send(i2p::View bytes) {
+      return router.peer_&&router.peer_->write(reinterpret_cast<const char*>(bytes.data()),bytes.size())==
+          static_cast<qint64>(bytes.size());
+    }
+  };
+
+  bool pumpBody() {
+    if (!bodyPeer_) { return false; }
+    const auto done=bodyPeer_->pump();
+    if (!bodyPeer_->failure.isEmpty()) { failure=bodyPeer_->failure; }
+    return done&&failure.isEmpty();
+  }
+
   unsigned lookups=0;
+  unsigned bodyLookups=0;
   QString failure;
 
 protected:
@@ -64,8 +103,13 @@ private:
   static constexpr std::uint16_t Session=7, ContactPort=10002, LocalPort=10000;
   i2p::Destination contact_;
   dht::Id node_{}, association_{};
-  dht::AzureusValue hint_;
+  std::vector<dht::AzureusValue> hints_;
   std::optional<i2p::Destination> registered_;
+  const i2p::ClientIdentity* remote_=nullptr;
+  std::array<char,20> bodyKey_{};
+  std::string body_;
+  PeerFrames bodyFrames_{*this,{}};
+  std::optional<SubscriptionLeecher<PeerFrames>> bodyPeer_;
   QPointer<QTcpSocket> peer_;
   QByteArray pending_;
   bool greeting_=false;
@@ -124,17 +168,21 @@ private:
     } else if (frame.type==cp::HostLookupType) {
       const auto request=cp::decodeHostLookup(frame);
       require(request&&request->hash==contact_.hash,"Only resolve the configured fixture contact over I2CP");
-      send(cp::encodeHostReply({Session,request->request,0,contact_}));
-    } else if (frame.type==cp::SendMessageExpiresType) {
-      replyDatagram(frame);
+      if (bodyPeer_) { bodyFrames_.queued.push_back(frame); }
+      else { send(cp::encodeHostReply({Session,request->request,0,contact_})); }
+    } else if (frame.type==cp::SendMessageExpiresType||frame.type==cp::SendMessageType) {
+      if (const auto datagram=cp::decodeDhtSendDatagram(frame)) { replyDatagram(frame,*datagram); }
+      else {
+        require(bodyPeer_.has_value(),"Only the subscription peer may receive I2P Streaming messages");
+        bodyFrames_.queued.push_back(frame);
+      }
     }
   }
 
-  void replyDatagram(const cp::Frame& frame) {
+  void replyDatagram(const cp::Frame& frame,const cp::SendDatagram& datagram) {
     using update::test::require;
-    const auto datagram=cp::decodeDhtSendDatagram(frame);
-    require(datagram&&datagram->recipient.wire==contact_.wire,"Only send to the configured I2P contact");
-    const auto mux=cp::decodeDhtMuxDatagram(datagram->payload);
+    require(datagram.recipient.wire==contact_.wire,"Only send to the configured I2P contact");
+    const auto mux=cp::decodeDhtMuxDatagram(datagram.payload);
     require(mux.has_value(),"Decode the actual DHT datagram");
     const auto signedQuery=mux->protocol==17;
     require(mux->toPort==ContactPort+(signedQuery?0:1),"Use the fixture DHT endpoint");
@@ -147,6 +195,12 @@ private:
     const auto query=dht::decode(plain);
     require(query&&query->kind==dht::Kind::Query,"Decode the actual I2P DHT query");
     require(signedQuery||query->method==dht::Method::AnnouncePeer,"Only peer announcements can use the raw query port");
+    const auto looksForSeed=remote_&&std::ranges::equal(query->target,bodyKey_,
+        [](auto left,char right) { return left==static_cast<unsigned char>(right); });
+    if (looksForSeed&&query->method==dht::Method::AnnouncePeer&&bodyPeer_) {
+      bodyFrames_.queued.push_back(frame);
+      return;
+    }
     dht::Message reply;
     reply.kind=dht::Kind::Reply;
     reply.method=query->method;
@@ -157,9 +211,20 @@ private:
       require(lookup&&lookup->key==association_&&lookup->maximum==30&&lookup->flags==0,
           "Look up the fixture torrent's subscription key over I2P");
       ++lookups;
-      reply.azureus=dht::AzureusMessage{191,0,dht::AzureusValueHit{{hint_}}};
+      reply.azureus=dht::AzureusMessage{191,0,dht::AzureusValueHit{hints_}};
     } else if (query->method==dht::Method::GetPeers) {
       reply.hasPeers=true;
+      if (looksForSeed) {
+        require(registered_.has_value(),"Register the owned destination before seeding the definition");
+        ++bodyLookups;
+        if (!bodyPeer_) {
+          const dht::Contact contact{node_,contact_.hash,ContactPort,contact_};
+          bodyPeer_.emplace(bodyFrames_,*remote_,*registered_,contact,
+              std::string_view(bodyKey_.data(),bodyKey_.size()),body_,false,true);
+        }
+        reply.token={0,0xff,0x51};
+        reply.peers={{contact_.hash,true}};
+      }
     }
     const auto body=dht::encode(reply);
     require(body.has_value(),"Encode the controlled I2P DHT response");

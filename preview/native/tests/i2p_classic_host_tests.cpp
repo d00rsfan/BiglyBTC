@@ -32,6 +32,11 @@
 #include <QtTest>
 #if BIGLYBTC_HOST_I2P_OWNER
 #include "i2p_subscription_discovery_host_fixture.hpp"
+#ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
+#include "subscription_public_dht_fixture.hpp"
+#include <QUdpSocket>
+#endif
+#include <QTimer>
 #include "../services/i2p_provider/owner_runtime_guard.hpp"
 #include <QAction>
 #include <QDialog>
@@ -43,16 +48,29 @@ using namespace biglybtc;
 class I2pClassicHostTests final:public QObject {
   Q_OBJECT
 private slots:
-  void findsAndSubscribesToAnI2pFeedThroughThePlatform() {
+  void findsAndSubscribesToAnI2pFeed_data() {
+    QTest::addColumn<bool>("publicFallback");
+    QTest::addColumn<bool>("failedFirstPlatformRequest");
+    QTest::newRow("platform")<<false<<false;
+    QTest::newRow("platform-retries-next-id")<<false<<true;
+#ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
+    QTest::newRow("public-ddb-fallback")<<true<<false;
+#endif
+  }
+  void findsAndSubscribesToAnI2pFeed() {
 #if BIGLYBTC_HOST_I2P_OWNER
     namespace test=search::test;
     namespace profile=owned_i2p_test;
-    if (!services::i2p::provider::privateOwnerRuntimePin()) { QSKIP("Approved private I2P SDK required"); }
+    namespace i2p=services::i2p;
+    QFETCH(bool,publicFallback);
+    QFETCH(bool,failedFirstPlatformRequest);
+    if (!i2p::provider::privateOwnerRuntimePin()) { QSKIP("Approved private I2P SDK required"); }
     profile::Fixture area;
     const auto signedReply=test::signedPlatformReply(QString::fromUtf8(BIGLYBTC_I2P_TEST_KEYS_DIR)
         +QStringLiteral("/../subscription-seed-reference.dat"));
-    const auto contactWire=profile::read(std::filesystem::path(BIGLYBTC_I2P_TEST_KEYS_DIR)/"dsa.sender");
-    const auto contact=services::i2p::decodeDestination({reinterpret_cast<const std::uint8_t*>(contactWire.data()), contactWire.size()});
+    const auto keys=std::filesystem::path(BIGLYBTC_I2P_TEST_KEYS_DIR);
+    const auto contactWire=profile::read(keys/"dsa.sender");
+    const auto contact=i2p::decodeDestination({reinterpret_cast<const i2p::Byte*>(contactWire.data()),contactWire.size()});
     QVERIFY(contact);
     test::AssociationRouter router(*contact,area.hash,signedReply);
     QVERIFY(router.listen(QHostAddress::LocalHost,0));
@@ -67,17 +85,54 @@ private slots:
     serverTls.setPeerVerifyMode(QSslSocket::VerifyNone);
     serverTls.setLocalCertificate(certificate.certificate);
     serverTls.setPrivateKey(certificate.key);
-    test::LoopbackSocks proxy(serverTls,signedReply.form,signedReply.response);
+    test::LoopbackSocks proxy(serverTls,signedReply.form,
+        publicFallback?QByteArray(R"({"replies":[]})"):signedReply.response);
+    if (failedFirstPlatformRequest) {
+      search::SubscriptionAssociationHint missing{{},signedReply.version,12};
+      QVERIFY(missing.shortId!=signedReply.shortId);
+      router.prependAssociation(missing);
+      proxy.unavailableForm=search::makeI2pSubscriptionPlatformRequest(missing.shortId).form;
+    }
     QVERIFY(proxy.listen(QHostAddress::LocalHost,0));
 
     auto config=storage::ConfigFile::load(*area.lease,"biglybt.config");
     QVERIFY(config);
     auto& document=config->document();
     QVERIFY(document.replaceValue("Plugin.azneti2phelper.azi2phelper.dht.enable","i1e"));
-    QVERIFY(document.replaceValue("Plugin.DHT.dht.enabled","i0e"));
+    QVERIFY(document.replaceValue("Plugin.DHT.dht.enabled",publicFallback?"i1e":"i0e"));
     QVERIFY(document.replaceValue("Plugin.mldht.enable","i0e"));
     QVERIFY(document.replaceValue("Plugin.aznettor.ext_tor","i1e"));
     QVERIFY(document.replaceValue("Plugin.aznettor.ext_socks_port","i"+std::to_string(proxy.serverPort())+"e"));
+#ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
+    test::SubscriptionPublicDht publicDht;
+    std::optional<i2p::ClientIdentity> remote;
+    if (publicFallback) {
+      QTcpServer tcp;
+      QUdpSocket udp;
+      QVERIFY(tcp.listen(QHostAddress::LocalHost,0));
+      QVERIFY(udp.bind(QHostAddress::LocalHost,tcp.serverPort()));
+      const auto port="i"+std::to_string(tcp.serverPort())+"e";
+      for (const auto* key:{"TCP.Listen.Port","UDP.Listen.Port","UDP.NonData.Listen.Port"}) {
+        QVERIFY(document.replaceValue(key,port));
+      }
+      for (const auto* key:{"IPV6 Enable Support","Ip Filter Enabled","PluginInfo.mldht.enabled","Plugin.UPnP.upnp.enable",
+          "Plugin.UPnP.natpmp.enable","Plugin.DHT Tracker.dhttracker.tracknormalwhenoffline"}) {
+        QVERIFY(document.replaceValue(key,"i0e"));
+      }
+      QVERIFY(document.replaceValue("UDP.NonData.Listen.Port.Same","i1e"));
+      QVERIFY(document.replaceValue("Bind IP","9:127.0.0.1"));
+      QVERIFY(document.replaceValue("Enforce Bind IP","i1e"));
+      QVERIFY(document.replaceValue("rcm.random.id","i317e"));
+      QVERIFY(document.replaceValue("donations.donated","i1e"));
+      publicDht.serve(*area.lease,signedReply.seed);
+      const auto secret=profile::read(keys/"dsa.known-test-key");
+      auto identity=i2p::makeClientIdentity(contact->wire,i2p::Bytes(256,0x51),
+          {reinterpret_cast<const i2p::Byte*>(secret.data()),secret.size()});
+      QVERIFY(identity);
+      remote=std::move(*identity);
+      router.serveSubscriptionBody(*remote,signedReply.seed,signedReply.body);
+    }
+#endif
     QVERIFY(config->save(*area.lease));
     auto state=core::Document::parse(profile::read(area.state()));
     QVERIFY(state&&state->replaceValue("attributes",profile::dict({
@@ -87,7 +142,18 @@ private slots:
 
     using Bridge=app::SessionBridge;
     using Window=ui::LibraryWindow;
-    Bridge bridge(nullptr,{},{},{},router.options());
+    auto options=router.options();
+    options.publicCoexistence=publicFallback;
+    Bridge bridge(nullptr,{},{},{},options);
+    if (publicFallback) { QVERIFY(bridge.configureOwnedLoopbackChatTransport()); }
+    bool bodyDelivered=false;
+    QTimer bodyPump;
+    if (publicFallback) {
+      QObject::connect(&bodyPump,&QTimer::timeout,&router,[&] {
+        bodyDelivered=router.pumpBody()||bodyDelivered;
+      });
+      bodyPump.start(20);
+    }
     Window window;
     window.setOfflinePreview(false);
     QObject::connect(&bridge,&Bridge::columnLayoutSessionReady,&window,&Window::beginColumnLayoutSession);
@@ -107,6 +173,13 @@ private slots:
     const auto context=[&] {
       QStringList details{router.failure,QStringLiteral("I2P lookups %1, SOCKS connections %2, HTTPS requests %3")
           .arg(router.lookups).arg(proxy.destinations.size()).arg(proxy.requests.size())};
+#ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
+      if (publicFallback) {
+        details.push_back(QStringLiteral("Public DHT reads %1, Public DDB transfers %2, I2P seed lookups %3")
+            .arg(publicDht.lookups.size()).arg(publicDht.reads).arg(router.bodyLookups));
+        details.push_back(publicDht.failure);
+      }
+#endif
       for (const auto& notice:messages) { details.push_back(notice.front().toString()); }
       for (const auto& packet:packets) {
         if (auto value=qvariant_cast<ui::SubscriptionDiscoveryPresentation>(packet.front())) { details.push_back(value->status); }
@@ -130,9 +203,24 @@ private slots:
     QVERIFY(list&&subscribe&&!subscribe->isEnabled());
     QTRY_VERIFY2_WITH_TIMEOUT(subscribe->isEnabled(),qPrintable(context()),25000);
     QCOMPARE(router.lookups,1U);
-    QCOMPARE(proxy.destinations,QList<QByteArray>{"rpc.biglybt.com:443"});
-    QCOMPARE(proxy.requests.size(),1);
-    QVERIFY(proxy.requests.front().endsWith(signedReply.form));
+#ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
+    if (publicFallback) {
+      QVERIFY2(bodyDelivered,qPrintable(context()));
+      QVERIFY(router.bodyLookups>0);
+      QCOMPARE(publicDht.reads,1U);
+      QVERIFY(publicDht.failure.isEmpty());
+      QVERIFY(std::ranges::contains(publicDht.lookups,publicDht.publicationKey));
+      QVERIFY(std::ranges::contains(publicDht.lookups,publicDht.metainfoKey));
+      const auto privateKey=search::subscriptionAssociationDhtKey(area.hash);
+      QVERIFY(privateKey);
+      QVERIFY(!std::ranges::contains(publicDht.lookups,std::string(privateKey->data(),privateKey->size())));
+    }
+#endif
+    const auto platformRequests=failedFirstPlatformRequest?2:1;
+    QCOMPARE(proxy.destinations,QList<QByteArray>(platformRequests,"rpc.biglybt.com:443"));
+    QCOMPARE(proxy.requests.size(),platformRequests);
+    if (failedFirstPlatformRequest) { QVERIFY(proxy.requests.front().endsWith(proxy.unavailableForm)); }
+    QVERIFY(proxy.requests.back().endsWith(signedReply.form));
     QCOMPARE(list->count(),1);
     const auto id=QByteArray(signedReply.shortId.data(),signedReply.shortId.size());
     QCOMPARE(list->item(0)->data(Qt::UserRole).toByteArray(),id);

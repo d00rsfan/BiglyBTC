@@ -165,17 +165,20 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
     if (job.stage==Stage::Platform) {
       if (!job.hints.empty()&&!job.platformUnavailable) {
         const auto shortId=job.hints.front().shortId;
+        using FetchError=search::SubscriptionPlatformFetchError;
         if (!job.platformRequest) {
           auto request=search::SubscriptionPlatformFetch::open(host.lease,shortId,
               job.command.receiver->get_token(),job.deadline);
           if (request) { job.platformRequest=std::move(*request);return; }
-          job.platformUnavailable=true;
+          if (request.error()==FetchError::Cancelled) { finishSubscriptionDiscovery(tr("Cancelled"));return; }
+          job.platformUnavailable=request.error()==FetchError::Unavailable;
         } else {
           auto result=job.platformRequest->poll(host.lease);
           if (result&&!*result) { return; }
           job.platformRequest.reset();
-          if (!result) { job.platformUnavailable=true; }
-          else {
+          if (!result&&result.error()==FetchError::Cancelled) { finishSubscriptionDiscovery(tr("Cancelled"));return; }
+          // A failed request falls back for this ID. Later IDs still try the platform.
+          if (result) {
             if (job.command.receiver->stop_requested()) { finishSubscriptionDiscovery(tr("Cancelled"));return; }
             const auto saved=search::installPlatformI2pSubscription(host.lease,shortId,**result);
             if (saved) {

@@ -121,6 +121,7 @@ public:
   bool saveScheduler(ui::SchedulerSubmission);
   bool loadOptions(ui::OptionsRequest);
   bool loadJavaPluginInventory(quint64 session);
+  bool configureOwnedLoopbackChatTransport();
 #ifndef _WIN32
   bool configureNativePluginUpdates(std::shared_ptr<const NativePluginUpdateChannel>);
   bool nativePluginUpdate(NativePluginRequest);
@@ -444,6 +445,7 @@ private:
   quint64 idlePollSession_=0,idleFailureSession_=0; // GUI-only diagnostic identities.
   QString idleFailureMessage_;
   bool closingSession_ = false;
+  bool ownedLoopbackChatTransport_ = false;
   bool profileClosed_ = false; // GUI-only: closed admission differs from never-opened failure routing.
   std::mutex progressMutex_;
   std::map<QString, ui::Telemetry> latestProgress_;

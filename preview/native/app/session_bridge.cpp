@@ -5116,6 +5116,15 @@ void SessionBridge::publishMainlineFailure() noexcept {
     },Qt::QueuedConnection);
   }catch(...){}
 }
+bool SessionBridge::configureOwnedLoopbackChatTransport() {
+#ifdef BIGLYBTC_HOST_GENERAL_CHATS
+  if (busy_||publishedColumnLayoutSession_||closingSession_) { return false; }
+  ownedLoopbackChatTransport_=true;
+  return true;
+#else
+  return false;
+#endif
+}
 void SessionBridge::initializePersistentOwner(std::stop_token stop) {
   if(host_&&(host_->normalNetwork||host_->privateOnly())){host_->ensureCommonTagRates();}
   if (!host_ || host_->privateOnly() || host_->fileRecoveryRequired || guardedLibraryRecovery(host_->lease) || (host_->peerPort == 0 && !host_->normalNetwork) || host_->engine) { return; }
@@ -5184,7 +5193,7 @@ void SessionBridge::initializePersistentOwner(std::stop_token stop) {
   host_->engine = std::move(*owner);
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
   if(host_->normalNetwork&&!host_->chats){
-    auto factory=host_->engine->chatTransport(host_->lease);
+    auto factory=host_->engine->chatTransport(host_->lease,ownedLoopbackChatTransport_);
     if(factory){auto opened=GeneralChats::create(std::move(*factory),host_->columnLayoutSession);if(opened){host_->chats=std::move(*opened);}}
   }
 #endif
