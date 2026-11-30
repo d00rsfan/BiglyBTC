@@ -311,7 +311,7 @@ if(TARGET biglybtc_desktop_host)
     message(FATAL_ERROR "Saved subscription Host requires the concrete source-owned service")
   endif()
   target_sources(biglybtc_desktop_host PRIVATE subscriptions_host.inc subscriptions_bridge.inc)
-  target_link_libraries(biglybtc_desktop_host PRIVATE biglybtc_saved_subscription_service)
+  target_link_libraries(biglybtc_desktop_host PRIVATE biglybtc_saved_subscription_service biglybtc_subscription_platform_fetch)
 endif()
 
 

@@ -355,8 +355,8 @@ Plan decode(const std::string& encoded) {
   if (restoreWithMoves) { plan.tagMoves = decodeTagMoves(root); }
   if (restoreWithTracker) {
     plan.tracker = image(root, "tracker");
-    const auto document = core::Document::parse(plan.tracker->after);
-    const auto saved = document ? core::readSavedHosting(*document) : std::unexpected(core::SavedServiceError::Root);
+    const auto trackerDocument = core::Document::parse(plan.tracker->after);
+    const auto saved = trackerDocument ? core::readSavedHosting(*trackerDocument) : std::unexpected(core::SavedServiceError::Root);
     const auto key = value(root, "hash");
     require(saved && !saved->records.empty(), ErrorCode::InvalidFormat, "Invalid archived tracker postimage");
     const auto& row = saved->records.back();
@@ -1109,9 +1109,9 @@ std::optional<Error> runArchiveTagMove(const ProfileLease& lease, const TagMoveJ
   const auto root = lease.directoryHandle();
   try {
     const auto& step = moves.steps[moves.next];
-    const auto& name = step.directory;
-    require(!name.contains('\0'), ErrorCode::UnsafePath, "Invalid saved tag move path");
-    const auto target = platform::pathFromUtf8(name);
+    const auto& destination = step.directory;
+    require(!destination.contains('\0'), ErrorCode::UnsafePath, "Invalid saved tag move path");
+    const auto target = platform::pathFromUtf8(destination);
     fileop::pathShape(target);
     if (step.metainfo) {
       require(!hasPendingFileOperation(lease), ErrorCode::Conflict, "A data relocation conflicts with the archive metainfo move");

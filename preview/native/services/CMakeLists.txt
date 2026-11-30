@@ -518,8 +518,13 @@ endif()
 # The current production provider exists in the canonical services prefix.
 # Compose this AFTER the closed-variant provider dependency append.
 if(TARGET biglybtc_rss_http_fetch AND TARGET biglybtc_saved_subscription_source)
-  add_library(biglybtc_saved_subscription_service STATIC search/saved_subscription_service.hpp search/saved_subscription_service.cpp
+  add_library(biglybtc_subscription_platform_fetch STATIC
     search/subscription_platform_fetch.hpp search/subscription_platform_fetch.cpp)
+  target_link_libraries(biglybtc_subscription_platform_fetch PUBLIC biglybtc_saved_subscription_source PRIVATE Qt6::Network Threads::Threads)
+  target_compile_features(biglybtc_subscription_platform_fetch PUBLIC cxx_std_23)
+  target_compile_options(biglybtc_subscription_platform_fetch PRIVATE ${BIGLYBTC_WARNINGS})
+  set_target_properties(biglybtc_subscription_platform_fetch PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  add_library(biglybtc_saved_subscription_service STATIC search/saved_subscription_service.hpp search/saved_subscription_service.cpp)
   target_include_directories(biglybtc_saved_subscription_service PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/search")
   target_link_libraries(biglybtc_saved_subscription_service PUBLIC biglybtc_saved_subscription_source biglybtc_rss_http_fetch PRIVATE Threads::Threads)
   target_compile_features(biglybtc_saved_subscription_service PUBLIC cxx_std_23)

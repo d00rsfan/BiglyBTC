@@ -23,10 +23,10 @@ function(biglybtc_add_portable_subscription_seed_tests engine_target source_targ
   add_test(NAME subscription-seed-values COMMAND biglybtc-subscription-seed-values-tests "${seed_fixture}")
   set_tests_properties(subscription-seed-values PROPERTIES TIMEOUT 30 LABELS "unit;fixtures;subscriptions")
 
-  if(TARGET biglybtc_saved_subscription_service)
+  if(TARGET biglybtc_subscription_platform_fetch)
     add_executable(biglybtc-subscription-platform-fetch-tests
       "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/subscription_platform_fetch_tests.cpp")
-    target_link_libraries(biglybtc-subscription-platform-fetch-tests PRIVATE biglybtc_saved_subscription_service
+    target_link_libraries(biglybtc-subscription-platform-fetch-tests PRIVATE biglybtc_subscription_platform_fetch
       OpenSSL::Crypto Qt6::Network)
     target_compile_options(biglybtc-subscription-platform-fetch-tests PRIVATE ${BIGLYBTC_WARNINGS})
     add_test(NAME subscription-platform-fetch COMMAND biglybtc-subscription-platform-fetch-tests "${seed_fixture}")

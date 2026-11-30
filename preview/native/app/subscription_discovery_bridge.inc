@@ -25,9 +25,9 @@ void SessionBridge::postSubscriptionDiscovery(ui::SubscriptionDiscoveryPresentat
 
 bool SessionBridge::findI2pSubscriptions(ui::SubscriptionDiscoveryCommand command) {
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
-  const auto key=command.key;
+  const auto requestKey=command.key;
   const auto hex=command.hash.toLatin1();
-  if (profileClosed_||closingSession_||busy_||!key.request||key.session!=publishedColumnLayoutSession_
+  if (profileClosed_||closingSession_||busy_||!requestKey.request||requestKey.session!=publishedColumnLayoutSession_
       ||!command.receiver||command.receiver->stop_requested()||(hex.size()!=40&&hex.size()!=64)) { return false; }
   const auto hash=core::TorrentHash::parse(QByteArray::fromHex(hex).toStdString());
   if (!hash||QString::fromStdString(hash->hex()).compare(command.hash,Qt::CaseInsensitive)!=0) { return false; }

@@ -9,9 +9,9 @@
 #include <bit>
 #include <charconv>
 #include <deque>
-#include <limits>
 #include <new>
 #include <set>
+#include <utility>
 #include <variant>
 
 namespace biglybtc::storage::detail {
@@ -122,7 +122,7 @@ std::optional<std::int32_t> manualTagId(std::string_view uid) {
   const auto parsed = std::from_chars(uid.data(), end, value);
   if (parsed.ec != std::errc{} || parsed.ptr != end || value >> 32 != 3) { return std::nullopt; }
   const auto id = static_cast<std::uint32_t>(value);
-  if (id > std::numeric_limits<std::int32_t>::max()) { return std::nullopt; }
+  if (!std::in_range<std::int32_t>(id)) { return std::nullopt; }
   return static_cast<std::int32_t>(id);
 }
 
@@ -378,9 +378,9 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
       const auto* path = settings->find("fl.init");
       const auto* flags = settings->find("fl.init.o");
       if (path && !path->bytes.empty()) {
-        const auto options = flags ? flags->integer : 1;
+        const auto moveFlags = flags ? flags->integer : 1;
         for (const auto bit : {1, 2}) {
-          if (options & bit) {
+          if (moveFlags & bit) {
             require(moves.size() < 4096, ErrorCode::Unsupported, "Too many archived tag move actions");
             moves.push_back({std::string(path->bytes), bit == 2});
           }
