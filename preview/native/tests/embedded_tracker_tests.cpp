@@ -446,6 +446,86 @@ private slots:
   QVERIFY(!bytes(area.path+"/biglybt.config").contains(password));
   QVERIFY(owner->close().leaseReleased);
  }
+ void realWebGeneratorsRunInOrderBeforeRedirect() {
+  Profile area;
+  auto owner = service(area);
+  QVERIFY(owner->configure(*area.lease, 501, {"127.0.0.1", 0}, {}));
+  auto saved = storage::ConfigFile::load(*area.lease, "biglybt.config");
+  const QByteArray destination = "https://example.invalid/tracker";
+  QVERIFY(saved && saved->document().replaceValue("Tracker Server Not Found Redirect", b("  " + destination + "  ").toStdString())
+      && saved->save(*area.lease));
+  const auto endpoint = owner->startListener(*area.lease, 501, {});
+  QVERIFY2(endpoint, endpoint ? "" : endpoint.error().message.c_str());
+  auto catalog = owner->catalog(*area.lease, 501);
+  QVERIFY(catalog && owner->start(*area.lease, 501, catalog->rows[0].key, {}));
+  const auto port = endpoint->description().port;
+  int firstCalls = 0, secondCalls = 0, thirdCalls = 0;
+  const auto first = owner->addWebPageGenerator(*area.lease, 501, [&](const t::TrackerWebRequest&) {
+    ++firstCalls;
+    return std::nullopt;
+  });
+  const auto second = owner->addWebPageGenerator(*area.lease, 501, [&](const t::TrackerWebRequest& request)
+      -> std::optional<t::TrackerWebResponse> {
+    ++secondCalls;
+    if (request.target == "/provider-error") { throw std::runtime_error("Generated page failed"); }
+    if (request.target == "/invalid-page") { return t::TrackerWebResponse{200, {{"Cache-Control", "ok\r\nX-Injection: bad"}}, ""}; }
+    if (request.target != "/catalog?q=a%2Bb") { return std::nullopt; }
+    must(request.clientAddress == "127.0.0.1" && request.clientPort != 0 && request.localAddress == "127.0.0.1"
+        && request.localPort == port && !request.https && request.authenticatedUser.empty(), "Incorrect actual web identity");
+    must(request.headers.at("x-fixture") == "native", "Generator did not receive the original web header");
+    must(!owner->poll(*area.lease, 501), "A generator must not recursively poll the tracker");
+    return t::TrackerWebResponse{200, {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"}}, "{\"owned\":true}"};
+  });
+  const auto third = owner->addWebPageGenerator(*area.lease, 501, [&](const t::TrackerWebRequest&) {
+    ++thirdCalls;
+    return std::nullopt;
+  });
+  QVERIFY(first && second && third);
+  QVERIFY(!owner->addWebPageGenerator(*area.lease, 500, [](const auto&) { return std::nullopt; }));
+  QVERIFY(!owner->removeWebPageGenerator(*area.lease, 500, *second));
+
+  const auto get = QByteArray("GET /catalog?q=a%2Bb HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Fixture: native\r\n\r\n");
+  const auto result = exchange(area, *owner, port, get);
+  QVERIFY(result.startsWith("HTTP/1.1 200 OK\r\n"));
+  QVERIFY(result.contains("Content-Type: application/json\r\n") && result.contains("Cache-Control: no-store\r\n"));
+  QVERIFY(result.endsWith("\r\n\r\n{\"owned\":true}"));
+  QCOMPARE(firstCalls, 1);
+  QCOMPARE(secondCalls, 1);
+  QCOMPARE(thirdCalls, 0);
+  auto head = get;
+  head.replace(0, 3, "HEAD");
+  const auto headers = exchange(area, *owner, port, head);
+  QVERIFY(headers.startsWith("HTTP/1.1 200 OK\r\n") && headers.endsWith("Content-Length: 14\r\n\r\n"));
+  QVERIFY(exchange(area, *owner, port, http("/provider-error")).startsWith("HTTP/1.1 500"));
+  const auto invalid = exchange(area, *owner, port, http("/invalid-page"));
+  QVERIFY(invalid.startsWith("HTTP/1.1 500") && !invalid.contains("X-Injection:"));
+  const auto scraped = body(exchange(area, *owner, port, http("/scrape?info_hash=" + encoded(area.hash))));
+  QVERIFY(scraped.find("files"));
+  auto scrapeHead = http("/scrape?info_hash=" + encoded(area.hash));
+  scrapeHead.replace(0, 3, "HEAD");
+  const auto scrapeHeaders = exchange(area, *owner, port, scrapeHead);
+  QVERIFY(scrapeHeaders.startsWith("HTTP/1.1 200") && scrapeHeaders.endsWith("\r\n\r\n"));
+  const auto query = exchange(area, *owner, port, http("/query?info_hash=" + encoded(area.hash)));
+  QVERIFY(query.startsWith("HTTP/1.1 200") && body(query).find("failure reason"));
+  QCOMPARE(firstCalls, 4);
+  QCOMPARE(secondCalls, 4);
+  QCOMPARE(thirdCalls, 0);
+
+  QVERIFY(owner->removeWebPageGenerator(*area.lease, 501, *second));
+  QVERIFY(!owner->removeWebPageGenerator(*area.lease, 501, *second));
+  const auto redirect = exchange(area, *owner, port, get);
+  QVERIFY(redirect.startsWith("HTTP/1.1 301 Moved Permanently\r\n"));
+  QVERIFY(redirect.contains("Location: " + destination + "\r\n"));
+  QCOMPARE(firstCalls, 5);
+  QCOMPARE(secondCalls, 4);
+  QCOMPARE(thirdCalls, 1);
+  saved = storage::ConfigFile::load(*area.lease, "biglybt.config");
+  QVERIFY(saved && saved->document().replaceValue("Tracker Server Not Found Redirect",
+      b(destination + "\r\nX-Invalid: bad").toStdString()) && saved->save(*area.lease));
+  QVERIFY(!owner->poll(*area.lease, 501));
+  QVERIFY(!endpoint->current(*area.lease, 501));
+  QVERIFY(owner->close().leaseReleased);
+ }
  void configuredWebPasswordIsIndependentOfTorrentPassword_data() {
   QTest::addColumn<bool>("httpsOnly");
   QTest::newRow("HTTP-and-HTTPS") << false;
@@ -475,6 +555,15 @@ private slots:
   auto catalog = owner->catalog(*area.lease, 501);
   QVERIFY(catalog && owner->start(*area.lease, 501, catalog->rows[0].key, {}));
 
+  int generated = 0;
+  const auto provider = owner->addWebPageGenerator(*area.lease, 501, [&](const t::TrackerWebRequest& request)
+      -> std::optional<t::TrackerWebResponse> {
+    if (request.target != "/generated") { return std::nullopt; }
+    must(request.authenticatedUser == "Keeper" && !request.headers.contains("authorization"), "Wrong authenticated generator identity");
+    ++generated;
+    return t::TrackerWebResponse{200, {}, request.https ? "https page" : "http page"};
+  });
+  QVERIFY(provider);
   const auto web = http("/unregistered");
   const auto authenticated = [&](const QByteArray& userAndPassword) {
     auto request = web;
@@ -492,6 +581,12 @@ private slots:
     QVERIFY(webReply.startsWith("HTTP/1.1 404"));
     QVERIFY(exchange(area, *owner, description.port, web).startsWith("HTTP/1.1 401"));
   }
+  auto generatedHttp = authorizedWeb;
+  generatedHttp.replace("/unregistered", "/generated");
+  const auto generatedHttpReply = exchange(area, *owner, description.port, generatedHttp);
+  QVERIFY(httpsOnly ? generatedHttpReply.startsWith("HTTP/1.1 403") : generatedHttpReply.endsWith("http page"));
+  QVERIFY(exchange(area, *owner, description.port, http("/generated")).startsWith(httpsOnly ? "HTTP/1.1 403" : "HTTP/1.1 401"));
+  QCOMPARE(generated, httpsOnly ? 0 : 1);
   const auto announced = body(exchange(area, *owner, description.port,
       announce(area.hash, std::string(20, 's'), 5059, "started", 0)));
   QVERIFY(announced.find("complete") && announced.find("complete")->integer == 1);
@@ -523,6 +618,9 @@ private slots:
   QVERIFY(tls(web).startsWith("HTTP/1.1 401"));
   QVERIFY(tls(authenticated("keeper:incorrect")).startsWith("HTTP/1.1 401"));
   QVERIFY(tls(authorizedWeb).startsWith("HTTP/1.1 404"));
+  QVERIFY(tls(http("/generated")).startsWith("HTTP/1.1 401"));
+  QVERIFY(tls(generatedHttp).endsWith("https page"));
+  QCOMPARE(generated, httpsOnly ? 1 : 2);
 
   auto current = storage::ConfigFile::load(*area.lease, "biglybt.config");
   QVERIFY(current && current->document().replaceValue("Tracker Password", b(QByteArray(20, 'q')).toStdString())

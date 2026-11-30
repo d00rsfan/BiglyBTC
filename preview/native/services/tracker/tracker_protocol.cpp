@@ -10,6 +10,12 @@ namespace {
 struct Invalid{std::string text;};
 void need(bool condition,const char* text){if(!condition){throw Invalid{text};}}
 std::string lower(std::string_view s){std::string out(s);for(auto& c:out){if(c>='A'&&c<='Z'){c=static_cast<char>(c-'A'+'a');}}return out;}
+bool headerName(std::string_view name) {
+  return !name.empty() && std::ranges::all_of(name, [](unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        || std::string_view("!#$%&'*+-.^_`|~").contains(c);
+  });
+}
 int hex(char c){if(c>='0'&&c<='9'){return c-'0';}if(c>='a'&&c<='f'){return c-'a'+10;}if(c>='A'&&c<='F'){return c-'A'+10;}return -1;}
 std::string decoded(std::string_view raw){std::string out;need(raw.size()<=4096,"Tracker field exceeds bound");for(std::size_t i=0;i<raw.size();++i){char c=raw[i];if(c=='%'){need(i+2<raw.size()&&hex(raw[i+1])>=0&&hex(raw[i+2])>=0,"Malformed percent escape");c=static_cast<char>((hex(raw[i+1])<<4)|hex(raw[i+2]));i+=2;}else if(c=='+'){c=' ';}out+=c;}return out;}
 std::int64_t number(std::string_view value){need(!value.empty()&&value.size()<=20,"Malformed tracker integer");if(value.starts_with('+')){value.remove_prefix(1);need(!value.empty(),"Malformed tracker integer");}std::int64_t out=0;const auto p=std::from_chars(value.data(),value.data()+value.size(),out);need(p.ec==std::errc{}&&p.ptr==value.data()+value.size(),"Malformed tracker integer");return out;}
@@ -47,16 +53,58 @@ std::string udpHeader(UdpAction action,std::uint32_t transaction) {
 std::int64_t delta(std::int64_t value,std::int64_t previous,std::chrono::steady_clock::duration elapsed){if(value<previous){return 0;}const auto amount=value-previous;const auto millis=std::max<std::int64_t>(25,std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());const auto limit=(std::int64_t{3*1024*1024}+1)*std::min<std::int64_t>(millis,10800000);return amount<=(limit-1)/1000?amount:0;}
 }
 std::expected<WireRequest,std::string> parseTrackerRequest(std::string_view raw){try{
-  need(raw.size()<=8192,"Tracker request exceeds bound");const auto end=raw.find("\r\n\r\n");need(end!=raw.npos&&end+4==raw.size(),"One complete bodyless tracker request required");const auto line=raw.find("\r\n");need(line!=raw.npos&&line<=4096,"Tracker request line exceeds bound");const auto first=raw.substr(0,line);need(first.starts_with("GET "),"Tracker requires GET");const auto version=first.rfind(' ');need(version>4&&(first.substr(version+1)=="HTTP/1.0"||first.substr(version+1)=="HTTP/1.1"),"Unsupported HTTP version");const auto target=first.substr(4,version-4);need(std::ranges::all_of(target,[](unsigned char c){return c>=33&&c<=126;})&&target.find('#')==target.npos,"Invalid tracker request target");
+  need(raw.size() <= 8192, "Tracker request exceeds bound");
+  const auto end = raw.find("\r\n\r\n");
+  need(end != raw.npos && end + 4 == raw.size(), "One complete bodyless tracker request required");
+  const auto line = raw.find("\r\n");
+  need(line != raw.npos && line <= 4096, "Tracker request line exceeds bound");
+  const auto first = raw.substr(0, line);
+  const bool head = first.starts_with("HEAD ");
+  need(head || first.starts_with("GET "), "Tracker requires GET or HEAD");
+  const auto methodSize = head ? 5U : 4U;
+  const auto version = first.rfind(' ');
+  need(version > methodSize && (first.substr(version + 1) == "HTTP/1.0" || first.substr(version + 1) == "HTTP/1.1"),
+      "Unsupported HTTP version");
+  const auto target = first.substr(methodSize, version - methodSize);
+  need(target.starts_with('/') && std::ranges::all_of(target, [](unsigned char c) { return c >= 33 && c <= 126; })
+      && !target.contains('#'), "Invalid tracker request target");
+  const bool announce = target.starts_with("/announce?");
+  const bool scrape = target.starts_with("/scrape?");
+  const bool fullScrape = target == "/scrape";
+  need(!target.starts_with("/query?"), "Tracker query is unsupported");
+  const bool web = !announce && !scrape && !fullScrape;
+
   WireRequest out;
-  std::set<std::string> headerKeys;for(std::size_t at=line+2;at<end;){const auto next=raw.find("\r\n",at);need(next!=raw.npos,"Malformed HTTP header");const auto header=raw.substr(at,next-at);const auto colon=header.find(':');need(colon!=header.npos&&colon>0,"Malformed HTTP header");const auto key=lower(header.substr(0,colon));need(headerKeys.insert(key).second,"Duplicate HTTP header");auto value=header.substr(colon+1);while(!value.empty()&&value.front()==' '){value.remove_prefix(1);}need(key!="transfer-encoding"&&(key!="content-length"||value=="0"),"Tracker request bodies unsupported");
-    if(key=="authorization"){out.authorization=value;}
-    at=next+2;}
-  std::string_view query;if(target.starts_with("/announce?")){out.announce=true;query=target.substr(10);}else if(target.starts_with("/scrape?")){query=target.substr(8);}else if(target=="/scrape"){out.fullScrape=true;return out;}else{
-    need(target.starts_with('/'),"Invalid tracker request target");
-    out.web=true;
+  std::set<std::string> headerKeys;
+  std::map<std::string, std::string> webHeaders;
+  for (std::size_t at = line + 2; at < end;) {
+    const auto next = raw.find("\r\n", at);
+    need(next != raw.npos, "Malformed HTTP header");
+    const auto header = raw.substr(at, next - at);
+    const auto colon = header.find(':');
+    need(colon != header.npos && headerName(header.substr(0, colon)), "Malformed HTTP header");
+    const auto key = lower(header.substr(0, colon));
+    need(headerKeys.insert(key).second, "Duplicate HTTP header");
+    auto value = header.substr(colon + 1);
+    const auto begin = value.find_first_not_of(" \t");
+    value = begin == value.npos ? std::string_view{} : value.substr(begin, value.find_last_not_of(" \t") - begin + 1);
+    need(validTrackerWebHeaderValue(value), "Malformed HTTP header value");
+    need(key != "transfer-encoding" && (key != "content-length" || value == "0"), "Tracker request bodies unsupported");
+    if (key == "authorization") { out.authorization = value; }
+    else if (web) { webHeaders.emplace(key, value); }
+    at = next + 2;
+  }
+  if (web) {
+    out.web.emplace();
+    out.web->target = target;
+    out.web->headers = std::move(webHeaders);
+    out.web->head = head;
     return out;
   }
+  out.announce = announce;
+  out.fullScrape = fullScrape;
+  if (fullScrape) { return out; }
+  const auto query = target.substr(announce ? 10 : 8);
   std::set<std::string> seen;unsigned fields=0;for(std::size_t at=0;at<query.size();){need(++fields<=64,"Too many tracker fields");const auto amp=query.find('&',at);const auto field=query.substr(at,amp==query.npos?amp:amp-at);const auto equal=field.find('=');need(equal!=field.npos&&equal>0,"Malformed tracker query field");const auto key=lower(field.substr(0,equal));const auto value=decoded(field.substr(equal+1));if(key=="info_hash"){need(value.size()==20&&out.hashes.size()<32,"Tracker requires a20-byte info_hash");out.hashes.push_back(value);}else{
     need(seen.insert(key).second,"Duplicate tracker field");
     if(key=="peer_id"){need(value.size()==20,"Tracker requires a20-byte peer_id");out.peerId=value;}
@@ -71,6 +119,48 @@ std::expected<WireRequest,std::string> parseTrackerRequest(std::string_view raw)
   }if(amp==query.npos){break;}at=amp+1;}
   need(!out.hashes.empty(),"Hash missing from request");if(out.announce){need(out.hashes.size()==1&&!out.peerId.empty()&&out.port,"Announce requires one hash, peer_id and port");for(const auto* key:{"uploaded","downloaded","left"}){need(seen.contains(key),"Announce counters missing");}}return out;
 }catch(const Invalid& e){return std::unexpected(e.text);}}
+bool validTrackerWebHeaderValue(std::string_view value) {
+  return std::ranges::all_of(value, [](unsigned char c) { return c == '\t' || (c >= 32 && c != 127); });
+}
+
+std::optional<std::string> trackerWebHttpResponse(const TrackerWebResponse& response, bool head) {
+  constexpr std::size_t maxBody = 1024 * 1024;
+  constexpr std::size_t maxHeaders = 8192;
+  const bool noContent = response.status == 204 || response.status == 304;
+  if (response.status < 200 || response.status > 599 || response.body.size() > maxBody
+      || (noContent && !response.body.empty())) { return std::nullopt; }
+  const char* reason = "BAD";
+  switch (response.status) {
+    case 200: reason = "OK"; break;
+    case 204: reason = "No Content"; break;
+    case 206: reason = "Partial Content"; break;
+    case 301: reason = "Moved Permanently"; break;
+    case 304: reason = "Not Modified"; break;
+    case 401: reason = "Unauthorized"; break;
+    case 404: reason = "Not Found"; break;
+    case 500: reason = "Internal Server Error"; break;
+    case 501: reason = "Not Implemented"; break;
+    default: break;
+  }
+  std::string out = "HTTP/1.1 " + std::to_string(response.status) + ' ' + reason + "\r\nConnection: close\r\n";
+  std::set<std::string> fields;
+  for (const auto& [name, value] : response.headers) {
+    if (name.size() > maxHeaders || value.size() > maxHeaders || out.size() + name.size() + value.size() + 4 > maxHeaders
+        || !headerName(name) || !validTrackerWebHeaderValue(value)) { return std::nullopt; }
+    const auto key = lower(name);
+    if (key == "connection" || key == "content-length" || key == "transfer-encoding" || key == "keep-alive"
+        || key == "trailer" || key == "upgrade" || !fields.insert(key).second) { return std::nullopt; }
+    out += name + ": " + value + "\r\n";
+  }
+  if (!noContent) {
+    if (!response.body.empty() && !fields.contains("content-type")) { out += "Content-Type: text/html\r\n"; }
+    out += "Content-Length: " + std::to_string(response.body.size()) + "\r\n";
+  }
+  out += "\r\n";
+  if (!head) { out += response.body; }
+  return out;
+}
+
 std::optional<UdpRequest> parseUdpTrackerRequest(std::string_view raw) {
   if (raw.size()<16||raw.size()>2048) { return {}; }
   const auto action=networkInteger(raw,8,4);
@@ -132,7 +222,12 @@ std::string udpTrackerResponse(const UdpRequest& request,const WireResponse& val
   return out;
 }
 std::string trackerFailure(std::string_view reason){return dictionary({{"failure reason",bytes(reason.substr(0,256))}});}
-std::string trackerHttpResponse(std::string_view body){return "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "+std::to_string(body.size())+"\r\nConnection: close\r\n\r\n"+std::string(body);}
+std::string trackerHttpResponse(std::string_view body, bool head) {
+  std::string result = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + std::to_string(body.size())
+      + "\r\nConnection: close\r\n\r\n";
+  if (!head) { result += body; }
+  return result;
+}
 WireResponse trackerResponse(const WireRequest& request,const QHostAddress& address,std::map<std::string,WireTorrent>& registry,const WirePolicy& policy,std::chrono::steady_clock::time_point now){try{
   need(!request.web, "A web request cannot read tracker state");
   need(policy.interval>=60&&policy.interval<=3600&&policy.maxPeers<=200,"Unsupported tracker response policy");for(auto& [hash,t]:registry){(void)hash;for(auto i=t.peers.begin();i!=t.peers.end();){if(now-i->second.seen>std::chrono::seconds(policy.interval*3)){i=t.peers.erase(i);}else{++i;}}counts(t);}

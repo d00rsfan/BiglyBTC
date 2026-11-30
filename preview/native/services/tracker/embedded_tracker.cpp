@@ -18,6 +18,7 @@
 #include <QTcpServer>
 #include <QStringDecoder>
 #include <QSslSocket>
+#include <QScopeGuard>
 #include <QTcpSocket>
 #include <QTimer>
 #include <QUdpSocket>
@@ -98,29 +99,27 @@ TorrentCredentials torrentCredentials(const Node& root) {
   return credentials;
 }
 
-bool authenticate(const TorrentCredentials& credentials,std::string_view authorization) {
+std::optional<std::string> authenticate(const TorrentCredentials& credentials, std::string_view authorization) {
   const auto header=QByteArrayView(authorization.data(),qsizetype(authorization.size())).trimmed();
   const auto separator=header.indexOf(' ');
-  if (separator<0 || header.first(separator).compare("Basic",Qt::CaseInsensitive)!=0) {
-    return false;
-  }
+  if (separator<0 || header.first(separator).compare("Basic",Qt::CaseInsensitive)!=0) { return std::nullopt; }
   const auto decoded=QByteArray::fromBase64Encoding(header.sliced(separator+1).trimmed().toByteArray(),
       QByteArray::AbortOnBase64DecodingErrors);
-  if (!decoded) { return false; }
+  if (!decoded) { return std::nullopt; }
   const auto colon=decoded.decoded.indexOf(':');
-  if (colon<0) { return false; }
+  if (colon<0) { return std::nullopt; }
   const QByteArrayView supplied(decoded.decoded);
   QStringDecoder fromUtf8(QStringDecoder::Utf8,QStringDecoder::Flag::Stateless);
   const QString username=fromUtf8(supplied.first(colon));
   if (fromUtf8.hasError() || username==QStringLiteral("<internal>") ||
-      username.compare(credentials.username,Qt::CaseInsensitive)!=0) {
-    return false;
-  }
+      username.compare(credentials.username,Qt::CaseInsensitive)!=0) { return std::nullopt; }
   const auto password=supplied.sliced(colon+1);
-  if (password.isEmpty()) { return credentials.digest.isEmpty(); }
-  const auto digest=QCryptographicHash::hash(password,QCryptographicHash::Sha1);
-  return credentials.digest.size()==digest.size() &&
-      CRYPTO_memcmp(credentials.digest.constData(),digest.constData(),digest.size())==0;
+  const auto digest=password.isEmpty() ? QByteArray{} : QCryptographicHash::hash(password,QCryptographicHash::Sha1);
+  if (credentials.digest.size()!=digest.size() ||
+      (!digest.isEmpty() && CRYPTO_memcmp(credentials.digest.constData(),digest.constData(),digest.size())!=0)) {
+    return std::nullopt;
+  }
+  return username.toStdString();
 }
 
 constexpr std::size_t UdpAuthenticationSize=16;
@@ -138,11 +137,10 @@ bool authenticateUdp(const TorrentCredentials& credentials,std::string_view data
       CRYPTO_memcmp(signature.constData(),datagram.data()+unsignedSize,UdpSignatureSize)==0;
 }
 
-std::string unauthorized() {
-  return "HTTP/1.1 401 Unauthorized\r\n"
-      "WWW-Authenticate: Basic realm=\"tracker\"\r\n"
-      "Content-Type: text/plain\r\nContent-Length: 15\r\nConnection: close\r\n\r\n"
-      "Access Denied\r\n";
+std::string webAccessDenied(int status, bool head = false) {
+  TrackerWebResponse response{status, {{"Content-Type", "text/plain"}}, "Access Denied\r\n"};
+  if (status == 401) { response.headers.emplace("WWW-Authenticate", "Basic realm=\"tracker\""); }
+  return detail::trackerWebHttpResponse(response, head).value();
 }
 
 struct TlsPolicy {
@@ -181,12 +179,16 @@ struct Policy {
   detail::WirePolicy wire;
   std::optional<TorrentCredentials> credentials, webCredentials;
   bool webHttpsOnly = false;
+  std::string webRedirect;
   std::optional<TlsPolicy> tls;
-  bool operator==(const Policy& p)const{return endpoint.numericBind==p.endpoint.numericBind&&endpoint.port==p.endpoint.port&&http==p.http&&nat==p.nat&&udp==p.udp&&primary==p.primary&&credentials==p.credentials&&webCredentials==p.webCredentials&&webHttpsOnly==p.webHttpsOnly&&tls==p.tls&&wire.interval==p.wire.interval&&wire.minInterval==p.wire.minInterval&&wire.scrapeInterval==p.wire.scrapeInterval&&wire.maxPeers==p.wire.maxPeers&&wire.compact==p.wire.compact&&wire.sendPeerIds==p.wire.sendPeerIds&&wire.keyEnabled==p.wire.keyEnabled&&wire.fullScrape==p.wire.fullScrape;}
+  bool operator==(const Policy& p)const{return endpoint.numericBind==p.endpoint.numericBind&&endpoint.port==p.endpoint.port&&http==p.http&&nat==p.nat&&udp==p.udp&&primary==p.primary&&credentials==p.credentials&&webCredentials==p.webCredentials&&webHttpsOnly==p.webHttpsOnly&&webRedirect==p.webRedirect&&tls==p.tls&&wire.interval==p.wire.interval&&wire.minInterval==p.wire.minInterval&&wire.scrapeInterval==p.wire.scrapeInterval&&wire.maxPeers==p.wire.maxPeers&&wire.compact==p.wire.compact&&wire.sendPeerIds==p.wire.sendPeerIds&&wire.keyEnabled==p.wire.keyEnabled&&wire.fullScrape==p.wire.fullScrape;}
 };
 Policy policy(const storage::ProfileLease& lease,bool active){auto source=config(lease,"biglybt.config");auto d=doc(source?source->document().originalBytes():"de");const auto& root=d.root();Policy out;out.endpoint.numericBind=text(root,"Bind IP for Tracker");const auto port=num(root,"Tracker Port",6969);require(port>=0&&port<=65535,Code::Unsupported,"Unsupported tracker port");out.endpoint.port=static_cast<std::uint16_t>(port);out.http=flag(root,"Tracker Port Enable",false);out.primary=sharingTrackerTransport(text(root,"Sharing Protocol"));out.nat=flag(root,"Tracker NAT Check Enable",true);
   for(const auto key:{"Tracker I2P Enable","Tracker Tor Enable","Tracker Public Enable","Tracker Server Support Experimental Extensions","Tracker Port Force External","Enable.Proxy","Proxy.Data.Enable"}){require(!flag(root,key,false),Code::Unsupported,"Advanced tracker/auth/proxy/overlay setting is unsupported");}
-  for(const auto key:{"Tracker Port Backups","Tracker Port SSL Backups","Tracker Server Not Found Redirect","Tracker Banned Clients"}){require(text(root,key).empty(),Code::Unsupported,"Advanced tracker endpoint policy unsupported");}
+  for(const auto key:{"Tracker Port Backups","Tracker Port SSL Backups","Tracker Banned Clients"}){require(text(root,key).empty(),Code::Unsupported,"Advanced tracker endpoint policy unsupported");}
+  out.webRedirect = QString::fromStdString(text(root, "Tracker Server Not Found Redirect")).trimmed().toStdString();
+  require(out.webRedirect.size() <= 4096 && detail::validTrackerWebHeaderValue(out.webRedirect),
+      Code::InvalidFormat, "Invalid tracker web redirect");
   if (flag(root,"Tracker Password Enable Torrent",false)) {
     out.credentials=torrentCredentials(root);
   }
@@ -219,6 +221,7 @@ struct Incoming {
   QHostAddress address;
   quint16 udpPort=0;
   bool tls=false;
+  quint16 clientPort=0;
 };
 
 class UdpTrackerTokens {
@@ -317,7 +320,7 @@ struct Network {
         auto* socket=listener->nextPendingConnection();if(!socket){continue;}++shared->connections;const auto id=++shared->requestSequence;
         {std::lock_guard guard(shared->mutex);if(shared->sockets.size()>=32||shared->stopping){socket->abort();socket->deleteLater();continue;}shared->sockets.emplace(id,socket);}
         auto wire=std::make_shared<QByteArray>();auto queued=std::make_shared<bool>(false);auto sent=std::make_shared<std::size_t>(0);
-        QObject::connect(socket,&QTcpSocket::readyRead,&context,[shared,socket,id,wire,queued,protectedByTls]{if(shared->stopping||*queued){socket->abort();return;}*wire+=socket->readAll();if(wire->size()>8192){socket->abort();return;}if(!wire->contains("\r\n\r\n")){return;}*queued=true;Incoming request{id, wire->toStdString(), socket->peerAddress(), 0, protectedByTls};bool full=false;{std::lock_guard guard(shared->mutex);full=shared->incoming.size()>=32;if(!full){shared->incoming.push_back(std::move(request));}}if(full){socket->abort();}});
+        QObject::connect(socket,&QTcpSocket::readyRead,&context,[shared,socket,id,wire,queued,protectedByTls]{if(shared->stopping||*queued){socket->abort();return;}*wire+=socket->readAll();if(wire->size()>8192){socket->abort();return;}if(!wire->contains("\r\n\r\n")){return;}*queued=true;Incoming request{id, wire->toStdString(), socket->peerAddress(), 0, protectedByTls, socket->peerPort()};bool full=false;{std::lock_guard guard(shared->mutex);full=shared->incoming.size()>=32;if(!full){shared->incoming.push_back(std::move(request));}}if(full){socket->abort();}});
         QObject::connect(socket,&QTcpSocket::bytesWritten,&context,[shared,id,sent](qint64 count){if(count<=0){return;}*sent+=static_cast<std::size_t>(count);std::lock_guard guard(shared->mutex);shared->sent.push_back({id,static_cast<std::size_t>(count),false});});
         QObject::connect(socket,&QTcpSocket::disconnected,&context,[shared,id,socket]{std::lock_guard guard(shared->mutex);shared->sockets.erase(id);shared->sent.push_back({id,0,true});socket->deleteLater();});
         QTimer::singleShot(10000,socket,[socket]{socket->abort();});
@@ -385,7 +388,29 @@ struct EmbeddedTrackerService::Impl {
   bool closed=false,needsReview=false,saveEntered=false,saveCompleted=false;std::string failure,trackerBytes;std::optional<core::SavedHosting> saved;std::optional<storage::RecoverySource> sourceKind;
   std::unique_ptr<Network> network;std::shared_ptr<OwnedTrackerEndpoint::Impl> endpoint;
   std::map<std::string,Witness> witnesses;std::map<std::string,detail::WireTorrent> torrents;std::map<std::uint64_t,std::string> accounting;std::uint64_t completedRequests=0,retiredConnections=0;
-  void guard(const storage::ProfileLease& caller,std::uint64_t current,bool effects=false){require(worker==std::this_thread::get_id(),Code::Conflict,"Tracker operation requires its owning worker");saveEntered=false;saveCompleted=false;require(!closed&&lease&&current==session&&caller.sharesOwnership(*lease)&&profile(caller,path),Code::Conflict,"Tracker worker/profile/session changed");require(!effects||mode==TrackerServiceMode::Normal,Code::Unsupported,"Preview cannot activate or mutate tracker");require(!effects||!needsReview,Code::Conflict,"Tracker requires explicit saved-profile recovery/review");}
+  std::map<TrackerWebPageGeneratorId, TrackerWebPageGenerator> webGenerators;
+  TrackerWebPageGeneratorId lastWebGenerator = 0;
+  bool generatingWebPage = false;
+
+  std::string webPage(const TrackerWebRequest& request, const Policy& expected) {
+    generatingWebPage = true;
+    const auto leave = qScopeGuard([&] { generatingWebPage = false; });
+    try {
+      for (const auto& [id, generator] : webGenerators) {
+        (void)id;
+        auto page = generator(request);
+        if (!page) { continue; }
+        if (auto response = detail::trackerWebHttpResponse(*page, request.head)) { return std::move(*response); }
+        return detail::trackerWebHttpResponse({500, {}, {}}, request.head).value();
+      }
+    } catch (...) {
+      return detail::trackerWebHttpResponse({500, {}, {}}, request.head).value();
+    }
+    if (expected.webRedirect.empty()) { return detail::trackerWebHttpResponse({404, {}, {}}, request.head).value(); }
+    return detail::trackerWebHttpResponse({301, {{"Location", expected.webRedirect}}, {}}, request.head).value();
+  }
+
+  void guard(const storage::ProfileLease& caller,std::uint64_t current,bool effects=false){require(worker==std::this_thread::get_id(),Code::Conflict,"Tracker operation requires its owning worker");require(!generatingWebPage,Code::Conflict,"Tracker operation cannot run inside a web generator");saveEntered=false;saveCompleted=false;require(!closed&&lease&&current==session&&caller.sharesOwnership(*lease)&&profile(caller,path),Code::Conflict,"Tracker worker/profile/session changed");require(!effects||mode==TrackerServiceMode::Normal,Code::Unsupported,"Preview cannot activate or mutate tracker");require(!effects||!needsReview,Code::Conflict,"Tracker requires explicit saved-profile recovery/review");}
   void saveFile(const storage::ProfileLease& caller,const char* name,std::optional<storage::ConfigFile>& value,core::Document after){require(profile(caller,path),Code::Conflict,"Actual tracker lock/profile changed before save");saveEntered=true;save(caller,name,value,std::move(after));saveEntered=false;saveCompleted=true;}
   Error effectFailure(Error error){if(worker!=std::this_thread::get_id()){return error;}if(saveEntered||saveCompleted){needsReview=true;failure=saveEntered?"Tracker save may have committed; inspect saved-profile recovery before retry":"Tracker settings/record saved; later action failed and needs review";failure+=". "+error.message;retire();error={Code::Io,failure};}return error;}
   void consume(const std::shared_ptr<Box>& box){std::deque<Sent> sent;{std::lock_guard guard(box->mutex);sent.swap(box->sent);}for(const auto& done:sent){const auto h=accounting.find(done.id);if(h!=accounting.end()&&torrents.contains(h->second)){auto& total=torrents.at(h->second).stats.bytesOut;require(done.bytes<=static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()-total),Code::Unsupported,"Tracker byte counter exhausted");total+=static_cast<std::int64_t>(done.bytes);}if(done.done){accounting.erase(done.id);}}}
@@ -476,6 +501,31 @@ std::expected<TrackerCatalog,Error> EmbeddedTrackerService::registerShare(const 
 std::expected<TrackerCatalog,Error> EmbeddedTrackerService::start(const storage::ProfileLease& lease,std::uint64_t session,TrackerRowKey key,std::stop_token stop){try{impl_->guard(lease,session,true);stopped(stop);take(this->endpoint(lease,session));impl_->reload();const auto row=impl_->selected(key);require(*row.status!=3,Code::Unsupported,"Published monitor rows cannot be locally hosted");auto witness=impl_->authenticate(row);stopped(stop);const auto hash=*row.hash;auto value=doc(raw(*impl_->saved->source,impl_->saved->source->find("torrents")->children[key.sourceIndex]));put(value,"status","i2e");impl_->writeRow(key.sourceIndex,value.serialize(),stop);auto [torrent,inserted]=impl_->torrents.try_emplace(hash);if(inserted&&row.stats){const auto& s=*row.stats;torrent->second.stats={s.completed.value_or(0),s.announces.value_or(0),s.scrapes.value_or(0),s.uploaded.value_or(0),s.downloaded.value_or(0),s.bytesIn.value_or(0),s.bytesOut.value_or(0),0,0};}torrent->second.serving=true;if(!impl_->witnesses.contains(hash)){impl_->witnesses.emplace(hash,std::move(witness));}return impl_->view();}catch(const Failure& e){return std::unexpected(impl_->effectFailure(e.error));}catch(...){impl_->needsReview=true;impl_->retire();return std::unexpected(Error{Code::Io,"Tracker start may have saved; review before retry"});}}
 std::expected<TrackerCatalog,Error> EmbeddedTrackerService::stop(const storage::ProfileLease& lease,std::uint64_t session,TrackerRowKey key,std::stop_token stop){try{impl_->guard(lease,session,true);stopped(stop);impl_->reload();impl_->stopRow(impl_->selected(key),stop);return impl_->view();}catch(const Failure& e){return std::unexpected(impl_->effectFailure(e.error));}catch(...){impl_->needsReview=true;impl_->retire();return std::unexpected(Error{Code::Io,"Tracker stopped; row save needs review"});}}
 std::expected<TrackerCatalog,Error> EmbeddedTrackerService::remove(const storage::ProfileLease& lease,std::uint64_t session,TrackerRowKey key,std::stop_token stop){try{impl_->guard(lease,session,true);stopped(stop);impl_->reload();const auto row=impl_->selected(key);stopped(stop);impl_->writeRow(key.sourceIndex,std::nullopt,stop);impl_->torrents.erase(*row.hash);impl_->witnesses.erase(*row.hash);return impl_->view();}catch(const Failure& e){return std::unexpected(impl_->effectFailure(e.error));}catch(...){impl_->needsReview=true;impl_->retire();return std::unexpected(Error{Code::Io,"Tracker removal may have saved; review before retry"});}}
+std::expected<TrackerWebPageGeneratorId, Error> EmbeddedTrackerService::addWebPageGenerator(
+    const storage::ProfileLease& lease, std::uint64_t session, TrackerWebPageGenerator generator) try {
+  impl_->guard(lease, session, true);
+  require(bool(generator), Code::InvalidFormat, "Tracker web generator is missing");
+  require(impl_->webGenerators.size() < 32 && impl_->lastWebGenerator < std::numeric_limits<TrackerWebPageGeneratorId>::max(),
+      Code::Busy, "Tracker web generator capacity exhausted");
+  const auto id = impl_->lastWebGenerator + 1;
+  impl_->webGenerators.emplace(id, std::move(generator));
+  impl_->lastWebGenerator = id;
+  return id;
+} catch (const Failure& e) {
+  return std::unexpected(e.error);
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error{Code::Io, "Cannot register tracker web generator"});
+}
+
+std::expected<void, Error> EmbeddedTrackerService::removeWebPageGenerator(
+    const storage::ProfileLease& lease, std::uint64_t session, TrackerWebPageGeneratorId id) try {
+  impl_->guard(lease, session);
+  require(impl_->webGenerators.erase(id) != 0, Code::Missing, "Tracker web generator is no longer registered");
+  return {};
+} catch (const Failure& e) {
+  return std::unexpected(e.error);
+}
+
 std::expected<void,Error> EmbeddedTrackerService::poll(const storage::ProfileLease& lease,std::uint64_t session){try{impl_->guard(lease,session);if(!impl_->network){return {};}OwnedTrackerEndpoint endpoint(impl_->endpoint);take(endpoint.current(lease,session));impl_->reload();if(!impl_->network){return {};}
   for (auto it=impl_->witnesses.begin(); it!=impl_->witnesses.end();) {
     const auto& [hash,w]=*it;
@@ -536,28 +586,43 @@ std::expected<void,Error> EmbeddedTrackerService::poll(const storage::ProfileLea
       }
       continue;
     }
-    const auto decoded=detail::parseTrackerRequest(request.raw);
+    auto decoded=detail::parseTrackerRequest(request.raw);
     ++impl_->completedRequests;
     if (decoded && decoded->web) {
-      if (expected.webCredentials && expected.webHttpsOnly && !request.tls) {
-        impl_->network->reply(request.id, "HTTP/1.1 403 BAD\r\nContent-Length: 15\r\nConnection: close\r\n\r\nAccess Denied\r\n", current);
-      } else if (expected.webCredentials && !authenticate(*expected.webCredentials, decoded->authorization)) {
-        impl_->network->reply(request.id, unauthorized(), current);
-      } else {
-        impl_->network->reply(request.id, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", current);
+      auto& web = *decoded->web;
+      web.https = request.tls;
+      web.clientAddress = request.address.toString().toStdString();
+      web.clientPort = request.clientPort;
+      web.localAddress = expected.endpoint.numericBind;
+      web.localPort = web.https ? impl_->network->box->tlsPort : impl_->network->box->port;
+      if (expected.webCredentials) {
+        if (expected.webHttpsOnly && !web.https) {
+          impl_->network->reply(request.id, webAccessDenied(403, web.head), current);
+          continue;
+        }
+        auto user = authenticate(*expected.webCredentials, decoded->authorization);
+        if (!user) {
+          impl_->network->reply(request.id, webAccessDenied(401, web.head), current);
+          continue;
+        }
+        web.authenticatedUser = std::move(*user);
       }
+      auto response = impl_->webPage(web, expected);
+      take(endpoint.current(lease, session));
+      impl_->network->reply(request.id, std::move(response), current);
       continue;
     }
+    const bool head = request.raw.starts_with("HEAD ");
     if (expected.credentials && (!decoded || !authenticate(*expected.credentials,decoded->authorization))) {
-      impl_->network->reply(request.id,unauthorized(),current);
+      impl_->network->reply(request.id,webAccessDenied(401, head),current);
       continue;
     }
     const auto response=decoded?detail::trackerResponse(*decoded,request.address,impl_->torrents,expected.wire,now)
         :detail::WireResponse{detail::trackerFailure(decoded.error()),std::nullopt};
     account(request,response);
-    impl_->network->reply(request.id,detail::trackerHttpResponse(response.body),current);
+    impl_->network->reply(request.id,detail::trackerHttpResponse(response.body, head),current);
   }
   return {};
- }catch(const Failure& e){if(impl_->worker==std::this_thread::get_id()){impl_->needsReview=true;impl_->failure=e.error.message;impl_->retire();}return std::unexpected(e.error);}catch(...){impl_->needsReview=true;impl_->retire();return std::unexpected(Error{Code::Io,"Owned tracker request processing failed"});}}
-TrackerCloseReceipt EmbeddedTrackerService::close()noexcept{TrackerCloseReceipt result;if(!impl_||impl_->closed){return {true,true,true,{}};}try{require(impl_->worker==std::this_thread::get_id(),Code::Conflict,"Tracker close requires its owning worker");impl_->retire();result.listenerJoined=result.connectionsJoined=true;try{impl_->checkpoint();}catch(const Failure& e){result.checkpointFailure=e.error;}catch(...){result.checkpointFailure=Error{Code::Io,"Tracker stats checkpoint may need recovery"};}impl_->witnesses.clear();impl_->torrents.clear();impl_->saved.reset();impl_->lease.reset();impl_->closed=true;result.leaseReleased=true;}catch(...){result.checkpointFailure=Error{Code::Io,"Tracker close/checkpoint failed"};}return result;}
+ }catch(const Failure& e){if(impl_->worker==std::this_thread::get_id()&&!impl_->generatingWebPage){impl_->needsReview=true;impl_->failure=e.error.message;impl_->retire();}return std::unexpected(e.error);}catch(...){impl_->needsReview=true;impl_->retire();return std::unexpected(Error{Code::Io,"Owned tracker request processing failed"});}}
+TrackerCloseReceipt EmbeddedTrackerService::close()noexcept{TrackerCloseReceipt result;if(!impl_||impl_->closed){return {true,true,true,{}};}try{require(impl_->worker==std::this_thread::get_id(),Code::Conflict,"Tracker close requires its owning worker");require(!impl_->generatingWebPage,Code::Conflict,"Tracker cannot close inside a web generator");impl_->retire();result.listenerJoined=result.connectionsJoined=true;try{impl_->checkpoint();}catch(const Failure& e){result.checkpointFailure=e.error;}catch(...){result.checkpointFailure=Error{Code::Io,"Tracker stats checkpoint may need recovery"};}impl_->webGenerators.clear();impl_->witnesses.clear();impl_->torrents.clear();impl_->saved.reset();impl_->lease.reset();impl_->closed=true;result.leaseReleased=true;}catch(...){result.checkpointFailure=Error{Code::Io,"Tracker close/checkpoint failed"};}return result;}
 } // namespace biglybtc::tracker

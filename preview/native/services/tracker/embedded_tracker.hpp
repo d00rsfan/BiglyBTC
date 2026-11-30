@@ -3,6 +3,8 @@
 #include "owned_tracker_endpoint.hpp"
 #include "biglybtc/saved_services.hpp"
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <optional>
 #include <stop_token>
 #include <vector>
@@ -48,6 +50,25 @@ struct TrackerCloseReceipt {
   bool listenerJoined=false,connectionsJoined=false,leaseReleased=false;
   std::optional<storage::Error> checkpointFailure;
 };
+struct TrackerWebRequest {
+  std::string target;
+  std::map<std::string, std::string> headers;
+  std::string clientAddress;
+  std::string localAddress;
+  std::string authenticatedUser;
+  std::uint16_t clientPort = 0;
+  std::uint16_t localPort = 0;
+  bool https = false;
+  bool head = false;
+};
+struct TrackerWebResponse {
+  int status = 200;
+  std::map<std::string, std::string> headers;
+  std::string body;
+};
+using TrackerWebPageGenerator = std::function<std::optional<TrackerWebResponse>(const TrackerWebRequest&)>;
+using TrackerWebPageGeneratorId = std::uint64_t;
+
 // Serialized actual profile worker only; socket worker owns no filesystem or
 // source callback authority. open/catalog never bind; no implicit startup.
 class EmbeddedTrackerService final {
@@ -78,6 +99,12 @@ public:
       const storage::ProfileLease&,std::uint64_t,TrackerRowKey,std::stop_token);
   std::expected<TrackerCatalog,storage::Error> remove(
       const storage::ProfileLease&,std::uint64_t,TrackerRowKey,std::stop_token);
+  // Generators run in registration order on the profile worker, after web
+  // authentication. They may decline a request and must return synchronously.
+  std::expected<TrackerWebPageGeneratorId, storage::Error> addWebPageGenerator(
+      const storage::ProfileLease&, std::uint64_t, TrackerWebPageGenerator);
+  std::expected<void, storage::Error> removeWebPageGenerator(
+      const storage::ProfileLease&, std::uint64_t, TrackerWebPageGeneratorId);
   std::expected<void,storage::Error> poll(const storage::ProfileLease&,std::uint64_t);
   // Drops source aliases only after owned listener/connections join. Saved stats
   // checkpoint failure remains auxiliary and never fabricates a successful save.

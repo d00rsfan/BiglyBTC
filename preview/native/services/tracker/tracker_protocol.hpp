@@ -12,7 +12,8 @@ struct WirePolicy {
   bool compact=true,sendPeerIds=true,keyEnabled=true,fullScrape=true;
 };
 struct WireRequest {
-  bool announce=false,fullScrape=false,compact=false,noPeerId=false,udp=false,web=false;
+  bool announce=false,fullScrape=false,compact=false,noPeerId=false,udp=false;
+  std::optional<TrackerWebRequest> web;
   std::vector<std::string> hashes;
   std::string peerId,event,key;
   std::optional<std::string> ip;
@@ -21,6 +22,8 @@ struct WireRequest {
   std::int64_t uploaded=0,downloaded=0,left=0,numWant=-1;
 };
 std::expected<WireRequest,std::string> parseTrackerRequest(std::string_view raw);
+bool validTrackerWebHeaderValue(std::string_view);
+std::optional<std::string> trackerWebHttpResponse(const TrackerWebResponse&, bool head);
 struct WirePeer {
   std::string id,key;QHostAddress address;std::uint16_t port=0;
   std::int64_t uploaded=0,downloaded=0,left=0;
@@ -59,5 +62,5 @@ WireResponse trackerResponse(const WireRequest&,const QHostAddress&,
     std::map<std::string,WireTorrent>&,const WirePolicy&,
     std::chrono::steady_clock::time_point);
 std::string trackerFailure(std::string_view);
-std::string trackerHttpResponse(std::string_view body);
+std::string trackerHttpResponse(std::string_view body, bool head = false);
 } // namespace biglybtc::tracker::detail
