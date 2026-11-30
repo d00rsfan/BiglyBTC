@@ -499,7 +499,7 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
   require(limit.id==2&&limit.maximumDownloads==2&&limit.maximumSeeds==1&&!limit.strict,
       "Preserve the active download, seed, and strictness settings when restoring a tagged item");
 
-  const std::array<std::string, 2> manualTags{"Kept", "Saved"};
+  const std::array<std::string, 5> manualTags{privateUseTag, "Saved", supplementaryTag, "Kept", "Saved"};
   const bool interruptArchive = interrupt && *interrupt != storage::DownloadArchiveRestoreStage::TagsPublished;
   {
     auto lease = storage::ProfileLease::acquire(root);
@@ -517,8 +517,8 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
     }
     const auto catalogAfter = storage::readDownloadArchive(*lease);
     require(catalogAfter && catalogAfter->stubs.size() == 1 && catalogAfter->stubs.front().hash == hash
-        && catalogAfter->stubs.front().metadata.tags == std::vector<std::string>{"Kept", "Saved"},
-        "Archive the original identity and manual tag names");
+        && catalogAfter->stubs.front().metadata.tags == std::vector<std::string>{"Kept", "Saved", supplementaryTag, privateUseTag},
+        "Archive the original identity and manual tag names sorted by Java UTF-16 order");
     require(!storage::hasPendingArchiveRestore(*lease) && !std::filesystem::exists(active / stateName)
         && read(archived / stateName) == state && read(archived / nested / "kept.bin") == "auxiliary bytes"
         && read(root / "fixture.bin") == "payload", "Archive verified state and auxiliary bytes while preserving payload files");

@@ -183,7 +183,17 @@ std::expected<DownloadArchiveExportRecord, Error> prepareArchiveExportRecord(con
   if (const auto tracker = text(document.root(), "announce"); tracker && !tracker->empty() && !tracker->starts_with("dht:")) {
     stub += "2:tr" + bytes(*tracker);
   }
-  const std::set<std::string_view> tags(manualTags.begin(), manualTags.end());
+  const auto javaOrder = [](std::string_view left, std::string_view right) {
+    // Java compares UTF-16 units. Supplementary characters start with a
+    // surrogate and sort before U+E000 through U+FFFF.
+    const auto rank = [](unsigned char byte) -> int {
+      if (byte >= 0xEE && byte <= 0xEF) { return byte + 5; }
+      if (byte >= 0xF0 && byte <= 0xF4) { return byte - 2; }
+      return byte;
+    };
+    return std::ranges::lexicographical_compare(left, right, std::ranges::less{}, rank, rank);
+  };
+  const std::set<std::string_view, decltype(javaOrder)> tags(manualTags.begin(), manualTags.end(), javaOrder);
   if (!tags.empty()) {
     stub += "1:tl";
     for (const auto tag : tags) { stub += bytes(tag); }
