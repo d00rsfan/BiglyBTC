@@ -172,13 +172,35 @@ private slots:
     QCOMPARE(read(zero.leaf()),QByteArray(40,'0')+'\n'); QVERIFY(zeroKey->snapshot().root);
     QVERIFY(*zeroKey->snapshot().root==biglybtc::storage::MainlineIdentityKey{});
   }
-  void disabledMissingDirectoriesAndRandomFailureHaveNoPublication() {
-    Fixture missing(false); auto noDirs=Source::createMissing(*missing.lease,"mldht"); QVERIFY(!noDirs);
-    QCOMPARE(noDirs.error().code,Code::Missing); QCOMPARE(randomCalls,0); QVERIFY(!QFile::exists(missing.profile+"/plugins"));
+  void freshProfileCreatesPrivateMainlineDirectoriesAndIdentity() {
+    Fixture p(false);
+    struct Mask {
+      mode_t old = ::umask(0002);
+      ~Mask() { ::umask(old); }
+    } mask;
+    auto created = Source::createMissing(*p.lease, "mldht", true, observe);
+    QVERIFY2(created, created ? "" : created.error().message.c_str());
+    QVERIFY(created->validate(*p.lease));
+    QCOMPARE(created->snapshot().state, State::Imported);
+    for (const auto& path : {p.profile + "/plugins", p.directory}) {
+      const auto actual = snapshot(path);
+      QVERIFY(S_ISDIR(actual.stamp.st_mode));
+      QCOMPARE(actual.stamp.st_mode & 07777, mode_t{0700});
+    }
+    QCOMPARE(read(p.leaf()).size(), 41);
+    QVERIFY(randomCalls > 0 && !QFile::exists(p.pending()));
+    QVERIFY(stages == std::vector<Stage>({Stage::PendingSynced, Stage::PrimaryPublished}));
+  }
+  void disabledCreationAndRandomFailureHaveNoIdentityPublication() {
+    Fixture missing(false);
+    auto noDirs = Source::createMissing(*missing.lease, "mldht", false);
+    QVERIFY(!noDirs);
+    QCOMPARE(noDirs.error().code, Code::Unsupported);
+    QVERIFY(!QFile::exists(missing.profile + "/plugins"));
     Fixture p; write(p.leaf(),"malformed original\n"); const auto old=snapshot(p.leaf());
     auto disabled=Source::createMissing(*p.lease,"../unsafe",false); QVERIFY(!disabled);
     QCOMPARE(disabled.error().code,Code::Unsupported); QCOMPARE(randomCalls,0); QVERIFY(same(old,snapshot(p.leaf())));
-    Fixture randomFailure; randomMode=Random::Fail; auto failed=Source::createMissing(*randomFailure.lease,"mldht"); QVERIFY(!failed);
+    Fixture randomFailure(false); randomMode=Random::Fail; auto failed=Source::createMissing(*randomFailure.lease,"mldht"); QVERIFY(!failed);
     QCOMPARE(failed.error().code,Code::Io); QVERIFY(!QFile::exists(randomFailure.leaf())); QVERIFY(!QFile::exists(randomFailure.pending()));
   }
   void existingPrimaryKindsAreNeverReplaced_data() {
