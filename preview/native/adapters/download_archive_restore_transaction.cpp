@@ -968,6 +968,36 @@ void commit(const ProfileLease& lease, const Plan& plan, std::stop_token stop, D
 }
 } // namespace
 
+void detail::restoreRelocatedArchiveMetainfo(const ProfileLease& lease, DownloadArchiveRestoreSource& source) try {
+  const auto* saved = source.inventoryRow.find("torrent");
+  if (!saved || saved->type != core::Node::Type::Bytes || saved->bytes.empty()
+      || saved->bytes.find('\0') != std::string_view::npos) { return; }
+  const auto original = platform::pathFromUtf8(saved->bytes);
+  if (!original.is_absolute()) { return; }
+  const auto leaf = original.filename();
+  validateMetainfoLeaf(leaf);
+  std::error_code error;
+  if (fs::exists(original, error) || error) { return; }
+  const auto directory = configuredMetainfoDirectory(lease);
+  if (!directory) { return; }
+  const auto held = openConfiguredMetainfoDirectory(*directory);
+  const auto candidate = capture(held.get(), leaf);
+  if (!candidate.bytes) { return; }
+  const auto document = EncodedDocument::parse(*candidate.bytes, compatibleConfigLimits());
+  if (!document) { return; }
+  const auto identity = digestOriginalTorrentIdentity(document->document());
+  if (!identity || identity->full != source.identity.full || identity->selected != source.identity.selected
+      || !validateOriginalTorrentKey(*identity, source.identity.originalKey) || !candidate.stillHeld()) { return; }
+  const auto path = platform::pathToUtf8(*directory / leaf);
+  require(source.inventoryRow.replaceValue("torrent", std::to_string(path.size()) + ':' + path).has_value(),
+      ErrorCode::InvalidFormat, "Cannot save the relocated archive metainfo path");
+} catch (const Error&) {
+  // The active state contains metainfo. An unreadable optional backup path must
+  // leave the original inventory path intact and allow restoration to proceed.
+} catch (const fileop::Failure&) {
+} catch (const fs::filesystem_error&) {
+}
+
 std::expected<void, Error> restoreArchivedDownload(const ProfileLease& lease, const core::TorrentHash& hash,
     std::stop_token stop, DownloadArchiveRestoreObserver observer, const TagManagerStartupMode* tagMode,
     bool markRestored) try {

@@ -351,6 +351,7 @@ std::expected<DownloadArchiveRestoreEdits, Error> prepareDownloadArchiveRestore(
     requireAbsent(active.get(), name + suffix, "Active state already exists for the archived torrent");
   }
   checkCache(active.get(), source.identity);
+  restoreRelocatedArchiveMetainfo(lease, source);
   const auto empty = core::Document::parse("d9:downloadslee", compatibleConfigLimits()).value();
   auto inventoryAfter = addInventoryRow(inventory ? inventory->document() : empty, source.inventoryRow, source.identity);
   auto archiveAfter = removeArchiveRow(source.configuration.document(), source.rowIndex);

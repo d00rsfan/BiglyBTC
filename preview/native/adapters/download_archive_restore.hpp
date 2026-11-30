@@ -32,6 +32,8 @@ struct DownloadArchiveRestoreSource {
 std::expected<DownloadArchiveRestoreSource, Error> readDownloadArchiveRestoreSource(
     const ProfileLease&, const core::TorrentHash&, std::stop_token = {});
 
+void restoreRelocatedArchiveMetainfo(const ProfileLease&, DownloadArchiveRestoreSource&);
+
 struct DownloadArchiveRestoreEdits {
   DownloadArchiveRestoreSource source;
   StateDescriptor activeDirectory;

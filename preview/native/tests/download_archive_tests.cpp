@@ -367,8 +367,10 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
   }
 }
 
+enum class MovedMetainfo { None, Valid, Foreign, OriginalStillPresent };
+
 void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt, bool existingMarker = false,
-    bool deleteMetainfo = false, bool externalMetainfo = false) {
+    bool deleteMetainfo = false, bool externalMetainfo = false, MovedMetainfo moved = MovedMetainfo::None) {
   QTemporaryDir work;
   std::optional<QTemporaryDir> external;
   std::optional<std::filesystem::path> externalMetadata;
@@ -417,6 +419,17 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
   const auto useRussian = existingMarker || interrupt == storage::DownloadArchiveRestoreStage::TagsPublished;
   const std::string markerName = useRussian ? "Восстановлено" : "Restored";
   if (useRussian) { write(root / "biglybt.config", "d6:locale5:ru_RUe"); }
+  const auto movedDirectory = root / "new torrents";
+  if (moved != MovedMetainfo::None) {
+    std::filesystem::create_directory(movedDirectory);
+    write(root / "biglybt.config", "d33:General_sDefaultTorrent_Directory" + encode(platform::pathToUtf8(movedDirectory)) + 'e');
+    write(movedDirectory / "original.torrent", moved == MovedMetainfo::Foreign
+        ? std::string(state).replace(state.find("fixture.bin"), 11, "foreign.bin") : state);
+    if (moved == MovedMetainfo::OriginalStillPresent) {
+      std::filesystem::create_directory(directory);
+      write(directory / "original.torrent", state);
+    }
+  }
   const std::string markerRecord = existingMarker ? "1:3d1:cd3:pubi1ee1:n" + encode(markerName) + "1:olee" : "";
   write(root / "tag.config", "d1:3d1:1d1:cd11:pp.untaggedi1ee1:n4:Auto1:olee"
       "1:2d1:cd6:b.downl4:2048e4:b.upl2:17e6:rl.alsi0e9:rl.maxadli2e9:rl.maxacdi1ee1:n4:Kept1:olee" + markerRecord + "ee");
@@ -444,6 +457,10 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
   const auto saved = core::readLibrary(*inventory);
   require(saved && saved->downloads.size() == 1 && saved->downloads.front().hash == hash
       && saved->downloads.front().startup == core::StartupState::Stopped, "Restore one stopped original row");
+  const auto expectedMetainfo = moved == MovedMetainfo::Valid
+      ? platform::pathToUtf8(std::filesystem::canonical(movedDirectory) / "original.torrent") : metadata;
+  require(saved->downloads.front().torrentFile == expectedMetainfo,
+      "Restore a verified moved metainfo path and preserve existing or unmatched paths");
   require(read(root / storage::DownloadArchiveFile) == "d4:note4:kept5:stubslee",
       "Remove only the archived row and preserve other catalog fields");
   require(read(active / stateName) == state && read(active / nested / "kept.bin") == "auxiliary bytes"
@@ -740,6 +757,10 @@ int main(int argc, char** argv) try {
   verifyDataDiscard(false,false,ArchiveFolderCase::IgnoreTurkish);
   verifyRestore({});
   verifyRestore({}, true);
+  verifyRestore({}, false, false, false, MovedMetainfo::OriginalStillPresent);
+  verifyRestore({}, false, false, false, MovedMetainfo::Foreign);
+  verifyRestore({}, false, false, false, MovedMetainfo::Valid);
+  verifyRestore(storage::DownloadArchiveRestoreStage::JournalSynced, false, false, false, MovedMetainfo::Valid);
   verifyRestore({},false,true);
   verifyRestore(storage::DownloadArchiveRestoreStage::CatalogPublished,false,true);
   verifyRestore({},false,true,true);
