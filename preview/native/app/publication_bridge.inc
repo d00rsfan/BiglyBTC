@@ -38,10 +38,57 @@ ui::PublicationCatalogPresentation SessionBridge::readPublicationCatalog(ui::Pub
  return p;
 }
 bool SessionBridge::publicationCatalog(ui::PublicationCatalogKey key){if(profileClosed_||closingSession_||busy_||guiPublicationCatalog_||!key.session||!key.page||!key.request||key.session!=publishedColumnLayoutSession_){return false;}guiPublicationCatalog_=key;QPointer<SessionBridge> alive(this);const auto accepted=dispatch([this,key](std::stop_token stop){auto p=std::make_shared<ui::PublicationCatalogPacket>();p->key=key;try{checkpoint(stop);if(!host_||host_->columnLayoutSession!=key.session||key.request<=host_->publicationLastRequest){throw Failure{{storage::ErrorCode::Conflict,"Service catalog request is stale"}};}host_->publicationLastRequest=key.request;p=std::make_shared<ui::PublicationCatalogPacket>(*readPublicationCatalog(key));}catch(const Failure& e){p->warning=text(e.error.message);}catch(...){p->warning=tr("Owned service catalog could not be read");}QMetaObject::invokeMethod(this,[this,p]{QPointer<SessionBridge> guard(this);finishPublicationDispatch();if(guard){deliverPublicationCatalog(p);}},Qt::QueuedConnection);},false);if(alive&&!accepted){guiPublicationCatalog_.reset();}return accepted;}
+void SessionBridge::beginSharePublication(sharing::SavedShareHandle actual, ui::PublicationPacket& packet,
+    std::stop_token token, bool& savedMutationEntered) {
+  const auto session = host_->columnLayoutSession;
+  if (!host_->engine || !host_->engine->managedAvailable()) {
+    throw Failure{{storage::ErrorCode::Unsupported, "The actual managed seed owner is unavailable"}};
+  }
+  const auto& descriptor=actual.description();
+  const auto library=take(storage::readLibraryView(host_->lease));const auto existing=std::ranges::find_if(library.items,[&](const auto& v){return v.saved.hash&&*v.saved.hash==descriptor.hash;});std::optional<storage::ExistingStoppedPublicSubscriptionTarget> stoppedTarget;if(existing!=library.items.end()){stoppedTarget.emplace(take(storage::ExistingStoppedPublicSubscriptionTarget::captureSharingVerified(host_->lease,actual.metadata(),descriptor.intakeDestination,session,token)));}
+
+  const auto controllersAvailable=[&]{
+   if(!stoppedTarget){take(host_->subscriptionTargetAvailable(descriptor.hash));return;}
+   // This actual storage-built stopped/full-verified target is not a hash or
+   // cached map grant. Its current proof includes the exact saved intent.
+   take(stoppedTarget->current(host_->lease,session));const auto& hash=stoppedTarget->images().hash;
+   const auto refused=[] {throw Failure{{storage::ErrorCode::Conflict,"The sharing target is still controlled by a live or pending operation"}};};
+   if(hash!=descriptor.hash||host_->i2p||host_->mixed||host_->fileRecoveryRequired||host_->recoveryDrainStarted){refused();}
+   const auto key=hash.hex();if(host_->pendingIntents.contains(key)||host_->pendingTargets.contains(key)||host_->privateImports.contains(key)||host_->allocationPending.contains(key)){refused();}
+   // verifiedSeedPending also contains saved retry bookkeeping after actual
+   // retirement/reopen. The captured intent is validated above; actual owners
+   // below must still be absent, including retired-but-unforgotten statuses.
+   if(!host_->engine||!host_->engine->managedAvailable()){refused();}
+   for(const auto& row:host_->engine->managedDownloads()){if(row.hash==hash){refused();}}
+   for(const auto& row:host_->engine->pendingMagnets()){if(row.hash==hash){refused();}}
+  };controllersAvailable();
+  if(existing==library.items.end()){std::vector<compat::FilePolicy> files;for(const auto& file:actual.metadata().layout().files){files.push_back({file.padding,0});}storage::IntakeHistoryOutcome history;take(host_->publishTarget(descriptor.hash,[&]()->std::expected<void,storage::Error>{auto current=actual.current(host_->lease,session);if(!current){return std::unexpected(current.error());}auto gate=host_->lease.sourceAccess();if(!gate||gate->revision()!=*current||token.stop_requested()){return std::unexpected(storage::Error{storage::ErrorCode::Cancelled,"Share changed or publication cancelled before import"});}savedMutationEntered=true;auto imported=storage::importTorrentWithFileOptions(host_->lease,actual.metadata(),descriptor.intakeDestination,true,files,nullptr,false,token,{},false,false,false,std::nullopt,std::nullopt,true,std::nullopt,core::ExistingVerificationGoal::FullTorrent,core::TorrentAllocationMode::None,storage::TorrentIntakeNetwork::Public,&history);if(!imported){return std::unexpected(imported.error());}if(*imported!=descriptor.hash){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Share intake identity changed"});}return {};}));host_->publicationImported=true;packet.committed=true;static_cast<void>(host_->consumeHistoryIntake(std::move(history),token));}
+  take(actual.current(host_->lease,session));controllersAvailable();
+  if(stoppedTarget){
+   const auto intent=take(storage::readVerifiedSeedIntent(host_->lease,descriptor.hash));if(!intent){throw Failure{{storage::ErrorCode::Conflict,"The captured sharing verification intent disappeared"}};}
+   if(intent->state==storage::VerifiedSeedState::Released){
+    take(host_->publishTarget(descriptor.hash,[&]()->std::expected<void,storage::Error>{
+     const auto current=actual.current(host_->lease,session);if(!current){return std::unexpected(current.error());}auto gate=host_->lease.sourceAccess();
+     if(!gate||gate->revision()!=*current||token.stop_requested()){return std::unexpected(storage::Error{storage::ErrorCode::Cancelled,"Share changed or retry cancelled before its saved verification reset"});}
+     const auto bound=stoppedTarget->current(host_->lease,session);if(!bound){return std::unexpected(bound.error());}if(token.stop_requested()){return std::unexpected(storage::Error{storage::ErrorCode::Cancelled,"Share retry cancelled before its saved verification reset"});}
+     savedMutationEntered=true;return storage::resetVerifiedSeedForRetry(host_->lease,descriptor.hash);
+    }));packet.committed=true;host_->publicationImported=true; /* Accepted saved change, including a genuine retry reset. */stoppedTarget.reset();
+   }
+  }
+  checkpoint(token);
+  auto retained = std::make_unique<sharing::SavedShareHandle>(std::move(actual));
+  take(retained->current(host_->lease, session));
+  take(host_->startPublic({.hash=retained->description().hash,.verifyExisting=true}));
+  host_->publishingShare = std::move(retained);
+  host_->publicationStopping = false;
+  host_->publicationRemove = false;
+  packet.state = ui::PublicationState::Started;
+  packet.message = tr("Share imported stopped; the actual engine is checking existing payload before seeding and tracker registration.");
+}
 bool SessionBridge::publicationCommand(ui::PublicationCommand command){
  if(profileClosed_||closingSession_||busy_||guiPublication_||!command.receiver||command.receiver->stop_requested()||!command.key.session||!command.key.page||!command.key.request||command.key.session!=publishedColumnLayoutSession_){return false;}guiPublication_=command;startingPublication_=true;QPointer<SessionBridge> alive(this);
  const bool accepted=dispatch([this,command](std::stop_token stop){auto p=std::make_shared<ui::PublicationPacket>();p->key=command.key;bool savedMutationEntered=false;try{
-  checkpoint(stop);if(!host_||host_->columnLayoutSession!=command.key.session||command.key.request<=host_->publicationLastRequest||host_->publicationCommand){throw Failure{{storage::ErrorCode::Busy,"An owned publication operation is active or stale"}};}host_->publicationLastRequest=command.key.request;host_->publicationImported=false;host_->publicationCancelled=false;host_->publicationQueueDeadline.reset();
+  checkpoint(stop);if(!host_||host_->columnLayoutSession!=command.key.session||command.key.request<=host_->publicationLastRequest||host_->publicationCommand||host_->publishingShare){throw Failure{{storage::ErrorCode::Busy,"An owned publication operation is active or stale"}};}host_->publicationLastRequest=command.key.request;host_->publicationImported=false;host_->publicationCancelled=false;host_->publicationQueueDeadline.reset();
   if(!host_->normalNetwork||host_->privateOnly()||host_->coexistence()||host_->fileRecoveryRequired||host_->recoveryDrainStarted){throw Failure{{storage::ErrorCode::Unsupported,"Owned publication requires an available normal Public profile"}};}take(storage::requireNoPendingSubscriptionAcquisition(host_->lease));if(storage::hasPendingFileOperation(host_->lease)||storage::hasPendingCategoryDeletion(host_->lease)||storage::hasPendingTorrentIntake(host_->lease)||storage::hasPendingOriginalCompaction(host_->lease)){throw Failure{{storage::ErrorCode::Conflict,"Finish profile recovery before publication"}};}
   const bool shares=command.key.kind==ui::PublicationKind::Shares;if(command.key.catalogGeneration!=(shares?host_->shareCatalogUi:host_->trackerCatalogUi)){throw Failure{{storage::ErrorCode::Conflict,"Refresh the displayed service catalog before acting"}};}
   using Action=ui::PublicationAction;const bool shareAction=command.key.action==Action::ReviewFile||command.key.action==Action::ReviewDirectory||command.key.action==Action::PublishShare||command.key.action==Action::StopShare||command.key.action==Action::RemoveShare||command.key.action==Action::RecoverShares;if(shares!=shareAction){throw Failure{{storage::ErrorCode::Conflict,"The action does not belong to this displayed service"}};}
@@ -89,39 +136,8 @@ bool SessionBridge::publicationCommand(ui::PublicationCommand command){
         retained=host_->sharing().retainShare(host_->lease,command.key.session,selected,generation);
       }
     }
-    auto actual=take(std::move(retained));
-    const auto& descriptor=actual.description();
-    const auto library=take(storage::readLibraryView(host_->lease));const auto existing=std::ranges::find_if(library.items,[&](const auto& v){return v.saved.hash&&*v.saved.hash==descriptor.hash;});std::optional<storage::ExistingStoppedPublicSubscriptionTarget> stoppedTarget;if(existing!=library.items.end()){stoppedTarget.emplace(take(storage::ExistingStoppedPublicSubscriptionTarget::captureSharingVerified(host_->lease,actual.metadata(),descriptor.intakeDestination,command.key.session,token)));}
-
-    const auto controllersAvailable=[&]{
-     if(!stoppedTarget){take(host_->subscriptionTargetAvailable(descriptor.hash));return;}
-     // This actual storage-built stopped/full-verified target is not a hash or
-     // cached map grant. Its current proof includes the exact saved intent.
-     take(stoppedTarget->current(host_->lease,command.key.session));const auto& hash=stoppedTarget->images().hash;
-     const auto refused=[] {throw Failure{{storage::ErrorCode::Conflict,"The sharing target is still controlled by a live or pending operation"}};};
-     if(hash!=descriptor.hash||host_->i2p||host_->mixed||host_->fileRecoveryRequired||host_->recoveryDrainStarted){refused();}
-     const auto key=hash.hex();if(host_->pendingIntents.contains(key)||host_->pendingTargets.contains(key)||host_->privateImports.contains(key)||host_->allocationPending.contains(key)){refused();}
-     // verifiedSeedPending also contains saved retry bookkeeping after actual
-     // retirement/reopen. The captured intent is validated above; actual owners
-     // below must still be absent, including retired-but-unforgotten statuses.
-     if(!host_->engine||!host_->engine->managedAvailable()){refused();}
-     for(const auto& row:host_->engine->managedDownloads()){if(row.hash==hash){refused();}}
-     for(const auto& row:host_->engine->pendingMagnets()){if(row.hash==hash){refused();}}
-    };controllersAvailable();
-    if(existing==library.items.end()){std::vector<compat::FilePolicy> files;for(const auto& file:actual.metadata().layout().files){files.push_back({file.padding,0});}storage::IntakeHistoryOutcome history;take(host_->publishTarget(descriptor.hash,[&]()->std::expected<void,storage::Error>{auto current=actual.current(host_->lease,command.key.session);if(!current){return std::unexpected(current.error());}auto gate=host_->lease.sourceAccess();if(!gate||gate->revision()!=*current||token.stop_requested()){return std::unexpected(storage::Error{storage::ErrorCode::Cancelled,"Share changed or publication cancelled before import"});}savedMutationEntered=true;auto imported=storage::importTorrentWithFileOptions(host_->lease,actual.metadata(),descriptor.intakeDestination,true,files,nullptr,false,token,{},false,false,false,std::nullopt,std::nullopt,true,std::nullopt,core::ExistingVerificationGoal::FullTorrent,core::TorrentAllocationMode::None,storage::TorrentIntakeNetwork::Public,&history);if(!imported){return std::unexpected(imported.error());}if(*imported!=descriptor.hash){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Share intake identity changed"});}return {};}));host_->publicationImported=true;p->committed=true;static_cast<void>(host_->consumeHistoryIntake(std::move(history),token));}
-    take(actual.current(host_->lease,command.key.session));controllersAvailable();
-    if(stoppedTarget){
-     const auto intent=take(storage::readVerifiedSeedIntent(host_->lease,descriptor.hash));if(!intent){throw Failure{{storage::ErrorCode::Conflict,"The captured sharing verification intent disappeared"}};}
-     if(intent->state==storage::VerifiedSeedState::Released){
-      take(host_->publishTarget(descriptor.hash,[&]()->std::expected<void,storage::Error>{
-       const auto current=actual.current(host_->lease,command.key.session);if(!current){return std::unexpected(current.error());}auto gate=host_->lease.sourceAccess();
-       if(!gate||gate->revision()!=*current||token.stop_requested()){return std::unexpected(storage::Error{storage::ErrorCode::Cancelled,"Share changed or retry cancelled before its saved verification reset"});}
-       const auto bound=stoppedTarget->current(host_->lease,command.key.session);if(!bound){return std::unexpected(bound.error());}if(token.stop_requested()){return std::unexpected(storage::Error{storage::ErrorCode::Cancelled,"Share retry cancelled before its saved verification reset"});}
-       savedMutationEntered=true;return storage::resetVerifiedSeedForRetry(host_->lease,descriptor.hash);
-      }));p->committed=true;host_->publicationImported=true; /* Accepted saved change, including a genuine retry reset. */stoppedTarget.reset();
-     }
-    }
-    checkpoint(token);take(actual.current(host_->lease,command.key.session));take(host_->startPublic({.hash=descriptor.hash,.verifyExisting=true}));host_->publishingShare=std::make_unique<sharing::SavedShareHandle>(std::move(actual));host_->publicationCommand=command;host_->publicationStopping=false;host_->publicationRemove=false;p->state=ui::PublicationState::Started;p->committed=p->committed||host_->publicationImported;p->message=tr("Share imported stopped; the actual engine is checking existing payload before seeding and tracker registration.");
+    beginSharePublication(take(std::move(retained)), *p, token, savedMutationEntered);
+    host_->publicationCommand=command;
    }else{throw Failure{{storage::ErrorCode::Unsupported,"Unsupported share action"}};}
   }else{if(!host_->trackerCatalog||!command.row||command.row>host_->trackerCatalog->rows.size()){throw Failure{{storage::ErrorCode::Conflict,"The selected tracker key is stale"}};}const auto row=host_->trackerCatalog->rows[static_cast<std::size_t>(command.row-1)].key;if(command.key.action==A::StartHost){static_cast<void>(take(host_->tracker().start(host_->lease,command.key.session,row,token)));}else if(command.key.action==A::StopHost){static_cast<void>(take(host_->tracker().stop(host_->lease,command.key.session,row,token)));}else if(command.key.action==A::RemoveHost){static_cast<void>(take(host_->tracker().remove(host_->lease,command.key.session,row,token)));}else{throw Failure{{storage::ErrorCode::Unsupported,"Unsupported tracker action"}};}p->state=ui::PublicationState::Completed;p->message=tr("Actual tracker registration updated.");}
  }catch(const Failure& e){p->state=e.error.code==storage::ErrorCode::Cancelled?ui::PublicationState::Cancelled:ui::PublicationState::Rejected;p->message=text(e.error.message);if(p->committed){p->message=tr("Accepted saved library/share changes are retained. This action did not finish: %1").arg(p->message);}notePublicationUncertainty(*p);}catch(...){p->message=tr("Owned publication action failed; inspect recovery state before retrying.");}
@@ -150,6 +166,58 @@ bool SessionBridge::confirmPublication(ui::PublicationConfirmation confirm){
  QMetaObject::invokeMethod(this,[this,p]{QPointer<SessionBridge> guard(this);finishPublicationDispatch();if(guard){deliverPublication(p);}},Qt::QueuedConnection);
  },false);if(alive&&!accepted){startingPublication_=false;}return accepted;
 }
+void SessionBridge::pollShareRescan(std::stop_token stop) {
+  if (!host_->normalNetwork || !host_->trackerService || host_->fileRecoveryRequired ||
+      host_->recoveryDrainStarted || host_->privateOnly() || host_->coexistence() || stop.stop_requested()) { return; }
+  const auto session = host_->columnLayoutSession;
+  bool attemptedSeed = false;
+  try {
+    const auto endpoint = host_->trackerService->endpoint(host_->lease, session);
+    if (!endpoint) { return; }
+    if (host_->rescanSeed) {
+      const auto prior = std::ranges::find_if(host_->publishedShares, [&](const auto& share) {
+        return share.second->description().selected.file == host_->rescanSeed->file;
+      });
+      if (prior != host_->publishedShares.end() && !host_->retiringShares.contains(prior->first)) {
+        if (prior->second->description().selected.cacheFile == host_->rescanSeed->cacheFile) { host_->finishRescanSeed(); }
+        return;
+      }
+      if (!host_->engine || !host_->engine->managedAvailable()) { return; }
+      if (!storage::requireNoPendingSubscriptionAcquisition(host_->lease) || guardedLibraryRecovery(host_->lease) ||
+          storage::hasPendingTorrentIntake(host_->lease) || storage::hasPendingOriginalCompaction(host_->lease)) { return; }
+      attemptedSeed = true;
+      if (prior != host_->publishedShares.end()) {
+        throw Failure{{storage::ErrorCode::Conflict, "Retire the former share before publishing its replacement"}};
+      }
+      const auto catalog = take(host_->sharing().catalog(host_->lease, session));
+      auto handle = take(host_->sharing().retainShare(host_->lease, session, *host_->rescanSeed, catalog.generation));
+      ui::PublicationPacket packet;
+      bool savedMutationEntered = false;
+      beginSharePublication(std::move(handle), packet, stop, savedMutationEntered);
+      return;
+    }
+
+    auto scan = host_->sharing().pollRescan(host_->lease, session, *endpoint, std::chrono::steady_clock::now(), stop);
+    if (scan && *scan) {
+      host_->shareCatalog.reset();
+      host_->shareCatalogUi = 0;
+      if ((*scan)->truth == sharing::ShareMutationTruth::Committed && (*scan)->selected) {
+        host_->rescanSeed = std::move((*scan)->selected);
+      } else {
+        reportIdlePollFailure(session, text((*scan)->message));
+      }
+    } else if (!scan && scan.error().code != storage::ErrorCode::Cancelled && scan.error().code != storage::ErrorCode::Conflict) {
+      qWarning("Saved share rescan: %s", scan.error().message.c_str());
+    }
+  } catch (const Failure& error) {
+    host_->publicationImported = false;
+    reportIdlePollFailure(session, tr("Saved share rescan could not start seeding: %1").arg(text(error.error.message)));
+    if (attemptedSeed && !stop.stop_requested()) {
+      try { host_->finishRescanSeed(); }
+      catch (const Failure& failure) { reportIdlePollFailure(session, text(failure.error.message)); }
+    }
+  }
+}
 void SessionBridge::pollPublications(std::stop_token stop){
  if(!host_){return;}if(host_->trackerService){const auto polled=host_->trackerService->poll(host_->lease,host_->columnLayoutSession);if(!polled){reportIdlePollFailure(host_->columnLayoutSession,text(polled.error().message));}}
  // Background ownership is independent of retired GUI tokens; actual source
@@ -161,37 +229,30 @@ void SessionBridge::pollPublications(std::stop_token stop){
    if(!it->second->current(host_->lease,host_->columnLayoutSession)){
     static_cast<void>(take(host_->libraryCommand(hash,core::DownloadAction::Stop)));if(host_->engine){take(host_->engine->stopManaged(hash));}
     auto catalog=take(host_->tracker().catalog(host_->lease,host_->columnLayoutSession));if(catalog.saved){for(const auto& saved:catalog.saved->records){if(!saved.hash){continue;}const auto actual=core::TorrentHash::parse(*saved.hash);if(!actual||*actual!=hash){continue;}for(const auto& row:catalog.rows){if(row.key.sourceIndex==saved.sourceIndex&&row.serving){static_cast<void>(take(host_->tracker().stop(host_->lease,host_->columnLayoutSession,row.key,{})));break;}}}}
-    bool retained=false;if(host_->engine){for(const auto& row:host_->engine->managedDownloads()){if(row.hash==hash){retained=row.retained;break;}}if(!retained){static_cast<void>(host_->consumeHistoryCompletions({},true));take(host_->engine->forgetManaged(hash));}}
-    if(!retained){host_->retiringShares.erase(it->first);erase=true;}
+    if (host_->engine) {
+      const auto active = host_->engine->managedDownloads();
+      const auto former = std::ranges::find(active, hash, &engine::ManagedDownloadStatus::hash);
+      if (former != active.end()) {
+        if (former->retained) { ++it; continue; }
+        static_cast<void>(host_->consumeHistoryCompletions({},true));
+        take(host_->engine->forgetRevokedSharedSeed(hash, former->admission));
+      }
+    }
+    host_->retiringShares.erase(it->first);
+    erase = true;
    }
   }catch(const Failure& error){host_->retiringShares.insert(it->first);reportIdlePollFailure(host_->columnLayoutSession,tr("Owned share source changed; retirement needs explicit review: %1").arg(text(error.error.message)));}
   if(erase){it=host_->publishedShares.erase(it);}else{++it;}
  }
- if (!host_->publicationCommand) {
-   if (host_->normalNetwork && host_->trackerService && !host_->fileRecoveryRequired && !stop.stop_requested()) {
-     try {
-       const auto session = host_->columnLayoutSession;
-       auto endpoint = host_->trackerService->endpoint(host_->lease, session);
-       if (endpoint) {
-         const auto scan = host_->sharing().pollRescan(host_->lease, session, *endpoint, std::chrono::steady_clock::now(), stop);
-         if (scan && *scan) {
-           host_->shareCatalog.reset();
-           QMetaObject::invokeMethod(this, [this, session, message = text((*scan)->message)] {
-             if (!profileClosed_ && session == publishedColumnLayoutSession_) { emit messageReady(message); }
-           }, Qt::QueuedConnection);
-         } else if (!scan && scan.error().code != storage::ErrorCode::Cancelled && scan.error().code != storage::ErrorCode::Conflict) {
-           qWarning("Saved share rescan: %s", scan.error().message.c_str());
-         }
-       }
-     } catch (const Failure& error) {
-       qWarning("Saved share rescan: %s", error.error.message.c_str());
-     }
-   }
+ if (!host_->publicationCommand && !host_->publishingShare) {
+   pollShareRescan(stop);
    return;
  }
- const auto command=*host_->publicationCommand;const bool cancelled=command.receiver&&command.receiver->stop_requested();
- if(!host_->publishingShare){if(cancelled){if(host_->sharingService){host_->sharingService->cancel();}host_->shareReview.reset();host_->publicationCommand.reset();auto p=std::make_shared<ui::PublicationPacket>();p->key=command.key;p->state=ui::PublicationState::Cancelled;p->message=tr("Pending review cancelled; accepted background services are unchanged.");postPublication(p);}return;}
- auto p=std::make_shared<ui::PublicationPacket>();p->key=command.key;p->committed=host_->publicationImported;
+ const auto command = host_->publicationCommand;
+ const auto token = command ? command->receiver->get_token() : stop;
+ const bool cancelled = token.stop_requested();
+ if(!host_->publishingShare){if(cancelled){if(host_->sharingService){host_->sharingService->cancel();}host_->shareReview.reset();host_->publicationCommand.reset();auto p=std::make_shared<ui::PublicationPacket>();p->key=command->key;p->state=ui::PublicationState::Cancelled;p->message=tr("Pending review cancelled; accepted background services are unchanged.");postPublication(p);}return;}
+ auto p=std::make_shared<ui::PublicationPacket>();if(command){p->key=command->key;}p->committed=host_->publicationImported;
  try{
   const auto& actual=*host_->publishingShare;const auto descriptor=actual.description();const auto hash=descriptor.hash;const auto active=host_->engine?host_->engine->managedDownloads():std::vector<engine::ManagedDownloadStatus>{};const auto managed=std::ranges::find(active,hash,&engine::ManagedDownloadStatus::hash);
   if(cancelled||(!host_->publicationStopping&&!actual.current(host_->lease,host_->columnLayoutSession))){host_->publicationCancelled=true;host_->publicationStopping=true;host_->publicationRemove=false;static_cast<void>(take(host_->libraryCommand(hash,core::DownloadAction::Stop)));if(host_->engine&&managed!=active.end()&&managed->retained){take(host_->engine->stopManaged(hash));}}
@@ -213,17 +274,28 @@ void SessionBridge::pollPublications(std::stop_token stop){
     host_->publishedShares.insert_or_assign(hash.hex(),std::move(host_->publishingShare));p->backgroundAccepted=true;p->state=policyHeld?ui::PublicationState::Completed:ui::PublicationState::NeedsReview;
     p->message=policyHeld?tr("Saved share admission is held by the actual queue or pause policy and is not hosted. Existing queue/user controls are preserved; Stop Sharing can retire this admission."):tr("The actual seed did not become available within the queue-observation wait. Its saved admission remains under existing queue/user policy and is not hosted. Review or Stop Sharing before retrying.");
    }else{throw Failure{verified.error()};}}
-   else{auto catalog=take(host_->tracker().registerShare(host_->lease,host_->columnLayoutSession,actual,*host_->engine,command.receiver->get_token()));p->committed=true;
+   else{auto catalog=take(host_->tracker().registerShare(host_->lease,host_->columnLayoutSession,actual,*host_->engine,token));p->committed=true;
    std::optional<tracker::TrackerRowKey> target;if(catalog.saved){for(const auto& saved:catalog.saved->records){if(saved.hash){const auto id=core::TorrentHash::parse(*saved.hash);if(id&&*id==hash){for(const auto& row:catalog.rows){if(row.key.sourceIndex==saved.sourceIndex){target=row.key;break;}}}}}}
-   if(!target){throw Failure{{storage::ErrorCode::Conflict,"Actual tracker registration returned no matching owned row"}};}static_cast<void>(take(host_->tracker().start(host_->lease,host_->columnLayoutSession,*target,command.receiver->get_token())));take(engine::announceSharedSeed(*host_->engine,host_->lease,actual.metadata(),descriptor.intakeDestination));host_->publishedShares.insert_or_assign(hash.hex(),std::move(host_->publishingShare));p->backgroundAccepted=true;p->state=ui::PublicationState::Completed;p->message=tr("Actual payload verified and seeding; its owned tracker registration is serving. Page close does not stop publication.");}
+   if(!target){throw Failure{{storage::ErrorCode::Conflict,"Actual tracker registration returned no matching owned row"}};}static_cast<void>(take(host_->tracker().start(host_->lease,host_->columnLayoutSession,*target,token)));take(engine::announceSharedSeed(*host_->engine,host_->lease,actual.metadata(),descriptor.intakeDestination));host_->publishedShares.insert_or_assign(hash.hex(),std::move(host_->publishingShare));p->backgroundAccepted=true;p->state=ui::PublicationState::Completed;p->message=tr("Actual payload verified and seeding; its owned tracker registration is serving. Page close does not stop publication.");}
   }
  }catch(const Failure& e){p->state=ui::PublicationState::Rejected;p->message=text(e.error.message);if(host_->publishingShare&&host_->engine){static_cast<void>(host_->engine->stopManaged(host_->publishingShare->description().hash));}if(p->committed){p->message=tr("Accepted share/library changes are retained. Publication could not finish: %1").arg(p->message);}notePublicationUncertainty(*p);}
  catch(...){p->state=ui::PublicationState::NeedsReview;p->uncertain=true;p->message=tr("Publication needs review. Accepted data was retained; no automatic retry was made.");}
- host_->publishingShare.reset();host_->publicationCommand.reset();host_->publicationQueueDeadline.reset();host_->shareReview.reset();host_->publicationImported=false;postPublication(p);
+ host_->publishingShare.reset();host_->publicationCommand.reset();host_->publicationQueueDeadline.reset();host_->shareReview.reset();host_->publicationImported=false;
+ if (command) { postPublication(p); }
+ else {
+   const auto session = host_->columnLayoutSession;
+   if (!cancelled) {
+     try { host_->finishRescanSeed(); }
+     catch (const Failure& error) { reportIdlePollFailure(session, text(error.error.message)); }
+   }
+   QMetaObject::invokeMethod(this, [this, session, message = p->message] {
+     if (!profileClosed_ && session == publishedColumnLayoutSession_) { emit messageReady(message); }
+   }, Qt::QueuedConnection);
+ }
  if(host_){try{auto snapshot=host_->query({});const auto session=host_->columnLayoutSession;QMetaObject::invokeMethod(this,[this,snapshot=std::move(snapshot),session]{if(!profileClosed_&&publishedColumnLayoutSession_==session){emit snapshotReady(snapshot);}},Qt::QueuedConnection);}catch(...){}}
 }
 void SessionBridge::closeWorkerPublications(){
- if(!host_){return;}if(host_->publicationCommand&&host_->publicationCommand->receiver){host_->publicationCommand->receiver->request_stop();}host_->publicationCommand.reset();host_->publicationQueueDeadline.reset();host_->publishingShare.reset();host_->publishedShares.clear();host_->retiringShares.clear();host_->shareReview.reset();
+ if(!host_){return;}if(host_->publicationCommand&&host_->publicationCommand->receiver){host_->publicationCommand->receiver->request_stop();}host_->publicationCommand.reset();host_->publicationQueueDeadline.reset();host_->publishingShare.reset();host_->publishedShares.clear();host_->retiringShares.clear();host_->rescanSeed.reset();host_->shareReview.reset();
  if(host_->trackerService){const auto closed=host_->trackerService->close();if(!closed.listenerJoined||!closed.connectionsJoined||!closed.leaseReleased){throw Failure{{storage::ErrorCode::Conflict,"Owned tracker has not joined/released; this profile remains retained"}};}if(closed.checkpointFailure){const auto message=text(closed.checkpointFailure->message);const auto session=host_->columnLayoutSession;QMetaObject::invokeMethod(this,[this,message,session]{if(!profileClosed_&&session==publishedColumnLayoutSession_){emit messageReady(tr("Tracker stopped; statistics checkpoint needs review: %1").arg(message));}},Qt::QueuedConnection);}host_->trackerService.reset();}
  if(host_->sharingService){take(host_->sharingService->close());host_->sharingService.reset();}host_->shareCatalog.reset();host_->trackerCatalog.reset();
 }

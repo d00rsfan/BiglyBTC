@@ -15,7 +15,6 @@
 #include <thread>
 namespace biglybtc::sharing::detail {
 namespace {
-constexpr core::Limits ConfigLimits{16*1024*1024,16*1024*1024,200000,64};
 bool uniqueSettings(const core::Node& root){if(root.type==core::Node::Type::Dictionary){std::set<std::string_view> keys;for(std::size_t n=0;n<root.children.size();n+=2){if(n+1>=root.children.size()||root.children[n].type!=core::Node::Type::Bytes||!keys.insert(root.children[n].bytes).second){return false;}}}return std::ranges::all_of(root.children,[](const auto& n){return uniqueSettings(n);});}
 std::string bytes(const core::Node& root,std::string_view name,std::string fallback={}){const auto* n=root.find(name);if(!n){return fallback;}require(n->type==core::Node::Type::Bytes&&n->bytes.size()<=65536&&n->bytes.find('\0')==n->bytes.npos,Code::Unsupported,"Unsupported sharing text setting");return std::string(n->bytes);}
 bool flag(const core::Node& root,std::string_view name,bool fallback){const auto* n=root.find(name);if(!n){return fallback;}require(n->type==core::Node::Type::Integer&&(n->integer==0||n->integer==1),Code::Unsupported,"Unsupported sharing boolean setting");return n->integer!=0;}

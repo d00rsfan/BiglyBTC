@@ -122,6 +122,15 @@ private slots:
   QVERIFY(retained->description().hash!=oldHash);
   QCOMPARE(retained->metadata().layout().bytes,static_cast<std::int64_t>(changed.size()));
   QCOMPARE(bytes(changedFile),changed);
+  QVERIFY(owner->close());
+  owner=openSharing(area);
+  const auto pending=tick(now+5s);
+  QVERIFY2(pending&&*pending&&(*pending)->selected,qPrintable(failure(pending)));
+  QCOMPARE(*(*pending)->selected,after->rows.front().selected);
+  auto wrong=*(*pending)->selected;
+  wrong.cacheFile=original->selected->cacheFile;
+  QVERIFY(!owner->acknowledgeRescanSeed(*area.lease,Session,wrong));
+  QVERIFY(owner->acknowledgeRescanSeed(*area.lease,Session,*(*pending)->selected));
   const auto unchanged=tick(now+5s);
   QVERIFY(unchanged&&!*unchanged);
   QVERIFY(trackerOwner->close().leaseReleased);
@@ -175,10 +184,14 @@ private slots:
   } else {
     QCOMPARE((*first)->truth,sh::ShareMutationTruth::Committed);
   }
+  const auto pending=tick(base+1s+2ms);
+  QVERIFY2(pending&&*pending&&(*pending)->selected,qPrintable(failure(pending)));
+  QVERIFY(owner->acknowledgeRescanSeed(*area.lease,Session,*(*pending)->selected));
   const auto second=tick(base+1s+2ms);
   QVERIFY2(second,qPrintable(failure(second)));
   QVERIFY(*second);
   QCOMPARE((*second)->truth,sh::ShareMutationTruth::Committed);
+  QVERIFY((*second)->selected&&owner->acknowledgeRescanSeed(*area.lease,Session,*(*second)->selected));
   const auto catalog=owner->catalog(*area.lease,Session);
   QVERIFY(catalog&&catalog->rows.size()==3);
   const auto leaf=(area.source+"/direct.bin").toStdString();

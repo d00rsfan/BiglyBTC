@@ -2905,18 +2905,34 @@ std::expected<void, storage::Error> PersistentSession::stopManaged(const core::T
   catch (...) { return std::unexpected(storage::Error{storage::ErrorCode::Io, "Cannot request torrent flush"}); }
 }
 std::expected<void, storage::Error> PersistentSession::forgetManaged(const core::TorrentHash& hash, bool removePeerHints) {
+  return releaseManagedDescriptors(hash, removePeerHints, std::nullopt);
+}
+std::expected<void, storage::Error> PersistentSession::forgetRevokedSharedSeed(const core::TorrentHash& hash,
+    std::uint64_t admission) {
+  return releaseManagedDescriptors(hash, true, admission);
+}
+std::expected<void, storage::Error> PersistentSession::releaseManagedDescriptors(const core::TorrentHash& hash,
+    bool removePeerHints, std::optional<std::uint64_t> revokedShare) {
   if (!impl_->onWorker() || impl_->call || impl_->registered || impl_->closed || impl_->poisoned) {
     return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Managed retirement is unavailable"});
   }
   const auto found = impl_->managed.find(hash.hex());
   if (found == impl_->managed.end()) { return {}; }
   const auto& value = *found->second;
+  const bool revokedReadOnly = revokedShare && value.status.admission == *revokedShare && value.seedIntent &&
+      value.seedIntent->goal == core::ExistingVerificationGoal::FullTorrent &&
+      value.storage.purpose() == detail::ManagedStoragePurpose::VerifyExistingReadOnly &&
+      value.status.verifiedSeeding == VerifiedSeedingPhase::Released;
+  if (revokedShare && !revokedReadOnly) {
+    return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "The revoked read-only share admission changed"});
+  }
+  const bool revokedSeedFailed = revokedReadOnly && value.status.phase == ManagedPhase::Failed && value.status.failure;
   if (impl_->mergeIo.ownerBusy(impl_->mergeOwner(value)) || impl_->fileReadIo.ownerBusy(impl_->mergeOwner(value))
       || value.handle.is_valid() || value.removing || value.status.retained
-      || value.status.phase != ManagedPhase::Stopped || !value.flushed || !value.removed) {
+      || (value.status.phase != ManagedPhase::Stopped && !revokedSeedFailed) || !value.flushed || !value.removed) {
     return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Torrent files are still retained or retirement is uncertified"});
   }
-  if (value.status.failure) { return std::unexpected(*value.status.failure); }
+  if (value.status.failure && !revokedSeedFailed) { return std::unexpected(*value.status.failure); }
   if(impl_->historyConsumerLease&&!value.historyTaken&&value.historyCheckpointed&&(value.historyCompletionMillis||value.historyCompletionProblem)){
     return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Consume the durable completion before releasing its owner"});
   }

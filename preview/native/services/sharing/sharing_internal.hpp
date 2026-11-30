@@ -11,6 +11,7 @@ using Fd=io::StateDescriptor;
 using io::StateHandle;
 using io::StateStamp;
 using io::InvalidStateHandle;
+inline constexpr core::Limits ConfigLimits{16*1024*1024,16*1024*1024,200000,64};
 struct Failure {Error error;};
 inline void require(bool ok,Code code,const char* why){if(!ok){throw Failure{{code,why}};}}
 template<class T>T take(std::expected<T,Error> value){if(!value){throw Failure{value.error()};}return std::move(*value);}

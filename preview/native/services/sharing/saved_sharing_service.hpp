@@ -39,6 +39,8 @@ public:
   std::expected<std::optional<ShareMutationOutcome>,storage::Error> pollRescan(
       storage::ProfileLease&,std::uint64_t,const tracker::OwnedTrackerEndpoint&,
       std::chrono::steady_clock::time_point,std::stop_token={});
+  std::expected<void,storage::Error> acknowledgeRescanSeed(
+      const storage::ProfileLease&,std::uint64_t,const SavedShareSelector&);
   std::expected<SavedShareHandle,storage::Error> retainShare(
       const storage::ProfileLease&,std::uint64_t,const SavedShareSelector&,std::uint64_t catalogGeneration);
   std::expected<ShareMutationOutcome,storage::Error> remove(
@@ -47,6 +49,8 @@ public:
   void cancel()noexcept;
   std::expected<void,storage::Error> close();
 private:
+  std::expected<ShareMutationOutcome,storage::Error> confirmCreation(
+      storage::ProfileLease&,std::uint64_t,ShareCreateKey,bool queueSeed,engine::CreateProgressCallback,std::stop_token);
   std::expected<std::optional<ShareMutationOutcome>,storage::Error> rescanShare(
       storage::ProfileLease&,std::uint64_t,const SavedShareSelector&,
       const tracker::OwnedTrackerEndpoint&,std::stop_token);

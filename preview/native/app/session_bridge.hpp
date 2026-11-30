@@ -66,6 +66,7 @@ class QTimer;
 namespace biglybtc::engine { struct ApplicationPeerObservation; }
 namespace biglybtc::media { struct MediaDeviceIdentity; struct FfmpegJob; }
 namespace biglybtc::search {class MetasearchHttpFetch; class MetasearchMetainfoFetch; class SavedMetasearchService; class SavedMetasearchResultHandle; struct SavedSubscriptionResultSelector; class RssHttpFetch; class SavedSubscriptionService; class SubscriptionMetainfoFetch; }
+namespace biglybtc::sharing {class SavedShareHandle;}
 namespace biglybtc::services::related_content {struct TagScanSelection;}
 namespace biglybtc::storage { class ConfigFile; class ProfileLease; class CountryProvider; class SchedulerService; }
 
@@ -377,6 +378,8 @@ private:
   void publicationDispatchInterrupted();
   void stopPublicationReceiver()noexcept;
   void closeWorkerPublications();
+  void beginSharePublication(sharing::SavedShareHandle, ui::PublicationPacket&, std::stop_token, bool& savedMutationEntered);
+  void pollShareRescan(std::stop_token);
   void pollPublications(std::stop_token);
   void notePublicationUncertainty(ui::PublicationPacket&);
   void deliverPublication(ui::PublicationPresentation);

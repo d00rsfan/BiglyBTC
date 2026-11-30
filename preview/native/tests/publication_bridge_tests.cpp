@@ -131,7 +131,7 @@ private slots:
   }
   const auto before=test::read(area.path+"/downloads.config"),payload=test::read(area.source);app::SessionBridge bridge;ui::LibraryWindow window;wire(bridge,window);QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),packets(&bridge,&app::SessionBridge::publicationReady),closed(&bridge,&app::SessionBridge::sessionClosed);QVERIFY(bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);navigate(window,ui::PublicationKind::Tracker);QTRY_VERIFY(!bridge.busy()&&button(window,ui::PublicationKind::Tracker,"tracker-start-listener")->isEnabled());button(window,ui::PublicationKind::Tracker,"tracker-start-listener")->click();QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),10000);QVERIFY2(last(packets)->backgroundAccepted,qPrintable(diagnostic(packets)));navigate(window,ui::PublicationKind::Shares);QTRY_VERIFY(!bridge.busy()&&button(window,ui::PublicationKind::Shares,"publication-refresh")->isEnabled());selectShare(window);QTRY_VERIFY(button(window,ui::PublicationKind::Shares,"share-publish")->isEnabled());packets.clear();button(window,ui::PublicationKind::Shares,"share-publish")->click();QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),10000);QCOMPARE(last(packets)->state,ui::PublicationState::Rejected);QVERIFY(!last(packets)->committed&&!last(packets)->backgroundAccepted);QVERIFY(last(packets)->message.contains("verified-seeding intent"));QCOMPARE(test::read(area.path+"/downloads.config"),before);QCOMPARE(test::read(area.source),payload);QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
  }
- void normalWorkerRescansSavedDirectoryContents(){
+ void normalWorkerSeedsNewAndRegeneratedShareTorrents(){
   Profile area;
   const auto config=area.path+"/sharing.config";
   const auto directory=b(area.payload.toStdString());
@@ -154,6 +154,8 @@ private slots:
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady);
   QSignalSpy closed(&bridge,&app::SessionBridge::sessionClosed);
   QSignalSpy packets(&bridge,&app::SessionBridge::publicationReady);
+  QSignalSpy messages(&bridge,&app::SessionBridge::messageReady);
+  QSignalSpy catalogs(&bridge,&app::SessionBridge::publicationCatalogReady);
   QVERIFY(bridge.openNormal(area.path.toStdString()));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
   navigate(window,ui::PublicationKind::Tracker);
@@ -161,12 +163,36 @@ private slots:
   button(window,ui::PublicationKind::Tracker,"tracker-start-listener")->click();
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&terminal(packets),10000);
   QVERIFY2(last(packets)->backgroundAccepted,qPrintable(diagnostic(packets)));
-  const auto childSaved=[&]{
+  const auto childCache=[&]()->QString{
    const auto catalog=sharing::readSharingValues(test::read(config).toStdString());
-   return catalog&&catalog->rows.size()==2&&catalog->rows.back().selected.file==area.source.toStdString()
-       &&QFileInfo::exists(area.path+"/shares/"+QString::fromStdString(catalog->rows.back().selected.cacheFile));
+   if (!catalog || catalog->rows.size()!=2 || catalog->rows.back().selected.file!=area.source.toStdString()) { return {}; }
+   const auto cache=area.path+"/shares/"+QString::fromStdString(catalog->rows.back().selected.cacheFile);
+   return QFileInfo::exists(cache)?cache:QString{};
   };
-  QTRY_VERIFY_WITH_TIMEOUT(childSaved(),10000);
+  const auto started=[&]{return std::ranges::count_if(messages, [](const auto& values) {
+    return values.front().toString().startsWith("Actual payload verified and seeding");
+  });};
+  const auto observations=[&]{
+    QStringList lines;
+    for (const auto& values : messages) { lines.append(values.front().toString()); }
+    return lines.join('\n');
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(!childCache().isEmpty()&&started()==1,15000);
+  const auto firstCache=childCache();
+  const QByteArray replacement(98304,'t');
+  test::write(area.source,replacement);
+  QTRY_VERIFY2_WITH_TIMEOUT(!childCache().isEmpty()&&childCache()!=firstCache&&started()==2,qPrintable(observations()),20000);
+  QVERIFY(!QFileInfo::exists(firstCache));
+  QCOMPARE(test::read(area.source),replacement);
+
+  QTRY_VERIFY(!bridge.busy()&&button(window,ui::PublicationKind::Tracker,"publication-refresh")->isEnabled());
+  const auto priorCatalogs=catalogs.size();
+  button(window,ui::PublicationKind::Tracker,"publication-refresh")->click();
+  QTRY_VERIFY(!bridge.busy()&&catalogs.size()>priorCatalogs);
+  const auto tracker=qvariant_cast<ui::PublicationCatalogPresentation>(catalogs.last()[0]);
+  QVERIFY(tracker&&tracker->listenerRunning);
+  QCOMPARE(tracker->rows.size(),std::size_t{2});
+  QVERIFY(!tracker->rows.front().canStop&&tracker->rows.back().canStop);
   QVERIFY(bridge.closeSession());
   QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
  }

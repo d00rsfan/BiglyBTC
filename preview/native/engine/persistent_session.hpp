@@ -350,6 +350,9 @@ public:
   // Release retained path descriptors/obsolete overlay only after successful
   // flush, exact handle removal and compatible checkpoint. Owner counters stay.
   std::expected<void, storage::Error> forgetManaged(const core::TorrentHash&, bool removePeerHints = false);
+  // A changed shared payload can invalidate its checkpoint after the read-only
+  // SDK owner was removed. Release only that exact detached seeding admission.
+  std::expected<void, storage::Error> forgetRevokedSharedSeed(const core::TorrentHash&, std::uint64_t admission);
   // Uses THIS actual owner, not a caller-supplied empty retained list. Stop
   // first; certified source retirement releases obsolete descriptors through
   // forgetManaged. New companion remains stopped and is never auto-admitted.
@@ -479,6 +482,8 @@ public:
   // Deadline bounds flush effort only. The final SDK/actor join may outlive it.
   CloseWithoutCheckpointReceipt closeWithoutCheckpoint(std::chrono::steady_clock::time_point deadline)noexcept;
 private:
+  std::expected<void, storage::Error> releaseManagedDescriptors(const core::TorrentHash&,
+      bool removePeerHints, std::optional<std::uint64_t> revokedShare);
   friend class detail::PersistentCall;
   friend class detail::PersistentOperation;
   std::expected<void,storage::Error> startManagedImpl(const storage::ProfileLease&,

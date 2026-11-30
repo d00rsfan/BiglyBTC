@@ -247,7 +247,8 @@ std::expected<std::optional<ShareMutationOutcome>,storage::Error> SavedSharingSe
   auto state = impl_;
   state->check(lease, sid, true);
   if (state->plan || stop.stop_requested()) { return std::nullopt; }
-  if (now >= state->nextScanSettingsCheck) {
+  const bool inspectSettings = now >= state->nextScanSettingsCheck;
+  if (inspectSettings) {
     state->nextScanSettingsCheck = now + std::chrono::seconds(1);
     const auto access = take(lease.sourceAccess());
     const auto root = lease.directoryHandle();
@@ -267,21 +268,27 @@ std::expected<std::optional<ShareMutationOutcome>,storage::Error> SavedSharingSe
     }
   }
   if (!state->scanInterval) { return std::nullopt; }
-  if (state->pendingScan.empty() && state->pendingChildren.empty() && now >= state->nextScan) {
-    state->nextScan = now + *state->scanInterval;
+  const bool startScan = state->pendingScan.empty() && state->pendingChildren.empty() && now >= state->nextScan;
+  if (inspectSettings || startScan || !state->pendingScan.empty() || !state->pendingChildren.empty()) {
     auto access = take(lease.sourceAccess());
     if (!access.observationsAllowed() || intentPresent(lease)) { return std::nullopt; }
     const auto read = loadCatalog(lease);
     if (read.needsRecovery) { return std::nullopt; }
-    for (const auto& row : read.values.rows) {
-      if (row.scannableContents || (row.removable && !row.available)) { state->pendingScan.push_back(row.selected); }
+    if (const auto pending = pendingShareSeed(read.values)) {
+      return ShareMutationOutcome{ShareMutationTruth::Committed, pending, "Saved share awaits verification and seeding"};
+    }
+    if (startScan) {
+      state->nextScan = now + *state->scanInterval;
+      for (const auto& row : read.values.rows) {
+        if (row.scannableContents || (row.removable && !row.available)) { state->pendingScan.push_back(row.selected); }
+      }
     }
   }
   if (!state->pendingChildren.empty()) {
     auto child = std::move(state->pendingChildren.back());
     state->pendingChildren.pop_back();
     const auto review = take(prepareCreation(lease, sid, child.source, child.kind, endpoint, stop, {}, false, child.parent));
-    return take(confirmCreate(lease, sid, review.key, {}, stop));
+    return take(confirmCreation(lease, sid, review.key, true, {}, stop));
   }
   if (state->pendingScan.empty()) { return std::nullopt; }
   auto selected = std::move(state->pendingScan.back());
@@ -291,6 +298,31 @@ std::expected<std::optional<ShareMutationOutcome>,storage::Error> SavedSharingSe
   return std::unexpected(failure.error);
 } catch (const std::bad_alloc&) {
   return std::unexpected(storage::Error{storage::ErrorCode::Io, "Sharing rescan memory limit"});
+}
+
+std::expected<void, storage::Error> SavedSharingService::acknowledgeRescanSeed(
+    const storage::ProfileLease& lease, std::uint64_t sid, const SavedShareSelector& selected) try {
+  using namespace detail;
+  impl_->check(lease, sid, true);
+  const auto access = take(lease.sourceAccess(true));
+  require(!intentPresent(lease), Code::Conflict, "Sharing recovery is pending");
+  const auto read = loadCatalog(lease);
+  require(!read.needsRecovery, Code::Conflict, "Sharing catalog needs recovery");
+  const auto pending = pendingShareSeed(read.values);
+  if (!pending) { return {}; }
+  require(pending->file == selected.file && pending->cacheFile == selected.cacheFile,
+      Code::Conflict, "A different regenerated share is awaiting publication");
+  auto config = take(storage::ConfigFile::load(lease, "sharing.config", ConfigLimits));
+  require(config.recoverySource() == storage::RecoverySource::Primary &&
+      config.document().originalBytes() == read.values.source->source->originalBytes(),
+      Code::Conflict, "Pending share publication changed");
+  const auto erased = config.document().eraseValue(PendingShareSeed);
+  require(erased && *erased, Code::Conflict, "Pending share publication changed");
+  return config.save(lease);
+} catch (const detail::Failure& failure) {
+  return std::unexpected(failure.error);
+} catch (const std::bad_alloc&) {
+  return std::unexpected(storage::Error{storage::ErrorCode::Io, "Cannot acknowledge regenerated share publication"});
 }
 
 std::expected<std::optional<ShareMutationOutcome>,storage::Error> SavedSharingService::rescanShare(
@@ -328,19 +360,26 @@ std::expected<std::optional<ShareMutationOutcome>,storage::Error> SavedSharingSe
   const bool changed = !matchesSavedShareFingerprint(read.values, *row, observed);
   if (!changed && !missing) { return std::nullopt; }
   const auto review = take(prepareCreation(lease, sid, source, *row->kind, endpoint, stop, selector, changed));
-  return take(confirmCreate(lease, sid, review.key, {}, stop));
+  return take(confirmCreation(lease, sid, review.key, true, {}, stop));
 } catch (const detail::Failure& failure) {
   return std::unexpected(failure.error);
 } catch (const std::bad_alloc&) {
   return std::unexpected(storage::Error{storage::ErrorCode::Io, "Sharing rescan memory limit"});
 }
 
-std::expected<ShareMutationOutcome,storage::Error> SavedSharingService::confirmCreate(storage::ProfileLease& lease,std::uint64_t sid,ShareCreateKey key,engine::CreateProgressCallback progress,std::stop_token dispatch){auto state=impl_;bool began=false;try{
+std::expected<ShareMutationOutcome, storage::Error> SavedSharingService::confirmCreate(
+    storage::ProfileLease& lease, std::uint64_t sid, ShareCreateKey key,
+    engine::CreateProgressCallback progress, std::stop_token dispatch) {
+  return confirmCreation(lease, sid, key, false, std::move(progress), dispatch);
+}
+
+std::expected<ShareMutationOutcome,storage::Error> SavedSharingService::confirmCreation(storage::ProfileLease& lease,std::uint64_t sid,ShareCreateKey key,bool queueSeed,engine::CreateProgressCallback progress,std::stop_token dispatch){auto state=impl_;bool began=false;try{
  using namespace detail;state->check(lease,sid,true);require(state->plan&&state->plan->review.key==key,Code::Conflict,"No matching owned share creation plan");auto plan=std::move(*state->plan);state->plan.reset();std::stop_source combined;const auto stop=[&]{combined.request_stop();};std::stop_callback requestStop(plan.receiver,stop),dispatchStop(dispatch,stop),ownerStop(state->lifetime.get_token(),stop),cancelStop(plan.cancel.get_token(),stop);require(!combined.stop_requested(),Code::Cancelled,"Share creation cancelled before effects");take(plan.endpoint.current(lease,sid));require(samePayload(plan.payload,payload(plan.review.source,plan.review.kind,plan.policy,combined.get_token())),Code::Conflict,"Share source changed since review");Intent intent;
  intent.op = "create";
  if (plan.replacement) { intent.op = plan.changed ? "regenerate" : "refresh"; }
  if (!plan.contentsParent.empty()) { intent.op = "add-child"; }
  intent.contentsParent = plan.contentsParent;
+ intent.autoSeed = queueSeed;
  intent.source=platform::pathToUtf8(plan.review.source);intent.kind=plan.review.kind==core::SavedShareKind::File?1:2;intent.fingerprint=plan.payload.fingerprint;intent.policy=encodedPolicy(plan.policy);intent.request=key.request;std::string owner;std::optional<ShareMutationOutcome> success;
  {auto gate=take(lease.sourceAccess(true));require(!intentPresent(lease),Code::Conflict,"Sharing recovery is pending");auto current=loadCatalog(lease);require(!current.needsRecovery&&current.values.source->source->originalBytes()==plan.catalog&&policy(lease)==plan.policy,Code::Conflict,"Sharing sources changed since review");
   if (plan.changed) {
@@ -369,7 +408,9 @@ std::expected<ShareMutationOutcome,storage::Error> SavedSharingService::confirmC
   } else {
     after = appendPersistentShare(current.values, plan.review.kind, intent.source, intent.cache, intent.fingerprint);
   }
-  require(bool(after),Code::Conflict,"Cannot preserve the sharing catalog while saving the row");intent.after=std::move(*after);intent.phase=2;auto finalValues=readSharingValues(intent.after);require(bool(finalValues),Code::Conflict,"Invalid planned sharing result");const auto finalRow=std::find_if(finalValues->rows.begin(),finalValues->rows.end(),[&](const auto& row){return row.selected.file==intent.source&&row.selected.cacheFile==intent.cache;});require(finalRow!=finalValues->rows.end(),Code::Conflict,"Planned share row missing");
+  require(bool(after),Code::Conflict,"Cannot preserve the sharing catalog while saving the row");
+  intent.after = queueSeed ? withPendingShareSeed(std::move(*after), intent.source, intent.cache) : std::move(*after);
+  intent.phase=2;auto finalValues=readSharingValues(intent.after);require(bool(finalValues),Code::Conflict,"Invalid planned sharing result");const auto finalRow=std::find_if(finalValues->rows.begin(),finalValues->rows.end(),[&](const auto& row){return row.selected.file==intent.source&&row.selected.cacheFile==intent.cache;});require(finalRow!=finalValues->rows.end(),Code::Conflict,"Planned share row missing");
   auto message = "Persistent share created; publish separately to verify and seed";
   if (plan.replacement) { message = plan.changed ? "Changed share torrent regenerated" : "Missing share torrent rebuilt"; }
   if (!plan.contentsParent.empty()) { message = "Directory-contents share added a new child"; }
