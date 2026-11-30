@@ -114,6 +114,32 @@ void descriptionCountsAndSize(){
   const auto nbsp=read(R"(<rss><channel><item><description>12&#160;leechers</description></item></channel></rss>)");
   check(nbsp.results[0].peers==12,"Recognize Java Unicode separator class after XML decoding");
 }
+void originalStructuredResultMetadata(){
+  const auto doc = read(R"(<rss xmlns:vuze="urn:vuze"><channel>
+    <item><title>Metadata</title><category>Music Live</category><tag>Concert &amp;amp; Live</tag>
+      <category><![CDATA[<i>Movie releases</i>]]></category><tag>Music Live</tag>
+      <comments>1, 234</comments><comments>https://feed.invalid/comments</comments>
+      <vuze:superseeds>2</vuze:superseeds><vuze:seeds>17</vuze:seeds><vuze:peers>3</vuze:peers>
+      <completed>11</completed><vuze:rank>75</vuze:rank><vuze:rank>2.0</vuze:rank>
+      <vuze:contenttype>Games arcade</vuze:contenttype><vuze:playurl>/watch?x=1&amp;y=2</vuze:playurl>
+      <vuze:drmkey>license key</vuze:drmkey></item>
+    <item><title>No score</title><category>TV Shows</category><vuze:rank>0.25</vuze:rank><vuze:rank/></item>
+    <item><title>Inferred score</title><category>Music</category><category>Movie</category></item>
+  </channel></rss>)", {QStringLiteral("http://127.0.0.1:8080"), QStringLiteral("http://127.0.0.1:8080/feed/")});
+  check(doc.results.size() == 3 && doc.issues.empty(), "Structured RSS results must stay usable");
+  const auto& row = doc.results[0];
+  check(row.category == QStringLiteral("Movie releases") && row.contentType == QStringLiteral("game")
+      && row.tags == std::vector<QString>{QStringLiteral("Music Live"), QStringLiteral("Concert & Live"), QStringLiteral("Movie releases")},
+      "Preserve category replacement, ordered unique tags and the explicit content type");
+  check(row.comments == 1234 && row.completed == 11 && row.superSeeds == 2 && row.seeds == 17 && row.peers == 3
+      && row.rank == 0.75f, "Read structured result counts and retain the last valid rank");
+  check(row.playLink == QStringLiteral("http://127.0.0.1:8080/watch?x=1&y=2") && row.drmKey == QStringLiteral("license key")
+      && row.torrentLink == QStringLiteral("http://127.0.0.1:8080/feed/") && row.rawTorrentLink && row.rawTorrentLink->isEmpty(),
+      "Keep the playback link and reconstructed base separate from explicit torrent intake");
+  check(doc.results[1].rank == -1.0f && doc.results[1].contentType == QStringLiteral("video"), "Preserve explicit score suppression");
+  check(!doc.results[2].rank && doc.results[2].category == QStringLiteral("Movie") && doc.results[2].contentType == QStringLiteral("audio"),
+      "The first inferred content type survives a later category");
+}
 void owningLimitsAndForbiddenXml(){
   QByteArray bytes("<rss><channel><item><title>kept</title></item></channel></rss>");auto parsed=s::parseRssDocument(bytes);check(bool(parsed),"Owned parser input refused");bytes.fill('x');check(parsed->results[0].title==QStringLiteral("kept")&&parsed->source.startsWith("<rss>"),"Borrowed XML/result lifetime");
   const auto dtd=s::parseRssDocument(QByteArray(R"(<!DOCTYPE rss [<!ENTITY external SYSTEM "file:///not-a-fixture">]><rss/>)"));check(!dtd&&dtd.error()==s::RssError::ForbiddenDtd,"DTD accepted or resolved");
@@ -123,4 +149,4 @@ void owningLimitsAndForbiddenXml(){
   limits={};++limits.bytes;check(!s::parseRssDocument(QByteArray("<rss/>"),{},limits),"Raised cap accepted");
 }
 }
-int main(){try{originalNodeAndHtmlValues();originalRelativeAndOrderedLinks();reconstructedNestedLinkConditions();realHeadDependencyIsUnavailable();dependentDetailUrlRemainsUnavailable();embeddedTitleMagnetIsFallback();inferredMagnetHashRequiresSettledDownloadLink();trackerCountsAndFieldPrecedence();descriptionCountsAndSize();owningLimitsAndForbiddenXml();std::cout<<"PASS bounded original RSS document values\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}
+int main(){try{originalNodeAndHtmlValues();originalRelativeAndOrderedLinks();reconstructedNestedLinkConditions();realHeadDependencyIsUnavailable();dependentDetailUrlRemainsUnavailable();embeddedTitleMagnetIsFallback();inferredMagnetHashRequiresSettledDownloadLink();trackerCountsAndFieldPrecedence();descriptionCountsAndSize();originalStructuredResultMetadata();owningLimitsAndForbiddenXml();std::cout<<"PASS bounded original RSS document values\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

@@ -26,6 +26,19 @@ private slots:
   QCOMPARE(recipe.rankPreference,10.0f);
   QCOMPARE(recipe.mappings.front().field,201);
  }
+ void savedRssRankAndJsonMediaMappingsReachTheRecipe() {
+  auto row = biglybtc::core::Document::parse(f::engine());
+  QVERIFY(row && row->replaceValue("type", "i4e") && row->replaceValue("web.maps", "le"));
+  QVERIFY(row->replaceValue("rank_bias", f::b("0.5")) && row->replaceValue("pref_count", f::b("2.0")));
+  const auto rss = s::readMetasearchCatalog(f::catalog(row->serialize()));
+  QVERIFY(rss && rss->rows.front().recipe);
+  QCOMPARE(rss->rows.front().recipe->rankBias, 0.5f);
+  QCOMPARE(rss->rows.front().recipe->rankPreference, 2.0f);
+  QVERIFY(row->replaceValue("type", "i2e") && row->replaceValue("web.maps", "l" + f::mapping("media", 104)
+      + f::mapping("license", 13) + "e"));
+  const auto json = s::readMetasearchCatalog(f::catalog(row->serialize()));
+  QVERIFY(json && json->rows.front().recipe && json->rows.front().recipe->mappings.size() == 2);
+ }
  void malformedOtherEngineCannotBorrowIdentity_data(){QTest::addColumn<bool>("sameId");QTest::newRow("duplicate-id-even-unsupported")<<true;QTest::newRow("duplicate-uid-even-unsupported")<<false;}
  void malformedOtherEngineCannotBorrowIdentity(){QFETCH(bool,sameId);auto other=biglybtc::core::Document::parse(f::engine(sameId?7:8,sameId?"other":"owned-json"));QVERIFY(other);QVERIFY(other->replaceValue("type","i1e"));auto value=s::readMetasearchCatalog(f::catalog(f::engine()+other->serialize()));QVERIFY(value);QCOMPARE(value->rows[0].issue,std::optional{s::MetasearchValueError::Ambiguous});}
  void unsupportedRecipesHaveSpecificRefusal_data(){QTest::addColumn<int>("mode");QTest::newRow("regex")<<0;QTest::newRow("auth")<<1;QTest::newRow("unsupported-postfilter-lookbehind")<<2;QTest::newRow("unsupported-expression-command")<<3;QTest::newRow("remap")<<4;QTest::newRow("unimplemented-field")<<5;}

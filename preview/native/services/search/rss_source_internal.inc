@@ -99,6 +99,12 @@ std::expected<RssGetDescription,E> describeRow(const core::Node& row){
   }
   const auto* url=row.find("web.search_url_format");if(!bytes(url,2048,true)){return std::unexpected(E::Malformed);}
   auto prefixes=context(url->bytes);if(!prefixes){return std::unexpected(prefixes.error());}
+  if (const auto* value = row.find("rank_bias"); value && bytes(value, 128, false)) {
+    prefixes->rankBias = parseSearchFloat(value->bytes).value_or(1.0f);
+  }
+  if (const auto* value = row.find("pref_count"); value && bytes(value, 128, false)) {
+    prefixes->rankPreference = parseSearchFloat(value->bytes).value_or(0.0f);
+  }
   RssGetDescription out;out.literalGetUrl=std::string(url->bytes);out.context=std::move(*prefixes);return out;
 }
 std::expected<SavedRssDescription,E> describe(const core::Document& catalog,const SavedRssSelector& selector){

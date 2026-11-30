@@ -110,6 +110,41 @@ private slots:
  }
  void malformedDuplicateAndXmlEncodingRefuse_data(){QTest::addColumn<QByteArray>("body");QTest::newRow("duplicate-JSON-key")<<QByteArray("[{\"a\":1,\"a\":2}]");QTest::newRow("unpaired-escaped-surrogate")<<QByteArray("[{\"a\":\"\\ud800\"}]");QTest::newRow("NUL-UTF16")<<QByteArray("<\0r\0",4);}
  void malformedDuplicateAndXmlEncodingRefuse(){QFETCH(QByteArray,body);s::MetasearchRecipe recipe;recipe.kind=s::MetasearchRecipeKind::Json;QVERIFY(!s::parseMetasearchDocument(recipe,body,{}));recipe.kind=s::MetasearchRecipeKind::Rss;QVERIFY(!s::parseMetasearchDocument(recipe,"<?xml version=\"1.0\" encoding=\"UTF-16\"?><rss/>",{}));}
+ void rssAndMappedMediaFieldsStaySeparateFromDownload() {
+  s::MetasearchRecipe recipe;
+  recipe.rankBias = 0.5f;
+  recipe.rankPreference = 2.0f;
+  const s::RssContext context{QStringLiteral("https://source.invalid"), QStringLiteral("https://source.invalid/feed/")};
+  const auto rss = s::parseMetasearchDocument(recipe, R"(<rss xmlns:vuze="urn:vuze"><channel>
+    <item><title>Scored</title><category>Music</category><tag>Live</tag><tag>Music</tag><comments>123</comments>
+    <vuze:rank>75</vuze:rank><vuze:superseeds>2</vuze:superseeds><completed>11</completed>
+    <vuze:playurl>preview</vuze:playurl><vuze:drmkey>code</vuze:drmkey></item>
+    <item><title>Default score</title><vuze:superseeds>2</vuze:superseeds></item>
+    <item><title>Suppressed</title><vuze:rank/></item>
+  </channel></rss>)", context, "unmatched query does not penalize RSS");
+  QVERIFY(rss && !rss->partial && rss->rows.size() == 3);
+  const auto& row = rss->rows.front();
+  QCOMPARE(row.rank, std::optional{0.39375f});
+  QCOMPARE(row.superSeeds, 2);
+  QCOMPARE(row.comments, 123);
+  QCOMPARE(row.completed, 11);
+  QCOMPARE(row.category, std::optional<std::string>{"Music"});
+  QCOMPARE(row.contentType, std::optional<std::string>{"audio"});
+  QCOMPARE(row.categoryTags, (std::vector<std::string>{"Music", "Live"}));
+  QCOMPARE(row.playLink, std::optional<std::string>{"https://source.invalid/feed/preview"});
+  QCOMPARE(row.drmKey, std::optional<std::string>{"code"});
+  QVERIFY(!row.rawTorrentLink || row.rawTorrentLink->empty());
+  QVERIFY(rss->rows[1].rank && *rss->rows[1].rank > 0.2f);
+  QVERIFY(!rss->rows[2].rank);
+
+  recipe.kind = s::MetasearchRecipeKind::Json;
+  recipe.mappings = {{"title", 1}, {"play", 104}, {"license", 13}};
+  const auto mapped = s::parseMetasearchDocument(recipe, R"([{"title":"Video","play":"/watch?x=1&y=2","license":"key"}])", context);
+  QVERIFY(mapped && !mapped->partial && mapped->rows.size() == 1);
+  QCOMPARE(mapped->rows[0].playLink, std::optional<std::string>{"https://source.invalid/watch?x=1&y=2"});
+  QCOMPARE(mapped->rows[0].drmKey, std::optional<std::string>{"key"});
+  QVERIFY(!mapped->rows[0].rawTorrentLink);
+ }
  void configuredBaseIsIndependentOfRedirectAndBodyBaseIsExplicit(){
   s::MetasearchRecipe recipe;recipe.kind=s::MetasearchRecipeKind::Json;recipe.mappings={{"download",102}};auto value=s::parseMetasearchDocument(recipe,"[{\"download\":\"child.torrent\"}]",{QString("https://source.example.org"),QString("https://source.example.org/query/")});QVERIFY(value);QCOMPARE(value->rows[0].torrentLink,std::optional{std::string("https://source.example.org/query/child.torrent")});
   recipe.kind=s::MetasearchRecipeKind::Rss;auto rss=s::parseMetasearchDocument(recipe,"<rss><channel><item><title>&lt;b&gt;Literal&lt;/b&gt;</title><enclosure type=\"application/x-bittorrent\" url=\"https://files.example.org/item.torrent\"/></item></channel></rss>",{});QVERIFY(rss&&rss->rows.size()==1);

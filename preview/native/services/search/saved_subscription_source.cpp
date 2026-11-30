@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "../../platform/utf8_path.hpp"
+#include "search_numbers.hpp"
 #include "biglybtc/library.hpp"
 #include "saved_subscription_source.hpp"
 #include "saved_subscription_seed.hpp"

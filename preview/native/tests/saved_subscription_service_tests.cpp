@@ -3,6 +3,7 @@
 #include "subscription_rss_http_fixture.hpp"
 #include <QtTest>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QDateTime>
 #include <cerrno>
@@ -55,6 +56,62 @@ private slots:
    auto index=s::parseSubscriptionIndex(f::dictionary({{"subs","l"+area.metadataRow+QByteArray::fromStdString(malformed->serialize())+"e"}}).toStdString());QVERIFY(index);QCOMPARE(index->rows.size(),std::size_t{2});QCOMPARE(index->rows[0].issue,std::optional{s::SubscriptionValueError::Ambiguous});
    auto metadata=core::Document::parse(area.metadataRow.toStdString());QVERIFY(metadata);const auto h=core::encodeValue(*metadata->find("history"));QVERIFY(h);auto policy=core::Document::parse(*h);QVERIFY(policy);QVERIFY(policy->replaceValue("post_noti","i1e"));QVERIFY(metadata->replaceValue("history",policy->serialize()));w::write(area.path+"/subscriptions.config",f::dictionary({{"subs","l"+QByteArray::fromStdString(metadata->serialize())+"e"}}));
    const auto before=area.sourceBytes();std::atomic<int> made{0};auto service=s::SavedSubscriptionService::open(*area.lease,area.path.toStdString(),1,s::SubscriptionServiceMode::Normal,factory(area,made));QVERIFY(service);auto started=(*service)->check(*area.lease,1,area.selector());QVERIFY(!started);QCOMPARE(started.error(),s::SubscriptionServiceError::Unsupported);QCOMPARE(made.load(),0);QVERIFY(area.sourceBytes()==before);QVERIFY((*service)->close());
+ }
+ void actualRssMetadataSurvivesSubscriptionScanAndUpdate(){
+   w::Server server;
+   server.body = R"(<rss xmlns:vuze="urn:vuze"><channel><item><title>Metadata</title>
+     <category>Music Live</category><tag>Concert &amp;amp; Live</tag><category>Movie releases</category>
+     <comments>1,234</comments><completed>11</completed>
+     <vuze:superseeds>2</vuze:superseeds><vuze:seeds>17</vuze:seeds><vuze:peers>3</vuze:peers>
+     <vuze:rank>75</vuze:rank><vuze:contenttype>Games arcade</vuze:contenttype>
+     <vuze:playurl>/watch?x=1&amp;y=2</vuze:playurl><vuze:drmkey>license key</vuze:drmkey>
+   </item></channel></rss>)";
+   f::Profile area(server.url());
+   auto engine = core::Document::parse(f::Profile::engineRow(server.url(), "ranked-catalog").toStdString());
+   QVERIFY(engine && engine->replaceValue("rank_bias", "3:0.5") && engine->replaceValue("pref_count", "3:2.0"));
+   w::write(area.path + "/metasearch.config", f::dictionary({{"engines", "l" + QByteArray::fromStdString(engine->serialize()) + "e"}}));
+   std::atomic<int> made{0};
+   const auto service = s::SavedSubscriptionService::open(*area.lease, area.path.toStdString(), 1,
+       s::SubscriptionServiceMode::Normal, factory(area, made));
+   QVERIFY(service && (*service)->check(*area.lease, 1, area.selector()));
+   std::optional<s::SubscriptionCheckOutcome> outcome;
+   const auto poll = [&] {
+     if (outcome) { return; }
+     auto event = (*service)->poll(*area.lease, 1);
+     w::require(bool(event), "Actual RSS metadata poll failed");
+     if (*event) { outcome = std::move(**event); }
+   };
+   QTRY_VERIFY_WITH_TIMEOUT((poll(), outcome.has_value()), 10000);
+   QVERIFY(outcome->stored);
+   const auto prior = s::parseSubscriptionResults(read(area.resultsPath).toStdString());
+   QVERIFY(prior && prior->rows.size() == 1);
+   const auto saved = QJsonDocument::fromJson(QByteArray::fromStdString(prior->rows.front().json)).object();
+   QCOMPARE(saved.value("c").toString(), QStringLiteral("Movie releases"));
+   QCOMPARE(saved.value("ct").toString(), QStringLiteral("game"));
+   QCOMPARE(saved.value("tgs").toArray(), (QJsonArray{"Music Live", "Concert & Live", "Movie releases"}));
+   QCOMPARE(saved.value("r").toString(), QStringLiteral("0.39375"));
+   QCOMPARE(saved.value("co").toString(), QStringLiteral("1234"));
+   QCOMPARE(saved.value("gr").toString(), QStringLiteral("11"));
+   QVERIFY(saved.value("s").toString().toInt() >= 37 && saved.value("s").toString().toInt() <= 46);
+   QVERIFY(saved.value("pl").toString().endsWith(QStringLiteral("/watch?x=1&y=2")));
+   QVERIFY(saved.value("dl").toString().endsWith(QStringLiteral("/configured/")));
+   QCOMPARE(saved.value("dk").toString(), QStringLiteral("license key"));
+
+   const auto index = s::parseSubscriptionIndex(read(area.path + "/subscriptions.config").toStdString());
+   QVERIFY(index);
+   const auto next = s::parseRssDocument(R"(<rss xmlns:vuze="urn:vuze"><channel><item><title>Metadata</title>
+       <category>Music Live</category><tag>New</tag><vuze:rank/>
+       </item></channel></rss>)");
+   QVERIFY(next);
+   const auto changed = s::reconcileSubscriptionResults(*index, 0, *prior, *next, f::Profile::engineId, 1000000);
+   QVERIFY(changed);
+   const auto updated = s::parseSubscriptionResults(changed->results);
+   QVERIFY(updated && updated->rows.size() == 1);
+   const auto json = QJsonDocument::fromJson(QByteArray::fromStdString(updated->rows.front().json)).object();
+   QCOMPARE(json.value("tgs").toArray(), (QJsonArray{"Music Live", "New", "Concert & Live", "Movie releases"}));
+   QCOMPARE(json.value("r").toString(), QStringLiteral("-1.0"));
+   QCOMPARE(json.value("tf"), saved.value("tf"));
+   QVERIFY(!json.contains("co") && !json.contains("gr") && !json.contains("pl") && !json.contains("dk"));
  }
  void originalUidKnownAbsenceAndExactTombstoneThreshold_data(){QTest::addColumn<int>("aged");QTest::newRow("10000-retained")<<10000;QTest::newRow("10001-keeps-5000-stable-ties")<<10001;}
  void originalUidKnownAbsenceAndExactTombstoneThreshold(){

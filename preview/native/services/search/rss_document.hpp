@@ -13,9 +13,12 @@ enum class RssIssueCode {UnavailableHead,UnsupportedUrl,InvalidNumber,Unsupporte
 struct RssIssue {std::size_t channel=0,item=0;QString field;RssIssueCode code;};
 struct RssResult {
   std::size_t channel=0,item=0;
-  std::optional<QString> title,uid,publicationText,detailsLink,torrentLink,hash;
+  std::optional<QString> title,uid,publicationText,detailsLink,torrentLink,rawTorrentLink,hash;
   std::optional<std::int64_t> size;
-  std::optional<std::int32_t> seeds,peers,completed;
+  std::optional<std::int32_t> seeds,peers,completed,superSeeds,comments;
+  std::optional<QString> category,contentType,playLink,drmKey;
+  std::vector<QString> tags;
+  std::optional<float> rank; // Missing uses the default score, -1 explicitly suppresses it.
   bool headUnavailable=false;
 };
 struct RssChannel {std::size_t index=0;std::optional<QString> title;bool declaredAutoDownload=true;};
@@ -25,11 +28,13 @@ struct RssDocument {
   std::vector<RssChannel> channels;
   std::vector<RssResult> results;
   std::vector<RssIssue> issues;
+  float rankBias = 1.0f, rankPreference = 0.0f;
 };
 struct RssContext {
   // Exact WebResult reconstruction prefixes, not QUrl::resolved() or a fetch
   // base. Returned URLs precede Engine.adjustLink and grant no capabilities.
   QString rootPage,basePage;
+  float rankBias = 1.0f, rankPreference = 0.0f;
 };
 struct RssLimits {
   std::size_t bytes=4*1024*1024,nodes=32768,depth=64,items=4096;

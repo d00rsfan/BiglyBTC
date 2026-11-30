@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "saved_rss_source.hpp"
+#include "search_numbers.hpp"
 #include "saved_search_profile.hpp"
 #include "library_http_trust.hpp"
 #include <QHostAddress>

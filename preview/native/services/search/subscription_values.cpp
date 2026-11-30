@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "subscription_values.hpp"
+#include "search_numbers.hpp"
 #include "subscription_numeric_filter.hpp"
 #include "subscription_literal_filter.hpp"
 #include <QCryptographicHash>
@@ -7,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QStringConverter>
 #include <algorithm>
@@ -84,6 +86,36 @@ std::expected<SubscriptionHistoryCommit,V> commitValues(const SubscriptionIndex&
   auto nextHistory=replace(history?encoded(*history):"de",fields);if(!nextHistory){return std::unexpected(nextHistory.error());}auto nextRow=replace(encoded(sub),{{"history",std::move(*nextHistory)}});if(!nextRow){return std::unexpected(nextRow.error());}auto config=replaceRow(*index.source,"subs",selected,*nextRow);if(!config){return std::unexpected(config.error());}
   return SubscriptionHistoryCommit{std::move(*resultBytes),std::move(*config),scan.value_or(0)};
 }
+std::int32_t savedSeedTotal(const RssResult& row) {
+  const auto seeds = row.seeds.value_or(-1);
+  const auto superSeeds = row.superSeeds.value_or(-1);
+  if (superSeeds <= 0) { return seeds > 0 ? seeds : -1; }
+  const auto total = 10 * static_cast<std::uint32_t>(superSeeds)
+      + static_cast<std::uint32_t>(QRandomGenerator::global()->bounded(10)) + static_cast<std::uint32_t>(std::max(seeds, 0));
+  return std::bit_cast<std::int32_t>(total);
+}
+
+QString savedRank(const RssDocument& document, const RssResult& row) {
+  const auto raw = row.rank.value_or(estimatedResultRank(row.seeds.value_or(-1), row.peers.value_or(-1), row.superSeeds.value_or(-1)));
+  const auto rank = raw == -1.0f ? raw : biasedResultRank(raw, document.rankBias, document.rankPreference);
+  if (std::isnan(rank)) { return QStringLiteral("NaN"); }
+  char text[32];
+  const auto result = std::to_chars(text, text + sizeof(text), rank);
+  auto value = QString::fromLatin1(text, result.ptr - text);
+  if (!value.contains(u'.') && !value.contains(u'e')) { value += QStringLiteral(".0"); }
+  return value;
+}
+
+void putResultTags(std::map<std::string, std::string>& fields, const std::vector<QString>& fresh, const QJsonArray& previous) {
+  if (fresh.empty()) { return; } // The original update carries previous tags forward.
+  QJsonArray tags;
+  for (const auto& tag : fresh) { tags.append(tag); }
+  for (const auto& tag : previous) {
+    if (!tags.contains(tag)) { tags.append(tag); }
+  }
+  fields["tgs"] = QJsonDocument(tags).toJson(QJsonDocument::Compact).toStdString();
+}
+
 std::expected<std::int64_t,V> publication(const RssDocument& doc,const RssResult& row){
   if(!row.publicationText||row.publicationText->isEmpty()){return std::int64_t{0};}
   const auto text=*row.publicationText;QDateTime date;
@@ -150,11 +182,21 @@ std::expected<SubscriptionHistoryCommit,V> reconcileSubscriptionResults(const Su
     if(index.markLibraryRead&&result.hash&&!result.hash->isEmpty()){return std::unexpected(V::Unsupported);}const auto name=result.title.value_or(QString{});auto published=publication(incoming,result);if(!published){return std::unexpected(published.error());}const auto key=hash10(std::to_string(engineId)+":"+name.toUtf8().toStdString());std::optional<std::string> uid;if(result.uid&&!result.uid->isEmpty()){uid=hash10(std::to_string(engineId)+":"+result.uid->toUtf8().toStdString());}
     auto found=primary.find(key);std::optional<std::size_t> at;if(found!=primary.end()){at=found->second;}else if(uid){const auto second=secondary.find(*uid);if(second!=secondary.end()){at=second->second;}}
     if(at&&rows[*at].deleted){auto updated=replace(rows[*at].encoded,{{"dls",bi(day)}});if(!updated){return std::unexpected(updated.error());}rows[*at].encoded=std::move(*updated);rows[*at].deletedLastSeenDay=day;continue;}
-    std::map<std::string,std::string> fields{{"n",quote(name)},{"tf",quote(QString::number(static_cast<qlonglong>(now/1000)))},{"ts",quote(QString::number(static_cast<qlonglong>(*published)))},{"d",quote(QStringLiteral("unknown"))},{"s",quote(QString::number(result.seeds&&*result.seeds>0?*result.seeds:-1))},{"p",quote(QString::number(result.peers.value_or(-1)))},{"lb",quote(QString::number(static_cast<qlonglong>(result.size.value_or(0))))}};
+    std::map<std::string,std::string> fields{{"n",quote(name)},{"tf",quote(QString::number(static_cast<qlonglong>(now/1000)))},{"ts",quote(QString::number(static_cast<qlonglong>(*published)))},{"d",quote(QStringLiteral("unknown"))},{"s",quote(QString::number(savedSeedTotal(result)))},{"p",quote(QString::number(result.peers.value_or(-1)))},{"lb",quote(QString::number(static_cast<qlonglong>(result.size.value_or(0))))}};
     if(result.torrentLink){fields["dl"]=quote(*result.torrentLink);}if(result.detailsLink){fields["cdp"]=quote(*result.detailsLink);}if(result.hash){fields["h"]=quote(*result.hash);}if(result.uid){fields["u"]=quote(*result.uid);}
-    if(at){auto old=Json::parse(rows[*at].json);if(!old){return std::unexpected(old.error());}if(old->fields.contains("tf")){fields["tf"]=old->slice("tf");}if(old->fields.contains("ts")){auto oldTs=old->value.value("ts").toString().toLongLong();if(oldTs!=0&&(*published==0||oldTs<*published)){fields["ts"]=old->slice("ts");}}
-      std::set<std::string> absent;for(const auto* key:{"u","h","dl","cdp"}){if(!fields.contains(key)){absent.insert(key);}}auto json=mergeJson(rows[*at].json,fields,absent);if(!json){return std::unexpected(json.error());}std::map<std::string,std::string> change{{"result_json",bs(*json)}};if(uid){change["key2"]=bs(*uid);}auto updated=replace(rows[*at].encoded,change);if(!updated){return std::unexpected(updated.error());}if(!uid){auto stripped=withoutField(std::move(*updated),"key2");if(!stripped){return std::unexpected(stripped.error());}*updated=std::move(*stripped);}rows[*at].encoded=std::move(*updated);rows[*at].json=std::move(*json);rows[*at].secondaryKey=uid;
-    }else{if(rows.size()==16384){return std::unexpected(V::Limit);}SubscriptionResultValue row;row.key=key;row.secondaryKey=uid;row.read=sub.lastScan==0;row.timeFoundSeconds=now/1000;row.json=jsonObject(fields);std::map<std::string,std::string> bfields{{"key",bs(key)},{"read",bi(row.read?1:0)},{"result_json",bs(row.json)},{"tz",bi(now/1000)}};if(uid){bfields["key2"]=bs(*uid);}row.encoded="d";for(const auto& [k,v]:bfields){row.encoded+=bs(k)+v;}row.encoded+='e';primary.emplace(key,rows.size());if(uid){secondary.emplace(*uid,rows.size());}rows.push_back(std::move(row));newest=now;}
+    fields["c"] = quote(result.category.value_or(QString{}));
+    fields["ct"] = quote(result.contentType.value_or(QString{}));
+    fields["r"] = quote(savedRank(incoming, result));
+    if (result.completed && *result.completed >= 0) { fields["gr"] = quote(QString::number(*result.completed)); }
+    if (result.comments && *result.comments >= 0) { fields["co"] = quote(QString::number(*result.comments)); }
+    if (result.playLink && !result.playLink->isEmpty()) { fields["pl"] = quote(*result.playLink); }
+    if (result.drmKey) { fields["dk"] = quote(*result.drmKey); }
+    if(at){auto old=Json::parse(rows[*at].json);if(!old){return std::unexpected(old.error());}
+      putResultTags(fields, result.tags, old->value.value("tgs").toArray());if(old->fields.contains("tf")){fields["tf"]=old->slice("tf");}if(old->fields.contains("ts")){auto oldTs=old->value.value("ts").toString().toLongLong();if(oldTs!=0&&(*published==0||oldTs<*published)){fields["ts"]=old->slice("ts");}}
+      std::set<std::string> absent;for(const auto* key:{"u","h","dl","cdp","gr","co","pl","dk"}){if(!fields.contains(key)){absent.insert(key);}}auto json=mergeJson(rows[*at].json,fields,absent);if(!json){return std::unexpected(json.error());}std::map<std::string,std::string> change{{"result_json",bs(*json)}};if(uid){change["key2"]=bs(*uid);}auto updated=replace(rows[*at].encoded,change);if(!updated){return std::unexpected(updated.error());}if(!uid){auto stripped=withoutField(std::move(*updated),"key2");if(!stripped){return std::unexpected(stripped.error());}*updated=std::move(*stripped);}rows[*at].encoded=std::move(*updated);rows[*at].json=std::move(*json);rows[*at].secondaryKey=uid;
+    }else{if(rows.size()==16384){return std::unexpected(V::Limit);}
+      putResultTags(fields, result.tags, {});
+      SubscriptionResultValue row;row.key=key;row.secondaryKey=uid;row.read=sub.lastScan==0;row.timeFoundSeconds=now/1000;row.json=jsonObject(fields);std::map<std::string,std::string> bfields{{"key",bs(key)},{"read",bi(row.read?1:0)},{"result_json",bs(row.json)},{"tz",bi(now/1000)}};if(uid){bfields["key2"]=bs(*uid);}row.encoded="d";for(const auto& [k,v]:bfields){row.encoded+=bs(k)+v;}row.encoded+='e';primary.emplace(key,rows.size());if(uid){secondary.emplace(*uid,rows.size());}rows.push_back(std::move(row));newest=now;}
   }
   if(sub.maxResults>0){auto live=std::ranges::count_if(rows,[](const auto& r){return !r.deleted;});for(auto& row:rows){if(live<=sub.maxResults){break;}if(!row.deleted){auto changed=tombstone(row.encoded,day);if(!changed){return std::unexpected(changed.error());}row.encoded=std::move(*changed);row.deleted=true;row.deletedLastSeenDay=day;--live;}}}
   return commitValues(index,selected,prior,rows,now,newest,now,automaticSupported);

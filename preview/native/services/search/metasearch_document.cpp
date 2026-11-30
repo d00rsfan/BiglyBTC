@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "metasearch_document.hpp"
+#include "search_numbers.hpp"
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QUrl>
 #include <algorithm>
-#include <bit>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -142,14 +142,7 @@ std::optional<float> jsonRankDivisor(const Json& tree,std::size_t root,const std
   return node.kind==Kind::Number?parseMetasearchFloat(node.scalar.toLatin1().toStdString()):std::nullopt;
 }
 float estimatedRank(const MetasearchRowValues& row,const std::optional<QString>& title,std::string_view query){
-  const auto seeds=static_cast<std::uint32_t>(std::max<std::int32_t>(row.seeds,0));
-  const auto peers=static_cast<std::uint32_t>(std::max<std::int32_t>(row.peers,0));
-  const auto superSeeds=static_cast<std::uint32_t>(std::max<std::int32_t>(row.superSeeds,0));
-  const auto votes=static_cast<std::uint32_t>(std::clamp<std::int32_t>(row.votes,0,50));
-  const auto votesDown=static_cast<std::uint32_t>(std::max<std::int32_t>(row.votesDown,0));
-  // The original Java result performs these operations with signed 32-bit int wrapping.
-  const auto virtualPeers=std::max<std::int32_t>(std::bit_cast<std::int32_t>(3*seeds+peers+2+50*superSeeds+5*votes-200*votesDown),2);
-  auto rank=std::min(static_cast<float>(std::log(virtualPeers)/std::log(10.0))/5.0f,2.0f);
+  auto rank = estimatedResultRank(row.seeds, row.peers, row.superSeeds, row.votes, row.votesDown);
   if(row.privateTorrent){rank/=2.0f;}
   if(!title){return rank;}
   const auto lowerTitle=title->toLower();
@@ -162,6 +155,11 @@ float estimatedRank(const MetasearchRowValues& row,const std::optional<QString>&
   }
   scoreWord();
   return rank;
+}
+std::optional<float> biasedRank(float raw, const MetasearchRecipe& recipe) {
+  const auto biased = biasedResultRank(raw, recipe.rankBias, recipe.rankPreference);
+  if (std::isnan(biased)) { return std::nullopt; }
+  return biased;
 }
 MetasearchRowValues projectedRow(const std::vector<MappedValue>& values,const RssContext& context,
                                 const MetasearchRecipe& recipe,std::string_view query={},float divisor=1.0f){
@@ -197,6 +195,7 @@ MetasearchRowValues projectedRow(const std::vector<MappedValue>& values,const Rs
       case 2:date=content;break; // Raw publication text only; no epoch/age claim.
       case 3:if(const auto value=size(content);value&&*value>=0){out.size=*value;}break;
       case 12:out.privateTorrent|=!content.isEmpty();break;
+      case 13:out.drmKey=content.toUtf8().toStdString();break;
       case 6:{
         const auto categoryText=[&](const QString& raw) {
           auto decoded=html(plain(raw));
@@ -220,6 +219,7 @@ MetasearchRowValues projectedRow(const std::vector<MappedValue>& values,const Rs
       }
       case 102:torrent=xmlUnescape(content);break;
       case 103:details=xmlUnescape(content);break;
+      case 104:out.playLink=reconstruct(content,context).toUtf8().toStdString();break;
       case 105:button=xmlUnescape(content);break;
       case 200:if(content.startsWith(QStringLiteral("magnet:"))){if(const auto value=btih(content)){setHash(*value);}else if(content.contains(QStringLiteral("urn:btmh:"),Qt::CaseInsensitive)){out.incomplete=true;}}else{setHash(content);}break;
       case 201:{
@@ -232,8 +232,7 @@ MetasearchRowValues projectedRow(const std::vector<MappedValue>& values,const Rs
   }
   if(jsonRank!=-2.0f){
     const auto raw=jsonRank==-1.0f?estimatedRank(out,title,query):jsonRank;
-    const auto biased=(raw*recipe.rankBias)*(1.0+0.025*recipe.rankPreference);
-    if(!std::isnan(biased)){out.rank=static_cast<float>(std::clamp(biased,0.0,1.0));}
+    out.rank = biasedRank(raw, recipe);
   }
   if(!hash&&torrent){if(const auto value=btih(reconstruct(*torrent,context))){hash=value;if(!button){button=QStringLiteral("magnet:?xt=urn:btih:")+*hash;}}}
   out.title=owned(title);out.publicationText=owned(date);out.hash=owned(hash);out.rawTorrentLink=owned(torrent);
@@ -278,7 +277,7 @@ std::optional<MetasearchRowValues> jsonRow(const Json& tree,const JsonNode& entr
 }
 void bound(const MetasearchRowValues& row,std::size_t& text){
   const auto account=[&](std::size_t size){require(size<=65536&&size<=2*1024*1024-text,E::Limit);text+=size;};
-  for(const auto* field:{&row.title,&row.publicationText,&row.detailsLink,&row.torrentLink,&row.downloadButtonLink,&row.hash,&row.uid,&row.rawTorrentLink,&row.category}){
+  for(const auto* field:{&row.title,&row.publicationText,&row.detailsLink,&row.torrentLink,&row.downloadButtonLink,&row.hash,&row.uid,&row.rawTorrentLink,&row.category,&row.contentType,&row.playLink,&row.drmKey}){
     if(*field){account((*field)->size());}
   }
   for(const auto& tag:row.categoryTags){account(tag.size());}
@@ -293,7 +292,38 @@ std::expected<MetasearchDocument,E> parseMetasearchDocument(const MetasearchReci
   MetasearchDocument out;std::size_t text=0;PatternBudget budget;
   if(recipe.kind==MetasearchRecipeKind::Rss){
     const auto declaration=QRegularExpression(QStringLiteral("^\\s*<\\?xml[^>]*encoding\\s*=\\s*['\"]([^'\"]+)['\"]"),QRegularExpression::CaseInsensitiveOption).match(unicode);if(declaration.hasMatch()){const auto encoding=declaration.captured(1).toLower();require(encoding=="utf-8"||encoding=="utf8"||encoding=="us-ascii",E::Encoding);}
-    auto parsed=parseRssDocument(bytes,context);require(bool(parsed),E::Format);out.partial=!parsed->issues.empty();for(const auto& row:parsed->results){require(out.rows.size()<1000,E::Limit);MetasearchRowValues value;value.title=owned(row.title);value.uid=owned(row.uid);value.publicationText=owned(row.publicationText);value.detailsLink=owned(row.detailsLink);value.torrentLink=owned(row.torrentLink);value.rawTorrentLink=value.torrentLink;value.downloadButtonLink=value.torrentLink;value.hash=owned(row.hash);value.size=row.size.value_or(-1);value.seeds=row.seeds.value_or(-1);value.peers=row.peers.value_or(-1);value.incomplete=out.partial;bound(value,text);out.rows.push_back(std::move(value));}return out;
+    auto parsed = parseRssDocument(bytes, context);
+    require(bool(parsed), E::Format);
+    out.partial = !parsed->issues.empty();
+    for (const auto& row : parsed->results) {
+      require(out.rows.size() < 1000, E::Limit);
+      MetasearchRowValues value;
+      value.title = owned(row.title);
+      value.uid = owned(row.uid);
+      value.publicationText = owned(row.publicationText);
+      value.detailsLink = owned(row.detailsLink);
+      value.torrentLink = owned(row.torrentLink);
+      value.rawTorrentLink = owned(row.rawTorrentLink);
+      value.downloadButtonLink = value.torrentLink;
+      value.hash = owned(row.hash);
+      value.size = row.size.value_or(-1);
+      value.seeds = row.seeds.value_or(-1);
+      value.peers = row.peers.value_or(-1);
+      value.superSeeds = row.superSeeds.value_or(-1);
+      value.comments = row.comments.value_or(-1);
+      value.completed = row.completed.value_or(-1);
+      value.category = owned(row.category);
+      value.contentType = owned(row.contentType);
+      value.playLink = owned(row.playLink);
+      value.drmKey = owned(row.drmKey);
+      for (const auto& tag : row.tags) { value.categoryTags.push_back(tag.toUtf8().toStdString()); }
+      const auto rank = row.rank.value_or(estimatedResultRank(value.seeds, value.peers, value.superSeeds));
+      if (rank >= 0.0f) { value.rank = biasedRank(rank, recipe); }
+      value.incomplete = out.partial;
+      bound(value, text);
+      out.rows.push_back(std::move(value));
+    }
+    return out;
   }
   if(recipe.kind==MetasearchRecipeKind::Regex){
     patternSubject(unicode);const auto syntax=inspectMetasearchPattern(recipe.resultPattern);require(bool(syntax)&&!syntax->nullable,E::Unsupported);

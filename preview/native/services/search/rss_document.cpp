@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "rss_document.hpp"
+#include "search_numbers.hpp"
 #include <QRegularExpression>
 #include <QUrl>
 #include <QXmlStreamReader>
@@ -212,11 +213,53 @@ struct Reader {
       descriptionSize=match.captured(1)+u' '+match.captured(2);
     }
   }
+  std::optional<QString> metadataText(const QString& value, QString field) {
+    auto decoded = html(plain(value));
+    if (!decoded) { issue(std::move(field), RssIssueCode::OriginalMalformedEntity); }
+    return decoded;
+  }
+  void readTag(RssResult& result, const QString& value, bool category) {
+    auto decoded = metadataText(value, category ? QStringLiteral("category") : QStringLiteral("tag"));
+    if (!decoded) { return; }
+    const auto text = trim(std::move(*decoded));
+    if (!text.isEmpty() && std::ranges::find(result.tags, text) == result.tags.end()) { result.tags.push_back(text); }
+    if (!category) { return; }
+    result.category = text;
+    if (result.contentType && !result.contentType->isEmpty()) { return; }
+    const auto lower = text.toLower();
+    if (lower.startsWith(u"video") || lower.startsWith(u"movie") || lower.startsWith(u"show") || lower.startsWith(u"tv")) {
+      result.contentType = QStringLiteral("video");
+    } else if (lower.startsWith(u"audio") || lower.startsWith(u"music")) {
+      result.contentType = QStringLiteral("audio");
+    } else if (lower.startsWith(u"game")) {
+      result.contentType = QStringLiteral("game");
+    }
+  }
+  void readOptionalCount(std::optional<std::int32_t>& target, const QString& value, QString field) {
+    if (auto decoded = metadataText(value, std::move(field))) {
+      decoded->remove(u',');
+      decoded->remove(u' ');
+      if (const auto parsed = integer(*decoded)) { target = parsed; }
+    }
+  }
+  void readRank(RssResult& result, const QString& value) {
+    if (value.isEmpty()) { result.rank = -1.0f; return; }
+    const auto parsed = parseSearchFloat(value.toUtf8().toStdString());
+    const auto divisor = value.contains(u'.') ? 1.0f : 100.0f;
+    if (parsed && *parsed >= 0.0f && *parsed <= divisor) { result.rank = *parsed / divisor; }
+  }
+  void accountText(const QString& text) {
+    const auto n = static_cast<std::size_t>(text.size());
+    require(n <= limits.fieldChars && n <= limits.textChars - outputChars, RssError::Limit);
+    outputChars += n;
+  }
   void push(RssResult result){
     require(output.results.size()<limits.items,RssError::Limit);
-    for(const auto* text:{&result.title,&result.uid,&result.publicationText,&result.detailsLink,&result.torrentLink,&result.hash}){
-      if(*text){const auto n=static_cast<std::size_t>((*text)->size());require(n<=limits.fieldChars&&n<=limits.textChars-outputChars,RssError::Limit);outputChars+=n;}
+    for (const auto* text : {&result.title, &result.uid, &result.publicationText, &result.detailsLink, &result.torrentLink,
+        &result.rawTorrentLink, &result.hash, &result.category, &result.contentType, &result.playLink, &result.drmKey}) {
+      if (*text) { accountText(**text); }
     }
+    for (const auto& tag : result.tags) { accountText(tag); }
     output.results.push_back(std::move(result));
   }
   void readItem(const Node& node,const Node& parent){
@@ -256,8 +299,11 @@ struct Reader {
           if(const auto* url=attribute(child,u"url")){setLink(*url);}if(const auto* length=attribute(child,u"length")){setSize(result,*length,1024*1024);}
         }
       }else if(local==QStringLiteral("contentlength")){setSize(result,value,0);}
-      else if(local==QStringLiteral("comments")){
+      else if (local == QStringLiteral("category") || local == QStringLiteral("tag")) {
+        readTag(result, value, local == QStringLiteral("category"));
+      } else if(local==QStringLiteral("comments")){
         if(value.startsWith(QStringLiteral("http"))&&absoluteUrl(value)){potentialDetails=value;}
+        readOptionalCount(result.comments, value, QStringLiteral("comments"));
       }else if(local==QStringLiteral("link")||local==QStringLiteral("guid")){
         const auto lower=value.toLower();
         if(absoluteUrl(value)){
@@ -277,8 +323,22 @@ struct Reader {
       }else if(full==QStringLiteral("vuze:size")){setSize(result,value,0);}
       else if(full==QStringLiteral("vuze:seeds")){gotPair=true;count(result.seeds,value,QStringLiteral("seeds"));}
       else if(full==QStringLiteral("vuze:peers")){gotPair=true;count(result.peers,value,QStringLiteral("peers"));}
-      else if(full==QStringLiteral("vuze:superseeds")){gotPair=true;}
-      else if(full==QStringLiteral("vuze:downloadurl")){setLink(value);}
+      else if (full == QStringLiteral("vuze:superseeds")) {
+        gotPair = true;
+        readOptionalCount(result.superSeeds, value, QStringLiteral("superseeds"));
+      } else if (full == QStringLiteral("vuze:rank")) {
+        readRank(result, value);
+      } else if (full == QStringLiteral("vuze:contenttype")) {
+        auto type = value.toLower();
+        if (type.startsWith(u"video")) { type = QStringLiteral("video"); }
+        else if (type.startsWith(u"audio")) { type = QStringLiteral("audio"); }
+        else if (type.startsWith(u"games")) { type = QStringLiteral("game"); }
+        result.contentType = std::move(type);
+      } else if (full == QStringLiteral("vuze:playurl")) {
+        result.playLink = reconstruct(value, context);
+      } else if (full == QStringLiteral("vuze:drmkey")) {
+        result.drmKey = value;
+      } else if(full==QStringLiteral("vuze:downloadurl")){setLink(value);}
       else if(full==QStringLiteral("vuze:assethash")){setHash(value);}
       else if(local==QStringLiteral("seeds")||local==QStringLiteral("seeders")){if(const auto n=integer(value)){seeds=n;}}
       else if(local==QStringLiteral("peers")||local==QStringLiteral("leechers")){if(local==QStringLiteral("leechers")||!peers||*peers<0){if(const auto n=integer(value)){peers=n;}}}
@@ -361,7 +421,11 @@ struct Reader {
     }
     result.detailsLink=details?std::optional<QString>{reconstruct(*details,context)}:std::nullopt;
     if(detailsUnknown){result.detailsLink.reset();issue(QStringLiteral("detailsLink"),headUnknown?RssIssueCode::UnavailableHead:RssIssueCode::UnsupportedFallback);}
-    result.headUnavailable=headUnknown;result.torrentLink=headUnknown||fallbackUnknown?std::nullopt:std::optional<QString>{dlink};
+    result.headUnavailable = headUnknown;
+    if (!headUnknown && !fallbackUnknown) {
+      result.torrentLink = dlink;
+      result.rawTorrentLink = download;
+    }
     // A conditional nested magnet is not a hash fact until the effective
     // download choice is settled. Independent explicit hashes remain known.
     if(!result.hash&&!headUnknown&&!fallbackUnknown&&download&&download->startsWith(QStringLiteral("magnet:"),Qt::CaseInsensitive)){
@@ -382,7 +446,9 @@ std::expected<RssDocument,RssError> parseRssDocument(QByteArray bytes,RssContext
   const RssLimits maximum;
   require(limits.bytes<=maximum.bytes&&limits.nodes<=maximum.nodes&&limits.depth<=maximum.depth&&limits.items<=maximum.items&&limits.fieldChars<=maximum.fieldChars&&limits.textChars<=maximum.textChars&&limits.issues<=maximum.issues,RssError::Limit);
   require(static_cast<std::size_t>(bytes.size())<=limits.bytes&&static_cast<std::size_t>(context.rootPage.size())<=limits.fieldChars&&static_cast<std::size_t>(context.basePage.size())<=limits.fieldChars,RssError::Limit);
-  const auto tree=parse(bytes,limits);RssDocument output;output.source=std::move(bytes);const auto& root=tree.nodes.front();output.atom=root.local.compare(QStringLiteral("feed"),Qt::CaseInsensitive)==0;Reader reader{tree,context,limits,output};
+  const auto tree=parse(bytes,limits);RssDocument output;output.source=std::move(bytes);
+  output.rankBias = context.rankBias;
+  output.rankPreference = context.rankPreference;const auto& root=tree.nodes.front();output.atom=root.local.compare(QStringLiteral("feed"),Qt::CaseInsensitive)==0;Reader reader{tree,context,limits,output};
   std::vector<std::size_t> channels;if(output.atom){channels.push_back(0);}else{for(const auto at:root.children){if(tree.nodes[at].local.compare(QStringLiteral("channel"),Qt::CaseInsensitive)==0){channels.push_back(at);}}}
   for(const auto at:channels){const auto& channel=tree.nodes[at];reader.channel=output.channels.size();reader.item=0;RssChannel info;info.index=reader.channel;
     if(const auto* title=tree.child(channel,u"title")){info.title=title->value;}
