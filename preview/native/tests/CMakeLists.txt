@@ -1993,6 +1993,10 @@ if(BIGLYBTC_DESKTOP AND TARGET biglybtc_mainline_identity AND TARGET biglybtc_de
   set_target_properties(biglybtc-mainline-original-host-tests PROPERTIES AUTOMOC ON)
   target_link_libraries(biglybtc-mainline-original-host-tests PRIVATE biglybtc_desktop_host biglybtc_mainline_identity biglybtc_local_engine LibtorrentRasterbar::torrent-rasterbar Qt6::Test Qt6::Network)
   target_compile_options(biglybtc-mainline-original-host-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(biglybtc-mainline-original-host-tests PRIVATE
+      LINKER:--wrap=getifaddrs LINKER:--wrap=freeifaddrs LINKER:--wrap=if_nametoindex)
+  endif()
   add_test(NAME mainline-original-host-identity COMMAND biglybtc-mainline-original-host-tests)
   set_tests_properties(mainline-original-host-identity PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS "network;discovery;owned;ui;optional-provider")
 endif()

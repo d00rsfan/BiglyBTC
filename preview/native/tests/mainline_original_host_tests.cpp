@@ -7,6 +7,41 @@
 #include <QSignalSpy>
 #include <QTcpServer>
 #include <QFileInfo>
+#ifdef __linux__
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+
+namespace {
+thread_local bool injectIpv6 = false;
+thread_local ifaddrs ipv6Interface{};
+thread_local sockaddr_in6 ipv6Address{};
+constexpr auto InjectionName = "biglybtc-test6";
+}
+extern "C" int __real_getifaddrs(ifaddrs**);
+extern "C" void __real_freeifaddrs(ifaddrs*);
+extern "C" unsigned __real_if_nametoindex(const char*);
+extern "C" int __wrap_getifaddrs(ifaddrs** interfaces) {
+  const auto status = __real_getifaddrs(interfaces);
+  if (status || !injectIpv6) { return status; }
+  ipv6Address = {};
+  ipv6Address.sin6_family = AF_INET6;
+  ::inet_pton(AF_INET6, "2001:db8:4a::f", &ipv6Address.sin6_addr);
+  ipv6Interface = {};
+  ipv6Interface.ifa_name = const_cast<char*>(InjectionName);
+  ipv6Interface.ifa_flags = IFF_UP | IFF_RUNNING;
+  ipv6Interface.ifa_addr = reinterpret_cast<sockaddr*>(&ipv6Address);
+  ipv6Interface.ifa_next = *interfaces;
+  *interfaces = &ipv6Interface;
+  return 0;
+}
+extern "C" void __wrap_freeifaddrs(ifaddrs* interfaces) {
+  __real_freeifaddrs(interfaces == &ipv6Interface ? ipv6Interface.ifa_next : interfaces);
+}
+extern "C" unsigned __wrap_if_nametoindex(const char* name) {
+  return std::string_view(name) == InjectionName ? 775U : __real_if_nametoindex(name);
+}
+#endif
 
 namespace {
 using namespace biglybtc;
@@ -34,7 +69,8 @@ void savedProfile(Source& source,bool dual,unsigned short dhtPort,unsigned short
       {"PluginInfo.mldht.enabled","i1e"},{"Plugin.mldht.enable",integer(enabled?1:0)},{"Plugin.mldht.port",integer(dhtPort)},
       {"Plugin.mldht.autostart.IPv4","i1e"},{"Plugin.mldht.autostart.IPv6",integer(dual?1:0)},
       {"Plugin.mldht.onlyPeerBootstrap","i1e"},{"Plugin.mldht.alwaysRestoreID",integer(restore?1:0)},
-      {"Plugin.DHT.dht.enabled","i0e"},{"Plugin.UPnP.upnp.enable","i0e"},{"Plugin.UPnP.natpmp.enable","i0e"}}));
+      {"Plugin.DHT.dht.enabled","i0e"},{"Plugin.UPnP.upnp.enable","i0e"},{"Plugin.UPnP.natpmp.enable","i0e"},
+      {"rcm.random.id","i317e"}}));
 }
 #if __has_include(<libtorrent/biglybtc_mainline_identity.hpp>)
 void savedDefaultProfile(Source& source,unsigned short dhtPort,unsigned short peerPort){
@@ -92,6 +128,66 @@ private slots:
     QTest::addColumn<bool>("invalidate");QTest::newRow("joined-default-route")<<false;
     QTest::newRow("changed-original-settings-withdraw")<<true;
   }
+#ifdef __linux__
+  void mainlineRebindsWhenIneligibleInterfaceDisappears() {
+    Source source(QByteArray(20,'r'));
+    const auto transfer=transferPort(false);
+    savedDefaultProfile(source,availablePort(false),transfer);
+    auto config=storage::ConfigFile::load(*source.lease,"biglybt.config");
+    QVERIFY(config&&config->document().replaceValue("Plugin.mldht.autostart.IPv6","i1e")
+        &&config->document().replaceValue("Plugin.mldht.multihoming6","i1e")&&config->save(*source.lease));
+    auto policy=defaultPolicy(source);
+    const auto settings=storage::readOriginalMldhtSettings(config->document(),"mldht");
+    QVERIFY(settings);
+    const auto options=engine::mainlineBindOptions(*settings,policy.bindAddresses);
+    QVERIFY(options);
+    const auto capture=engine::MainlineBindCapture::capture(*source.lease,policy,*options);
+    if (!capture||!engine::projectMainlineBindPlan(policy,capture->plan())) {
+      QSKIP("The test environment has no supported original Mainline bind plan");
+    }
+    const auto& ipv4=capture->plan().families.front().bindings;
+    QVERIFY(ipv4.size()==1);
+    const QHostAddress local(QString::fromStdString(ipv4.front().address));
+    QUdpSocket reservation;
+    QVERIFY(reservation.bind(local,0,QUdpSocket::DontShareAddress));
+    const auto port=reservation.localPort();
+    reservation.close();
+    QVERIFY(config->document().replaceValue("Plugin.mldht.port","i"+std::to_string(port)+"e")&&config->save(*source.lease));
+    policy=defaultPolicy(source);
+    const auto original=test::read(source.leaf);
+    source.identity.reset();
+    auto created=engine::PersistentSession::create({9911,9912,9920});
+    QVERIFY(created);
+    auto actual=std::move(*created);
+    QVERIFY(actual->configureNetwork(policy)&&actual->configureMainlineBootstrap({}));
+    const auto configured=actual->configureOriginalMainlineIdentity(*source.lease);
+    QVERIFY2(configured,configured?"":configured.error().message.c_str());
+    QVERIFY(actual->startIdle(*source.lease));
+    const auto running=[&]{
+      const auto status=actual->mainlineDiscovery();
+      return status.state==engine::MainlineDiscoveryStatus::State::Running&&status.originalIdentityActive&&!status.failure;
+    };
+    const auto changedSet=[&]{
+      const auto status=actual->mainlineDiscovery();
+      return status.state==engine::MainlineDiscoveryStatus::State::Unavailable&&status.failure
+          &&status.failure->message=="Mainline multihome eligible set changed";
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(actual->poll()&&running(),10000);
+    struct ResetInjection {~ResetInjection(){injectIpv6=false;}} reset;
+    injectIpv6=true;
+    QTRY_VERIFY_WITH_TIMEOUT(actual->poll()&&changedSet(),5000);
+    QUdpSocket withdrawn;
+    QVERIFY(withdrawn.bind(local,port,QUdpSocket::DontShareAddress));
+    withdrawn.close();
+    injectIpv6=false;
+    QTRY_VERIFY_WITH_TIMEOUT(actual->poll()&&running(),10000);
+    QUdpSocket rebound;
+    QVERIFY(!rebound.bind(local,port,QUdpSocket::DontShareAddress));
+    QCOMPARE(test::read(source.leaf),original);
+    const auto closed=actual->close(std::chrono::steady_clock::now()+std::chrono::seconds(5));
+    QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased);
+  }
+#endif
   void actualDefaultOwnerCreatesRootBindsGenuineRouteAndRetires(){
     QFETCH(bool,invalidate);Source source(QByteArray(20,'r'));const auto transfer=transferPort(false);
     savedDefaultProfile(source,availablePort(false),transfer);auto policy=defaultPolicy(source);
