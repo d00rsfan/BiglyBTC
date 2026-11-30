@@ -11,11 +11,14 @@
 #include "saved_search_profile.hpp"
 #include "library_http_trust.hpp"
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QHostAddress>
 #include <QRegularExpression>
+#include <QRandomGenerator>
 #include <QUrl>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <functional>
 #include <limits>
 #include <map>
@@ -56,6 +59,7 @@ bool matchingBody(const core::Document& body,const core::Node& row,const SavedSu
 }
 #include "subscription_store_internal.inc"
 #include "subscription_upgrade_journal.inc"
+#include "subscription_discovery_journal.inc"
 
 std::expected<void,E> prepareVersionedSeed(StateHandle directory,const std::string& leaf,std::string_view payload) {
   auto existing=named(directory,leaf,MetaBytes);
@@ -296,7 +300,7 @@ std::expected<void,E> writeI2pSubscriptionUpgrade(const storage::ProfileLease& l
   configBackup->witness.releaseWitness();
   definitionBackup->witness.releaseWitness();
 #endif
-  auto journal=publishUpgradeIntent(root,intent,*signedWire);
+  auto journal=publishSubscriptionDefinitionIntent(root,serializeUpgrade(intent,*signedWire));
   if (!journal) { return std::unexpected(journal.error()); }
   return recoverUpgrade(lease,intent,*journal);
 } catch (const std::bad_alloc&) { return std::unexpected(E::Memory); }
@@ -311,6 +315,50 @@ std::expected<void,E> rememberI2pSubscriptionUpgrade(const storage::ProfileLease
     const I2pSubscriptionUpgrade& update) {
   return writeI2pSubscriptionUpgrade(lease,update,std::nullopt);
 }
+
+std::expected<void,E> installDiscoveredI2pSubscription(const storage::ProfileLease& lease,
+    const DiscoveredSubscriptionPublication& publication,std::string definition) try {
+  const auto access=lease.sourceAccess(true);
+  if (!access||!lease.authorizesMutation(*access)) { return std::unexpected(E::Lease); }
+  const auto root=lease.directoryHandle();
+  if (subscriptionSeedWritePending(root)||!storage::requireNoPendingSubscriptionAcquisition(lease)) {
+    return std::unexpected(E::SourceChanged);
+  }
+
+  const auto primary=named(root,"subscriptions.config",MetaBytes);
+  auto backup=named(root,"subscriptions.config.bak",MetaBytes);
+  if (!primary||!backup||(!primary->present&&backup->present)) { return std::unexpected(E::SourceChanged); }
+  DiscoveryIntent intent{publication,std::move(definition),
+      primary->present?std::optional{primary->bytes}:std::nullopt,fileDigest(*backup),{},
+      std::max<std::int64_t>(0,QDateTime::currentMSecsSinceEpoch()),
+      std::bit_cast<std::int32_t>(QRandomGenerator::system()->generate())};
+  const auto planned=planDiscovery(intent);
+  if (!planned) { return std::unexpected(planned.error()); }
+  if (planned->alreadyPresent) { return {}; }
+
+  const auto existing=state::stateStampAt(root,"subs");
+  if (!existing) { return std::unexpected(E::SourceChanged); }
+  if (!*existing&&!state::createStateDirectory(root,"subs")) { return std::unexpected(E::SourceChanged); }
+  StateStamp stamp;
+  auto subs=subscriptionDirectory(lease,stamp);
+  if (!subs||!stamp.owned||(*existing&&!sameDirectory(**existing,stamp))) { return std::unexpected(E::SourceChanged); }
+  intent.directoryIdentity=discoveryDirectoryIdentity(stamp);
+  const auto bodyAbsentOrExact=[&](const File& body,const File& previous,const File& saving) {
+    return !saving.present&&discoveryPreimage(intent.definition)(body,previous,saving);
+  };
+  if (!checkUpgradeFile(subs->get(),planned->definitionName,bodyAbsentOrExact)||
+      !stillNamed(root,*primary)||!stillNamed(root,*backup)||subscriptionSeedWritePending(root)) {
+    return std::unexpected(E::SourceChanged);
+  }
+  const auto encoded=serializeDiscovery(intent);
+  if (!encoded) { return std::unexpected(encoded.error()); }
+#ifdef _WIN32
+  backup->witness.releaseWitness();
+#endif
+  auto journal=publishSubscriptionDefinitionIntent(root,*encoded);
+  if (!journal) { return std::unexpected(journal.error()); }
+  return recoverDiscovery(lease,intent,*journal);
+} catch (const std::bad_alloc&) { return std::unexpected(E::Memory); }
 
 std::expected<void,E> recoverI2pSubscriptionUpgrade(const storage::ProfileLease& lease) try {
   if (!lease.valid()) { return std::unexpected(E::Lease); }
@@ -331,7 +379,15 @@ std::expected<void,E> recoverI2pSubscriptionUpgrade(const storage::ProfileLease&
     if (!unlinkOwned(root,*staging)||!state::syncStateDirectory(root)) { return std::unexpected(E::SourceChanged); }
     return {};
   }
-  const auto intent=parseUpgrade(journal->bytes);
+  const auto document=core::Document::parse(journal->bytes,{UpgradeJournalBytes,MetaBytes,64,4});
+  if (!document) { return std::unexpected(E::Malformed); }
+  const auto* schema=document->find("schema");
+  if (bytes(schema,128,true)&&schema->bytes==DiscoverySchema) {
+    const auto intent=parseDiscovery(*document);
+    if (!intent) { return std::unexpected(intent.error()); }
+    return recoverDiscovery(lease,*intent,*journal);
+  }
+  const auto intent=parseUpgrade(*document);
   if (!intent) { return std::unexpected(intent.error()); }
   return recoverUpgrade(lease,*intent,*journal);
 } catch (const std::bad_alloc&) { return std::unexpected(E::Memory); }

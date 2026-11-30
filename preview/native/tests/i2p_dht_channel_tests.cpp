@@ -1456,6 +1456,20 @@ private slots:
       }
       QVERIFY(!(*owner)->takeDiscoveredSubscriptionPayload(*request));
       QVERIFY(!original::fs::exists(fixture.path/"subscriptions.config"));
+      if (transfer==1) {
+        auto installed=std::async(std::launch::async,[&] {
+          return search::installDiscoveredI2pSubscription(*fixture.lease,*publication,std::move(**result));
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(installed.wait_for(std::chrono::seconds(0))==std::future_status::ready,5000);
+        QVERIFY(installed.get().has_value());
+        const auto registry=original::core::Document::parse(original::read(fixture.path/"subscriptions.config"));
+        const auto* rows=registry?registry->find("subs"):nullptr;
+        QVERIFY(rows&&rows->children.size()==1);
+        const auto& row=rows->children.front();
+        QVERIFY(row.find("subscribed")&&row.find("subscribed")->integer==0);
+        const auto stem=seed->fileName.substr(0,seed->fileName.rfind('.'));
+        QCOMPARE(original::read(fixture.path/"subs"/stem),payload);
+      }
     }
 
     const auto cancelled=(*owner)->findSubscriptionAssociations(fixture.hash);

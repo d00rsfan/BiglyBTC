@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+constexpr std::string_view DiscoverySchema="BiglyBTC.Subscription.Discovery.V1";
+struct DiscoveryIntent {
+  DiscoveredSubscriptionPublication publication;
+  std::string definition;
+  std::optional<std::string> oldConfiguration,configurationBackup;
+  std::string directoryIdentity;
+  std::int64_t added;
+  std::int32_t random;
+};
+
+struct DiscoveryPlan {
+  std::string definitionName,configuration;
+  bool alreadyPresent=false;
+};
+
+std::string discoveryDirectoryIdentity(const StateStamp& directory) {
+  return std::to_string(directory.device)+":"+std::to_string(directory.inode);
+}
+
+std::expected<DiscoveryPlan,E> planDiscovery(const DiscoveryIntent& intent) {
+  const auto publicKey=intent.publication.verifyPayload(intent.definition,true);
+  if (!publicKey) { return std::unexpected(E::Malformed); }
+  const auto identity=intent.publication.associationIdentity();
+  const std::string sid(identity.shortId.data(),identity.shortId.size());
+  const auto stem=QByteArray::fromStdString(sid).toHex().toUpper().toStdString();
+  const std::string_view hash(intent.publication.hash().data(),intent.publication.hash().size());
+  const auto index=parseSubscriptionIndex(intent.oldConfiguration.value_or("d4:subslee"));
+  if (!index) { return std::unexpected(valueError(index.error())); }
+  const auto& entries=*index->source->find("subs");
+  bool installed=false;
+  for (const auto& row:index->rows) {
+    const auto& selected=row.selected;
+    const auto& entry=entries.children[selected.sourceIndex];
+    const auto* stored=entry.find("hash");
+    const bool sameKey=selected.publicKey==*publicKey;
+    if (!sameKey&&selected.shortId!=sid&&(!bytes(stored,20)||stored->bytes!=hash)) { continue; }
+    if (installed||!sameKey||selected.shortId!=sid||selected.singletonKey||
+        (row.issue&&*row.issue!=SubscriptionValueError::Unsupported)) { return std::unexpected(E::Ambiguous); }
+    installed=true;
+  }
+  if (installed) { return DiscoveryPlan{stem+".biglybt",{},true}; }
+  if (entries.children.size()>=4096) { return std::unexpected(E::Limit); }
+
+  const auto body=core::Document::parse(intent.definition,ConfigLimits);
+  if (!body) { return std::unexpected(E::Malformed); }
+  const auto* vuze=body->find("vuze");
+  const auto* components=vuze?vuze->find("components"):nullptr;
+  if (!components||components->children.size()!=1) { return std::unexpected(E::Malformed); }
+  const auto* content=components->children.front().find("content");
+  const auto* details=content?content->find("details"):nullptr;
+  const auto* name=details?details->find("name"):nullptr;
+  const auto* format=details?details->find("az_version"):nullptr;
+  const auto* signature=content?content->find("sig"):nullptr;
+  if (!bytes(name,MetaBytes)||!bytes(signature,64,true)) { return std::unexpected(E::Malformed); }
+  const auto utfName=QString::fromUtf8(name->bytes.data(),static_cast<qsizetype>(name->bytes.size())).toUtf8();
+  // SubscriptionImpl.toMap for ADD_TYPE_LOOKUP. Java lists the result before
+  // the user subscribes. Download associations are recorded independently.
+  const auto row=bDictionary({{"name",bString({utfName.data(),static_cast<std::size_t>(utfName.size())})},
+      {"public_key",bString(*publicKey)},{"version",bInteger(identity.version)},
+      {"az_version",bInteger(format?format->integer:1)},{"is_public","i1e"},{"is_anonymous","i1e"},
+      {"hash",bString(hash)},{"sig",bString(signature->bytes)},{"sig_data_size",bInteger(intent.publication.signedSize())},
+      {"add_type","i3e"},{"add_time",bInteger(intent.added)},{"subscribed","i0e"},{"pop","i-1e"},
+      {"rand",bInteger(intent.random)},{"hupv","i0e"},{"sp","i0e"},{"spo","i0e"},{"history","de"}});
+  auto configuration=*index->source;
+  auto list=configuration.originalBytes().substr(entries.begin,entries.end-entries.begin-1);
+  list+=row;
+  list+='e';
+  if (list.size()>MetaBytes||!configuration.replaceValue("subs",list)) {
+    return std::unexpected(E::Limit);
+  }
+  auto changed=configuration.serialize();
+  if (changed.size()>MetaBytes) { return std::unexpected(E::Limit); }
+  return DiscoveryPlan{stem+".biglybt",std::move(changed)};
+}
+
+std::expected<std::string,E> serializeDiscovery(const DiscoveryIntent& intent) {
+  const auto association=encodeSubscriptionAssociationHint(intent.publication.associationIdentity());
+  const auto publication=intent.publication.encodePublication();
+  if (!association||!publication) { return std::unexpected(E::Malformed); }
+  return bDictionary({{"schema",bString(DiscoverySchema)},{"definition",bString(intent.definition)},
+      {"configuration",intent.oldConfiguration?bString(*intent.oldConfiguration):"i0e"},
+      {"configuration_backup",intent.configurationBackup?bString(*intent.configurationBackup):"i0e"},
+      {"directory",bString(intent.directoryIdentity)},{"added",bInteger(intent.added)},
+      {"random",bInteger(intent.random)},{"association",bString({association->data(),association->size()})},
+      {"publication",bString(*publication)}});
+}
+
+std::expected<DiscoveryIntent,E> parseDiscovery(const core::Document& document) {
+  if (document.root().type!=core::Node::Type::Dictionary||document.root().children.size()!=18||
+      !unique(document.root())) { return std::unexpected(E::Malformed); }
+  const auto* definition=document.find("definition");
+  const auto* association=document.find("association");
+  const auto* publication=document.find("publication");
+  const auto* directory=document.find("directory");
+  const auto* added=document.find("added");
+  const auto* random=document.find("random");
+  if (!bytes(definition,MetaBytes,true)||!bytes(association,14,true)||!bytes(publication,512,true)||
+      !bytes(directory,41,true)||!integer(document.root(),"added",0,INT64_MAX,-1)||
+      !integer(document.root(),"random",INT32_MIN,INT32_MAX,INT64_MAX)) {
+    return std::unexpected(E::Malformed);
+  }
+  const auto hint=decodeSubscriptionAssociationHint(association->bytes);
+  if (!hint) { return std::unexpected(E::Malformed); }
+  auto candidate=DiscoveredSubscriptionPublication::parse(*hint,publication->bytes);
+  if (!candidate) { return std::unexpected(E::Malformed); }
+  DiscoveryIntent intent{std::move(*candidate),std::string(definition->bytes),{},{},std::string(directory->bytes),
+      added->integer,static_cast<std::int32_t>(random->integer)};
+  const auto readOptional=[&](std::string_view key,std::optional<std::string>& value) {
+    const auto* encoded=document.find(key);
+    if (bytes(encoded,MetaBytes,true)) {
+      value=std::string(encoded->bytes);
+      return true;
+    }
+    return encoded&&encoded->type==core::Node::Type::Integer&&encoded->integer==0;
+  };
+  if (!readOptional("configuration",intent.oldConfiguration)||!readOptional("configuration_backup",intent.configurationBackup)||
+      (intent.configurationBackup&&(!intent.oldConfiguration||intent.configurationBackup->size()!=64||
+          intent.configurationBackup->find_first_not_of("0123456789abcdef")!=std::string::npos))) {
+    return std::unexpected(E::Malformed);
+  }
+  return intent;
+}
+
+auto discoveryPreimage(std::string_view desired) {
+  return [desired](const File& primary,const File& backup,const File& saving) {
+    return !backup.present&&(!primary.present||primary.bytes==desired)&&(!saving.present||saving.bytes==desired);
+  };
+}
+
+std::expected<void,E> recoverDiscovery(const storage::ProfileLease& lease,const DiscoveryIntent& intent,File& journal) {
+  const auto plan=planDiscovery(intent);
+  if (!plan) { return std::unexpected(plan.error()); }
+  if (plan->alreadyPresent) { return std::unexpected(E::Malformed); }
+  StateStamp stamp;
+  auto subs=subscriptionDirectory(lease,stamp);
+  if (!subs||discoveryDirectoryIdentity(stamp)!=intent.directoryIdentity) { return std::unexpected(E::SourceChanged); }
+  const auto root=lease.directoryHandle();
+  const auto definition=discoveryPreimage(intent.definition);
+  const auto configuration=[&](const File& primary,const File& backup,const File& saving) {
+    return intent.oldConfiguration?upgradePreimage(*intent.oldConfiguration,plan->configuration,intent.configurationBackup)(primary,backup,saving)
+        :discoveryPreimage(plan->configuration)(primary,backup,saving);
+  };
+  if (!checkUpgradeFile(subs->get(),plan->definitionName,definition)||
+      !checkUpgradeFile(root,"subscriptions.config",configuration)||!stillNamed(root,journal)) {
+    return std::unexpected(E::SourceChanged);
+  }
+  const auto directoryCurrent=[&] {
+    const auto observed=state::stateStampAt(root,"subs");
+    return observed&&*observed&&sameDirectory(**observed,stamp);
+  };
+  const auto bodyCommitted=[&](const File& primary,const File& backup,const File& saving) {
+    return primary.present&&primary.bytes==intent.definition&&!backup.present&&!saving.present;
+  };
+  if (!directoryCurrent()||!writeAt(subs->get(),plan->definitionName,std::optional{intent.definition},definition)) {
+    return std::unexpected(E::SourceChanged);
+  }
+  if (!directoryCurrent()||!checkUpgradeFile(subs->get(),plan->definitionName,bodyCommitted)||
+      !writeAt(root,"subscriptions.config",std::optional{plan->configuration},configuration)) {
+    return std::unexpected(E::SourceChanged);
+  }
+  if (!directoryCurrent()||!unlinkOwned(root,journal)||!state::syncStateDirectory(root)) {
+    return std::unexpected(E::SourceChanged);
+  }
+  return {};
+}

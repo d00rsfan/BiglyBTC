@@ -504,6 +504,10 @@ std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError> Discovere
   return DiscoveredSubscriptionPublication(association.shortId,std::move(*candidate));
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
 
+std::expected<std::string,SubscriptionSeedError> DiscoveredSubscriptionPublication::encodePublication() const {
+  return encodeSubscriptionPresence(presence_,0);
+}
+
 bool DiscoveredSubscriptionPublication::matchesAssociation(const SubscriptionAssociationHint& hint) const noexcept {
   return shortId_==hint.shortId&&presence_.version==hint.version;
 }

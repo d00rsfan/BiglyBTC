@@ -2,6 +2,7 @@
 #include "biglybtc/bencode.hpp"
 #include "biglybtc/library.hpp"
 #include "saved_subscription_seed.hpp"
+#include "subscription_values.hpp"
 #include "subscription_seed_values.hpp"
 #include "subscription_upgrade_values.hpp"
 
@@ -193,6 +194,12 @@ void write(const std::filesystem::path& path,std::string_view bytes) {
   std::ofstream file(path,std::ios::binary);
   file.write(bytes.data(),static_cast<std::streamsize>(bytes.size()));
   require(bool(file),"Write generated profile fixture");
+}
+
+std::string read(const std::filesystem::path& path) {
+  std::ifstream file(path,std::ios::binary);
+  require(bool(file),"Read generated profile fixture");
+  return std::string(std::istreambuf_iterator<char>(file),{});
 }
 
 void checkSavedSource(const core::Node& fixture,Network route) {
@@ -396,12 +403,160 @@ void checkSavedSource(const core::Node& fixture,Network route) {
   require(!search::savedSubscriptionSeedCandidates(*lease,route),"Withdraw candidates when a saved write is pending");
 }
 
-void checkUpgradeJournal(const std::filesystem::path& fixtureDirectory) {
-  const auto read=[](const auto& path) {
-    std::ifstream file(path,std::ios::binary);
-    require(bool(file),"Read owned upgrade file");
-    return std::string(std::istreambuf_iterator<char>(file),{});
+void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated) {
+  using Error=search::SavedRssSourceError;
+  namespace fs=std::filesystem;
+  namespace state=storage::detail;
+  const auto config=core::Document::parse(std::string(field(fixture,"config")));
+  require(config&&config->find("subs")&&config->find("subs")->children.size()==1,"Read the Java discovery fixture row");
+  const auto& reference=config->find("subs")->children.front();
+  const std::string body(field(fixture,"payload"));
+  const auto seed=search::makeSubscriptionSeed(reference,body,1000);
+  require(seed&&seed->anonymous&&seed->presence,"Read the Java anonymous subscription body and publication");
+  search::SubscriptionAssociationHint hint;
+  const auto stem=seed->fileName.substr(0,seed->fileName.find('.'));
+  const auto sid=QByteArray::fromHex(QByteArray::fromStdString(stem));
+  require(sid.size()==10,"Read discovered short ID");
+  std::copy_n(sid.cbegin(),hint.shortId.size(),hint.shortId.begin());
+  hint.version=seed->presence->version;
+  const auto publication=search::encodeSubscriptionPresence(*seed->presence,0);
+  require(publication.has_value(),"Create the original signed lookup value");
+  const auto candidate=search::DiscoveredSubscriptionPublication::parse(hint,*publication);
+  require(candidate.has_value(),"Obtain an unpinned signed discovery candidate");
+  const auto wire=search::encodeSubscriptionAssociationHint(hint);
+  require(wire.has_value(),"Encode the Java association identity");
+  const auto leaf=stem+".biglybt";
+  const auto unrelatedConfig=core::Document::parse(std::string(field(unrelated,"config")));
+  require(unrelatedConfig&&unrelatedConfig->find("subs"),"Read an unrelated original registry row");
+  const auto sibling=core::encodeValue(unrelatedConfig->find("subs")->children.front());
+  require(sibling.has_value(),"Retain the unrelated row bytes");
+  const auto previous="d4:subsl"+*sibling+"e6:future4:teste";
+
+  const auto inspect=[&](const std::string& raw,bool hasSibling) {
+    const auto saved=search::parseSubscriptionIndex(raw);
+    const auto total=hasSibling?2u:1u;
+    require(saved&&saved->rows.size()==total,"Read the appended subscription in the normal catalogue");
+    const auto& row=saved->rows.back();
+    const auto& original=saved->source->find("subs")->children.back();
+    require(row.selected.shortId==sid.toStdString()&&row.selected.publicKey==field(reference,"public_key")
+        &&row.selected.version==hint.version&&row.anonymous&&!row.subscribed
+        &&!original.find("private_key")&&!original.find("assoc"),"Offer the original anonymous subscription before subscribing");
+    require(original.find("history")&&original.find("history")->children.empty()&&
+        original.find("add_type")&&original.find("add_type")->integer==3&&
+        original.find("pop")&&original.find("pop")->integer==-1&&
+        original.find("hupv")&&original.find("hupv")->integer==0,
+        "Java lookup row defaults and empty local history");
+    require(field(original,"name")==field(reference,"name")&&field(original,"hash")==field(reference,"hash")
+        &&field(original,"sig")==field(reference,"sig"),"Preserve the Java signed row values");
+    if (hasSibling) {
+      require(core::encodeValue(saved->source->find("subs")->children.front())==*sibling&&
+          field(saved->source->root(),"future")=="test","Preserve existing row and unknown configuration bytes");
+    }
   };
+
+  std::string completed;
+  for (const bool blank:{true,false}) {
+    QTemporaryDir temporary;
+    require(temporary.isValid(),"Own an isolated discovered-subscription profile");
+    const fs::path root(temporary.path().toStdU16String());
+    const auto primary=root/"subscriptions.config";
+    const auto marker=root/".subscriptions-native-upgrade";
+    if (!blank) { write(primary,previous); }
+    auto lease=storage::ProfileLease::acquire(root);
+    require(lease.has_value(),"Open the isolated Java-compatible profile");
+    auto wrong=body;
+    wrong.back()='x';
+    require(!search::installDiscoveredI2pSubscription(*lease,*candidate,wrong)&&
+        !fs::exists(root/"subs")&&!fs::exists(marker),"Invalid body cannot create registry or journal files");
+    require(search::installDiscoveredI2pSubscription(*lease,*candidate,body).has_value(),"Commit a verified discovery");
+    const auto configuration=read(primary);
+    inspect(configuration,!blank);
+    require(!fs::exists(marker)&&read(root/"subs"/leaf)==body&&
+        (blank?!fs::exists(root/"subscriptions.config.bak"):read(root/"subscriptions.config.bak")==previous),
+        "Publish the exact body and keep the preceding registry backup");
+    require(search::installDiscoveredI2pSubscription(*lease,*candidate,body).has_value()&&
+        read(primary)==configuration&&read(root/"subs"/leaf)==body,"Duplicate discovery does not reset the original row");
+    require(!fs::exists(root/"subs"/(stem+".results")),"A lookup leaves results absent until a feed check");
+    const auto candidates=search::savedSubscriptionSeedCandidates(*lease,Network::I2P);
+    require(candidates&&candidates->empty(),"Discovery does not start a seed for an unsubscribed row");
+    if (!blank) { completed=configuration; }
+  }
+  require(!completed.empty(),"Capture the committed configuration for restart tests");
+  const auto accepted=core::Document::parse(completed);
+  require(accepted&&accepted->find("subs"),"Read the staged lookup row");
+  const auto& acceptedRow=accepted->find("subs")->children.back();
+  const auto bencoded=[](std::string_view value){return std::to_string(value.size())+":"+std::string(value);};
+  const auto encodedField=[&](std::string_view name) {
+    const auto* value=acceptedRow.find(name);
+    require(value&&value->type==core::Node::Type::Integer,"Capture the original import time or random value");
+    return core::encodeValue(*value).value();
+  };
+
+  enum class Point {Intent,BodyStaged,BodyWritten,BackupRenamed,ConfigurationWritten,PartialJournal,
+                    InvalidBody,ExternalEdit,ForeignBody,ReplacedDirectory};
+  for (const auto point:{Point::Intent,Point::BodyStaged,Point::BodyWritten,Point::BackupRenamed,Point::ConfigurationWritten,
+                        Point::PartialJournal,Point::InvalidBody,Point::ExternalEdit,Point::ForeignBody,Point::ReplacedDirectory}) {
+    QTemporaryDir temporary;
+    require(temporary.isValid(),"Create an isolated recovery profile");
+    const fs::path root(temporary.path().toStdU16String());
+    const auto subs=root/"subs";
+    fs::create_directory(subs);
+    const auto primary=root/"subscriptions.config";
+    const auto backup=root/"subscriptions.config.bak";
+    const auto marker=root/".subscriptions-native-upgrade";
+    const auto staging=root/".subscriptions-native-upgrade.saving";
+    const auto file=subs/leaf;
+    write(primary,previous);
+    write(subs/"retained.results","d7:resultslee");
+    auto lease=storage::ProfileLease::acquire(root);
+    require(lease.has_value(),"Reopen an incomplete discovery commit");
+    const auto stamp=state::stateStampAt(lease->directoryHandle(),"subs");
+    require(stamp&&*stamp,"Hold the original subscription directory");
+    const auto identity=std::to_string((**stamp).device)+":"+std::to_string((**stamp).inode);
+    auto journalBody=body;
+    if (point==Point::InvalidBody) { journalBody.back()='x'; }
+    const std::map<std::string,std::string> fields{{"schema",bencoded("BiglyBTC.Subscription.Discovery.V1")},
+        {"definition",bencoded(journalBody)},{"configuration",bencoded(previous)},{"configuration_backup","i0e"},
+        {"directory",bencoded(identity)},{"added",encodedField("add_time")},{"random",encodedField("rand")},
+        {"association",bencoded({wire->data(),wire->size()})},{"publication",bencoded(*publication)}};
+    std::string journal="d";
+    for (const auto& [key,value]:fields) { journal+=bencoded(key)+value; }
+    journal+='e';
+    if (point==Point::PartialJournal) { write(staging,"d"); }
+    else { write(marker,journal); }
+    if (point==Point::BodyStaged) { write(subs/(leaf+".saving"),body); }
+    if (point==Point::BodyWritten||point==Point::BackupRenamed||point==Point::ConfigurationWritten) { write(file,body); }
+    if (point==Point::BackupRenamed||point==Point::ConfigurationWritten) {
+      fs::rename(primary,backup);
+      write(point==Point::BackupRenamed?root/"subscriptions.config.saving":primary,completed);
+    }
+    if (point==Point::ExternalEdit) { write(primary,"d4:subslee"); }
+    if (point==Point::ForeignBody) { write(file,"foreign"); }
+    if (point==Point::ReplacedDirectory) { fs::rename(subs,root/"old-subs");fs::create_directory(subs); }
+    const auto recovered=search::recoverI2pSubscriptionUpgrade(*lease);
+    if (point==Point::InvalidBody) {
+      require(!recovered&&recovered.error()==Error::Malformed&&read(marker)==journal&&read(primary)==previous&&
+          !fs::exists(file),"Recovery rechecks the signed definition before writing anything");
+      continue;
+    }
+    if (point==Point::ExternalEdit||point==Point::ForeignBody||point==Point::ReplacedDirectory) {
+      require(!recovered&&recovered.error()==Error::SourceChanged&&read(marker)==journal&&
+          (point!=Point::ForeignBody||read(file)=="foreign")&&
+          (point==Point::ForeignBody||!fs::exists(file)),"Conflicting files or a replaced directory stop recovery before any publication");
+      continue;
+    }
+    require(recovered.has_value()&&search::recoverI2pSubscriptionUpgrade(*lease).has_value()&&
+        !fs::exists(marker)&&!fs::exists(staging),"Recover and retire the discovery journal idempotently");
+    if (point==Point::PartialJournal) {
+      require(read(primary)==previous&&!fs::exists(file),"Incomplete journal stage leaves the original files intact");
+    } else {
+      require(read(primary)==completed&&read(file)==body&&read(backup)==previous,"Finish the body and catalogue together");
+    }
+    require(read(subs/"retained.results")=="d7:resultslee","Preserve existing result history during recovery");
+  }
+}
+
+void checkUpgradeJournal(const std::filesystem::path& fixtureDirectory) {
   const auto fixture=core::Document::parse(read(fixtureDirectory/"subscription-upgrade-reference.dat"));
   require(fixture&&fixture->find("v4")&&fixture->find("v5"),"Two signed versions of the same I2P subscription");
   const auto& before=*fixture->find("v4");
@@ -535,6 +690,7 @@ int main(int argc,char** argv) try {
   checkSavedSource(*fixture->find("new"),Network::Public);
   checkSavedSource(*fixture->find("i2p"),Network::I2P);
   checkUpgradeJournal(std::filesystem::path(argv[1]).parent_path());
+  checkDiscoveryJournal(*fixture->find("i2p"),*fixture->find("new"));
   std::cout<<"Java subscription source routing, metainfo, signatures and DDB encryption passed\n";
   return 0;
 } catch(const std::exception& error) {

@@ -19,18 +19,17 @@ std::string serializeUpgrade(const UpgradeIntent& intent,std::string_view signed
       {"version",bInteger(intent.update.presence.version)},{"publication",bString(signedWire)}});
 }
 
-std::expected<UpgradeIntent,E> parseUpgrade(std::string payload) {
-  auto document=core::Document::parse(std::move(payload),{UpgradeJournalBytes,MetaBytes,64,4});
-  if (!document||document->root().type!=core::Node::Type::Dictionary||!unique(document->root())||
-      document->root().children.size()!=20) { return std::unexpected(E::Malformed); }
+std::expected<UpgradeIntent,E> parseUpgrade(const core::Document& document) {
+  if (document.root().type!=core::Node::Type::Dictionary||!unique(document.root())||
+      document.root().children.size()!=20) { return std::unexpected(E::Malformed); }
   const auto read=[&](std::string_view name)->std::optional<std::string_view> {
-    const auto* value=document->find(name);
+    const auto* value=document.find(name);
     return value&&value->type==core::Node::Type::Bytes?std::optional{value->bytes}:std::nullopt;
   };
   const auto schema=read("schema"),previous=read("previous"),key=read("public_key"),wire=read("publication");
   const auto configuration=read("configuration"),oldBody=read("old_definition");
-  const auto* newBody=document->find("new_definition");
-  const auto* version=document->find("version");
+  const auto* newBody=document.find("new_definition");
+  const auto* version=document.find("version");
   if (schema!="BiglyBTC.Subscription.Upgrade.V1"||!previous||previous->size()!=20||!key||!wire||
       !configuration||!oldBody||!newBody||
       (newBody->type!=core::Node::Type::Bytes&&(newBody->type!=core::Node::Type::Integer||newBody->integer!=0))||
@@ -41,7 +40,7 @@ std::expected<UpgradeIntent,E> parseUpgrade(std::string payload) {
 
   UpgradeIntent intent;
   const auto readBackup=[&](std::string_view field,std::optional<std::string>& output) {
-    const auto* value=document->find(field);
+    const auto* value=document.find(field);
     if (!value) { return false; }
     if (value->type==core::Node::Type::Bytes&&value->bytes.size()==64&&
         value->bytes.find_first_not_of("0123456789abcdef")==std::string_view::npos) {
@@ -115,9 +114,8 @@ bool pendingSubscriptionUpgrade(StateHandle root) {
   return false;
 }
 
-std::expected<File,E> publishUpgradeIntent(StateHandle root,const UpgradeIntent& intent,std::string_view signedWire) {
+std::expected<File,E> publishSubscriptionDefinitionIntent(StateHandle root,const std::string& bytes) {
   const std::string path(PendingSubscriptionUpgrade),staging=path+".saving";
-  const auto bytes=serializeUpgrade(intent,signedWire);
   if (bytes.size()>UpgradeJournalBytes) { return std::unexpected(E::Limit); }
   if (!writePrivate(root,staging,bytes)) { return std::unexpected(E::SourceChanged); }
   auto stage=named(root,staging,UpgradeJournalBytes);
