@@ -150,7 +150,7 @@ bool SessionBridge::confirmPublication(ui::PublicationConfirmation confirm){
  QMetaObject::invokeMethod(this,[this,p]{QPointer<SessionBridge> guard(this);finishPublicationDispatch();if(guard){deliverPublication(p);}},Qt::QueuedConnection);
  },false);if(alive&&!accepted){startingPublication_=false;}return accepted;
 }
-void SessionBridge::pollPublications(){
+void SessionBridge::pollPublications(std::stop_token stop){
  if(!host_){return;}if(host_->trackerService){const auto polled=host_->trackerService->poll(host_->lease,host_->columnLayoutSession);if(!polled){reportIdlePollFailure(host_->columnLayoutSession,text(polled.error().message));}}
  // Background ownership is independent of retired GUI tokens; actual source
  // revocation still stops only the real admissions retained by this Host.
@@ -167,7 +167,29 @@ void SessionBridge::pollPublications(){
   }catch(const Failure& error){host_->retiringShares.insert(it->first);reportIdlePollFailure(host_->columnLayoutSession,tr("Owned share source changed; retirement needs explicit review: %1").arg(text(error.error.message)));}
   if(erase){it=host_->publishedShares.erase(it);}else{++it;}
  }
- if(!host_->publicationCommand){return;}const auto command=*host_->publicationCommand;const bool cancelled=command.receiver&&command.receiver->stop_requested();
+ if (!host_->publicationCommand) {
+   if (host_->normalNetwork && host_->trackerService && !host_->fileRecoveryRequired && !stop.stop_requested()) {
+     try {
+       const auto session = host_->columnLayoutSession;
+       auto endpoint = host_->trackerService->endpoint(host_->lease, session);
+       if (endpoint) {
+         const auto scan = host_->sharing().pollRescan(host_->lease, session, *endpoint, std::chrono::steady_clock::now(), stop);
+         if (scan && *scan) {
+           host_->shareCatalog.reset();
+           QMetaObject::invokeMethod(this, [this, session, message = text((*scan)->message)] {
+             if (!profileClosed_ && session == publishedColumnLayoutSession_) { emit messageReady(message); }
+           }, Qt::QueuedConnection);
+         } else if (!scan && scan.error().code != storage::ErrorCode::Cancelled && scan.error().code != storage::ErrorCode::Conflict) {
+           qWarning("Saved share rescan: %s", scan.error().message.c_str());
+         }
+       }
+     } catch (const Failure& error) {
+       qWarning("Saved share rescan: %s", error.error.message.c_str());
+     }
+   }
+   return;
+ }
+ const auto command=*host_->publicationCommand;const bool cancelled=command.receiver&&command.receiver->stop_requested();
  if(!host_->publishingShare){if(cancelled){if(host_->sharingService){host_->sharingService->cancel();}host_->shareReview.reset();host_->publicationCommand.reset();auto p=std::make_shared<ui::PublicationPacket>();p->key=command.key;p->state=ui::PublicationState::Cancelled;p->message=tr("Pending review cancelled; accepted background services are unchanged.");postPublication(p);}return;}
  auto p=std::make_shared<ui::PublicationPacket>();p->key=command.key;p->committed=host_->publicationImported;
  try{

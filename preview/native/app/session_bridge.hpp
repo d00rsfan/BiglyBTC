@@ -377,7 +377,7 @@ private:
   void publicationDispatchInterrupted();
   void stopPublicationReceiver()noexcept;
   void closeWorkerPublications();
-  void pollPublications();
+  void pollPublications(std::stop_token);
   void notePublicationUncertainty(ui::PublicationPacket&);
   void deliverPublication(ui::PublicationPresentation);
   void deliverPublicationCatalog(ui::PublicationCatalogPresentation);

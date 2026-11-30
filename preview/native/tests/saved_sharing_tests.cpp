@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
 #include <map>
@@ -32,7 +33,7 @@ std::unique_ptr<sh::SavedSharingService> openSharing(Area& a,sh::SharingMode mod
 tr::OwnedTrackerEndpoint endpoint(Area& a,tr::EmbeddedTrackerService& owner){must(bool(owner.configure(*a.lease,Session,{"127.0.0.1",0},{})),"Actual HTTP configuration failed");auto actual=owner.startListener(*a.lease,Session,{});must(bool(actual),"Actual owned tracker endpoint failed");return std::move(*actual);}
 std::expected<sh::ShareMutationOutcome,storage::Error> create(Area& a,sh::SavedSharingService& owner,const tr::OwnedTrackerEndpoint& actual,const QString& source,bool directory=false){auto plan=owner.prepareCreatePersistent(*a.lease,Session,source.toStdString(),directory?core::SavedShareKind::Directory:core::SavedShareKind::File,actual);if(!plan){return std::unexpected(plan.error());}return owner.confirmCreate(*a.lease,Session,plan->key);}
 bool failureAt(int fd){
- if(fault<0||tripped||faultProfile.isEmpty()){return false;}const auto owner=bytes(faultProfile+"/BiglyBTC.sharing-intent");auto doc=core::Document::parse(owner.toStdString());if(!doc){return false;}const auto* phase=doc->find("phase"),*operation=doc->find("op");if(!phase||!operation||(operation->bytes!="create"&&operation->bytes!="refresh")){return false;}if(fault==5&&phase->integer==1){write(faultProfile+"/shares/.BiglyBTC-sharing-create/created.torrent","foreign staging bytes");tripped=true;return false;}if(phase->integer!=2){return false;}
+ if(fault<0||tripped||faultProfile.isEmpty()){return false;}const auto owner=bytes(faultProfile+"/BiglyBTC.sharing-intent");auto doc=core::Document::parse(owner.toStdString());if(!doc){return false;}const auto* phase=doc->find("phase"),*operation=doc->find("op");if(!phase||!operation||(operation->bytes!="create"&&operation->bytes!="refresh"&&operation->bytes!="regenerate"&&operation->bytes!="add-child")){return false;}if(fault==5&&phase->integer==1){write(faultProfile+"/shares/.BiglyBTC-sharing-create/created.torrent","foreign staging bytes");tripped=true;return false;}if(phase->integer!=2){return false;}
  const auto* cache=doc->find("cache"),*after=doc->find("after");if(!cache||!after){return false;}const auto target=faultProfile+"/shares/"+QString::fromUtf8(cache->bytes.data(),static_cast<qsizetype>(cache->bytes.size()));const bool cachePresent=QFile::exists(target);struct stat held{},profile{};const auto name=faultProfile.toUtf8();const bool root=::fstat(fd,&held)==0&&::stat(name.constData(),&profile)==0&&held.st_dev==profile.st_dev&&held.st_ino==profile.st_ino;
  if(fault==0&&root&&!cachePresent&&!QFile::exists(faultProfile+"/BiglyBTC.sharing-intent.saving")){return true;}if(fault==1&&cachePresent&&bytes(faultProfile+"/sharing.config").toStdString()!=after->bytes){return true;}if(fault==2&&root&&QFile::exists(faultProfile+"/sharing.config.saving")){return true;}return fault==3&&root&&bytes(faultProfile+"/sharing.config").toStdString()==after->bytes;
 }
@@ -42,6 +43,165 @@ extern "C" int __wrap_fsync(int fd){const int result=__real_fsync(fd);if(result=
 class SavedSharingTests final:public QObject {
  Q_OBJECT
 private slots:
+ void scheduledRescanRegeneratesChangedShares_data(){
+  QTest::addColumn<bool>("directory");
+  QTest::addColumn<int>("cut");
+  QTest::newRow("file") << false << -1;
+  QTest::newRow("directory") << true << -1;
+  QTest::newRow("recover-before-config") << false << 1;
+  QTest::newRow("recover-after-config") << true << 3;
+  QTest::newRow("foreign-previous-cache") << false << 4;
+ }
+ void scheduledRescanRegeneratesChangedShares(){
+  using namespace std::chrono_literals;
+  QFETCH(bool,directory);
+  QFETCH(int,cut);
+  Area area(directory);
+  auto trackerOwner=openTracker(area);
+  auto actualEndpoint=endpoint(area,*trackerOwner);
+  auto owner=openSharing(area);
+  const auto original=create(area,*owner,actualEndpoint,area.source,directory);
+  QVERIFY2(original,qPrintable(failure(original)));
+  QVERIFY(original->selected);
+  const auto oldCache=area.path+"/shares/"+QString::fromStdString(original->selected->cacheFile);
+  const auto persistent=owner->catalog(*area.lease,Session);
+  QVERIFY(persistent);
+  const auto before=owner->retainShare(*area.lease,Session,*original->selected,persistent->generation);
+  QVERIFY(before);
+  const auto oldHash=before->description().hash;
+  const auto changedFile=directory?area.source+"/sub/data.bin":area.source;
+  const auto changed=bytes(changedFile)+" extended";
+  write(changedFile,changed);
+  const auto now=std::chrono::steady_clock::now();
+  const auto tick=[&](auto time){return owner->pollRescan(*area.lease,Session,actualEndpoint,time);};
+  const auto disabled=tick(now);
+  QVERIFY(disabled&&!*disabled);
+  auto settings=storage::ConfigFile::load(*area.lease,"biglybt.config");
+  QVERIFY(settings);
+  QVERIFY(settings->document().replaceValue("Sharing Rescan Enable","i1e"));
+  QVERIFY(settings->document().replaceValue("Sharing Rescan Period","i1e"));
+  QVERIFY(settings->save(*area.lease));
+  const auto armed=tick(now+2s);
+  QVERIFY(armed&&!*armed);
+  const auto stillPersistent=tick(now+3s);
+  QVERIFY(stillPersistent&&!*stillPersistent);
+  QVERIFY(QFile::exists(oldCache));
+  auto saved=bytes(area.path+"/sharing.config");
+  QCOMPARE(saved.count("10:persistent4:true"),1);
+  saved.replace("10:persistent4:true","10:persistent5:false");
+  write(area.path+"/sharing.config",saved);
+  faultProfile=area.path;
+  fault=cut==4?1:cut;
+  tripped=false;
+  const auto rescan=tick(now+4s);
+  fault=-1;
+  QVERIFY2(rescan,qPrintable(failure(rescan)));
+  QVERIFY(*rescan);
+  if (cut>=0) {
+    QVERIFY(tripped);
+    QCOMPARE((*rescan)->truth,sh::ShareMutationTruth::Uncertain);
+    QVERIFY(QFile::exists(oldCache));
+    if (cut==4) {
+      write(oldCache,"replacement cache");
+      QVERIFY(!owner->recover(*area.lease,Session));
+      QCOMPARE(bytes(oldCache),QByteArray("replacement cache"));
+      QCOMPARE(bytes(changedFile),changed);
+      return;
+    }
+    const auto recovered=owner->recover(*area.lease,Session);
+    QVERIFY2(recovered,qPrintable(failure(recovered)));
+  } else {
+    QCOMPARE((*rescan)->truth,sh::ShareMutationTruth::Committed);
+  }
+  QVERIFY(!QFile::exists(oldCache));
+  const auto after=owner->catalog(*area.lease,Session);
+  QVERIFY(after&&after->rows.size()==1&&!after->needsRecovery);
+  QVERIFY(after->rows.front().selected.cacheFile!=original->selected->cacheFile);
+  const auto retained=owner->retainShare(*area.lease,Session,after->rows.front().selected,after->generation);
+  QVERIFY2(retained,qPrintable(failure(retained)));
+  QVERIFY(retained->description().hash!=oldHash);
+  QCOMPARE(retained->metadata().layout().bytes,static_cast<std::int64_t>(changed.size()));
+  QCOMPARE(bytes(changedFile),changed);
+  const auto unchanged=tick(now+5s);
+  QVERIFY(unchanged&&!*unchanged);
+  QVERIFY(trackerOwner->close().leaseReleased);
+ }
+ void scheduledDirectoryContentsAddsChildren_data(){
+  QTest::addColumn<bool>("recursive");
+  QTest::addColumn<bool>("persistent");
+  QTest::addColumn<bool>("interrupt");
+  QTest::newRow("recursive-files") << true << false << false;
+  QTest::newRow("flat-whole-child-directory") << false << true << false;
+  QTest::newRow("recover-child-addition") << true << false << true;
+ }
+ void scheduledDirectoryContentsAddsChildren(){
+  using namespace std::chrono_literals;
+  QFETCH(bool,recursive);
+  QFETCH(bool,persistent);
+  QFETCH(bool,interrupt);
+  Area area(true);
+  QVERIFY(QDir().rmdir(area.source+"/empty-child"));
+  write(area.source+"/direct.bin","direct payload");
+  const auto outside=area.root.filePath("outside.bin");
+  write(outside,"outside the saved share");
+  QVERIFY(QFile::link(outside,area.source+"/outside-link.bin"));
+  const auto root=dict({{"file",b(area.source.toUtf8())},{"props",dict({{"persistent",b(persistent?"true":"false")}})},
+      {"recursive",recursive?"i1e":"i0e"},{"type","i3e"}});
+  write(area.path+"/sharing.config",dict({{"resources","l"+root+'e'},{"untouched",b("saved field")}}));
+  auto trackerOwner=openTracker(area);
+  auto actualEndpoint=endpoint(area,*trackerOwner);
+  auto owner=openSharing(area);
+  auto settings=storage::ConfigFile::load(*area.lease,"biglybt.config");
+  QVERIFY(settings&&settings->document().replaceValue("Sharing Rescan Enable","i1e")
+      &&settings->document().replaceValue("Sharing Rescan Period","i1e")&&settings->save(*area.lease));
+  const auto base=std::chrono::steady_clock::now();
+  const auto tick=[&](auto time){return owner->pollRescan(*area.lease,Session,actualEndpoint,time);};
+  const auto armed=tick(base);
+  QVERIFY(armed&&!*armed);
+  const auto scouted=tick(base+1s);
+  QVERIFY2(scouted,qPrintable(failure(scouted)));
+  QVERIFY(!*scouted);
+  faultProfile=area.path;
+  fault=interrupt?1:-1;
+  tripped=false;
+  const auto first=tick(base+1s+1ms);
+  fault=-1;
+  QVERIFY2(first,qPrintable(failure(first)));
+  QVERIFY(*first);
+  if (interrupt) {
+    QVERIFY(tripped&&(*first)->truth==sh::ShareMutationTruth::Uncertain);
+    const auto recovered=owner->recover(*area.lease,Session);
+    QVERIFY2(recovered,qPrintable(failure(recovered)));
+  } else {
+    QCOMPARE((*first)->truth,sh::ShareMutationTruth::Committed);
+  }
+  const auto second=tick(base+1s+2ms);
+  QVERIFY2(second,qPrintable(failure(second)));
+  QVERIFY(*second);
+  QCOMPARE((*second)->truth,sh::ShareMutationTruth::Committed);
+  const auto catalog=owner->catalog(*area.lease,Session);
+  QVERIFY(catalog&&catalog->rows.size()==3);
+  const auto leaf=(area.source+"/direct.bin").toStdString();
+  const auto nested=(area.source+(recursive?"/sub/data.bin":"/sub")).toStdString();
+  const auto child=[&](const std::string& name){return std::ranges::find_if(catalog->rows,[&](const auto& row){return row.selected.file==name;});};
+  const auto direct=child(leaf),subtree=child(nested);
+  QVERIFY(direct!=catalog->rows.end()&&subtree!=catalog->rows.end());
+  const auto& records=catalog->source->records;
+  QCOMPARE(records[direct->selected.sourceIndex].kind,core::SavedShareKind::File);
+  QCOMPARE(records[subtree->selected.sourceIndex].kind,recursive?core::SavedShareKind::File:core::SavedShareKind::Directory);
+  QCOMPARE(records[direct->selected.sourceIndex].persistent,std::optional{persistent});
+  QCOMPARE(records[subtree->selected.sourceIndex].persistent,std::optional{persistent});
+  QVERIFY(owner->retainShare(*area.lease,Session,direct->selected,catalog->generation));
+  QVERIFY(owner->retainShare(*area.lease,Session,subtree->selected,catalog->generation));
+  QCOMPARE(bytes(outside),QByteArray("outside the saved share"));
+  QCOMPARE(parse(bytes(area.path+"/sharing.config")).find("untouched")->bytes,std::string_view("saved field"));
+  for (int turn=0;turn<4;++turn) {
+    const auto repeated=tick(base+3s+turn*1ms);
+    QVERIFY2(repeated,qPrintable(failure(repeated)));
+    QVERIFY(!*repeated);
+  }
+  QVERIFY(trackerOwner->close().leaseReleased);
+ }
  void actualFileAndDirectoryCreationRestoresAndCurrentSurvivesUnrelatedRows_data(){QTest::addColumn<bool>("directory");QTest::newRow("file")<<false;QTest::newRow("whole-directory-with-empty-child")<<true;}
  void actualFileAndDirectoryCreationRestoresAndCurrentSurvivesUnrelatedRows(){
   QFETCH(bool,directory);Area area(directory);const auto original=parse(bytes(area.path+"/sharing.config"));{auto preview=openSharing(area,sh::SharingMode::ReadOnlyPreview);auto catalog=preview->catalog(*area.lease,Session);QVERIFY2(catalog,qPrintable(failure(catalog)));QVERIFY(catalog->sourceKind==storage::RecoverySource::Primary&&catalog->rows.empty());QVERIFY(!QFile::exists(area.path+"/shares"));QVERIFY(preview->close());}

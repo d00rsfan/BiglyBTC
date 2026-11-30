@@ -131,6 +131,45 @@ private slots:
   }
   const auto before=test::read(area.path+"/downloads.config"),payload=test::read(area.source);app::SessionBridge bridge;ui::LibraryWindow window;wire(bridge,window);QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),packets(&bridge,&app::SessionBridge::publicationReady),closed(&bridge,&app::SessionBridge::sessionClosed);QVERIFY(bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);navigate(window,ui::PublicationKind::Tracker);QTRY_VERIFY(!bridge.busy()&&button(window,ui::PublicationKind::Tracker,"tracker-start-listener")->isEnabled());button(window,ui::PublicationKind::Tracker,"tracker-start-listener")->click();QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),10000);QVERIFY2(last(packets)->backgroundAccepted,qPrintable(diagnostic(packets)));navigate(window,ui::PublicationKind::Shares);QTRY_VERIFY(!bridge.busy()&&button(window,ui::PublicationKind::Shares,"publication-refresh")->isEnabled());selectShare(window);QTRY_VERIFY(button(window,ui::PublicationKind::Shares,"share-publish")->isEnabled());packets.clear();button(window,ui::PublicationKind::Shares,"share-publish")->click();QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),10000);QCOMPARE(last(packets)->state,ui::PublicationState::Rejected);QVERIFY(!last(packets)->committed&&!last(packets)->backgroundAccepted);QVERIFY(last(packets)->message.contains("verified-seeding intent"));QCOMPARE(test::read(area.path+"/downloads.config"),before);QCOMPARE(test::read(area.source),payload);QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
  }
+ void normalWorkerRescansSavedDirectoryContents(){
+  Profile area;
+  const auto config=area.path+"/sharing.config";
+  const auto directory=b(area.payload.toStdString());
+  const auto row="d4:file"+directory+"9:recursivei1e4:typei3ee";
+  test::write(config,QByteArray::fromStdString("d9:resourcesl"+row+"ee"));
+  {
+   auto lease=storage::ProfileLease::acquire(area.path.toStdString());
+   QVERIFY(lease);
+   auto tracker=tracker::EmbeddedTrackerService::open(*lease,area.path.toStdString(),91,tracker::TrackerServiceMode::Normal);
+   QVERIFY(tracker&&(*tracker)->configure(*lease,91,{"127.0.0.1",0},{}));
+   QVERIFY((*tracker)->close().leaseReleased);
+   auto settings=storage::ConfigFile::load(*lease,"biglybt.config");
+   QVERIFY(settings&&settings->document().replaceValue("Sharing Rescan Enable","i1e")
+       &&settings->document().replaceValue("Sharing Rescan Period","i1e")&&settings->save(*lease));
+  }
+  app::SessionBridge bridge;
+  ui::LibraryWindow window;
+  wire(bridge,window);
+  window.show();
+  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady);
+  QSignalSpy closed(&bridge,&app::SessionBridge::sessionClosed);
+  QSignalSpy packets(&bridge,&app::SessionBridge::publicationReady);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+  navigate(window,ui::PublicationKind::Tracker);
+  QTRY_VERIFY(!bridge.busy()&&button(window,ui::PublicationKind::Tracker,"tracker-start-listener")->isEnabled());
+  button(window,ui::PublicationKind::Tracker,"tracker-start-listener")->click();
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&terminal(packets),10000);
+  QVERIFY2(last(packets)->backgroundAccepted,qPrintable(diagnostic(packets)));
+  const auto childSaved=[&]{
+   const auto catalog=sharing::readSharingValues(test::read(config).toStdString());
+   return catalog&&catalog->rows.size()==2&&catalog->rows.back().selected.file==area.source.toStdString()
+       &&QFileInfo::exists(area.path+"/shares/"+QString::fromStdString(catalog->rows.back().selected.cacheFile));
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(childSaved(),10000);
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+ }
  void previewAndForgedDomainCannotStartOrCreate_data(){QTest::addColumn<bool>("preview");QTest::newRow("preview-zero-effects")<<true;QTest::newRow("normal-wrong-service-domain")<<false;}
  void previewAndForgedDomainCannotStartOrCreate(){
   QFETCH(bool,preview);Profile area;const auto before=test::read(area.path+"/biglybt.config");app::SessionBridge bridge;ui::LibraryWindow window;wire(bridge,window,preview);QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::publicationCatalogReady),packets(&bridge,&app::SessionBridge::publicationReady),closed(&bridge,&app::SessionBridge::sessionClosed);QVERIFY(preview?bridge.open(area.path.toStdString(),0):bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);navigate(window,ui::PublicationKind::Tracker);QTRY_VERIFY(!bridge.busy()&&!catalogs.empty());const auto actual=qvariant_cast<ui::PublicationCatalogPresentation>(catalogs.last()[0]);QVERIFY(!actual->listenerRunning);QCOMPARE(actual->normal,!preview);if(preview){QVERIFY(!button(window,ui::PublicationKind::Tracker,"tracker-start-listener")->isEnabled());}ui::PublicationCommand forged;forged.key={actual->key.session,actual->key.page,actual->key.request+100,actual->generation,ui::PublicationKind::Tracker,preview?ui::PublicationAction::StartListener:ui::PublicationAction::ReviewFile};forged.path=area.source;forged.receiver=std::make_shared<std::stop_source>();QVERIFY(bridge.publicationCommand(forged));QTRY_VERIFY(!bridge.busy()&&terminal(packets));QCOMPARE(last(packets)->state,ui::PublicationState::Rejected);QVERIFY(!bridge.confirmPublication({forged.key,1}));QCOMPARE(test::read(area.path+"/biglybt.config"),before);QCOMPARE(test::read(area.source),QByteArray(65536,'s'));QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));

@@ -2379,7 +2379,7 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
         }
         stepAutomaticProfileBackup(stop);
         if(host_->i2pOptions){host_->pollI2p();host_->pollMixed();host_->pollPrivateMagnets();}
-        if(!host_->engine){host_->scheduleCoexistence();tickScheduler();pollPublications();}
+        if(!host_->engine){host_->scheduleCoexistence();tickScheduler();pollPublications(stop);}
         publishAzureus(); // Consume older RTT receipts before advancing source rate buckets.
         if (host_->engine) {
           const bool startupChanged=std::exchange(host_->startupChangedPending,false);
@@ -2410,7 +2410,7 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
               releasedQueuedSeed=true;
             }
           }
-          host_->scheduleCoexistence();tickScheduler();tickAccounting();pollPublications();
+          host_->scheduleCoexistence();tickScheduler();tickAccounting();pollPublications(stop);
           auto current = host_->engine->managedDownloads();
           bool changed = releasedQueuedSeed || startupChanged || startupProgressed || host_->coexistence() || current.size() != host_->lastManagedPhases.size();
           for (const auto& item : current) {

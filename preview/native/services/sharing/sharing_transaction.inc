@@ -2,13 +2,21 @@
 // This is private storage code, not a serialized grant or arbitrary publisher.
 constexpr auto IntentName="BiglyBTC.sharing-intent";
 constexpr auto StageName=".BiglyBTC-sharing-create";
+constexpr std::string_view ShareIntentV1 = "BiglyBTC.ShareTransaction.V1";
+constexpr std::string_view ShareIntentV2 = "BiglyBTC.ShareTransaction.V2";
 constexpr std::size_t IntentLimit=96*1024*1024;
 std::string enc(std::string_view s){return std::to_string(s.size())+":"+std::string(s);}
 std::string dictionary(const std::map<std::string,std::string>& values){std::string out="d";for(const auto& [key,value]:values){out+=enc(key)+value;}return out+'e';}
+struct PreviousShareCache {
+  std::uint64_t directoryDevice=0,directoryInode=0,fileDevice=0,fileInode=0;
+  std::string digest;
+  bool operator==(const PreviousShareCache&) const = default;
+};
 struct Intent {
- std::string op,source,before,backup,after,cache,data,fingerprint,policy;
+ std::string op,source,before,backup,after,cache,data,fingerprint,policy,contentsParent;
  bool beforePresent=false,backupPresent=false;unsigned phase=0,kind=1;
  std::uint64_t request=0,stageDev=0,stageIno=0,fileDev=0,fileIno=0,sharesDev=0,sharesIno=0,cacheDev=0,cacheIno=0;
+ PreviousShareCache previousCache;
 };
 bool writesTorrent(const Intent& intent) { return intent.op != "remove"; }
 
@@ -20,7 +28,7 @@ const SharingValueRow& refreshRow(const SharingValues& values, const Intent& int
   const auto kind = intent.kind == 1 ? core::SavedShareKind::File : core::SavedShareKind::Directory;
   require(it != values.rows.end() && it->removable && it->kind == kind &&
       values.source->records[it->selected.sourceIndex].persistent == false &&
-      values.source->records[it->selected.sourceIndex].fingerprint == intent.fingerprint &&
+      (values.source->records[it->selected.sourceIndex].fingerprint == intent.fingerprint) == (intent.op == "refresh") &&
       it->selected.cacheFile != intent.cache, Code::Conflict, "Sharing repair recipe differs from the saved share");
   return *it;
 }
@@ -28,21 +36,50 @@ const SharingValueRow& refreshRow(const SharingValues& values, const Intent& int
 std::string encodedPolicy(const detail::SharePolicy& p){return dictionary({{"announce",enc(p.announce)},{"comment",enc(p.comment)},{"conversions",enc(p.conversions)},{"ignore",enc(p.ignore)},{"extra",p.extraHashes?"i1e":"i0e"},{"dht",p.dhtBackup?"i1e":"i0e"}});}
 std::string encodeIntent(const Intent& x){
  const auto u=[](std::uint64_t n){return enc(std::to_string(n));};
- return dictionary({{"schema",enc("BiglyBTC.ShareTransaction.V1")},{"op",enc(x.op)},{"source",enc(x.source)},{"before",enc(x.before)},{"beforePresent",x.beforePresent?"i1e":"i0e"},{"backup",enc(x.backup)},{"backupPresent",x.backupPresent?"i1e":"i0e"},{"after",enc(x.after)},{"cache",enc(x.cache)},{"data",enc(x.data)},{"fingerprint",enc(x.fingerprint)},{"policy",enc(x.policy)},{"phase","i"+std::to_string(x.phase)+"e"},{"kind","i"+std::to_string(x.kind)+"e"},{"request",u(x.request)},{"stageDev",u(x.stageDev)},{"stageIno",u(x.stageIno)},{"fileDev",u(x.fileDev)},{"fileIno",u(x.fileIno)},{"sharesDev",u(x.sharesDev)},{"sharesIno",u(x.sharesIno)},{"cacheDev",u(x.cacheDev)},{"cacheIno",u(x.cacheIno)}});
+ const bool version2 = x.op == "regenerate" || x.op == "add-child";
+ std::map<std::string, std::string> fields{{"schema",enc(version2 ? ShareIntentV2 : ShareIntentV1)},{"op",enc(x.op)},{"source",enc(x.source)},{"before",enc(x.before)},{"beforePresent",x.beforePresent?"i1e":"i0e"},{"backup",enc(x.backup)},{"backupPresent",x.backupPresent?"i1e":"i0e"},{"after",enc(x.after)},{"cache",enc(x.cache)},{"data",enc(x.data)},{"fingerprint",enc(x.fingerprint)},{"policy",enc(x.policy)},{"phase","i"+std::to_string(x.phase)+"e"},{"kind","i"+std::to_string(x.kind)+"e"},{"request",u(x.request)},{"stageDev",u(x.stageDev)},{"stageIno",u(x.stageIno)},{"fileDev",u(x.fileDev)},{"fileIno",u(x.fileIno)},{"sharesDev",u(x.sharesDev)},{"sharesIno",u(x.sharesIno)},{"cacheDev",u(x.cacheDev)},{"cacheIno",u(x.cacheIno)}};
+ if (version2) {
+   fields.emplace("contentsParent", enc(x.contentsParent));
+   fields.emplace("previousDirectoryDev", u(x.previousCache.directoryDevice));
+   fields.emplace("previousDirectoryIno", u(x.previousCache.directoryInode));
+   fields.emplace("previousFileDev", u(x.previousCache.fileDevice));
+   fields.emplace("previousFileIno", u(x.previousCache.fileInode));
+   fields.emplace("previousDigest", enc(x.previousCache.digest));
+ }
+ return dictionary(fields);
 }
 Intent parseIntent(const std::string& bytes){
  using namespace detail;auto doc=core::Document::parse(bytes,{IntentLimit,IntentLimit,200000,64});require(bool(doc)&&doc->root().type==core::Node::Type::Dictionary,Code::Conflict,"Invalid sharing intent");const auto& root=doc->root();
- std::set<std::string_view> allowed{"schema","op","source","before","beforePresent","backup","backupPresent","after","cache","data","fingerprint","policy","phase","kind","request","stageDev","stageIno","fileDev","fileIno","sharesDev","sharesIno","cacheDev","cacheIno"},seen;for(std::size_t at=0;at<root.children.size();at+=2){require(at+1<root.children.size()&&allowed.contains(root.children[at].bytes)&&seen.insert(root.children[at].bytes).second,Code::Conflict,"Unknown or duplicate sharing intent field");}require(seen.size()==allowed.size(),Code::Conflict,"Incomplete sharing intent");
+ const auto* schema = root.find("schema");
+ require(schema && schema->type == core::Node::Type::Bytes
+     && (schema->bytes == ShareIntentV1 || schema->bytes == ShareIntentV2), Code::Conflict, "Unknown sharing intent schema");
+ const bool version2 = schema->bytes == ShareIntentV2;
+ std::set<std::string_view> allowed{"schema","op","source","before","beforePresent","backup","backupPresent","after","cache","data","fingerprint","policy","phase","kind","request","stageDev","stageIno","fileDev","fileIno","sharesDev","sharesIno","cacheDev","cacheIno"},seen;
+ if (version2) { allowed.insert({"contentsParent", "previousDirectoryDev", "previousDirectoryIno", "previousFileDev", "previousFileIno", "previousDigest"}); }
+ for(std::size_t at=0;at<root.children.size();at+=2){require(at+1<root.children.size()&&allowed.contains(root.children[at].bytes)&&seen.insert(root.children[at].bytes).second,Code::Conflict,"Unknown or duplicate sharing intent field");}require(seen.size()==allowed.size(),Code::Conflict,"Incomplete sharing intent");
  const auto text=[&](std::string_view k){const auto* n=root.find(k);require(n&&n->type==core::Node::Type::Bytes,Code::Conflict,"Invalid sharing intent bytes");return std::string(n->bytes);};const auto number=[&](std::string_view k,unsigned maximum){const auto* n=root.find(k);require(n&&n->type==core::Node::Type::Integer&&n->integer>=0&&static_cast<std::uint64_t>(n->integer)<=maximum,Code::Conflict,"Invalid sharing intent integer");return static_cast<unsigned>(n->integer);};const auto u=[&](std::string_view k){const auto value=text(k);std::uint64_t n=0;const auto parsed=std::from_chars(value.data(),value.data()+value.size(),n);require(!value.empty()&&parsed.ec==std::errc{}&&parsed.ptr==value.data()+value.size(),Code::Conflict,"Invalid sharing inode value");return n;};
- require(text("schema")=="BiglyBTC.ShareTransaction.V1",Code::Conflict,"Unknown sharing intent schema");Intent out;out.op=text("op");out.source=text("source");out.before=text("before");out.backup=text("backup");out.after=text("after");out.cache=text("cache");out.data=text("data");out.fingerprint=text("fingerprint");out.policy=text("policy");out.beforePresent=number("beforePresent",1);out.backupPresent=number("backupPresent",1);out.phase=number("phase",2);out.kind=number("kind",2);out.request=u("request");out.stageDev=u("stageDev");out.stageIno=u("stageIno");out.fileDev=u("fileDev");out.fileIno=u("fileIno");out.sharesDev=u("sharesDev");out.sharesIno=u("sharesIno");out.cacheDev=u("cacheDev");out.cacheIno=u("cacheIno");
- require((out.op=="create"||out.op=="refresh"||out.op=="remove")&&out.request&&(out.kind==1||out.kind==2)&&platform::pathFromUtf8(out.source).is_absolute()&&out.source.find('\0')==out.source.npos,Code::Conflict,"Invalid closed sharing recipe");require(out.beforePresent||out.before.empty(),Code::Conflict,"Absent sharing beforeimage contains bytes");require(out.backupPresent||out.backup.empty(),Code::Conflict,"Absent sharing backup contains bytes");require(out.fingerprint.size()==16,Code::Conflict,"Invalid sharing fingerprint");
- if (out.op == "refresh") {
+ Intent out;out.op=text("op");out.source=text("source");out.before=text("before");out.backup=text("backup");out.after=text("after");out.cache=text("cache");out.data=text("data");out.fingerprint=text("fingerprint");out.policy=text("policy");out.beforePresent=number("beforePresent",1);out.backupPresent=number("backupPresent",1);out.phase=number("phase",2);out.kind=number("kind",2);out.request=u("request");out.stageDev=u("stageDev");out.stageIno=u("stageIno");out.fileDev=u("fileDev");out.fileIno=u("fileIno");out.sharesDev=u("sharesDev");out.sharesIno=u("sharesIno");out.cacheDev=u("cacheDev");out.cacheIno=u("cacheIno");
+ require((version2 ? (out.op=="regenerate"||out.op=="add-child") : (out.op=="create"||out.op=="refresh"||out.op=="remove"))&&out.request&&(out.kind==1||out.kind==2)&&platform::pathFromUtf8(out.source).is_absolute()&&out.source.find('\0')==out.source.npos,Code::Conflict,"Invalid closed sharing recipe");require(out.beforePresent||out.before.empty(),Code::Conflict,"Absent sharing beforeimage contains bytes");require(out.backupPresent||out.backup.empty(),Code::Conflict,"Absent sharing backup contains bytes");require(out.fingerprint.size()==16,Code::Conflict,"Invalid sharing fingerprint");
+ if (version2) {
+   out.contentsParent = text("contentsParent");
+   out.previousCache = {u("previousDirectoryDev"), u("previousDirectoryIno"), u("previousFileDev"), u("previousFileIno"), text("previousDigest")};
+   const auto& proof = out.previousCache;
+   require(proof == PreviousShareCache{} || (out.op=="regenerate" && proof.directoryInode && proof.fileInode &&
+       proof.digest.size() == 64 && proof.digest.find_first_not_of("0123456789ABCDEF") == std::string::npos),
+       Code::Conflict, "Invalid previous sharing cache proof");
+   require(out.op=="add-child" ? (out.beforePresent && platform::pathFromUtf8(out.contentsParent).is_absolute()
+       && out.contentsParent.find('\0')==out.contentsParent.npos) : out.contentsParent.empty(),
+       Code::Conflict, "Invalid directory-contents parent");
+ }
+ if (out.op == "refresh" || out.op == "regenerate") {
    require(out.beforePresent, Code::Conflict, "Sharing repair is missing its beforeimage");
    const auto values = readSharingValues(out.before);
    require(bool(values), Code::Conflict, "Invalid sharing repair beforeimage");
    static_cast<void>(refreshRow(*values, out));
  }
- if(out.phase<2){require(writesTorrent(out)&&out.cache.empty()&&out.data.empty()&&out.after.empty()&&!out.fileIno&&!out.cacheIno,Code::Conflict,"Impossible hashing sharing state");}else{require(supportedShareCacheName(out.cache)&&!out.data.empty()&&!out.after.empty()&&out.fileIno&&out.cacheIno&&out.sharesIno,Code::Conflict,"Incomplete ready sharing state");auto values=readSharingValues(out.beforePresent?out.before:"d9:resourceslee");require(bool(values),Code::Conflict,"Invalid sharing before values");std::expected<std::string,ShareValueError> planned=std::unexpected(ShareValueError::Malformed);if(out.op=="create"){planned=appendPersistentShare(*values,out.kind==1?core::SavedShareKind::File:core::SavedShareKind::Directory,out.source,out.cache,out.fingerprint);}else if(out.op=="refresh"){
+ if(out.phase<2){require(writesTorrent(out)&&out.cache.empty()&&out.data.empty()&&out.after.empty()&&!out.fileIno&&!out.cacheIno,Code::Conflict,"Impossible hashing sharing state");}else{require(supportedShareCacheName(out.cache)&&!out.data.empty()&&!out.after.empty()&&out.fileIno&&out.cacheIno&&out.sharesIno,Code::Conflict,"Incomplete ready sharing state");auto values=readSharingValues(out.beforePresent?out.before:"d9:resourceslee");require(bool(values),Code::Conflict,"Invalid sharing before values");std::expected<std::string,ShareValueError> planned=std::unexpected(ShareValueError::Malformed);const auto kind=out.kind==1?core::SavedShareKind::File:core::SavedShareKind::Directory;if(out.op=="create"){planned=appendPersistentShare(*values,kind,out.source,out.cache,out.fingerprint);}else if(out.op=="add-child"){
+   planned=appendDirectoryContentsShare(*values,out.contentsParent,kind,out.source,out.cache,out.fingerprint);
+ }else if(writesTorrent(out)){
    planned=refreshNonPersistentShare(*values,refreshRow(*values,out).selected,out.cache,out.fingerprint);
  }else{const auto found=std::find_if(values->rows.begin(),values->rows.end(),[&](const auto& row){return row.selected.file==out.source&&row.selected.cacheFile==out.cache;});require(found!=values->rows.end(),Code::Conflict,"Removed sharing row not in beforeimage");planned=eraseShare(*values,found->selected);}require(bool(planned)&&*planned==out.after,Code::Conflict,"Sharing afterimage does not match closed recipe");}
  require(encodeIntent(out)==bytes,Code::Conflict,"Noncanonical sharing intent");return out;
@@ -84,6 +121,38 @@ void removeFile(detail::StateHandle directory, const detail::Named& file) {
   require(file.present, Code::Conflict, "Sharing file disappeared before removal");
   take(io::retireStateFile(directory, file.name, file.identity));
   take(io::syncStateDirectory(directory));
+}
+
+void requireCacheOutsideSharedPayload(const SharingValues& values, const std::filesystem::path& profile,
+    std::string_view name) {
+  using namespace detail;
+  const auto path = profile / "shares" / platform::pathFromUtf8(name);
+  for (const auto& row : values.rows) {
+    if (row.selected.file.empty()) { continue; }
+    const auto source = platform::pathFromUtf8(row.selected.file);
+    require(path != source && !(row.kind == core::SavedShareKind::Directory && within(path, source)), Code::Conflict,
+        "A saved share uses this cache path as payload");
+  }
+}
+
+void retirePreviousCache(const storage::ProfileLease& lease, const std::filesystem::path& profile, const Intent& intent) {
+  using namespace detail;
+  if (intent.previousCache.digest.empty()) { return; }
+  const auto before = readSharingValues(intent.before);
+  require(bool(before), Code::Conflict, "Invalid previous sharing catalog");
+  const auto& selector = refreshRow(*before, intent).selected;
+  requireCacheOutsideSharedPayload(*before, profile, selector.cacheFile);
+  try {
+    const auto old = cache(lease, selector.cacheFile);
+    const auto& proof = intent.previousCache;
+    require(old.sharesIdentity.device == intent.sharesDev && old.sharesIdentity.inode == intent.sharesIno
+        && old.directoryIdentity.device == proof.directoryDevice && old.directoryIdentity.inode == proof.directoryInode
+        && old.file.identity.device == proof.fileDevice && old.file.identity.inode == proof.fileInode
+        && sha256(old.file.bytes) == proof.digest, Code::Conflict, "Previous share cache changed before retirement");
+    removeFile(old.directory.get(), old.file);
+  } catch (const Failure& failure) {
+    if (failure.error.code != Code::Missing) { throw; }
+  }
 }
 
 void clearIntent(const storage::ProfileLease& lease, std::string_view expected) {

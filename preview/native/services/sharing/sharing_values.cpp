@@ -38,14 +38,16 @@ std::expected<SharingValues,E> readSharingValues(std::string bytes){try{
    if (cache && cache->type == N::Type::Bytes) { ++cacheOwners[cache->bytes]; }
  }
  for(const auto& row:result.source->records){SharingValueRow value;value.selected.sourceIndex=row.sourceIndex;value.kind=row.kind;if(row.file){value.selected.file=row.file->bytes;}if(row.cacheFile){value.selected.cacheFile=row.cacheFile->bytes;}const auto& actual=list->children[row.sourceIndex];
-  if(!row.kind||(*row.kind!=core::SavedShareKind::File&&*row.kind!=core::SavedShareKind::Directory)){value.refusal="Only whole file or directory shares are supported";}
+  const bool contents=row.kind==core::SavedShareKind::DirectoryContents;
+  if(!row.kind){value.refusal="Only file and directory shares are supported";}
   else if(row.duplicateIdentity||identities[value.selected.file]>1){value.refusal="The saved share identity is ambiguous";}
   else if(!row.file||!row.file->validEncoding||row.file->embeddedNul||!platform::pathFromUtf8(row.file->bytes).is_absolute()){value.refusal="The saved source path is not a supported absolute UTF8 path";}
   else if(!row.persistent){value.refusal="The saved share persistence setting is malformed";}
   else if(actual.find("per_key")){value.refusal="Personal share salt is not supported";}
-  else if(!row.fingerprint||row.fingerprint->size()!=16){value.refusal="The Original share fingerprint is missing or malformed";}
-  else if(!row.cacheFile||!row.cacheFile->validEncoding||row.cacheFile->embeddedNul||!supportedShareCacheName(row.cacheFile->bytes)){value.refusal="The saved cache name is outside shares/cacheN/decimal.torrent";}
-  else if (cacheOwners[value.selected.cacheFile] != 1) {
+  else if(contents&&(!row.recursive||actual.find("ifile")||actual.find("ihash"))){value.refusal="The saved directory-contents shape is malformed";}
+  else if(!contents&&(!row.fingerprint||row.fingerprint->size()!=16)){value.refusal="The Original share fingerprint is missing or malformed";}
+  else if(!contents&&(!row.cacheFile||!row.cacheFile->validEncoding||row.cacheFile->embeddedNul||!supportedShareCacheName(row.cacheFile->bytes))){value.refusal="The saved cache name is outside shares/cacheN/decimal.torrent";}
+  else if (!contents && cacheOwners[value.selected.cacheFile] != 1) {
     value.refusal = "More than one saved share references this cache";
   } else {
     const auto* attrs = actual.find("attributes");
@@ -63,7 +65,9 @@ std::expected<SharingValues,E> readSharingValues(std::string bytes){try{
       }
     }
   }
-  value.removable = value.refusal.empty();
+  value.scannableContents = contents && value.refusal.empty();
+  value.removable = !contents && value.refusal.empty();
+  if (value.scannableContents) { value.refusal = "Directory-contents shares publish their individual children"; }
   value.available = value.removable && row.persistent.value_or(false);
   if (value.removable && !value.available) { value.refusal = "A non-persistent share needs a current torrent before publication"; }
   result.rows.push_back(std::move(value));
@@ -76,10 +80,32 @@ std::expected<std::string,E> originalShareFingerprint(std::string_view input){tr
  for(;at+64<=input.size();at+=64){std::array<unsigned char,64> block{};for(std::size_t group=0;group<64;group+=8){for(std::size_t n=0;n<8;++n){block[group+n]=static_cast<unsigned char>(input[at+group+7-n]);}}require(EVP_DigestUpdate(context.get(),block.data(),block.size())==1,E::Crypto);}
  if(at<input.size()){require(EVP_DigestUpdate(context.get(),input.data()+at,input.size()-at)==1,E::Crypto);}std::array<unsigned char,EVP_MAX_MD_SIZE> digest{};unsigned length=0;require(EVP_DigestFinal_ex(context.get(),digest.data(),&length)==1&&length==16,E::Crypto);std::string out(16,'\0');for(std::size_t word=0;word<16;word+=4){for(std::size_t n=0;n<4;++n){out[word+n]=static_cast<char>(digest[word+3-n]);}}return out;
 }catch(const Failure& e){return std::unexpected(e.error);}catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
-std::expected<std::string,E> appendPersistentShare(const SharingValues& values,core::SavedShareKind kind,std::string_view file,std::string_view cache,std::string_view fingerprint){try{
+static std::expected<std::string,E> appendShare(const SharingValues& values,core::SavedShareKind kind,
+    std::string_view file,std::string_view cache,std::string_view fingerprint,bool persistent){try{
  writableShape(values);require(kind==core::SavedShareKind::File||kind==core::SavedShareKind::Directory,E::Unsupported);require(supportedShareCacheName(cache)&&fingerprint.size()==16&&!file.empty()&&file.find('\0')==file.npos&&platform::pathFromUtf8(file).is_absolute(),E::Malformed);if(const auto* entries=resources(values)){for(const auto& entry:entries->children){const auto* actualFile=entry.find("file"),*actualCache=entry.find("ifile");require(!actualFile||actualFile->type!=N::Type::Bytes||actualFile->bytes!=file,E::Ambiguous);require(!actualCache||actualCache->type!=N::Type::Bytes||actualCache->bytes!=cache,E::Ambiguous);}}
- const auto row="d10:attributesde4:file"+b(file)+"5:ifile"+b(cache)+"5:ihash"+b(fingerprint)+"5:propsd10:persistent4:truee4:typei"+std::to_string(kind==core::SavedShareKind::File?1:2)+"ee";std::string list="l";for(std::size_t i=0;i<values.rows.size();++i){list+=raw(values,i);}list+=row;list+='e';return rewrite(values,std::move(list));
+ const auto row="d10:attributesde4:file"+b(file)+"5:ifile"+b(cache)+"5:ihash"+b(fingerprint)+"5:propsd10:persistent"+b(persistent?"true":"false")+"e4:typei"+std::to_string(kind==core::SavedShareKind::File?1:2)+"ee";std::string list="l";for(std::size_t i=0;i<values.rows.size();++i){list+=raw(values,i);}list+=row;list+='e';return rewrite(values,std::move(list));
 }catch(const Failure& e){return std::unexpected(e.error);}catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
+std::expected<std::string,E> appendPersistentShare(const SharingValues& values,core::SavedShareKind kind,
+    std::string_view file,std::string_view cache,std::string_view fingerprint) {
+  return appendShare(values,kind,file,cache,fingerprint,true);
+}
+std::expected<std::string,E> appendDirectoryContentsShare(const SharingValues& values,std::string_view parent,
+    core::SavedShareKind kind,std::string_view child,std::string_view cache,std::string_view fingerprint) try {
+  const auto row=std::ranges::find_if(values.rows,[&](const auto& value){return value.selected.file==parent;});
+  require(row!=values.rows.end()&&row->scannableContents,E::Unsupported);
+  const auto& record=values.source->records[row->selected.sourceIndex];
+  const auto root=platform::pathFromUtf8(parent);
+  const auto file=platform::pathFromUtf8(child);
+  require(root.is_absolute()&&root==root.lexically_normal()&&file.is_absolute()&&file==file.lexically_normal(),E::Malformed);
+  const auto relative=file.lexically_relative(root);
+  require(!relative.empty()&&*relative.begin()!="."&&*relative.begin()!="..",E::Unsupported);
+  require(*record.recursive ? kind==core::SavedShareKind::File : relative==relative.filename(),E::Unsupported);
+  return appendShare(values,kind,child,cache,fingerprint,*record.persistent);
+} catch(const Failure& failure) {
+  return std::unexpected(failure.error);
+} catch(const std::bad_alloc&) {
+  return std::unexpected(E::Memory);
+}
 std::expected<std::string,E> refreshNonPersistentShare(const SharingValues& values,
     const SavedShareSelector& selected,std::string_view cache,std::string_view fingerprint) try {
   writableShape(values);
