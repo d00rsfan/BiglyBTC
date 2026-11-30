@@ -12,7 +12,6 @@ namespace biglybtc::search {
 namespace {
 using Error=SavedRssSourceError;
 constexpr core::Limits DefinitionLimits{4*1024*1024,4*1024*1024,4096,32};
-constexpr std::size_t ReplyBytes=6*1024*1024;
 
 QString platformId(const std::array<char,10>& shortId) {
   constexpr auto alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -78,7 +77,7 @@ I2pSubscriptionPlatformRequest makeI2pSubscriptionPlatformRequest(const std::arr
 
 std::expected<I2pSubscriptionPlatformReply,SavedRssSourceError> parseI2pSubscriptionPlatformReply(
     const std::array<char,10>& shortId,std::string_view reply) try {
-  if (reply.size()>ReplyBytes) { return std::unexpected(Error::Limit); }
+  if (reply.size()>MaximumSubscriptionPlatformReplyBytes) { return std::unexpected(Error::Limit); }
   const auto document=QJsonDocument::fromJson(QByteArray::fromRawData(reply.data(),static_cast<qsizetype>(reply.size())));
   const auto replies=document.object().value(QStringLiteral("replies"));
   if (!replies.isArray()) { return std::unexpected(Error::Malformed); }
@@ -93,7 +92,7 @@ std::expected<I2pSubscriptionPlatformReply,SavedRssSourceError> parseI2pSubscrip
   const auto file=core::Document::parse(decoded.decoded.toStdString(),DefinitionLimits);
   const auto* vuze=file?file->find("vuze"):nullptr;
   const auto* components=vuze?vuze->find("components"):nullptr;
-  if (!components||components->type!=core::Node::Type::List||!core::encodeValue(file->root(),DefinitionLimits)) {
+  if (!components||components->type!=core::Node::Type::List) {
     return std::unexpected(Error::Malformed);
   }
   const auto popularity=row->value(QStringLiteral("popularity")).toInteger(-1);

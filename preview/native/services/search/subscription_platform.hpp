@@ -8,6 +8,8 @@
 #include <QUrl>
 
 namespace biglybtc::search {
+inline constexpr std::size_t MaximumSubscriptionPlatformReplyBytes=6*1024*1024;
+
 struct I2pSubscriptionPlatformRequest {
   QUrl url;
   QByteArray form;

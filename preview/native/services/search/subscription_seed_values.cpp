@@ -516,7 +516,7 @@ DiscoveredSubscriptionPublication::verifyAnonymousDefinition(
   const auto body=core::Document::parse(std::string(definition),limits);
   const auto* content=body?subscriptionBodyContent(*body):nullptr;
   const auto* details=content?content->find("details"):nullptr;
-  if (!details||!core::encodeValue(body->root(),limits)) { return std::unexpected(Error::Malformed); }
+  if (!details) { return std::unexpected(Error::Malformed); }
   const auto hash=bytes(*content,"hash");
   const auto signature=bytes(*content,"sig");
   const auto size=integer(*content,"size").value_or(0);

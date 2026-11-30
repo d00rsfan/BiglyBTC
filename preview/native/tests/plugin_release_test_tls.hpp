@@ -7,6 +7,7 @@
 #include <QMap>
 #include <QNetworkProxy>
 #include <QSslCertificate>
+#include <QSslConfiguration>
 #include <QSslKey>
 #include <QSslSocket>
 #include <QTcpServer>
@@ -20,7 +21,8 @@ struct TestCertificate {
   QSslKey key;
 };
 
-inline TestCertificate generatedCertificate() {
+inline TestCertificate generatedCertificate(const char* commonName="github.com",
+    const char* alternativeNames="DNS:github.com,DNS:release-assets.fixture") {
   const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
       EVP_PKEY_Q_keygen(nullptr, nullptr, "RSA", 2048), EVP_PKEY_free);
   const std::unique_ptr<X509, decltype(&X509_free)> x509(X509_new(), X509_free);
@@ -31,7 +33,7 @@ inline TestCertificate generatedCertificate() {
       "Generate an ephemeral fixture certificate");
   auto* name = X509_get_subject_name(x509.get());
   require(name && X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-      reinterpret_cast<const unsigned char*>("github.com"), -1, -1, 0) == 1 &&
+      reinterpret_cast<const unsigned char*>(commonName), -1, -1, 0) == 1 &&
       X509_set_issuer_name(x509.get(), name) == 1, "Set only the generated TLS identity");
   X509V3_CTX context{};
   X509V3_set_ctx(&context, x509.get(), x509.get(), nullptr, nullptr, 0);
@@ -40,7 +42,7 @@ inline TestCertificate generatedCertificate() {
         X509V3_EXT_nconf_nid(nullptr, &context, id, value), X509_EXTENSION_free);
     return ext && X509_add_ext(x509.get(), ext.get(), -1);
   };
-  require(extension(NID_subject_alt_name, "DNS:github.com,DNS:release-assets.fixture") &&
+  require(extension(NID_subject_alt_name, alternativeNames) &&
       extension(NID_basic_constraints, "critical,CA:TRUE") && X509_sign(x509.get(), key.get(), EVP_sha256()) > 0,
       "Sign the generated proxy fixture authority");
 

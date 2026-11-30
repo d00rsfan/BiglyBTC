@@ -69,6 +69,7 @@
 #include <QDir>
 #include "saved_subscription_service.hpp"
 #include "saved_subscription_seed.hpp"
+#include "subscription_platform_fetch.hpp"
 #include <QRandomGenerator>
 #include <random>
 #include "saved_sharing_service.hpp"

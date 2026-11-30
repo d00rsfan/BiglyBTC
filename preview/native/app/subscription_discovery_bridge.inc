@@ -81,6 +81,7 @@ void SessionBridge::finishSubscriptionDiscovery(QString status) {
   if (!host_||!host_->subscriptionDiscovery) { return; }
   auto& host=*host_;
   auto& job=*host.subscriptionDiscovery;
+  job.platformRequest.reset();
   if (host.chats&&job.publicRequest) { host.chats->cancelSubscriptionLookup(host.lease,job.publicRequest); }
   if (host.i2p&&host.i2p.get()==job.privateOwner&&job.associationRequest) {
     const auto generation=host.i2p->observation().generation;
@@ -128,6 +129,20 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
       finishSubscriptionDiscovery(job.rows.empty()?tr("The subscription search timed out."):tr("The search timed out. Verified subscriptions are listed."));
       return;
     }
+    const auto showSaved=[&](const std::array<char,10>& shortId) {
+      const auto catalog=ensureSubscriptions().catalog(host.lease,job.command.key.session);
+      if (!catalog) {
+        finishSubscriptionDiscovery(subscription_bridge_detail::failure(catalog.error()));
+        return false;
+      }
+      const std::string_view sid(shortId.data(),shortId.size());
+      const auto row=std::ranges::find_if(*catalog,[&](const auto& current) {
+        return current.anonymous&&current.selected.shortId==sid;
+      });
+      if (row!=catalog->end()) { job.rows.push_back(*row); }
+      postSubscriptionDiscovery(discoveryPresentation(job.command.key,false,tr("Retrieving subscription definitions…"),job.rows));
+      return true;
+    };
     if (job.stage==Stage::Associations) {
       auto found=host.i2p->takeSubscriptionAssociations(job.associationRequest);
       if (!found) { finishSubscriptionDiscovery(text(found.error().message));return; }
@@ -142,15 +157,48 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
         if (known==saved->end()) { job.hints.push_back(hint); }
         else { job.rows.push_back(*known); }
       }
-      job.stage=Stage::Publication;
+      job.stage=Stage::Platform;
       if (!job.hints.empty()) {
         postSubscriptionDiscovery(discoveryPresentation(job.command.key,false,tr("Retrieving subscription definitions…"),job.rows));
       }
     }
+    if (job.stage==Stage::Platform) {
+      if (!job.hints.empty()&&!job.platformUnavailable) {
+        const auto shortId=job.hints.front().shortId;
+        if (!job.platformRequest) {
+          auto request=search::SubscriptionPlatformFetch::open(host.lease,shortId,
+              job.command.receiver->get_token(),job.deadline);
+          if (request) { job.platformRequest=std::move(*request);return; }
+          job.platformUnavailable=true;
+        } else {
+          auto result=job.platformRequest->poll(host.lease);
+          if (result&&!*result) { return; }
+          job.platformRequest.reset();
+          if (!result) { job.platformUnavailable=true; }
+          else {
+            if (job.command.receiver->stop_requested()) { finishSubscriptionDiscovery(tr("Cancelled"));return; }
+            const auto saved=search::installPlatformI2pSubscription(host.lease,shortId,**result);
+            if (saved) {
+              job.hints.pop_front();
+              static_cast<void>(showSaved(shortId));
+              return;
+            }
+            if (saved.error()!=search::SavedRssSourceError::Malformed&&saved.error()!=search::SavedRssSourceError::Unsupported&&
+                saved.error()!=search::SavedRssSourceError::Limit) {
+              finishSubscriptionDiscovery(tr("The subscription could not be saved safely."));
+              return;
+            }
+          }
+        }
+      }
+      job.stage=Stage::Publication;
+    }
     if (job.stage==Stage::Publication) {
       if (!host.chats&&(job.publicRequest||!job.hints.empty())) {
-        finishSubscriptionDiscovery(job.rows.empty()?tr("Public DHT is unavailable to check for new subscriptions.")
-            :tr("Saved matches are listed. Public DHT is unavailable."));
+        if (job.publicRequest) { job.publicRequest=0; }
+        else { job.hints.pop_front(); }
+        job.publicUnavailable=true;
+        job.stage=Stage::Platform;
         return;
       }
       if (job.publicRequest) {
@@ -166,12 +214,16 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
         if (!found&&found.error().code==storage::ErrorCode::Busy) { return; }
         job.hints.pop_front();
         if (found) { job.publicRequest=*found; }
-        else { job.unresolved=true; }
+        else {
+          job.unresolved=true;
+          job.stage=Stage::Platform;
+        }
         return;
       } else {
         QString status;
         if (job.rows.empty()) {
-          status=job.unresolved?tr("No subscriptions could be verified."):tr("No subscriptions found.");
+          if (job.publicUnavailable) { status=tr("Public DHT is unavailable to check for new subscriptions."); }
+          else { status=job.unresolved?tr("No subscriptions could be verified."):tr("No subscriptions found."); }
         } else if (std::ranges::all_of(job.rows,&search::SubscriptionSavedRow::subscribed)) {
           status=tr("All matching subscriptions are already subscribed.");
         } else { status=tr("Select a subscription to subscribe."); }
@@ -180,7 +232,14 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
       }
     }
     if (job.stage==Stage::Metainfo) {
-      if (!host.chats) { finishSubscriptionDiscovery(tr("Public DHT became unavailable."));return; }
+      if (!host.chats) {
+        job.publicRequest=0;
+        job.publicUnavailable=true;
+        job.publication.reset();
+        job.candidates.clear();
+        job.stage=Stage::Platform;
+        return;
+      }
       if (job.publicRequest) {
         auto result=host.chats->takeSubscriptionMetainfo(host.lease,job.publicRequest);
         if (result&&!*result) { return; }
@@ -203,7 +262,7 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
         job.unresolved=true;
       }
       job.publication.reset();
-      job.stage=Stage::Publication;
+      job.stage=Stage::Platform;
       return;
     }
     if (job.stage==Stage::Body) {
@@ -214,14 +273,8 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
         if (job.command.receiver->stop_requested()) { finishSubscriptionDiscovery(tr("Cancelled"));return; }
         auto saved=search::installDiscoveredI2pSubscription(host.lease,*job.publication,std::move(**result));
         if (!saved) { finishSubscriptionDiscovery(tr("The subscription could not be saved safely."));return; }
-        const auto catalog=ensureSubscriptions().catalog(host.lease,job.command.key.session);
-        if (!catalog) { finishSubscriptionDiscovery(subscription_bridge_detail::failure(catalog.error()));return; }
-        const auto identity=job.publication->associationIdentity();
-        const std::string sid(identity.shortId.data(),identity.shortId.size());
-        const auto row=std::ranges::find_if(*catalog,[&](const auto& current) { return current.anonymous&&current.selected.shortId==sid; });
-        if (row!=catalog->end()) { job.rows.push_back(*row); }
+        if (!showSaved(job.publication->associationIdentity().shortId)) { return; }
         job.candidates.clear();
-        postSubscriptionDiscovery(discoveryPresentation(job.command.key,false,tr("Retrieving subscription definitions…"),job.rows));
       } else { job.unresolved=true; }
       job.publication.reset();
       job.stage=Stage::Metainfo;

@@ -58,6 +58,12 @@ void SessionBridge::subscriptionsDispatchInterrupted(){
   if(guiSubscriptionCatalog_){auto packet=std::make_shared<ui::SubscriptionCatalogPacket>();packet->key=*guiSubscriptionCatalog_;packet->failure=tr("Subscription read was interrupted; refresh after the current operation.");deliverSubscriptionCatalog(packet);}
 }
 void SessionBridge::closeWorkerSubscriptions(){
+#ifdef BIGLYBTC_HOST_GENERAL_CHATS
+  if (host_&&host_->subscriptionDiscovery) {
+    host_->subscriptionDiscovery->command.receiver->request_stop();
+    finishSubscriptionDiscovery(tr("Cancelled"));
+  }
+#endif
   if(!host_){return;}host_->automaticCandidates.clear();host_->automaticCandidateKeys.clear();if(host_->automaticReceiver){host_->automaticReceiver->request_stop();}closeWorkerSubscriptionAcquisition();if(host_->subscriptionCommand&&host_->subscriptionCommand->receiver){host_->subscriptionCommand->receiver->request_stop();}
   if(host_->subscriptions){auto closed=host_->subscriptions->close();if(!closed){throw Failure{{storage::ErrorCode::Conflict,"Subscription write recovery is pending"}};}host_->subscriptions.reset();}
   if(host_->subscriptionCommand){auto packet=std::make_shared<ui::SubscriptionPacket>();packet->key=host_->subscriptionCommand->key;packet->committed=host_->subscriptionCommitted&&host_->subscriptionCommitted->load();packet->state=packet->committed?ui::SubscriptionState::Ready:ui::SubscriptionState::Cancelled;packet->message=packet->committed?tr("Changes were saved. Refresh Subscriptions."):tr("Cancelled");host_->subscriptionCommand.reset();host_->subscriptionCommitted.reset();postSubscription(std::move(packet));}
