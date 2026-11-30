@@ -37,7 +37,7 @@ protected:
         const auto unavailable=!unavailableForm.isEmpty()&&input.endsWith(unavailableForm);
         requests.push_back(std::move(input));
         if (!hold) {
-          const QByteArray replyStatus=unavailable?"503 Service Unavailable":status;
+          const QByteArray replyStatus=unavailable?QByteArrayLiteral("503 Service Unavailable"):status;
           const QByteArray replyBody=unavailable?QByteArray{}:body;
           socket->write("HTTP/1.1 "+replyStatus+"\r\n"+headers+"Connection: close\r\nContent-Length: "+
               QByteArray::number(replyBody.size())+"\r\n\r\n");
