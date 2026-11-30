@@ -376,6 +376,81 @@ enum class MovedMetainfo { None, Valid, Foreign, OriginalStillPresent };
 enum class ArchiveLifecycle { None, ForceLast, ClearLast, Queue };
 enum class ArchiveMembership { None, Assign, Pause, Resume, Stop, Queue };
 
+enum class ArchiveScriptTest { Enabled, Disabled, FailedCommand, MissingProvider, DisabledPlugin, Recovery };
+
+void verifyArchiveScriptActions(ArchiveScriptTest test) {
+  QTemporaryDir area;
+  require(area.isValid(), "Create the isolated archive script profile");
+  const auto root = std::filesystem::path(area.path().toStdU16String());
+  std::filesystem::create_directory(root / "active");
+  std::filesystem::create_directory(root / "dlarchive");
+  const auto torrent = "d4:infod6:lengthi7e4:name11:fixture.bin12:piece lengthi16384e6:pieces20:"
+      + std::string(20, 'p') + "ee";
+  const auto hash = storage::digestOriginalTorrentIdentity(*core::Document::parse(torrent)).value().originalKey;
+  const auto key = hash.bytes();
+  const auto identifier = encode({reinterpret_cast<const char*>(key.data()), key.size()});
+  const auto source = root / "dlarchive" / (hash.hex() + ".dat");
+  write(source, torrent);
+  write(root / "downloads.config", "d9:downloadslee");
+  if (test == ArchiveScriptTest::DisabledPlugin) {
+    write(root / "biglybt.config", "d" + encode("PluginInfo.azintsimpleapi.enabled") + "i0ee");
+  }
+  const auto row = "d8:save_dir" + encode(platform::pathToUtf8(root)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
+      + encode(platform::pathToUtf8(root / "fixture.torrent")) + "12:torrent_hash" + identifier + 'e';
+  write(root / "dlarchive.config", "d5:stubsld2:gm" + row + "4:hash" + identifier + "1:tl6:Victim6:Scripteeee");
+  const auto tail = test == ArchiveScriptTest::FailedCommand
+      ? "method=removetag&tag=Missing;method=addtag&tag=Too+late" : "method=removetag&tag=Victim";
+  const std::string script = test == ArchiveScriptTest::MissingProvider ? R"(javascript("true"))"
+      : std::string(R"(PlUgIn("simpleapi+,method=ADDTAG&tag=Cascade&hash=ignore;method=removetag&tag=Cascade+done;)")
+          + "method=addtag&tag=From+script%20%26%20x%3By%3Dz;" + tail + R"("))";
+  const auto settings = "d7:eos.scr" + encode(script) + "5:pp.32i"
+      + (test == ArchiveScriptTest::Disabled ? "0ee" : "1ee");
+  write(root / "tag.config", "d1:3d1:1d1:c" + settings + "1:n6:Script1:olee1:2d1:n6:Victim1:olee"
+      "1:3d1:cd6:eos.atl" + encode(std::to_string((3LL << 32) | 4))
+      + "e7:pp.2048i1ee1:n7:Cascade1:olee1:4d1:n12:Cascade done1:oleeee");
+  const bool recovery = test == ArchiveScriptTest::Recovery;
+  {
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value(), "Open the isolated archive script profile");
+    const auto mode = storage::TagManagerStartupMode::capture(*lease);
+    require(mode.has_value(), "Capture archive script settings");
+    std::vector<storage::Error> warnings;
+    interruptAfter = storage::DownloadArchiveRestoreStage::TagsPublished;
+    const auto restored = storage::restoreArchivedDownload(*lease, hash, {}, recovery ? interruptRestore : nullptr,
+        &*mode, false, nullptr, &warnings);
+    if (!restored && !recovery) { throw std::runtime_error(restored.error().message); }
+    require(restored.has_value() != recovery && storage::hasPendingArchiveRestore(*lease) == recovery,
+        "Archive script effects follow the restore transaction");
+    const auto failed = test == ArchiveScriptTest::FailedCommand || test == ArchiveScriptTest::MissingProvider
+        || test == ArchiveScriptTest::DisabledPlugin;
+    require(warnings.size() == (failed ? 1 : 0)
+        && (!failed || warnings.front().message.starts_with("Script on tag Script failed.")),
+        "Report the affected tag once for a failed script");
+  }
+  const auto finalTags = read(root / "tag.config");
+  if (recovery) {
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value() && storage::recoverArchiveRestore(*lease) == true
+        && read(root / "tag.config") == finalTags, "Recovery publishes the exact script effects without replaying the script");
+  }
+  const auto tags = core::readSavedDownloadTags(finalTags);
+  require(tags && tags->issues.empty(), "Read the tag configuration after script replay");
+  const auto find = [&](std::string_view name) {
+    return std::ranges::find_if(tags->tags, [&](const auto& row) { return row.rawName == name; });
+  };
+  const auto member = [&](std::string_view name) {
+    const auto found = find(name);
+    return found != tags->tags.end() && found->uniqueHashes == std::vector{hash};
+  };
+  const bool ran = test == ArchiveScriptTest::Enabled || recovery || test == ArchiveScriptTest::FailedCommand;
+  require(member("Script") && member("Cascade") == ran && member("Cascade done") == ran
+      && member("From script & x;y=z") == ran, "Apply script membership and its FIFO cascade");
+  require(member("Victim") != (test == ArchiveScriptTest::Enabled || recovery)
+      && find("Too late") == tags->tags.end(), "Stop the current script at its first failing command");
+  require(finalTags.contains(encode(script)) && !std::filesystem::exists(source),
+      "Retain the script definition and retire the restored archive");
+}
+
 enum class ArchiveTrackerTest { HostFirst, PublishFirst, Cascade, Private, Disabled, Existing, Recovery, Foreign };
 
 void verifyArchiveTrackerActions(ArchiveTrackerTest test) {
@@ -1221,6 +1296,10 @@ int main(int argc, char** argv) try {
   verifyArchiveOptionTemplates({}, false);
   verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::StatePublished, true);
   verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::InventoryPublished, false);
+  for (const auto test : {ArchiveScriptTest::Enabled, ArchiveScriptTest::Disabled, ArchiveScriptTest::FailedCommand,
+      ArchiveScriptTest::MissingProvider, ArchiveScriptTest::DisabledPlugin, ArchiveScriptTest::Recovery}) {
+    verifyArchiveScriptActions(test);
+  }
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,
       ArchiveTrackerTest::Private, ArchiveTrackerTest::Disabled, ArchiveTrackerTest::Existing,
       ArchiveTrackerTest::Recovery, ArchiveTrackerTest::Foreign}) { verifyArchiveTrackerActions(test); }

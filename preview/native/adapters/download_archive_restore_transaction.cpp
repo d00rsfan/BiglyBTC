@@ -1255,6 +1255,7 @@ std::expected<void, Error> restoreArchivedDownload(const ProfileLease& lease, co
   auto plan = makePlan(lease, std::move(edits));
   std::optional<ArchiveTrackerChange> tracker;
   if (tagEdit) {
+    if (tagWarnings) { *tagWarnings = std::move(tagEdit->warnings); }
     plan.tags = Image{tagEdit->original ? fileop::digest(tagEdit->original->document().originalBytes()) : std::string{},
         std::move(tagEdit->after)};
     plan.tagMoves = std::move(tagEdit->moves);

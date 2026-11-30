@@ -7,6 +7,7 @@
 #include "saved_sharing_service.hpp"
 #include "embedded_tracker.hpp"
 #include "download_archive.hpp"
+#include "biglybtc/saved_download_tags.hpp"
 #include "original_identity_digest.hpp"
 #include "owned_engine_fixture.hpp"
 #include "torrent_intake.hpp"
@@ -256,7 +257,7 @@ private slots:
   QTest::addColumn<bool>("hostTorrent");
   QTest::addColumn<bool>("listenerRunning");
   QTest::addColumn<bool>("addHostAnnounce");
-  QTest::newRow("force-start") << false << false << false;
+  QTest::newRow("force-start-and-script") << false << false << false;
   QTest::newRow("host-starts-listener") << true << false << true;
   QTest::newRow("host-preserves-listener") << true << true << true;
   QTest::newRow("host-keeps-original-announce") << true << false << false;
@@ -435,8 +436,9 @@ private slots:
    const std::array<std::string,1> tags{"Force"};
    const auto archived=storage::archiveStoppedDownload(*lease,*hash,1700000000000,tags);
    QVERIFY2(archived,archived ? "" : archived.error().message.c_str());
-   const QByteArray trackerActions = hostTorrent ? "7:pp.4096i1e7:pp.8192i1e" : "";
-   test::write(area.path+"/tag.config", "d1:3d1:1d1:cd" + trackerActions + "4:pp.8i1ee1:n5:Force1:oleeee");
+   const auto actions = hostTorrent ? "7:pp.4096i1e7:pp.8192i1e"
+       : "7:eos.scr" + b("plugin(simpleapi,method=addtag&tag=From+archive)") + "5:pp.32i1e";
+   test::write(area.path+"/tag.config", QByteArray::fromStdString("d1:3d1:1d1:cd" + actions + "4:pp.8i1ee1:n5:Force1:oleeee"));
   }
   app::SessionBridge bridge;
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady);
@@ -482,6 +484,12 @@ private slots:
   QVERIFY(inventory);
   const auto saved=core::readLibrary(*inventory);
   QVERIFY(saved&&saved->downloads.size()==1&&saved->downloads.front().forceStart);
+  if (!hostTorrent) {
+   const auto tags = core::readSavedDownloadTags(test::read(area.path + "/tag.config").toStdString());
+   QVERIFY(tags && std::ranges::any_of(tags->tags, [&](const auto& tag) {
+    return tag.rawName == "From archive" && tag.uniqueHashes == std::vector{*archivedHash};
+   }));
+  }
   const auto binaryHash = QByteArray::fromHex(hash.toUtf8());
   const auto scrape = "GET /scrape?info_hash=" + binaryHash.toPercentEncoding() + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
   int localSeeds = 0;

@@ -29,6 +29,7 @@ struct ArchiveTagRestore {
   ArchiveTagOptions options;
   std::vector<ArchiveTagMove> moves;
   std::vector<ArchiveTrackerAction> tracker;
+  std::vector<Error> warnings;
 };
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease&,

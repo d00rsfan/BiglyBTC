@@ -299,6 +299,8 @@ static bool membershipEffectsPolicy(const SavedDownloadTags& tags,const Node& re
     }
     if(savedTagLifecycleProperty(key,value)&&(lifecycle||value.integer!=1)){continue;}
     if (archiveActions) {
+      if (key == "pp.32" && value.type == Node::Type::Integer) { continue; }
+      if (key == "eos.scr" && value.type == Node::Type::Bytes && value.bytes.size() <= 65536 && utf8(value.bytes)) { continue; }
       if ((key == "pp.256" || key == "pp.2048" || key == "pp.4096" || key == "pp.8192" || key == "pp.16384")
           && value.type == Node::Type::Integer) { continue; }
       if (key == "eos.ot" && value.type == Node::Type::Dictionary) { continue; }

@@ -6,11 +6,11 @@ SavedActions readSaved(const Node& record,std::int32_t type)noexcept{
   // The actual manual type supports every enumerated bit2..32768. The state
   // type supports only script and post-magnet; other types support none.
   if(type==3){out.supported=65534;}
-  else if(type==2){out.supported=32|512;}
+  else if(type==2){out.supported=Script|512;}
   const auto* config=record.find("c");
   if(!config||config->type!=Node::Type::Dictionary){return out;}
   constexpr std::array<std::pair<std::string_view,std::uint32_t>,17> keys{{
-    {"pp.1",1},{"pp.2",2},{"pp.4",4},{"pp.8",8},{"pp.16",16},{"pp.32",32},
+    {"pp.1",1},{"pp.2",2},{"pp.4",4},{"pp.8",8},{"pp.16",16},{"pp.32",Script},
     {"pp.64",64},{"pp.128",128},{"pp.256",ApplyOptionsTemplate},{"pp.512",512},{"pp.1024",MoveInitialSaveLocation},
     {"pp.2048",AssignTags},{"pp.4096",Host},{"pp.8192",Publish},{"pp.16384",RemoveTags},
     {"pp.32768",32768},{"pp.65536",65536}

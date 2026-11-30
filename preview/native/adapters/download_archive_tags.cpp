@@ -135,6 +135,121 @@ struct MembershipAction {
   bool add;
 };
 
+struct ArchiveScript {
+  std::string text;
+  std::string tagName;
+};
+
+struct ScriptAction {
+  std::int32_t tagId;
+};
+
+std::string_view javaTrim(std::string_view value) {
+  while (!value.empty() && static_cast<unsigned char>(value.front()) <= 0x20) { value.remove_prefix(1); }
+  while (!value.empty() && static_cast<unsigned char>(value.back()) <= 0x20) { value.remove_suffix(1); }
+  return value;
+}
+
+std::string lowerAscii(std::string_view value) {
+  std::string result(value);
+  for (auto& letter : result) {
+    if (letter >= 'A' && letter <= 'Z') { letter = static_cast<char>(letter - 'A' + 'a'); }
+  }
+  return result;
+}
+
+std::string_view takeField(std::string_view& value, char delimiter) {
+  const auto position = value.find(delimiter);
+  const auto field = value.substr(0, position);
+  value.remove_prefix(position == std::string_view::npos ? value.size() : position + 1);
+  return field;
+}
+
+std::string simpleApiScriptBody(std::string_view source) {
+  source = javaTrim(source);
+  const auto type = lowerAscii(source.substr(0, 10));
+  require(type.starts_with("plugin"), ErrorCode::Unsupported, "No provider for the archived tag script type");
+  const auto open = source.find('(');
+  const auto close = source.rfind(')');
+  require(source.size() >= 10 && open < close && close != std::string_view::npos, ErrorCode::InvalidFormat,
+      "Malformed archived plugin script");
+  auto arguments = javaTrim(source.substr(open + 1, close - open - 1));
+  if (arguments.size() >= 2 && arguments.front() == '"' && arguments.back() == '"') {
+    arguments.remove_prefix(1);
+    arguments.remove_suffix(1);
+  }
+  std::string unescaped;
+  unescaped.reserve(arguments.size());
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    if (arguments[i] == '\\' && i + 1 < arguments.size() && arguments[i + 1] == '"') { ++i; }
+    unescaped.push_back(arguments[i]);
+  }
+  std::string_view pluginAndBody = unescaped;
+  require(pluginAndBody.contains(','), ErrorCode::InvalidFormat, "Archived plugin script has no command");
+  auto plugin = javaTrim(takeField(pluginAndBody, ','));
+  if (plugin.ends_with('+')) { plugin.remove_suffix(1); }
+  require(plugin == "simpleapi" || plugin == "azintsimpleapi", ErrorCode::Unsupported,
+      "The archived script's plugin provider is unavailable");
+  auto body = javaTrim(pluginAndBody);
+  // SimpleAPI also accepts an independently quoted command list.
+  constexpr std::string_view quotes[] = {"\"", "“", "”"};
+  for (const auto first : quotes) {
+    if (!body.starts_with(first)) { continue; }
+    for (const auto last : quotes) {
+      if (body.size() > first.size() + last.size() && body.ends_with(last)) {
+        return std::string(javaTrim(body.substr(first.size(), body.size() - first.size() - last.size())));
+      }
+    }
+  }
+  return std::string(body);
+}
+
+std::string decodeSimpleApiArgument(std::string_view value) {
+  std::string decoded;
+  decoded.reserve(value.size());
+  for (std::size_t pos = 0; pos < value.size(); ++pos) {
+    const auto letter = value[pos];
+    if (letter != '%') {
+      decoded.push_back(letter == '+' ? ' ' : letter);
+      continue;
+    }
+    // UrlUtils.decode drops an incomplete trailing escape.
+    if (value.size() - pos < 3) { break; }
+    const auto* first = value.data() + pos + 1;
+    unsigned byte = 0;
+    const auto parsed = std::from_chars(first, first + 2, byte, 16);
+    require(parsed.ec == std::errc{} && parsed.ptr == first + 2, ErrorCode::InvalidFormat,
+        "Invalid URL encoding in archived Simple API script");
+    decoded.push_back(static_cast<char>(byte));
+    pos += 2;
+  }
+  return decoded;
+}
+
+struct ScriptTagChange {
+  std::string name;
+  bool add;
+};
+
+std::optional<ScriptTagChange> simpleApiTagCommand(std::string_view command) {
+  std::map<std::string, std::string> arguments;
+  while (!command.empty()) {
+    auto entry = takeField(command, '&');
+    // Java's split drops trailing empty fields and looks for exactly one value.
+    while (entry.ends_with('=')) { entry.remove_suffix(1); }
+    const auto name = lowerAscii(takeField(entry, '='));
+    arguments.insert_or_assign(name, entry.contains('=') ? std::string{} : decodeSimpleApiArgument(entry));
+  }
+  const auto method = lowerAscii(arguments["method"]);
+  if (method == "test") { return std::nullopt; }
+  const bool add = method == "addtag";
+  require(add || method == "removetag", ErrorCode::Unsupported, "Archived Simple API method is unavailable");
+  auto name = arguments.find("tag");
+  if (add && name == arguments.end()) { name = arguments.find("category"); }
+  require(name != arguments.end(), ErrorCode::InvalidFormat, "Archived Simple API tag command has no tag name");
+  return ScriptTagChange{std::move(name->second), add};
+}
+
 ArchiveTagOptions readOptionsTemplate(const core::Node& record) {
   const auto* settings = record.find("c");
   const auto* values = settings ? settings->find("eos.ot") : nullptr;
@@ -189,10 +304,15 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   std::optional<std::int32_t> allocationCounter;
   namespace assignment = core::tags::assignment;
   const auto initialLifecycle = lifecycle;
-  std::deque<std::variant<assignment::Effect, ArchiveTagOptions, MembershipAction>> pending;
+  std::deque<std::variant<assignment::Effect, ArchiveTagOptions, MembershipAction, ScriptAction>> pending;
+  // A tag can be added repeatedly by cascades. Its script definition stays
+  // fixed during restore, so queue only its identity on each assignment.
+  std::map<std::int32_t, ArchiveScript> scripts;
   ArchiveTagOptions options;
   std::vector<ArchiveTagMove> moves;
   std::vector<ArchiveTrackerAction> tracker;
+  std::vector<Error> warnings;
+  std::optional<bool> simpleApiEnabled;
   // Cyclic assignment and removal can keep re-adding the same member.
   std::size_t remainingActions = 32768;
   const auto readTags = [&] {
@@ -206,6 +326,19 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
     require(updated.has_value(), ErrorCode::InvalidFormat, "Cannot restore an original archived tag membership");
     current = updated->value.source->originalBytes();
   };
+  const auto consumeAction = [&] {
+    require(remainingActions != 0, ErrorCode::Unsupported, "The archived tag action sequence did not settle within its limit");
+    --remainingActions;
+  };
+  const auto createTag = [&](std::string_view name, bool marker) {
+    const auto created = core::editSavedDownloadTags(current, core::SavedTagCreate{std::string(name), allocationCounter,
+        std::nullopt, marker ? std::optional<bool>{false} : std::nullopt});
+    require(created && created->createdId && created->allocationCounter, ErrorCode::InvalidFormat,
+        "Cannot create the original archived tag");
+    allocationCounter = created->allocationCounter;
+    current = created->value.source->originalBytes();
+    return *created->createdId;
+  };
   const auto scheduleMembershipActions = [&](const core::SavedDownloadTags& tags, const core::Node& record,
       std::uint32_t enabled) {
     const auto* settings = record.find("c");
@@ -215,8 +348,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
       const auto* list = settings->find(add ? "eos.at" : "eos.rt");
       if (!list) { continue; }
       for (const auto& entry : list->children) {
-        require(remainingActions != 0, ErrorCode::Unsupported, "The archived tag action sequence did not settle within its limit");
-        --remainingActions;
+        consumeAction();
         const auto id = manualTagId(entry.bytes);
         if (id && std::ranges::find(tags.tags, id, &core::SavedDownloadTag::id) != tags.tags.end()) {
           pending.emplace_back(MembershipAction{*id, add});
@@ -224,7 +356,8 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
       }
     }
   };
-  const auto scheduleActions = [&](const core::SavedDownloadTags& tags, const core::Node& record) {
+  const auto scheduleActions = [&](const core::SavedDownloadTags& tags, const core::SavedDownloadTag& tag) {
+    const auto& record = savedRecord(tags, tag);
     const auto enabled = assignment::readSaved(record, 3).enabled;
     if (lifecycle && (enabled & assignment::LifecycleMask)) {
       const auto flags = enabled & assignment::LifecycleMask;
@@ -261,19 +394,43 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
       if ((enabled & flag) && std::ranges::find(tracker, action) == tracker.end()) { tracker.push_back(action); }
     }
     scheduleMembershipActions(tags, record, enabled);
+    if (enabled & assignment::Script) {
+      const auto* settings = record.find("c");
+      const auto* script = settings ? settings->find("eos.scr") : nullptr;
+      if (script && !script->bytes.empty()) {
+        consumeAction();
+        const auto id = *tag.id;
+        if (!scripts.contains(id)) {
+          scripts.emplace(id, ArchiveScript{std::string(script->bytes), displayName(tag, locale)});
+        }
+        pending.emplace_back(ScriptAction{id});
+      }
+    }
+  };
+  const auto applyMembership = [&](const core::SavedDownloadTags& tags, const core::SavedDownloadTag& tag,
+      bool add, bool scripted) {
+    const bool member = std::ranges::find(tag.uniqueHashes, hash) != tag.uniqueHashes.end();
+    if (member == add) { return true; }
+    const auto& record = savedRecord(tags, tag);
+    if (!tag.id || !core::archiveSavedTagMembershipEffects(tags, record, !add || lifecycle.has_value())) { return false; }
+    if (add) {
+      if (!scripted && automaticAdded(record)) { return false; }
+      changeMembership(core::SavedTagAddMember{*tag.id, hash, addedSeconds});
+      scheduleActions(tags, tag);
+    } else {
+      changeMembership(core::SavedTagRemoveMember{*tag.id, hash});
+    }
+    return true;
+  };
+  const auto tagByName = [&](const core::SavedDownloadTags& tags, std::string_view name) {
+    return std::ranges::find_if(tags.tags, [&](const auto& tag) { return tag.rawName && displayName(tag, locale) == name; });
   };
   const auto restoreName = [&](std::string_view name, bool marker, bool allocateOnly = false) {
     const auto parsed = readTags();
-    const auto found = std::ranges::find_if(parsed.tags, [&](const auto& tag) { return tag.rawName && displayName(tag, locale) == name; });
+    const auto found = tagByName(parsed, name);
     std::int32_t id;
     if (found == parsed.tags.end()) {
-      const auto created = core::editSavedDownloadTags(current, core::SavedTagCreate{std::string(name), allocationCounter,
-          std::nullopt, marker ? std::optional<bool>{false} : std::nullopt});
-      require(created && created->createdId && created->allocationCounter, ErrorCode::InvalidFormat,
-          "Cannot create the original archived tag");
-      allocationCounter = created->allocationCounter;
-      current = created->value.source->originalBytes();
-      id = *created->createdId;
+      id = createTag(name, marker);
     } else {
       require(found->id.has_value(), ErrorCode::InvalidFormat, "Original manual tag has no identity");
       id = *found->id;
@@ -281,7 +438,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
       if ((!marker && automaticAdded(record)) || std::ranges::find(found->uniqueHashes, hash) != found->uniqueHashes.end()) { return; }
       if (!allocateOnly) {
         if (!core::archiveSavedTagMembershipEffects(parsed, record, lifecycle.has_value())) { return; }
-        scheduleActions(parsed, record);
+        scheduleActions(parsed, *found);
       }
     }
     if (allocateOnly) { return; }
@@ -310,26 +467,55 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
       for (const auto& [name, value] : applied->parameters) { options.parameters.insert_or_assign(name, value); }
       continue;
     }
+    if (const auto* invocation = std::get_if<ScriptAction>(&next)) {
+      const auto& script = scripts.at(invocation->tagId);
+      try {
+        const auto body = simpleApiScriptBody(script.text);
+        if (!simpleApiEnabled) {
+          const auto settings = ConfigFile::load(lease, "biglybt.config", compatibleConfigLimits());
+          if (!settings && settings.error().code != ErrorCode::Missing) { throw settings.error(); }
+          require(!settings || settings->recoverySource() == RecoverySource::Primary, ErrorCode::Conflict,
+              "Resolve the saved Simple API plugin settings first");
+          const auto* enabled = settings ? settings->document().find("PluginInfo.azintsimpleapi.enabled") : nullptr;
+          simpleApiEnabled = !enabled ||
+              (enabled->type == core::Node::Type::Integer && static_cast<std::uint32_t>(enabled->integer) != 0);
+        }
+        require(*simpleApiEnabled, ErrorCode::Unsupported, "The Simple API plugin is disabled in the saved profile");
+        std::string_view commands = body;
+        while (!commands.empty()) {
+          require(!stop.stop_requested(), ErrorCode::Cancelled, "Archive tag restoration cancelled");
+          const auto command = javaTrim(takeField(commands, ';'));
+          if (command.empty()) { continue; }
+          consumeAction();
+          const auto action = simpleApiTagCommand(command);
+          if (!action) { continue; }
+          const auto parsed = readTags();
+          const auto tag = tagByName(parsed, action->name);
+          if (tag == parsed.tags.end()) {
+            require(action->add, ErrorCode::Missing, "Script could not find the tag to remove");
+            changeMembership(core::SavedTagAddMember{createTag(action->name, false), hash, addedSeconds});
+          } else {
+            require(applyMembership(parsed, *tag, action->add, true), ErrorCode::Unsupported,
+                "Script target has unsupported tag effects");
+          }
+        }
+      } catch (const Error& error) {
+        if (error.code == ErrorCode::Cancelled || remainingActions == 0) { throw; }
+        warnings.push_back({error.code, "Script on tag " + script.tagName + " failed. " + error.message});
+      }
+      continue;
+    }
     const auto action = std::get<MembershipAction>(next);
     const auto parsed = readTags();
     const auto found = std::ranges::find(parsed.tags, std::optional{action.id}, &core::SavedDownloadTag::id);
-    if (found == parsed.tags.end()) { continue; }
-    const bool member = std::ranges::find(found->uniqueHashes, hash) != found->uniqueHashes.end();
-    if (member == action.add) { continue; }
-    const auto& record = savedRecord(parsed, *found);
-    if (!core::archiveSavedTagMembershipEffects(parsed, record, !action.add || lifecycle.has_value())) { continue; }
-    if (action.add) {
-      if (automaticAdded(record)) { continue; }
-      changeMembership(core::SavedTagAddMember{action.id, hash, addedSeconds});
-      scheduleActions(parsed, record);
-    } else {
-      changeMembership(core::SavedTagRemoveMember{action.id, hash});
-    }
+    if (found != parsed.tags.end()) { applyMembership(parsed, *found, action.add, false); }
   }
   if (lifecycle == initialLifecycle) { lifecycle.reset(); }
-  if (current == original && !lifecycle && options.empty() && moves.empty() && tracker.empty()) { return std::nullopt; }
+  if (current == original && !lifecycle && options.empty() && moves.empty() && tracker.empty() && warnings.empty()) {
+    return std::nullopt;
+  }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
-      std::move(current), lifecycle, std::move(options), std::move(moves), std::move(tracker)};
+      std::move(current), lifecycle, std::move(options), std::move(moves), std::move(tracker), std::move(warnings)};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {
