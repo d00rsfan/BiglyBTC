@@ -236,9 +236,11 @@ private slots:
     QVERIFY(service->stopManaged(*fixture.hash));
     QTRY_VERIFY_WITH_TIMEOUT(service->poll().has_value() && phase(*service, *fixture.hash, Phase::Stopped), 10000);
     const auto partial = resume(fixture);
-    // Selected-complete is NOT all-piece-complete. Every original piece stays
-    // RECHECK, including unselected pieces; verified byte counts are separate.
-    QCOMPARE(partial.flags, std::string(test::OwnedEngineFixture::PayloadBytes / PieceBytes, '\2'));
+    const auto selectedPieces = static_cast<std::size_t>(fixture.files[0].expected.size()) / PieceBytes;
+    const auto totalPieces = test::OwnedEngineFixture::PayloadBytes / PieceBytes;
+    const auto expectedFlags = std::string(selectedPieces, '\1') + std::string(totalPieces - selectedPieces, '\2');
+    // Keep the verified selected pieces and mark the unverified skipped pieces for recheck.
+    QCOMPARE(partial.flags, expectedFlags);
     QCOMPARE(partial.valid, std::int64_t{0}); QCOMPARE(partial.complete, std::int64_t{1});
     QCOMPARE(partial.downloaded, (std::vector<std::int64_t>{fixture.files[0].expected.size(), 0}));
     const auto saved = parse(test::read(fixture.profile + QStringLiteral("/downloads.config")));
