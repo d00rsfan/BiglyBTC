@@ -157,7 +157,8 @@ $targets = @(
     'biglybtc-rating-local-driver', 'biglybtc-rating-local-bounds-tests',
     'biglybtc-download-archive-tests', 'biglybtc-profile-backup-tests',
     'biglybtc-profile-backup-relocation-tests', 'biglybtc-profile-backup-schedule-tests',
-    'biglybtc-subscription-seed-values-tests', 'biglybtc-subscription-seed-owner-tests'
+    'biglybtc-subscription-seed-values-tests', 'biglybtc-subscription-seed-owner-tests',
+    'biglybtc-subscription-platform-fetch-tests'
 )
 $env:Path = "$qt/bin;$work/sdk/bin;$vendor/bin;$env:Path"
 cmake --build "$work/desktop" --config Release --parallel 2 --target @targets

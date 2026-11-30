@@ -633,9 +633,12 @@ void verifyArchiveTagMoves(TagMoveTest test) {
   require(inventory && inventory->find("downloads") && inventory->find("downloads")->children.size() == 1,
       "Publish one original library row after all tag effects");
   const auto& restored = inventory->find("downloads")->children.front();
-  require(restored.find("save_dir") && restored.find("save_dir")->bytes == platform::pathToUtf8(last)
-      && restored.find("maxul") && restored.find("maxul")->integer == 600,
-      "Keep the template rates and point the saved download at the final move destination");
+  const auto* saveDirectory = restored.find("save_dir");
+  require(saveDirectory && saveDirectory->type == core::Node::Type::Bytes
+      && platform::pathFromUtf8(saveDirectory->bytes) == std::filesystem::path(last).make_preferred(),
+      "Point the saved download at the final move destination");
+  require(restored.find("maxul") && restored.find("maxul")->integer == 600,
+      "Keep the template rates through every archive tag move");
 }
 
 enum class MetainfoMoveTest { Only, Both, InterruptedFiles, InterruptedRow, Occupied, OccupiedBackup, Missing };
@@ -718,8 +721,11 @@ void verifyArchiveMetainfoMove(MetainfoMoveTest test, const std::filesystem::pat
   const auto library = core::readLibrary(*inventory);
   const bool movedPrimary = test != MetainfoMoveTest::Missing && test != MetainfoMoveTest::Occupied;
   const bool movedData = test == MetainfoMoveTest::Both;
-  require(library && library->downloads.size() == 1 && library->downloads.front().torrentFile == platform::pathToUtf8(movedPrimary ? moved : old)
-      && library->downloads.front().saveDirectory == platform::pathToUtf8(movedData ? target : data), "Publish the correct torrent and payload paths");
+  require(library && library->downloads.size() == 1, "Publish one library row after the metainfo move");
+  const auto& saved = library->downloads.front();
+  require(platform::pathFromUtf8(saved.torrentFile) == std::filesystem::path(movedPrimary ? moved : old).make_preferred()
+      && platform::pathFromUtf8(saved.saveDirectory) == std::filesystem::path(movedData ? target : data).make_preferred(),
+      "Publish the correct torrent and payload paths");
   require(read((movedData ? target : data) / "fixture.bin") == "payload", "Preserve the torrent payload bytes");
   if (movedPrimary) { require(read(moved) == torrent && !std::filesystem::exists(old), "Relocate the exact primary metainfo bytes"); }
   if (test == MetainfoMoveTest::Occupied) { require(read(moved) == torrent && read(old) == torrent, "Leave the occupied primary and source files in place"); }

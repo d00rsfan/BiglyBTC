@@ -18,7 +18,7 @@ case "$variant" in compiler-only|qt-core|bundled-qt|system-qt) ;; *) exit 2 ;; e
 case "${RUNNER_ARCH:-}" in
   X64)
     architecture=amd64
-    apt_mirror=https://archive.ubuntu.com/ubuntu
+    apt_mirror=https://mirrors.mit.edu/ubuntu
     qt_host=linux_x64
     aqt_host=linux
     qt_arch=linux_gcc_64
@@ -53,9 +53,10 @@ if [[ $variant != compiler-only ]]; then
     libxcb-xkb1 libxcb-shape0 libx11-xcb1 libfontconfig1 libfreetype6 libdbus-1-3
     libglib2.0-0t64 libgtk-3-0t64 libwayland-client0 libwayland-cursor0 libwayland-egl1)
 fi
-# The runner mirror list can prefer an Azure mirror that stalls large pinned
-# compiler downloads. Keep its original contents and use Ubuntu's canonical
-# HTTPS archive; package versions and APT signature verification stay unchanged.
+# Hosted amd64 runners have timed out contacting Canonical's archive. Use the
+# MIT Ubuntu archive mirror over HTTPS with the runner's Ubuntu signing keys.
+# ARM64 keeps the Ubuntu Ports mirror. Preserve the original runner settings
+# in the evidence directory.
 if [[ -e /etc/apt/apt-mirrors.txt ]]; then
   [[ -f /etc/apt/apt-mirrors.txt && ! -L /etc/apt/apt-mirrors.txt ]] || { echo "Unexpected APT mirror list type" >&2; exit 1; }
   cp /etc/apt/apt-mirrors.txt "$destination/apt-mirrors-before.txt"
