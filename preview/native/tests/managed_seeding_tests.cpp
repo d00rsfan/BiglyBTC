@@ -143,9 +143,10 @@ private slots:
       options.flags |= lt::torrent_flags::disable_dht | lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_pex;
       auto handle = leecher.add_torrent(std::move(options), error);
       QVERIFY(!error && handle.is_valid());
+      handle.set_download_limit(32768);
       const lt::tcp::endpoint native(lt::address_v4::loopback(), *port);
       handle.connect_peer(native); // The ONLY peer submitted to this leecher.
-      bool sawNative = false, sawOtherPeer = false;
+      bool sawNative = false, sawOtherPeer = false, countedIncompletePeer = false;
       const auto downloadedFromNative = [&] {
         const auto result = service->poll();
         // The small loopback transfer may finish and disconnect between polls.
@@ -164,11 +165,13 @@ private slots:
         }
         const auto nativeStatus = status(*service, *fixture.hash);
         const auto received = handle.status();
+        countedIncompletePeer |= nativeStatus && nativeStatus->phase == Phase::Seeding
+            && nativeStatus->sent > before->sent && nativeStatus->connectedSeeds == 0 && nativeStatus->connectedPeers == 1;
         return result && nativeStatus && nativeStatus->sent > before->sent
             && nativeStatus->retained && received.is_seeding && received.total_payload_download > 0;
       };
       QTRY_VERIFY_WITH_TIMEOUT(downloadedFromNative(), 30000);
-      QVERIFY(sawNative); QVERIFY(!sawOtherPeer);
+      QVERIFY(sawNative); QVERIFY(!sawOtherPeer); QVERIFY(countedIncompletePeer);
       for (const auto& file : fixture.files) {
         QCOMPARE(test::read(leecherRoot.path() + '/' + file.relative), file.expected);
       }
@@ -180,6 +183,13 @@ private slots:
       QCOMPARE(uploaded->received, before->received);
       QVERIFY(onlyLinearPayloadFiles(fixture));
     } // Actual independent leecher aborts/joins before native retirement.
+    const auto disconnected = [&] {
+      if (!service->poll()) { return false; }
+      const auto current = status(*service, *fixture.hash);
+      return current && current->phase == Phase::Seeding && current->admission == admission
+          && current->connectedPeers == 0 && current->connectedSeeds == 0;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(disconnected(), 5000);
     const auto closed = service->close(std::chrono::steady_clock::now() + 5s);
     QVERIFY(closed.sessionJoined && closed.retirement.storageReleased && closed.retirement.peerCounters);
     QVERIFY(!closed.checkpointFailure);
