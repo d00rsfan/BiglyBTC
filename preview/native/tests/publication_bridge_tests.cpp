@@ -6,12 +6,16 @@
 #include "saved_service_pages.hpp"
 #include "saved_sharing_service.hpp"
 #include "embedded_tracker.hpp"
+#include "download_archive.hpp"
+#include "original_identity_digest.hpp"
 #include "owned_engine_fixture.hpp"
 #include "torrent_intake.hpp"
 #include <QAction>
 #include <QFile>
 #include <QLabel>
 #include <QLineEdit>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSignalSpy>
@@ -193,6 +197,97 @@ private slots:
   QVERIFY(tracker&&tracker->listenerRunning);
   QCOMPARE(tracker->rows.size(),std::size_t{2});
   QVERIFY(!tracker->rows.front().canStop&&tracker->rows.back().canStop);
+  const auto metainfo=core::Document::parse(test::read(childCache()).toStdString());
+  QVERIFY(metainfo);
+  const auto torrent=storage::digestOriginalTorrentIdentity(*metainfo);
+  QVERIFY(torrent);
+  const auto key=torrent->originalKey.bytes();
+  const QByteArray encodedKey(reinterpret_cast<const char*>(key.data()),static_cast<qsizetype>(key.size()));
+  QUrl scrape(tracker->announceUrl);
+  scrape.setPath(QStringLiteral("/scrape"));
+  QNetworkAccessManager network;
+  const QNetworkRequest request(QUrl::fromEncoded(scrape.toEncoded()+"?info_hash="+encodedKey.toPercentEncoding()));
+  qint64 seeds=0;
+  QElapsedTimer timer;
+  timer.start();
+  while (seeds==0&&timer.elapsed()<15000) {
+   auto* reply=network.get(request);
+   QTRY_VERIFY_WITH_TIMEOUT(reply->isFinished(),5000);
+   const auto response=core::Document::parse(reply->readAll().toStdString());
+   reply->deleteLater();
+   QVERIFY(response);
+   const auto* files=response->find("files");
+   const auto* row=files?files->find({encodedKey.constData(),static_cast<std::size_t>(encodedKey.size())}):nullptr;
+   const auto* complete=row?row->find("complete"):nullptr;
+   QVERIFY(complete&&complete->type==core::Node::Type::Integer);
+   seeds=complete->integer;
+   if (seeds==0) { QTest::qWait(500); }
+  }
+  QCOMPARE(seeds,qint64{1});
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+ }
+ void normalWorkerRestoresAndRunsForceStartTag(){
+  Profile area;
+  std::optional<core::TorrentHash> archivedHash;
+  {
+   auto lease=storage::ProfileLease::acquire(area.path.toStdString());
+   QVERIFY(lease);
+   auto tracker=tracker::EmbeddedTrackerService::open(*lease,area.path.toStdString(),93,tracker::TrackerServiceMode::Normal);
+   auto shares=sharing::SavedSharingService::open(*lease,area.path.toStdString(),93,sharing::SharingMode::Normal);
+   QVERIFY(tracker&&shares&&(*tracker)->configure(*lease,93,{"127.0.0.1",0},{}));
+   auto endpoint=(*tracker)->startListener(*lease,93,{});
+   QVERIFY(endpoint);
+   auto review=(*shares)->prepareCreatePersistent(*lease,93,area.source.toStdString(),core::SavedShareKind::File,*endpoint);
+   QVERIFY(review);
+   const auto created=(*shares)->confirmCreate(*lease,93,review->key);
+   const auto catalog=(*shares)->catalog(*lease,93);
+   QVERIFY(created&&created->selected&&catalog);
+   const auto held=(*shares)->retainShare(*lease,93,*created->selected,catalog->generation);
+   QVERIFY(held);
+   const auto hash=storage::importTorrent(*lease,held->metadata().source(),held->description().intakeDestination,true);
+   QVERIFY(hash);
+   archivedHash=*hash;
+   const auto active=area.path+"/active/"+QString::fromStdString(hash->hex())+".dat";
+   auto state=core::Document::parse(test::read(active).toStdString());
+   QVERIFY(state);
+   const auto& layout=held->metadata().layout();
+   const auto pieceCount=(layout.bytes+layout.pieceLength-1)/layout.pieceLength;
+   // The share fixture just hashed this complete payload. Save the complete
+   // checkpoint format an eligible stopped archive would already carry.
+   QVERIFY(state->replaceValue("resume","d4:datad11:resume data"+b(std::string(static_cast<std::size_t>(pieceCount),'\1'))+"5:validi1eee"));
+   test::write(active,QByteArray::fromStdString(state->serialize()));
+   const std::array<std::string,1> tags{"Force"};
+   const auto archived=storage::archiveStoppedDownload(*lease,*hash,1700000000000,tags);
+   QVERIFY2(archived,archived ? "" : archived.error().message.c_str());
+   test::write(area.path+"/tag.config","d1:3d1:1d1:cd4:pp.8i1ee1:n5:Force1:oleeee");
+  }
+  app::SessionBridge bridge;
+  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady);
+  QSignalSpy library(&bridge,&app::SessionBridge::snapshotReady);
+  QSignalSpy archive(&bridge,&app::SessionBridge::downloadArchiveLoaded);
+  QSignalSpy closed(&bridge,&app::SessionBridge::sessionClosed);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+  const auto hash=QString::fromStdString(archivedHash->hex());
+  QVERIFY(bridge.restoreArchivedDownloads(sessions.first().first().toULongLong(),{hash},false));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!archive.empty(),15000);
+  const auto restored=qvariant_cast<ui::DownloadArchivePresentation>(archive.last().first());
+  QVERIFY(restored);
+  QVERIFY2(restored->error.isEmpty(),qPrintable(restored->error));
+  QVERIFY(restored->rows.empty());
+  const auto live=[&] {
+   if (library.empty()) { return false; }
+   const auto snapshot=qvariant_cast<ui::Presentation>(library.last().first());
+   return snapshot&&std::ranges::any_of(snapshot->items,[&](const auto& row) {
+    return row.hash==hash&&row.providerAdmission!=0;
+   });
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(live(),10000);
+  const auto inventory=core::Document::parse(test::read(area.path+"/downloads.config").toStdString());
+  QVERIFY(inventory);
+  const auto saved=core::readLibrary(*inventory);
+  QVERIFY(saved&&saved->downloads.size()==1&&saved->downloads.front().forceStart);
   QVERIFY(bridge.closeSession());
   QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
  }
