@@ -41,6 +41,7 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <variant>
 
 #include <thread>
 namespace biglybtc::services::i2p::provider {
@@ -190,9 +191,17 @@ struct OwnedProfile::Impl {
       barrier=false;
     }
   };
-  struct SubscriptionDownload {
+  struct SubscriptionUpgradeDownload {
     search::I2pSubscriptionUpgrade update;
     std::shared_ptr<SubscriptionSource> source;
+  };
+  struct DiscoveredSubscriptionDownload {
+    std::uint64_t request;
+    search::DiscoveredSubscriptionPublication publication;
+  };
+  using SubscriptionDownloadIntent=std::variant<SubscriptionUpgradeDownload,DiscoveredSubscriptionDownload>;
+  struct SubscriptionDownload {
+    SubscriptionDownloadIntent intent;
     core::TorrentHash selected;
     std::uint64_t admission;
     std::filesystem::path slot;
@@ -334,10 +343,73 @@ struct OwnedProfile::Impl {
   bool subscriptionCurrent(const Subscription& seed, std::uint64_t revision) const {
     return source->revisionCurrent(revision) && seed.data().source->current(revision);
   }
+  bool subscriptionDownloadWithdrawn(const SubscriptionDownload& download) const {
+    if (const auto* update=std::get_if<SubscriptionUpgradeDownload>(&download.intent)) {
+      return update->source->revoked();
+    }
+    const auto& discovered=std::get<DiscoveredSubscriptionDownload>(download.intent);
+    return !bridge||!bridge->subscriptionAssociationCurrent(discovered.request,discovered.publication);
+  }
   bool subscriptionDownloadCurrent(const SubscriptionDownload& download,std::uint64_t revision) const {
-    const auto definition=download.source->upgrade(revision);
-    return definition&&source->revisionCurrent(revision)&&definition->publicKey==download.update.publicKey&&
-        definition->minimumVersion<download.update.presence.version;
+    if (!source->revisionCurrent(revision)||subscriptionDownloadWithdrawn(download)) { return false; }
+    if (const auto* update=std::get_if<SubscriptionUpgradeDownload>(&download.intent)) {
+      const auto definition=update->source->upgrade(revision);
+      return definition&&definition->publicKey==update->update.publicKey&&
+          definition->minimumVersion<update->update.presence.version;
+    }
+    return true;
+  }
+  std::expected<void,Error> prepareSubscriptionDownload(SubscriptionDownloadIntent intent,const core::TorrentHash& selected,
+      std::string_view metainfo,const std::filesystem::path& directory) {
+    const auto key=selected.hex();
+    if (subscriptions.contains(key)||members.contains(key)||magnets.contains(key)||
+        privateAdmissionCount()>=Bridge::MaximumDiscoveryJobs) {
+      return std::unexpected(Error{Code::Busy,"I2P subscription transfer capacity is in use"});
+    }
+    std::uint64_t route;
+    if (!entropy(route)) { return std::unexpected(Error{Code::Io,"I2P subscription transfer entropy unavailable"}); }
+    auto slot=directory/(".BiglyBTC-i2p-subscription-download-"+std::to_string(route));
+    const auto raw=selected.bytes();
+    const auto hash=lt::sha1_hash(lt::span<const char>{reinterpret_cast<const char*>(raw.data()),20});
+    auto prepared=engine::detail::prepareSubscriptionUpgradeTorrent(hash,metainfo,slot,*disks);
+    if (!prepared) { return std::unexpected(Error{Code::Io,"Cannot reserve the I2P subscription transfer"}); }
+    subscriptionDownload.emplace(SubscriptionDownload{std::move(intent),selected,route,std::move(slot),
+        std::move(*prepared),std::chrono::steady_clock::now()+std::chrono::minutes(3),{},{},{},false,false,{}});
+    requestStartup();
+    return {};
+  }
+  bool discoverSubscriptionDownload(SubscriptionDownload& download) {
+    if (!bridge) { return false; }
+    const auto route=download.admission;
+    const auto deliver=[this,route](const Hash& peer,std::uint64_t operation) {
+      return subscriptionDownload&&subscriptionDownload->admission==route&&!subscriptionDownload->result&&
+          subscriptionDownloadCurrent(*subscriptionDownload,source->lease()->sourceRevision())&&
+          deliverDiscovered(*subscriptionDownload,peer,operation);
+    };
+    if (const auto* update=std::get_if<SubscriptionUpgradeDownload>(&download.intent)) {
+      return bridge->discoverSubscriptionUpgrade(update->source,download.selected,route,deliver);
+    }
+    const auto& discovered=std::get<DiscoveredSubscriptionDownload>(download.intent);
+    return bridge->discoverSubscriptionFromAssociation(discovered.request,discovered.publication,download.selected,route,deliver);
+  }
+  bool verifySubscriptionDownload(const SubscriptionDownload& download) const {
+    if (const auto* update=std::get_if<SubscriptionUpgradeDownload>(&download.intent)) {
+      return bool(search::validateSubscriptionSeedPayload(download.bytes,update->update.presence,update->update.publicKey,true));
+    }
+    const auto& discovered=std::get<DiscoveredSubscriptionDownload>(download.intent);
+    return bool(discovered.publication.verifyPayload(download.bytes,true));
+  }
+  std::optional<std::expected<std::string,Error>> takeSubscriptionDownloadPayload() {
+    auto& download=*subscriptionDownload;
+    if (!download.result) { return {}; }
+    if (*download.result&&!subscriptionDownloadCurrent(download,source->lease()->sourceRevision())) {
+      if (!subscriptionDownloadWithdrawn(download)&&std::chrono::steady_clock::now()<download.deadline) { return {}; }
+      download.result=std::unexpected(Error{Code::Conflict,"The I2P subscription changed before installation"});
+    }
+    auto result=std::move(download.result);
+    disks->releaseOriginalPath(download.slot,download.prepared.files);
+    subscriptionDownload.reset();
+    return result;
   }
   void finishSubscriptionDownload(std::expected<std::string,Error> result) {
     auto& download=*subscriptionDownload;
@@ -358,28 +430,22 @@ struct OwnedProfile::Impl {
   void advanceSubscriptionDownload(std::optional<std::uint64_t> revision={}) {
     if (!subscriptionDownload||subscriptionDownload->result) { return; }
     auto& download=*subscriptionDownload;
-    if (download.source->revoked()||std::chrono::steady_clock::now()>=download.deadline||
+    if (subscriptionDownloadWithdrawn(download)||std::chrono::steady_clock::now()>=download.deadline||
         (revision&&!subscriptionDownloadCurrent(download,*revision))) {
-      finishSubscriptionDownload(std::unexpected(Error{Code::Conflict,"The I2P subscription update expired or changed"}));
+      finishSubscriptionDownload(std::unexpected(Error{Code::Conflict,"The I2P subscription transfer expired or changed"}));
       return;
     }
     if (!download.registered) {
       if (!revision) { requestStartup();return; }
       const auto tuple=registration(download);
       if (lt::biglybtc_admit_private_i2p_torrent_v1(session.get(),&tuple)!=0) {
-        finishSubscriptionDownload(std::unexpected(Error{Code::Conflict,"The I2P update torrent is already owned"}));
+        finishSubscriptionDownload(std::unexpected(Error{Code::Conflict,"The I2P subscription torrent is already owned"}));
         return;
       }
       download.registered=true;
       lt::error_code error;
       download.handle=session->add_torrent(download.prepared.parameters,error);
-      const auto route=download.admission;
-      if (error||!download.handle.is_valid()||!bridge->discoverSubscriptionUpgrade(download.source,download.selected,route,
-          [this,route](const Hash& peer,std::uint64_t operation) {
-            return subscriptionDownload&&subscriptionDownload->admission==route&&!subscriptionDownload->result&&
-                subscriptionDownloadCurrent(*subscriptionDownload,source->lease()->sourceRevision())&&
-                deliverDiscovered(*subscriptionDownload,peer,operation);
-          })) {
+      if (error||!download.handle.is_valid()||!discoverSubscriptionDownload(download)) {
         finishSubscriptionDownload(std::unexpected(Error{Code::Io,"Cannot start the I2P subscription transfer"}));
       }
       return;
@@ -408,7 +474,7 @@ struct OwnedProfile::Impl {
     std::copy_n(piece.buffer.get(),piece.size,download.bytes.data()+static_cast<std::size_t>(index)*metadata.piece_length());
     download.pieces[static_cast<std::size_t>(index)]=true;
     if (!std::ranges::all_of(download.pieces,[](bool value){return value;})) { return; }
-    if (!search::validateSubscriptionSeedPayload(download.bytes,download.update.presence,download.update.publicKey,true)) {
+    if (!verifySubscriptionDownload(download)) {
       finishSubscriptionDownload(std::unexpected(Error{Code::InvalidFormat,"The received I2P subscription signature is invalid"}));
       return;
     }
@@ -1088,38 +1154,19 @@ std::expected<void,Error> OwnedProfile::downloadSubscriptionUpgrade(const std::a
   if (old==state.subscriptions.end()||old->second.data().source->revoked()) {
     return std::unexpected(Error{Code::Conflict,"The previous I2P subscription changed"});
   }
-  const auto newKey=newHash->hex();
-  if (state.subscriptions.contains(newKey)||state.members.contains(newKey)||state.magnets.contains(newKey)||
-      state.privateAdmissionCount()>=Bridge::MaximumDiscoveryJobs) {
-    return std::unexpected(Error{Code::Busy,"I2P subscription transfer capacity is in use"});
-  }
   auto metainfo=search::validateSubscriptionSeedMetainfo(update.metainfo,update.presence);
   if (!metainfo) { return std::unexpected(Error{Code::InvalidFormat,"Invalid I2P subscription metainfo"}); }
-  std::uint64_t admission;
-  if (!entropy(admission)) { return std::unexpected(Error{Code::Io,"I2P subscription transfer entropy unavailable"}); }
-  auto slot=old->second.data().source->initial_.directory/(".BiglyBTC-i2p-update-"+std::to_string(admission));
-  const lt::sha1_hash hash(lt::span<const char>{update.presence.publicationHash});
-  auto prepared=engine::detail::prepareSubscriptionUpgradeTorrent(hash,*metainfo,slot,*state.disks);
-  if (!prepared) { return std::unexpected(Error{Code::Io,"Cannot reserve the I2P subscription transfer"}); }
-  state.subscriptionDownload.emplace(Impl::SubscriptionDownload{std::move(update),old->second.data().source,*newHash,
-      admission,std::move(slot),std::move(*prepared),std::chrono::steady_clock::now()+std::chrono::minutes(3),{},{},{},false,false,{}});
-  state.requestStartup();
-  return {};
+  const auto owner=old->second.data().source;
+  return state.prepareSubscriptionDownload(Impl::SubscriptionUpgradeDownload{std::move(update),owner},
+      *newHash,*metainfo,owner->initial_.directory);
 } catch (...) {
   return std::unexpected(Error{Code::Io,"Cannot prepare the I2P subscription transfer"});
 }
 std::optional<std::expected<std::string,Error>> OwnedProfile::takeSubscriptionUpgradePayload() {
   auto& state=*impl_;
-  if (!state.onThread()||!state.subscriptionDownload||!state.subscriptionDownload->result) { return {}; }
-  auto& download=*state.subscriptionDownload;
-  if (*download.result&&!state.subscriptionDownloadCurrent(download,state.source->lease()->sourceRevision())) {
-    if (!download.source->revoked()&&std::chrono::steady_clock::now()<download.deadline) { return {}; }
-    download.result=std::unexpected(Error{Code::Conflict,"The I2P subscription changed before installation"});
-  }
-  auto result=std::move(download.result);
-  state.disks->releaseOriginalPath(download.slot,download.prepared.files);
-  state.subscriptionDownload.reset();
-  return result;
+  if (!state.onThread()||!state.subscriptionDownload||
+      !std::holds_alternative<Impl::SubscriptionUpgradeDownload>(state.subscriptionDownload->intent)) { return {}; }
+  return state.takeSubscriptionDownloadPayload();
 }
 std::expected<std::uint64_t,Error> OwnedProfile::findSubscriptionAssociations(const core::TorrentHash& hash) {
   auto& state = *impl_;
@@ -1143,8 +1190,42 @@ OwnedProfile::takeSubscriptionAssociations(std::uint64_t request) {
   return state.bridge->takeSubscriptionAssociations(request);
 }
 void OwnedProfile::cancelSubscriptionAssociations(std::uint64_t request) {
-  auto& state = *impl_;
-  if (state.onThread() && state.bridge) { state.bridge->cancelSubscriptionAssociations(request); }
+  auto& state=*impl_;
+  if (!state.onThread()||!state.bridge) { return; }
+  state.bridge->cancelSubscriptionAssociations(request);
+  if (state.subscriptionDownload&&!state.subscriptionDownload->result) {
+    const auto* discovered=std::get_if<Impl::DiscoveredSubscriptionDownload>(&state.subscriptionDownload->intent);
+    if (discovered&&discovered->request==request) {
+      state.finishSubscriptionDownload(std::unexpected(Error{Code::Cancelled,"The I2P subscription lookup was cancelled"}));
+    }
+  }
+}
+std::expected<void,Error> OwnedProfile::downloadDiscoveredSubscription(std::uint64_t request,
+    const search::DiscoveredSubscriptionPublication& publication,std::string metainfo) try {
+  auto& state=*impl_;
+  if (!state.onThread()||state.phase!=Phase::Active||state.sourcePaused||!state.bridge||
+      !state.bridge->subscriptionAssociationCurrent(request,publication)) {
+    return std::unexpected(Error{Code::Conflict,"The I2P subscription association is no longer current"});
+  }
+  if (state.subscriptionDownload) {
+    return std::unexpected(Error{Code::Busy,"Another I2P subscription transfer is running"});
+  }
+  const auto& hash=publication.hash();
+  const auto selected=core::TorrentHash::parse({hash.data(),hash.size()});
+  auto metadata=publication.validateMetainfo(std::move(metainfo));
+  if (!selected||!metadata) { return std::unexpected(Error{Code::InvalidFormat,"Invalid discovered subscription metainfo"}); }
+  const auto directory=storage::detail::stateDirectoryPath(state.source->lease()->directoryHandle());
+  if (!directory) { return std::unexpected(directory.error()); }
+  return state.prepareSubscriptionDownload(Impl::DiscoveredSubscriptionDownload{request,publication},*selected,*metadata,*directory);
+} catch (...) {
+  return std::unexpected(Error{Code::Io,"Cannot prepare the discovered I2P subscription transfer"});
+}
+std::optional<std::expected<std::string,Error>> OwnedProfile::takeDiscoveredSubscriptionPayload(std::uint64_t request) {
+  auto& state=*impl_;
+  if (!state.onThread()||!state.subscriptionDownload) { return {}; }
+  const auto* discovered=std::get_if<Impl::DiscoveredSubscriptionDownload>(&state.subscriptionDownload->intent);
+  if (!discovered||discovered->request!=request) { return {}; }
+  return state.takeSubscriptionDownloadPayload();
 }
 std::expected<std::unique_ptr<OwnedProfile::PreparedMagnet>,Error> OwnedProfile::prepareMagnetWithTagRates(
     const engine::PendingMagnet& intent,engine::ProfileTagRates& rates){

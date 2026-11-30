@@ -54,6 +54,9 @@ private:
       std::function<bool(const Hash&,std::uint64_t)>);
   bool discoverSubscriptionUpgrade(std::shared_ptr<SubscriptionSource>,const core::TorrentHash&,
       std::uint64_t admission,std::function<bool(const Hash&,std::uint64_t)>);
+  bool discoverSubscriptionFromAssociation(std::uint64_t request,const search::DiscoveredSubscriptionPublication&,
+      const core::TorrentHash&,std::uint64_t admission,std::function<bool(const Hash&,std::uint64_t)>);
+  bool subscriptionAssociationCurrent(std::uint64_t request,const search::DiscoveredSubscriptionPublication&) const;
   bool subscriptionDiscoveryWindowElapsed(std::uint64_t admission,
       std::chrono::steady_clock::time_point now) const;
   std::optional<search::I2pSubscriptionUpgrade> takeSubscriptionUpgrade();

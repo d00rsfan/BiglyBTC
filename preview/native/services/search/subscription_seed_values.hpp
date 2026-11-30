@@ -52,12 +52,15 @@ public:
       const SubscriptionAssociationHint&,std::string_view wire);
   const std::array<char,20>& hash() const noexcept { return presence_.publicationHash; }
   std::uint32_t signedSize() const noexcept { return presence_.signedSize; }
+  bool matchesAssociation(const SubscriptionAssociationHint&) const noexcept;
   std::expected<std::array<char,20>,SubscriptionSeedError> torrentLookupKey() const;
+  std::expected<std::string,SubscriptionSeedError> validateMetainfo(std::string) const;
   std::expected<std::string,SubscriptionSeedError> openMetainfo(std::string_view wire) const;
   std::expected<std::string,SubscriptionSeedError> verifyPayload(std::string_view payload,bool anonymous) const;
   bool operator==(const DiscoveredSubscriptionPublication&) const noexcept;
 private:
-  explicit DiscoveredSubscriptionPublication(SignedSubscriptionPresence presence);
+  explicit DiscoveredSubscriptionPublication(std::array<char,10> shortId,SignedSubscriptionPresence presence);
+  std::array<char,10> shortId_;
   SignedSubscriptionPresence presence_;
 };
 std::expected<SubscriptionAssociationKey,SubscriptionSeedError> subscriptionAssociationKey(const core::TorrentHash&);

@@ -1270,7 +1270,15 @@ private slots:
     (*owner)->close();
     (*owner)->join();
   }
+  void findsAssociationsForTheCurrentPrivateTorrent_data() {
+    QTest::addColumn<int>("transfer");
+    QTest::newRow("association-only")<<0;
+    QTest::newRow("verified-body")<<1;
+    QTest::newRow("cancelled-body")<<2;
+    QTest::newRow("invalid-body-signature")<<3;
+  }
   void findsAssociationsForTheCurrentPrivateTorrent() {
+    QFETCH(int,transfer);
     namespace original=owned_i2p_test;
     namespace provider=i2p::provider;
     namespace search=biglybtc::search;
@@ -1306,6 +1314,15 @@ private slots:
     QVERIFY(key);
     d::Id expectedKey{};
     std::ranges::copy(*key,expectedKey.begin());
+    std::uint32_t fixtureMessageId=1320;
+    const auto replyToLibraryLookup=[&](const d::Message& query) {
+      d::Message reply;
+      reply.kind=d::Kind::Reply;
+      reply.id=contact->id;
+      reply.transaction=query.transaction;
+      reply.hasPeers=true;
+      replyToSeed(router,fixtureMessageId++,reply);
+    };
     std::optional<d::Message> lookup;
     const auto takeLookup=[&] {
       while (router.next()&&!lookup) {
@@ -1316,6 +1333,7 @@ private slots:
         const auto signedQuery=i2p::decode1(mux->datagram);
         if (!signedQuery) { continue; }
         auto query=d::decode(signedQuery->payload);
+        if (query&&query->method==d::Method::GetPeers) { replyToLibraryLookup(*query);continue; }
         if (query&&query->azureus&&query->method==d::Method::AzureusFindValue) { lookup=std::move(*query); }
       }
       return lookup.has_value();
@@ -1325,6 +1343,32 @@ private slots:
     search::SubscriptionAssociationHint hint;
     hint.shortId.fill('s');
     hint.version=4;
+    std::optional<search::SubscriptionSeed> seed;
+    std::string payload;
+    if (transfer) {
+      const auto reference=original::core::Document::parse(original::read(BIGLYBTC_I2P_TEST_UPGRADE_FIXTURE));
+      const auto* version=reference?reference->find("v5"):nullptr;
+      QVERIFY(version&&version->find("row")&&version->find("definition"));
+      payload=std::string(version->find("definition")->bytes);
+      auto made=search::makeSubscriptionSeed(*version->find("row"),payload,1000);
+      QVERIFY(made&&made->anonymous&&made->presence);
+      seed=std::move(*made);
+      constexpr auto prefix=std::string_view("subscription:publish:").size();
+      const auto sid=QByteArray::fromHex(QByteArray::fromStdString(seed->presence->applicationKey).mid(prefix,20));
+      QCOMPARE(sid.size(),static_cast<qsizetype>(hint.shortId.size()));
+      std::ranges::copy(sid,hint.shortId.begin());
+      hint.version=seed->presence->version;
+      if (transfer==3) {
+        payload.back()='x';
+        auto metadata=original::core::Document::parse(seed->metainfo);
+        QVERIFY(metadata&&metadata->find("info"));
+        auto info=original::core::Document::parse(*original::core::encodeValue(*metadata->find("info")));
+        const auto piece=QCryptographicHash::hash(QByteArray::fromStdString(payload),QCryptographicHash::Sha1);
+        QVERIFY(info&&info->replaceValue("pieces","20:"+piece.toStdString())
+            &&metadata->replaceValue("info",info->serialize()));
+        seed->metainfo=metadata->serialize();
+      }
+    }
     const auto wire=search::encodeSubscriptionAssociationHint(hint);
     QVERIFY(wire);
     d::AzureusValue value;
@@ -1346,6 +1390,73 @@ private slots:
     QVERIFY2(found,found?"":found.error().message.c_str());
     QVERIFY(**found==std::vector{hint});
     QVERIFY(!(*owner)->takeSubscriptionAssociations(*request));
+
+    if (seed) {
+      const auto encoded=search::encodeSubscriptionPresence(*seed->presence,12);
+      QVERIFY(encoded);
+      const auto publication=search::DiscoveredSubscriptionPublication::parse(hint,*encoded);
+      QVERIFY(publication);
+      auto otherHint=hint;
+      otherHint.shortId[0]^=1;
+      const auto wrong=search::DiscoveredSubscriptionPublication::parse(otherHint,*encoded);
+      QVERIFY(wrong);
+      QVERIFY(!(*owner)->downloadDiscoveredSubscription(*request,*wrong,seed->metainfo));
+      QVERIFY(!(*owner)->downloadDiscoveredSubscription(*request+1,*publication,seed->metainfo));
+      QVERIFY(!(*owner)->downloadDiscoveredSubscription(*request,*publication,"invalid metainfo"));
+      const auto downloaded=(*owner)->downloadDiscoveredSubscription(*request,*publication,seed->metainfo);
+      QVERIFY2(downloaded,downloaded?"":downloaded.error().message.c_str());
+      QVERIFY(!(*owner)->takeSubscriptionUpgradePayload());
+      std::optional<d::Message> get;
+      const auto bodyLookup=[&] {
+        while (router.next()&&!get) {
+          auto candidate=signedSeedQuery(router.take(),*contact,false);
+          if (candidate&&std::ranges::equal(candidate->target,seed->publicationHash,
+              [](auto left,char right){return left==static_cast<unsigned char>(right);})) {
+            get=std::move(*candidate);
+          } else if (candidate) { replyToLibraryLookup(*candidate); }
+        }
+        return get.has_value();
+      };
+      QTRY_VERIFY_WITH_TIMEOUT(bodyLookup(),12000);
+      QVERIFY(!get->noSeed);
+      std::optional<std::expected<std::string,biglybtc::storage::Error>> result;
+      if (transfer==2) {
+        (*owner)->cancelSubscriptionAssociations(*request);
+        result=(*owner)->takeDiscoveredSubscriptionPayload(*request);
+        QVERIFY(result&&!*result&&result->error().code==biglybtc::storage::ErrorCode::Cancelled);
+        QVERIFY(!(*owner)->downloadDiscoveredSubscription(*request,*publication,seed->metainfo));
+      } else {
+        d::Message peers;
+        peers.kind=d::Kind::Reply;
+        peers.id=contact->id;
+        peers.transaction=get->transaction;
+        peers.token={0,0xff,0x51};
+        peers.hasPeers=true;
+        peers.peers={{remote.destination()->hash,true}};
+        replyToSeed(router,1306,peers);
+        const auto local=router.registeredDestination;
+        QVERIFY(local);
+        SubscriptionLeecher seeder(router,remote,*local,*contact,
+            {seed->publicationHash.data(),seed->publicationHash.size()},payload,false,true);
+        QTRY_VERIFY_WITH_TIMEOUT(seeder.pump(),20000);
+        QVERIFY2(seeder.failure.isEmpty(),qPrintable(seeder.failure));
+        const auto complete=[&] {
+          seeder.pump();
+          if (!result) { result=(*owner)->takeDiscoveredSubscriptionPayload(*request); }
+          return result.has_value();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(complete(),10000);
+        if (transfer==3) {
+          QVERIFY(!*result);
+          QCOMPARE(result->error().code,biglybtc::storage::ErrorCode::InvalidFormat);
+        } else {
+          QVERIFY2(*result,*result?"":result->error().message.c_str());
+          QCOMPARE(**result,payload);
+        }
+      }
+      QVERIFY(!(*owner)->takeDiscoveredSubscriptionPayload(*request));
+      QVERIFY(!original::fs::exists(fixture.path/"subscriptions.config"));
+    }
 
     const auto cancelled=(*owner)->findSubscriptionAssociations(fixture.hash);
     QVERIFY(cancelled&&*cancelled!=*request);

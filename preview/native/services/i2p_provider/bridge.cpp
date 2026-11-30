@@ -115,6 +115,7 @@ struct Bridge::Impl {
     std::shared_ptr<const Associations> associations{};
     std::size_t nextAssociationIndex=0;
     Clock::time_point nextAssociation=Clock::time_point::max();
+    std::uint64_t associationRequest=0;
   };
   std::shared_ptr<ContactExchange> contactExchange;
   std::unique_ptr<dht::Actor> discovery;std::vector<Discovery> discoveries;
@@ -142,6 +143,13 @@ struct Bridge::Impl {
         :hash(target),admission(route),request(requestId),key(wire),deadline(end),reader(actor) {}
   };
   std::optional<AssociationSearch> associationSearch;
+  struct AssociationReceipt {
+    core::TorrentHash hash;
+    std::uint64_t admission,request;
+    Clock::time_point expires;
+    AssociationHints hints;
+  };
+  std::optional<AssociationReceipt> associationReceipt;
   std::uint64_t nextAssociationSearch = 0;
   struct PublicationTransport {
     std::unique_ptr<i2cp::InitialChannel> channel;
@@ -280,16 +288,22 @@ struct Bridge::Impl {
   }
   bool addDiscovery(DiscoverySource child, const core::TorrentHash& selected, const dht::Id& wire,
       std::uint64_t route, bool seeding, std::function<bool(const Hash&,std::uint64_t)> deliver,
-      bool publicationOnly=false) {
-    auto found=std::find_if(discoveries.begin(),discoveries.end(),[&](const auto& value){return value.admission==route;});
-    if(found!=discoveries.end()){return found->source==child&&found->selected==selected&&found->wire==wire;}
-    if(discoveries.size()>=MaximumDiscoveryJobs){return false;}
+      bool publicationOnly=false,std::uint64_t associationRequest=0) {
+    auto found=std::ranges::find(discoveries,route,&Discovery::admission);
+    if (found!=discoveries.end()) {
+      return found->source==child&&found->selected==selected&&found->wire==wire&&found->associationRequest==associationRequest;
+    }
+    if (discoveries.size()>=MaximumDiscoveryJobs) { return false; }
     const auto now=Clock::now();
     discoveries.push_back({std::move(child),selected,wire,route,seeding,
         publicationOnly?Clock::time_point::max():now,{},std::move(deliver),{},publicationOnly?std::optional(now):std::nullopt});
+    discoveries.back().associationRequest=associationRequest;
     schedule();return true;
   }
   bool discoveryRetired(const Discovery& job) const {
+    if (job.associationRequest&&(!associationReceipt||job.associationRequest!=associationReceipt->request
+        ||Clock::now()>=associationReceipt->expires
+        ||!associationTargetCurrent(associationReceipt->hash,associationReceipt->admission))) { return true; }
     if (const auto* child = std::get_if<std::shared_ptr<ProfileSource>>(&job.source)) {
       return !(*child)->prepared() || !(*child)->discoveryAllowed();
     }
@@ -304,8 +318,8 @@ struct Bridge::Impl {
   }
   bool associationTargetCurrent(const core::TorrentHash& hash,std::uint64_t route) const {
     const auto found = std::ranges::find(discoveries,route,&Discovery::admission);
-    return found != discoveries.end() && found->selected == hash
-        && std::holds_alternative<std::shared_ptr<ProfileSource>>(found->source) && discoveryCurrent(*found);
+    return found!=discoveries.end()&&found->selected==hash&&!found->associationRequest
+        &&std::holds_alternative<std::shared_ptr<ProfileSource>>(found->source)&&discoveryCurrent(*found);
   }
   std::optional<std::uint64_t> findSubscriptionAssociations(const core::TorrentHash& hash,std::uint64_t route) {
     if (!onThread()) { return {}; }
@@ -317,10 +331,23 @@ struct Bridge::Impl {
     if (!key) { return {}; }
     dht::Id wire{};
     std::ranges::copy(*key,wire.begin());
+    associationReceipt.reset();
     const auto request = ++nextAssociationSearch;
     associationSearch.emplace(hash,route,request,wire,now + std::chrono::minutes(2),*discovery);
     schedule();
     return request;
+  }
+  std::shared_ptr<ProfileSource> associationSource(std::uint64_t request,
+      const search::DiscoveredSubscriptionPublication& publication) const {
+    if (!onThread()||!current()||!associationReceipt||associationReceipt->request!=request
+        ||Clock::now()>=associationReceipt->expires) { return {}; }
+    const auto& receipt=*associationReceipt;
+    if (!associationTargetCurrent(receipt.hash,receipt.admission)
+        ||std::ranges::none_of(receipt.hints,[&](const auto& hint){return publication.matchesAssociation(hint);})) {
+      return {};
+    }
+    const auto job=std::ranges::find(discoveries,receipt.admission,&Discovery::admission);
+    return std::get<std::shared_ptr<ProfileSource>>(job->source);
   }
   bool advanceSubscriptionAssociations(Clock::time_point now,bool slotAvailable) {
     if (!associationSearch) { return false; }
@@ -824,7 +851,7 @@ struct Bridge::Impl {
     else { source->revoke(); }
     if(channel){channel->closeStreamListener();for(auto& item:sockets){if(item&&item->operation){channel->cancelStream(item->operation);}if(item&&item->lookup){channel->cancelDestinationLookup(item->lookup);}}}
     for(auto& item:sockets){if(item){QObject::disconnect(item->tcp.get(),nullptr,q,nullptr);item->tcp->abort();item.reset();}}
-    associationSearch.reset();clearUpgrade();closePublisher();if(contactExchange){contactExchange->stop();}if(discovery){discovery->close();}discoveries.clear();finishDiscovery();control.reset();peers.clear();resolved.clear();retired.clear();sessionId.clear();if(permit){permit->stop();}OPENSSL_cleanse(capability.data(),capability.size());OPENSSL_cleanse(peerIdMask.data(),peerIdMask.size());notify();
+    associationSearch.reset();associationReceipt.reset();clearUpgrade();closePublisher();if(contactExchange){contactExchange->stop();}if(discovery){discovery->close();}discoveries.clear();finishDiscovery();control.reset();peers.clear();resolved.clear();retired.clear();sessionId.clear();if(permit){permit->stop();}OPENSSL_cleanse(capability.data(),capability.size());OPENSSL_cleanse(peerIdMask.data(),peerIdMask.size());notify();
   }
   void schedule(bool work=true){
     if(phase==Phase::Idle||phase==Phase::Withdrawn){return;}wanted|=work;if(queued){return;}queued=true;bool ok=false;
@@ -1265,6 +1292,14 @@ std::expected<std::optional<Bridge::AssociationHints>,storage::Error> Bridge::ta
     s.schedule();
     return std::nullopt;
   }
+  if (*lookup.result&&!(*lookup.result)->empty()) {
+    try {
+      s.associationReceipt.emplace(Impl::AssociationReceipt{lookup.hash,lookup.admission,request,
+          Impl::Clock::now()+std::chrono::minutes(10),**lookup.result});
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(storage::Error{Code::Io,"Cannot retain the I2P association results"});
+    }
+  }
   auto result = std::move(*lookup.result);
   s.associationSearch.reset();
   if (!result) { return std::unexpected(std::move(result.error())); }
@@ -1272,8 +1307,9 @@ std::expected<std::optional<Bridge::AssociationHints>,storage::Error> Bridge::ta
 }
 void Bridge::cancelSubscriptionAssociations(std::uint64_t request) {
   auto& s = *impl_;
-  if (!s.onThread() || !s.associationSearch || s.associationSearch->request != request) { return; }
-  s.associationSearch.reset();
+  if (!s.onThread()) { return; }
+  if (s.associationSearch&&s.associationSearch->request==request) { s.associationSearch.reset(); }
+  if (s.associationReceipt&&s.associationReceipt->request==request) { s.associationReceipt.reset(); }
   s.schedule();
 }
 const char* Bridge::failureReason()const noexcept{return impl_->failure?impl_->failure:"I2P bridge withdrew";}
@@ -1325,6 +1361,23 @@ bool Bridge::discoverSubscription(std::shared_ptr<SubscriptionSource> source, st
 bool Bridge::discoverSubscriptionUpgrade(std::shared_ptr<SubscriptionSource> source,const core::TorrentHash& selected,
     std::uint64_t admission,std::function<bool(const Hash&,std::uint64_t)> deliver) {
   return impl_->discoverSubscription(std::move(source),selected,admission,false,std::move(deliver));
+}
+bool Bridge::subscriptionAssociationCurrent(std::uint64_t request,const search::DiscoveredSubscriptionPublication& publication) const {
+  return bool(impl_->associationSource(request,publication));
+}
+bool Bridge::discoverSubscriptionFromAssociation(std::uint64_t request,
+    const search::DiscoveredSubscriptionPublication& publication,const core::TorrentHash& selected,
+    std::uint64_t admission,std::function<bool(const Hash&,std::uint64_t)> deliver) {
+  auto& state=*impl_;
+  auto child=state.associationSource(request,publication);
+  if (!child||state.sourcePaused||!state.discovery||!admission||!deliver||selected==child->hash()) { return false; }
+  dht::Id wire{};
+  if (selected.bytes().size()!=wire.size()||!std::ranges::equal(selected.bytes(),publication.hash(),
+      [](std::byte left,char right) { return std::to_integer<unsigned char>(left)==static_cast<unsigned char>(right); })) {
+    return false;
+  }
+  std::ranges::transform(selected.bytes(),wire.begin(),[](std::byte value){return std::to_integer<Byte>(value);});
+  return state.addDiscovery(std::move(child),selected,wire,admission,false,std::move(deliver),false,request);
 }
 bool Bridge::subscriptionDiscoveryWindowElapsed(std::uint64_t admission,
     std::chrono::steady_clock::time_point now) const {

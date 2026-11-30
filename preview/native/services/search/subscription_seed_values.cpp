@@ -486,8 +486,9 @@ std::expected<Hash,SubscriptionSeedError> subscriptionPublicationDhtKey(const Su
   return key?std::expected<Hash,Error>{*key}:std::unexpected(Error::Crypto);
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
 
-DiscoveredSubscriptionPublication::DiscoveredSubscriptionPublication(SignedSubscriptionPresence presence)
-    :presence_(std::move(presence)) {}
+DiscoveredSubscriptionPublication::DiscoveredSubscriptionPublication(
+    std::array<char,10> shortId,SignedSubscriptionPresence presence)
+    :shortId_(shortId),presence_(std::move(presence)) {}
 
 std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError> DiscoveredSubscriptionPublication::parse(
     const SubscriptionAssociationHint& association,std::string_view publication) try {
@@ -500,12 +501,20 @@ std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError> Discovere
   auto candidate=signedPresence(shortSubscriptionId(std::span(association.shortId)),fields->signature,
       fields->hash,fields->version,fields->size);
   if (!candidate) { return std::unexpected(candidate.error()); }
-  return DiscoveredSubscriptionPublication(std::move(*candidate));
+  return DiscoveredSubscriptionPublication(association.shortId,std::move(*candidate));
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
+
+bool DiscoveredSubscriptionPublication::matchesAssociation(const SubscriptionAssociationHint& hint) const noexcept {
+  return shortId_==hint.shortId&&presence_.version==hint.version;
+}
 
 std::expected<Hash,SubscriptionSeedError> DiscoveredSubscriptionPublication::torrentLookupKey() const {
   const auto key=sha1(hashBytes(presence_.publicationHash));
   return key?std::expected<Hash,Error>{*key}:std::unexpected(Error::Crypto);
+}
+
+std::expected<std::string,SubscriptionSeedError> DiscoveredSubscriptionPublication::validateMetainfo(std::string metainfo) const {
+  return validateSubscriptionSeedMetainfo(std::move(metainfo),presence_);
 }
 
 std::expected<std::string,SubscriptionSeedError> DiscoveredSubscriptionPublication::openMetainfo(std::string_view wire) const {

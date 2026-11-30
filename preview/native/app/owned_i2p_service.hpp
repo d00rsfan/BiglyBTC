@@ -102,6 +102,9 @@ public:
   std::expected<std::optional<std::vector<search::SubscriptionAssociationHint>>,storage::Error>
       takeSubscriptionAssociations(std::uint64_t request);
   void cancelSubscriptionAssociations(std::uint64_t request);
+  std::expected<void,storage::Error> downloadDiscoveredSubscription(std::uint64_t request,
+      const search::DiscoveredSubscriptionPublication&,std::string metainfo);
+  std::optional<std::expected<std::string,storage::Error>> takeDiscoveredSubscriptionPayload(std::uint64_t request);
   std::expected<void,storage::Error> addMagnet(const engine::PendingMagnet&);
   std::expected<void,storage::Error> cancelMagnet(const core::TorrentHash&);
   std::vector<engine::PendingMagnetStatus> pendingMagnets()const;
