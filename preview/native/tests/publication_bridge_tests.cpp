@@ -54,6 +54,28 @@ void selectShare(ui::LibraryWindow& window){auto* controls=window.publicationCon
 class PublicationBridgeTests final:public QObject {
  Q_OBJECT
 private slots:
+ void queuedRefreshKeepsAnAlreadyRequestedReview() {
+  QTableView table;
+  ui::PublicationControls controls(ui::PublicationKind::Shares, &table);
+  const ui::PublicationCatalogKey key{1, 1, 1, ui::PublicationKind::Shares};
+  controls.beginSession(key.session, key.page);
+  controls.setCatalogPending(key);
+  auto catalog = std::make_shared<ui::PublicationCatalogPacket>();
+  catalog->key = key;
+  catalog->generation = 1;
+  catalog->normal = true;
+  catalog->listenerRunning = true;
+  controls.setCatalog(catalog);
+  controls.findChild<QLineEdit*>("share-source-path")->setText(QStringLiteral("/fixture/payload"));
+  std::shared_ptr<std::stop_source> request;
+  connect(&controls, &ui::PublicationControls::commandRequested, this,
+      [&](const ui::PublicationCommand& command) { request = command.receiver; });
+  controls.setAvailable(true, false);
+  controls.findChild<QPushButton*>("share-review-file")->click();
+  QVERIFY(request && !request->stop_requested());
+  QCoreApplication::sendPostedEvents(&controls, QEvent::MetaCall);
+  QVERIFY(!request->stop_requested());
+ }
  void actualConfigureCreatePublishStopAndReopen_data(){
   QTest::addColumn<bool>("originalNonpersistent");
   QTest::addColumn<bool>("missingCache");
