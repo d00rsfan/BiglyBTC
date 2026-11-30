@@ -122,6 +122,35 @@ class ManagedDownloadTests final : public QObject {
   Q_OBJECT
 private slots:
 
+  void liveSwarmConnectionsDistinguishSeedsAndIncompletePeers() {
+    for (const bool partial : {false, true}) {
+      test::OwnedEngineFixture fixture(false, partial);
+      QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(), 30000);
+      auto lease = held(fixture);
+      auto service = owner();
+      QVERIFY(service->startManaged(lease, {.hash = *fixture.hash,
+          .ownedLoopbackPeerPort = fixture.port(), .forceStart = true}));
+      const auto connected = [&] {
+        if (!service->poll()) { return false; }
+        const auto current = status(*service, *fixture.hash);
+        return current && current->received > 0 && current->phase == Phase::Downloading
+            && current->connectedSeeds == (partial ? 0 : 1) && current->connectedPeers == (partial ? 1 : 0);
+      };
+      QTRY_VERIFY_WITH_TIMEOUT(connected(), 15000);
+      if (!partial) {
+        const auto disconnected = [&] {
+          if (!service->poll()) { return false; }
+          const auto current = status(*service, *fixture.hash);
+          return current && current->phase == Phase::Seeding && current->complete
+              && current->connectedSeeds == 0 && current->connectedPeers == 0;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(disconnected(), 15000);
+      }
+      const auto closed = service->close(std::chrono::steady_clock::now() + 5s);
+      QVERIFY(closed.sessionJoined && closed.retirement.storageReleased);
+    }
+  }
+
   void currentFileFacadeUsesExactOwner_data(){
     QTest::addColumn<QString>("kind");QTest::addColumn<int>("mode");
     for(const auto kind:{"L","C","R","X"}){for(int mode=0;mode<5;++mode){QTest::newRow((std::string(kind)+"-"+std::to_string(mode)).c_str())<<QString(kind)<<mode;}}
