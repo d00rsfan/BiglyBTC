@@ -134,6 +134,24 @@ void checkFixture(const core::Node& fixture,Network route) {
       "Verify the complete downloaded body under the pinned subscription key");
   require(!search::validateSubscriptionSeedPayload(payload,*verified,publicKey,!anonymous),
       "Reject the same signed payload on the wrong route");
+  search::SubscriptionAssociationHint association;
+  const auto rawId=QByteArray::fromHex(QByteArray::fromStdString(seed->fileName.substr(0,split)));
+  require(rawId.size()==static_cast<qsizetype>(association.shortId.size()),"Parse the Java subscription's short ID");
+  std::ranges::copy(rawId,association.shortId.begin());
+  association.version=4;
+  const auto unpinned=search::verifyDiscoveredSubscriptionPayload(payload,association,*publication,anonymous);
+  require(unpinned&&*unpinned==publicKey,"Authenticate a discovered definition before trusting its full public key");
+  require(!search::verifyDiscoveredSubscriptionPayload(payload,association,*publication,!anonymous),
+      "Reject a discovered definition on the wrong route");
+  require(!search::verifyDiscoveredSubscriptionPayload(payload,association,forgedPublication,anonymous),
+      "Reject a discovered record that substitutes a publication hash");
+  auto otherAssociation=association;
+  otherAssociation.shortId.front()^=1;
+  require(!search::verifyDiscoveredSubscriptionPayload(payload,otherAssociation,*publication,anonymous),
+      "Reject a valid definition advertised under a different short ID");
+  ++association.version;
+  require(!search::verifyDiscoveredSubscriptionPayload(payload,association,*publication,anonymous),
+      "Reject a stale definition after a higher version is discovered");
   constexpr std::string_view formatField="10:az_versioni1e";
   const auto formatOffset=payload.find(formatField);
   require(formatOffset!=std::string::npos,"Reference body declares the original format");
@@ -152,6 +170,10 @@ void checkFixture(const core::Node& fixture,Network route) {
   const auto alteredPayload=search::validateSubscriptionSeedPayload(payload,*verified,publicKey,anonymous);
   require(!alteredPayload&&alteredPayload.error()==search::SubscriptionSeedError::Signature,
       "The metainfo cannot authorize modified signed details");
+  --association.version;
+  const auto alteredDiscovery=search::verifyDiscoveredSubscriptionPayload(payload,association,*publication,anonymous);
+  require(!alteredDiscovery&&alteredDiscovery.error()==search::SubscriptionSeedError::Signature,
+      "An authentic discovery record cannot authorize modified body bytes");
   const auto changed=search::makeSubscriptionSeed(row,payload,1000);
   require(!changed&&changed.error()==search::SubscriptionSeedError::Signature,"Reject altered signed details");
 

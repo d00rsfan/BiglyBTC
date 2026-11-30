@@ -14,6 +14,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -96,14 +97,18 @@ bool verify(const Hash& hash,std::string_view pub,std::string_view sig,std::uint
       reinterpret_cast<const unsigned char*>(signedValue.data()),signedValue.size())==1;
 }
 
-std::string shortSubscriptionId(const Hash& pubHash) {
+std::string shortSubscriptionId(std::span<const char,10> shortHash) {
   constexpr std::string_view hex="0123456789ABCDEF";
   std::string result;
-  for(unsigned i=0;i<10;++i){
-    const auto value=static_cast<unsigned char>(pubHash[i]);
+  for (const auto byte:shortHash) {
+    const auto value=static_cast<unsigned char>(byte);
     result.push_back(hex[value/16]);result.push_back(hex[value%16]);
   }
   return result;
+}
+
+std::string shortSubscriptionId(const Hash& publicKeyHash) {
+  return shortSubscriptionId(std::span(publicKeyHash).first<10>());
 }
 
 const Node* subscriptionBodyContent(const core::Document& body) {
@@ -420,13 +425,15 @@ std::expected<std::string,SubscriptionSeedError> validateSubscriptionSeedMetainf
   return doc->originalBytes();
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
 
-std::expected<void,SubscriptionSeedError> validateSubscriptionSeedPayload(std::string_view payload,
-    const SignedSubscriptionPresence& expected,std::string_view publicKey,bool anonymous) try {
+namespace {
+std::expected<void,Error> checkSubscriptionPayload(std::string_view payload,
+    const SignedSubscriptionPresence& expected,std::optional<std::string_view> pinnedKey,bool anonymous,
+    std::string* discoveredKey = nullptr) {
   if (payload.empty()||payload.size()>MaxBytes||!expected.signedSize||expected.signedSize>MaxBytes
       ||payload.size()<expected.signedSize||payload.size()>expected.signedSize+10*1024) {
     return std::unexpected(Error::Limit);
   }
-  if ((publicKey.size()!=25&&publicKey.size()!=49)||!expected.version||expected.version>MaxVersion
+  if ((pinnedKey&&pinnedKey->size()!=25&&pinnedKey->size()!=49)||!expected.version||expected.version>MaxVersion
       ||expected.signature.empty()||expected.signature.size()>64) {
     return std::unexpected(Error::Malformed);
   }
@@ -434,26 +441,50 @@ std::expected<void,SubscriptionSeedError> validateSubscriptionSeedPayload(std::s
   const auto* content=doc?subscriptionBodyContent(*doc):nullptr;
   const auto* details=content?content->find("details"):nullptr;
   const auto* format=details?details->find("az_version"):nullptr;
+  const auto publicKey=details?bytes(*details,"public_key"):std::nullopt;
   if (!details||details->type!=Node::Type::Dictionary||details->find("sin_details")
       ||(format&&(format->type!=Node::Type::Integer||format->integer<0||format->integer>1))
       ||!bytes(*details,"name")||!bytes(*details,"json")
-      ||bytes(*details,"public_key")!=publicKey||integer(*details,"version")!=expected.version
+      ||!publicKey||(publicKey->size()!=25&&publicKey->size()!=49)||(pinnedKey&&*publicKey!=*pinnedKey)
+      ||integer(*details,"version")!=expected.version
       ||integer(*details,"is_public")!=1||(details->find("is_anonymous")&&!integer(*details,"is_anonymous"))
       ||integer(*details,"is_anonymous").value_or(0)!=(anonymous?1:0)
       ||bytes(*content,"hash")!=hashBytes(expected.publicationHash)||bytes(*content,"sig")!=expected.signature
       ||integer(*content,"size")!=expected.signedSize) {
     return std::unexpected(Error::Malformed);
   }
-  const auto publicHash=sha1(publicKey);
+  const auto publicHash=sha1(*publicKey);
   if (!publicHash) { return std::unexpected(Error::Crypto); }
   const auto versionKey=signedPresence(shortSubscriptionId(*publicHash),expected.signature,expected.publicationHash,
       expected.version,expected.signedSize);
   if (!versionKey) { return std::unexpected(versionKey.error()); }
   if (versionKey->applicationKey!=expected.applicationKey||versionKey->dhtKey!=expected.dhtKey
       ||!signedDetailsHash(*details,hashBytes(expected.publicationHash),expected.signedSize)
-      ||!verify(expected.publicationHash,publicKey,expected.signature,expected.version,expected.signedSize)) {
+      ||!verify(expected.publicationHash,*publicKey,expected.signature,expected.version,expected.signedSize)) {
     return std::unexpected(Error::Signature);
   }
+  if (discoveredKey) { discoveredKey->assign(*publicKey); }
   return {};
+}
+} // namespace
+
+std::expected<void,SubscriptionSeedError> validateSubscriptionSeedPayload(std::string_view payload,
+    const SignedSubscriptionPresence& expected,std::string_view publicKey,bool anonymous) try {
+  return checkSubscriptionPayload(payload,expected,publicKey,anonymous);
+} catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
+
+std::expected<std::string,SubscriptionSeedError> verifyDiscoveredSubscriptionPayload(std::string_view payload,
+    const SubscriptionAssociationHint& association,std::string_view publication,bool anonymous) try {
+  if (!association.version||association.version>MaxAssociationVersion) { return std::unexpected(Error::Malformed); }
+  const auto fields=readPresenceFields(publication);
+  if (!fields) { return std::unexpected(fields.error()); }
+  if (fields->version!=association.version) { return std::unexpected(Error::Malformed); }
+  const auto candidate=signedPresence(shortSubscriptionId(std::span(association.shortId)),fields->signature,
+      fields->hash,fields->version,fields->size);
+  if (!candidate) { return std::unexpected(candidate.error()); }
+  std::string publicKey;
+  const auto verified=checkSubscriptionPayload(payload,*candidate,std::nullopt,anonymous,&publicKey);
+  if (!verified) { return std::unexpected(verified.error()); }
+  return publicKey;
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
 } // namespace biglybtc::search

@@ -75,4 +75,9 @@ std::expected<SignedSubscriptionPresence,SubscriptionSeedError> verifySubscripti
 // passing it to a registry transaction.
 std::expected<void,SubscriptionSeedError> validateSubscriptionSeedPayload(std::string_view,
     const SignedSubscriptionPresence&,std::string_view expectedPublicKey,bool anonymous);
+// An association supplies an ID and version, while the full public key is
+// carried by the downloaded body. Return that key only after checking the
+// routing hint, publication signature and body signature together.
+std::expected<std::string,SubscriptionSeedError> verifyDiscoveredSubscriptionPayload(std::string_view payload,
+    const SubscriptionAssociationHint&,std::string_view publication,bool anonymous);
 } // namespace biglybtc::search
