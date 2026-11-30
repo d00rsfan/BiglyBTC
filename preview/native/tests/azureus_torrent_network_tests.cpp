@@ -248,7 +248,7 @@ private slots:
   const auto cancelled=client.chats->findSubscriptionPublication(*client.lease,hint);
   QVERIFY(cancelled);
   QVERIFY(!client.chats->findSubscriptionPublication(*client.lease,hint));
-  client.chats->cancelSubscriptionPublication(*client.lease,*cancelled);
+  client.chats->cancelSubscriptionLookup(*client.lease,*cancelled);
   const auto requested=client.chats->findSubscriptionPublication(*client.lease,hint);
   QVERIFY(requested&&*requested!=*cancelled);
   QVERIFY(!client.chats->takeSubscriptionPublications(*client.lease,*cancelled));
@@ -267,9 +267,60 @@ private slots:
   QCOMPARE(match.signedSize(),seed->presence->signedSize);
   QVERIFY(match.verifyPayload(payload,true));
   QVERIFY(!match.verifyPayload(payload,false));
-  const auto metainfo=search::subscriptionSeedDdbResponse(*seed);
-  QVERIFY(metainfo&&match.openMetainfo(*metainfo)==seed->metainfo);
+  const auto response=search::subscriptionSeedDdbResponse(*seed);
+  QVERIFY(response);
+  const auto torrentKey=match.torrentLookupKey();
+  QVERIFY(torrentKey&&*torrentKey==seed->lookupKey);
   QVERIFY(!client.chats->takeSubscriptionPublications(*client.lease,*requested));
+
+  const std::string lookupKey(seed->lookupKey.data(),seed->lookupKey.size());
+  const std::string transferType(engine::SubscriptionSeedTransferType);
+  const auto handler=QCryptographicHash::hash(QByteArray::fromStdString(transferType),QCryptographicHash::Sha1).toStdString();
+  QVERIFY(contactOnly.database->putLocal(lookupKey,"subscription seed contact",0,wall));
+  QObject transferReceiver;
+  std::shared_ptr<const udp::TransferRequest> received;
+  unsigned reads=0;
+  QVERIFY(contactOnly.actor->registerTransferHandler(handler,false,&transferReceiver,[&](auto request) {
+   QCOMPARE(request->request,lookupKey);
+   received=std::move(request);
+   ++reads;
+  },[]()->std::optional<std::uint64_t> { return 1; },udp::TransferMode::Read));
+
+  const auto cancelledRead=client.chats->findSubscriptionMetainfo(*client.lease,match);
+  QVERIFY(cancelledRead);
+  QTRY_COMPARE_WITH_TIMEOUT(reads,1U,5000);
+  const auto oldReceipt=received->receipt;
+  client.chats->cancelSubscriptionLookup(*client.lease,*cancelledRead);
+  QVERIFY(!client.chats->takeSubscriptionMetainfo(*client.lease,*cancelledRead));
+
+  const auto corruptRead=client.chats->findSubscriptionMetainfo(*client.lease,match);
+  QVERIFY(corruptRead&&*corruptRead!=*cancelledRead);
+  QVERIFY(!client.chats->takeSubscriptionPublications(*client.lease,*corruptRead));
+  QVERIFY(contactOnly.actor->answerTransfer(oldReceipt,*response));
+  QTRY_COMPARE_WITH_TIMEOUT(reads,2U,5000);
+  QVERIFY(contactOnly.actor->answerTransfer(received->receipt,"bad metainfo"));
+  std::expected<std::optional<app::SubscriptionMetainfo>,storage::Error> metadata;
+  const auto metadataComplete=[&](std::uint64_t request) {
+   if (!metadata||metadata->has_value()) { return true; }
+   client.pump();
+   metadata=client.chats->takeSubscriptionMetainfo(*client.lease,request);
+   return !metadata||metadata->has_value();
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(metadataComplete(*corruptRead),5000);
+  QVERIFY(!metadata&&metadata.error().code==storage::ErrorCode::Missing);
+
+  metadata=std::nullopt;
+  const auto validRead=client.chats->findSubscriptionMetainfo(*client.lease,match);
+  QVERIFY(validRead);
+  QTRY_COMPARE_WITH_TIMEOUT(reads,3U,5000);
+  QVERIFY(contactOnly.actor->answerTransfer(received->receipt,*response));
+  QTRY_VERIFY_WITH_TIMEOUT(metadataComplete(*validRead),5000);
+  QVERIFY2(metadata,metadata?"":metadata.error().message.c_str());
+  QVERIFY(*metadata);
+  QCOMPARE((**metadata).bytes,seed->metainfo);
+  QCOMPARE((**metadata).contributor.port,contactOnly.endpoint().port);
+  QCOMPARE((**metadata).contributor.length,v6?16:4);
+  QVERIFY(!client.chats->takeSubscriptionMetainfo(*client.lease,*validRead));
   QVERIFY(!QFileInfo::exists(client.profile+"/subscriptions.config"));
   client.close();
  }

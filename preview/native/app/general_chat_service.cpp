@@ -100,15 +100,17 @@ struct RoomToken {std::uint64_t epoch=0;std::string key,configKey;storage::ChatI
 struct SwarmCommand {enum class Kind {Refresh,Lookup,Attributes,ScanTags,CancelTagScan,DismissTag,Change,Cycle,Search,CancelSearch,MergeSearch};Kind kind=Kind::Refresh;std::string hash;std::int64_t fileSize=0;SwarmDiscoveryChanges changes;std::optional<rcm::SearchRequest> search={};rcm::TagScanSelections tagSelections={};std::optional<engine::SwarmMergeSearchTarget> mergeSearch={};};
 #ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
 using DiscoveredPublications=std::vector<search::DiscoveredSubscriptionPublication>;
-struct SubscriptionPublicationRequest {
- SubscriptionPublicationRequest(search::SubscriptionAssociationHint selected,nodes::NodeId key,Clock::time_point finish)
-     :hint(selected),target(key),end(finish) {}
- const search::SubscriptionAssociationHint hint;
+using SubscriptionLookupTarget=std::variant<search::SubscriptionAssociationHint,search::DiscoveredSubscriptionPublication>;
+using SubscriptionLookupResult=std::variant<DiscoveredPublications,SubscriptionMetainfo>;
+struct SubscriptionLookupRequest {
+ SubscriptionLookupRequest(SubscriptionLookupTarget selected,nodes::NodeId key,Clock::time_point finish)
+     :input(std::move(selected)),target(key),end(finish) {}
+ const SubscriptionLookupTarget input;
  const nodes::NodeId target;
  const Clock::time_point end;
  std::uint64_t id=0;
  std::atomic_bool cancelled=false;
- std::optional<std::expected<DiscoveredPublications,storage::Error>> result; // Shared::mutex.
+ std::optional<std::expected<SubscriptionLookupResult,storage::Error>> result; // Shared::mutex.
 };
 #endif
 using RatingSource=std::variant<storage::DistributedRatingSnapshot,storage::PublicRatingHashSnapshot>;
@@ -150,8 +152,8 @@ struct Shared {
  core::AtomicSharedPtr<const SubscriptionSeedCatalog> subscriptionSeeds;
  std::deque<std::shared_ptr<const SubscriptionRelayRequest>> subscriptionRelays;
  std::atomic_bool subscriptionRelayReady=false;
- std::shared_ptr<SubscriptionPublicationRequest> subscriptionPublicationRequest;
- std::uint64_t nextSubscriptionPublicationRequest=0;
+ std::shared_ptr<SubscriptionLookupRequest> subscriptionLookupRequest;
+ std::uint64_t nextSubscriptionLookupRequest=0;
 #endif
  std::shared_ptr<SwarmDiscoveryProfile> swarmProfile;std::deque<SwarmCommand> swarmCommands;
  std::vector<SwarmTagUpdate> swarmTagUpdates;
@@ -543,22 +545,27 @@ class Owner final:public QObject {
  bool subscriptionRelayPermit(std::size_t,std::uint64_t,const std::shared_ptr<const SubscriptionRelayRequest>&,
      biglybtc::core::MoveOnlyFunction<void()>,const std::shared_ptr<std::optional<std::int32_t>>& version={});
  void subscriptionAssociationTick();
- struct PublicationLookup {
-  std::shared_ptr<SubscriptionPublicationRequest> request;
+ struct SubscriptionLookup {
+  std::shared_ptr<SubscriptionLookupRequest> request;
   services::azureus_control::LookupController control;
   std::map<std::uint64_t,udp::Ticket> tickets;
   std::size_t lane=0;
   std::uint64_t epoch=0;
   bool gated=false;
   bool needsPump=true;
+  bool readingMetainfo=false;
+  std::deque<nodes::Contact> contributors;
+  std::optional<udp::Ticket> transfer;
  };
- std::shared_ptr<PublicationLookup> publicationLookup_;
- void subscriptionPublicationLookupTick();
- bool subscriptionPublicationCurrent(const PublicationLookup&)const;
- void pumpSubscriptionPublication(const std::shared_ptr<PublicationLookup>&);
- void receiveSubscriptionPublication(const std::shared_ptr<PublicationLookup>&,std::uint64_t,udp::FindValueOutcome);
- DiscoveredPublications collectSubscriptionPublications(const PublicationLookup&)const;
- void finishSubscriptionPublication(const std::shared_ptr<PublicationLookup>&,std::expected<DiscoveredPublications,storage::Error>);
+ std::shared_ptr<SubscriptionLookup> subscriptionLookup_;
+ void subscriptionLookupTick();
+ bool subscriptionLookupCurrent(const SubscriptionLookup&)const;
+ void pumpSubscriptionLookup(const std::shared_ptr<SubscriptionLookup>&);
+ void receiveSubscriptionLookup(const std::shared_ptr<SubscriptionLookup>&,std::uint64_t,udp::FindValueOutcome);
+ DiscoveredPublications collectSubscriptionPublications(const SubscriptionLookup&)const;
+ void collectSubscriptionContributors(SubscriptionLookup&)const;
+ void readSubscriptionMetainfo(const std::shared_ptr<SubscriptionLookup>&);
+ void finishSubscriptionLookup(const std::shared_ptr<SubscriptionLookup>&,std::expected<SubscriptionLookupResult,storage::Error>);
  std::vector<nodes::Contact> subscriptionDestinations(std::size_t,std::string_view)const;
  bool associationCurrent(const AssociationLookup&)const;
  void lookupSubscriptionAssociation(std::shared_ptr<AssociationLookup>);
@@ -1225,7 +1232,7 @@ void Owner::poll(){
  autoSpeedProbeTick();
 #ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
  if (!closing_ && !resettingNetwork_) { subscriptionPresenceTick();subscriptionAssociationTick(); }
- subscriptionPublicationLookupTick();
+ subscriptionLookupTick();
  subscriptionRelayTick();
 #endif
  if(!closing_&&!resettingNetwork_){localCheckpointTick();keyBlockTick();cacheTick();surveyTick();remoteTick();syncTorrents();torrentTick();rcmTick();ratingTick();ratingNoticeTick();peekTick();if(Clock::now()-lastContactSave_>=std::chrono::seconds(30)){lastContactSave_=Clock::now();saveTorrentContacts();}}
@@ -1432,6 +1439,41 @@ bool GeneralChats::cancelRatingsByHash(core::TorrentHash hash,std::uint64_t gene
 bool GeneralChats::readRatings(core::TorrentHash hash){return impl_&&queueRating(impl_->shared,{hash,false,false});}
 bool GeneralChats::publishRating(core::TorrentHash hash){return impl_&&queueRating(impl_->shared,{hash,true,false});}
 bool GeneralChats::cancelRatings(core::TorrentHash hash){return impl_&&queueRating(impl_->shared,{hash,false,true});}
+#ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
+namespace {
+std::expected<std::uint64_t,storage::Error> queueSubscriptionLookup(
+    Shared& shared,SubscriptionLookupTarget subject,const std::array<char,20>& key,std::chrono::seconds timeout) {
+ nodes::NodeId target{};
+ std::ranges::copy(key,target.begin());
+ auto request=std::make_shared<SubscriptionLookupRequest>(std::move(subject),target,Clock::now()+timeout);
+ std::lock_guard lock(shared.mutex);
+ if (shared.stop||!shared.receiver) {
+  return std::unexpected(failure(storage::ErrorCode::Conflict,"The Public DHT worker is unavailable"));
+ }
+ if (shared.subscriptionLookupRequest||shared.nextSubscriptionLookupRequest==UINT64_MAX) {
+  return std::unexpected(failure(storage::ErrorCode::Busy,"Another Public subscription lookup is running"));
+ }
+ request->id=++shared.nextSubscriptionLookupRequest;
+ shared.subscriptionLookupRequest=request;
+ QCoreApplication::postEvent(shared.receiver,new QEvent(commandEvent()));
+ return request->id;
+}
+template<class Result,class Input>
+std::expected<std::optional<Result>,storage::Error> takeSubscriptionLookup(Shared& shared,std::uint64_t request) {
+ std::lock_guard lock(shared.mutex);
+ auto& current=shared.subscriptionLookupRequest;
+ if (shared.stop||!current||current->id!=request||!std::holds_alternative<Input>(current->input)) {
+  return std::unexpected(failure(storage::ErrorCode::Conflict,"The Public subscription lookup is no longer current"));
+ }
+ if (!current->result) { return std::nullopt; }
+ auto result=std::move(*current->result);
+ current.reset();
+ if (!result) { return std::unexpected(std::move(result.error())); }
+ return std::optional{std::get<Result>(std::move(*result))};
+}
+}
+#endif
+
 std::expected<std::uint64_t,storage::Error> GeneralChats::findSubscriptionPublication(
     const storage::ProfileLease& lease,const search::SubscriptionAssociationHint& hint) {
 #ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
@@ -1440,21 +1482,7 @@ std::expected<std::uint64_t,storage::Error> GeneralChats::findSubscriptionPublic
  }
  const auto key=search::subscriptionPublicationDhtKey(hint);
  if (!key) { return std::unexpected(failure(storage::ErrorCode::InvalidFormat,"Invalid subscription publication identity")); }
- nodes::NodeId target{};
- std::ranges::copy(*key,target.begin());
- auto request=std::make_shared<SubscriptionPublicationRequest>(hint,target,Clock::now()+std::chrono::seconds(60));
- auto& shared=*impl_->shared;
- std::lock_guard lock(shared.mutex);
- if (shared.stop||!shared.receiver) {
-  return std::unexpected(failure(storage::ErrorCode::Conflict,"The Public DHT worker is unavailable"));
- }
- if (shared.subscriptionPublicationRequest||shared.nextSubscriptionPublicationRequest==UINT64_MAX) {
-  return std::unexpected(failure(storage::ErrorCode::Busy,"Another Public subscription lookup is running"));
- }
- request->id=++shared.nextSubscriptionPublicationRequest;
- shared.subscriptionPublicationRequest=request;
- QCoreApplication::postEvent(shared.receiver,new QEvent(commandEvent()));
- return request->id;
+ return queueSubscriptionLookup(*impl_->shared,hint,*key,std::chrono::seconds(60));
 #else
  (void)lease;(void)hint;
  return std::unexpected(failure(storage::ErrorCode::Unsupported,"Public subscription lookup is unavailable"));
@@ -1467,29 +1495,47 @@ GeneralChats::takeSubscriptionPublications(const storage::ProfileLease& lease,st
  if (!impl_||!impl_->shared->lease->sharesOwnership(lease)) {
   return std::unexpected(failure(storage::ErrorCode::Conflict,"The Public DHT profile changed"));
  }
- auto& shared=*impl_->shared;
- std::lock_guard lock(shared.mutex);
- auto& current=shared.subscriptionPublicationRequest;
- if (shared.stop||!current||current->id!=request) {
-  return std::unexpected(failure(storage::ErrorCode::Conflict,"The Public subscription lookup is no longer current"));
- }
- if (!current->result) { return std::nullopt; }
- auto result=std::move(*current->result);
- current.reset();
- if (!result) { return std::unexpected(std::move(result.error())); }
- return std::optional{std::move(*result)};
+ return takeSubscriptionLookup<DiscoveredPublications,search::SubscriptionAssociationHint>(*impl_->shared,request);
 #else
  (void)lease;(void)request;
  return std::unexpected(failure(storage::ErrorCode::Unsupported,"Public subscription lookup is unavailable"));
 #endif
 }
 
-void GeneralChats::cancelSubscriptionPublication(const storage::ProfileLease& lease,std::uint64_t request) {
+std::expected<std::uint64_t,storage::Error> GeneralChats::findSubscriptionMetainfo(
+    const storage::ProfileLease& lease,const search::DiscoveredSubscriptionPublication& publication) {
+#ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
+ if (!impl_||!impl_->shared->lease->sharesOwnership(lease)) {
+  return std::unexpected(failure(storage::ErrorCode::Conflict,"The Public DHT profile changed"));
+ }
+ const auto key=publication.torrentLookupKey();
+ if (!key) { return std::unexpected(failure(storage::ErrorCode::InvalidFormat,"Invalid subscription torrent lookup key")); }
+ return queueSubscriptionLookup(*impl_->shared,publication,*key,std::chrono::seconds(300));
+#else
+ (void)lease;(void)publication;
+ return std::unexpected(failure(storage::ErrorCode::Unsupported,"Public subscription metainfo is unavailable"));
+#endif
+}
+
+std::expected<std::optional<SubscriptionMetainfo>,storage::Error> GeneralChats::takeSubscriptionMetainfo(
+    const storage::ProfileLease& lease,std::uint64_t request) {
+#ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
+ if (!impl_||!impl_->shared->lease->sharesOwnership(lease)) {
+  return std::unexpected(failure(storage::ErrorCode::Conflict,"The Public DHT profile changed"));
+ }
+ return takeSubscriptionLookup<SubscriptionMetainfo,search::DiscoveredSubscriptionPublication>(*impl_->shared,request);
+#else
+ (void)lease;(void)request;
+ return std::unexpected(failure(storage::ErrorCode::Unsupported,"Public subscription metainfo is unavailable"));
+#endif
+}
+
+void GeneralChats::cancelSubscriptionLookup(const storage::ProfileLease& lease,std::uint64_t request) {
 #ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
  if (!impl_||!impl_->shared->lease->sharesOwnership(lease)) { return; }
  auto& shared=*impl_->shared;
  std::lock_guard lock(shared.mutex);
- auto& current=shared.subscriptionPublicationRequest;
+ auto& current=shared.subscriptionLookupRequest;
  if (!current||current->id!=request) { return; }
  current->cancelled=true;
  current.reset();

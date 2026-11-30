@@ -20,6 +20,10 @@
 #include <string_view>
 namespace biglybtc::engine {class PersistentSession;}
 namespace biglybtc::app {
+struct SubscriptionMetainfo {
+ std::string bytes;
+ core::SharedUdpEndpoint contributor;
+};
 struct ChatViewTarget {std::uint64_t generation=0,epoch=0,view=0;};
 class GeneralChats;
 using ChatTransportFactory=engine::ChatTransportFactory;
@@ -155,7 +159,11 @@ public:
      const search::SubscriptionAssociationHint&);
  std::expected<std::optional<std::vector<search::DiscoveredSubscriptionPublication>>,storage::Error>
      takeSubscriptionPublications(const storage::ProfileLease&,std::uint64_t request);
- void cancelSubscriptionPublication(const storage::ProfileLease&,std::uint64_t request);
+ std::expected<std::uint64_t,storage::Error> findSubscriptionMetainfo(const storage::ProfileLease&,
+     const search::DiscoveredSubscriptionPublication&);
+ std::expected<std::optional<SubscriptionMetainfo>,storage::Error>
+     takeSubscriptionMetainfo(const storage::ProfileLease&,std::uint64_t request);
+ void cancelSubscriptionLookup(const storage::ProfileLease&,std::uint64_t request);
  std::vector<engine::AzureusPeerBatch> takeTorrentPeers();
  void recordDeliveredTorrentPeers(std::size_t)noexcept;
  // Worker-only, bounded best-effort publication withdrawal before hard stop.

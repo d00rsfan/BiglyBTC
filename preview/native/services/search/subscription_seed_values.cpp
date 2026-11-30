@@ -503,6 +503,11 @@ std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError> Discovere
   return DiscoveredSubscriptionPublication(std::move(*candidate));
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
 
+std::expected<Hash,SubscriptionSeedError> DiscoveredSubscriptionPublication::torrentLookupKey() const {
+  const auto key=sha1(hashBytes(presence_.publicationHash));
+  return key?std::expected<Hash,Error>{*key}:std::unexpected(Error::Crypto);
+}
+
 std::expected<std::string,SubscriptionSeedError> DiscoveredSubscriptionPublication::openMetainfo(std::string_view wire) const {
   return openSubscriptionSeedDdbResponse(wire,presence_);
 }
