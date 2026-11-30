@@ -22,6 +22,9 @@ public final class RssDescriptionOracle {
       <item><title>Fourth</title><description>11 seeders; 16 leechers; completed: 21; 1 MiB</description><seeds>9</seeds><leechers>8</leechers></item>
       <item><title>Fifth</title><description>Preview of the media</description></item>
       <item><title>Sixth</title><description>12&#160;leechers</description></item>
+      <item><title>magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</title></item>
+      <item><title>Release [MAGNET:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB&amp;dn=Example]</title></item>
+      <item><title>magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB</title><enclosure type="application/x-bittorrent" url="/complete.torrent"/></item>
       </channel></rss>
       """;
 
@@ -55,14 +58,22 @@ public final class RssDescriptionOracle {
       Result[] results = engine.search(new SearchParameter[0], new HashMap<>(), 16, 16, null, null);
       long[][] expected = {{7, -1, 23, 1572864}, {4, 8, 6, 2049}, {1, 5, -1, -1},
           {9, 8, -1, -1}, {-1, -1, -1, -1}, {-1, 12, -1, -1}};
-      if (results.length != expected.length) throw new AssertionError("Unexpected result count " + results.length);
-      for (int index = 0; index < results.length; ++index) {
+      if (results.length != expected.length + 3) throw new AssertionError("Unexpected result count " + results.length);
+      for (int index = 0; index < expected.length; ++index) {
         Result item = results[index];
         long[] values = {item.getNbSeeds(), item.getNbPeers(), item.getNbCompleted(), item.getSize()};
         if (!Arrays.equals(values, expected[index])) {
           throw new AssertionError(item.getName() + " " + Arrays.toString(values));
         }
         System.out.println(item.getName() + " " + Arrays.toString(values));
+      }
+      String[] expectedLinks = { "magnet:?xt=urn:btih:" + "A".repeat(32),
+          "MAGNET:?xt=urn:btih:" + "B".repeat(32) + "&dn=Example",
+          "http://127.0.0.1:" + server.getAddress().getPort() + "/complete.torrent" };
+      for (int index = 0; index < expectedLinks.length; ++index) {
+        String link = results[expected.length + index].getDownloadLink();
+        if (!expectedLinks[index].equals(link)) throw new AssertionError("Unexpected fallback link " + link);
+        System.out.println(link);
       }
     } finally {
       server.stop(0);

@@ -58,7 +58,14 @@ void dependentDetailUrlRemainsUnavailable(){
   const auto initial=read(R"(<rss><channel><item><link>https://feed.invalid/page</link><infohash>0000000000000000000000000000000000000000</infohash></item></channel></rss>)");
   check(initial.results[0].headUnavailable&&initial.results[0].detailsLink==QStringLiteral("https://feed.invalid/page"),"Known CDP without any replacement was needlessly removed");
   const auto title=read(R"(<rss><channel><item><title>magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</title><vuze:rank xmlns:vuze="urn:vuze">0</vuze:rank><link>https://feed.invalid/page</link><comments>https://feed.invalid/comments</comments></item></channel></rss>)");
-  check(!title.results[0].headUnavailable&&!title.results[0].detailsLink&&!title.results[0].torrentLink,"Unsupported title-magnet choice guessed dependent CDP");
+  check(!title.results[0].headUnavailable&&title.results[0].detailsLink==QStringLiteral("https://feed.invalid/page")
+      &&title.results[0].torrentLink==QStringLiteral("magnet:?xt=urn:btih:")+QString(32,u'A'),"Title magnet keeps the independent details URL");
+}
+void embeddedTitleMagnetIsFallback(){
+  const auto doc=read(R"(<rss><channel><item><title>Release [MAGNET:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB&amp;dn=Example]</title></item><item><title>magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB</title><enclosure type="application/x-bittorrent" url="https://feed.invalid/complete.torrent"/></item></channel></rss>)");
+  check(doc.results[0].torrentLink==QStringLiteral("MAGNET:?xt=urn:btih:")+QString(32,u'B')+QStringLiteral("&dn=Example")
+      &&doc.results[0].hash==QString(32,u'B'),"Match the Original embedded magnet character set and retain scheme spelling");
+  check(doc.results[1].torrentLink==QStringLiteral("https://feed.invalid/complete.torrent"),"Explicit enclosure wins over a title magnet");
 }
 void inferredMagnetHashRequiresSettledDownloadLink(){
   const auto conditional=read(R"(<rss><channel><item><link>https://feed.invalid/page</link><torrent><magnetURI>magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</magnetURI></torrent></item></channel></rss>)");
@@ -105,4 +112,4 @@ void owningLimitsAndForbiddenXml(){
   limits={};++limits.bytes;check(!s::parseRssDocument(QByteArray("<rss/>"),{},limits),"Raised cap accepted");
 }
 }
-int main(){try{originalNodeAndHtmlValues();originalRelativeAndOrderedLinks();reconstructedNestedLinkConditions();realHeadDependencyIsUnavailable();dependentDetailUrlRemainsUnavailable();inferredMagnetHashRequiresSettledDownloadLink();trackerCountsAndFieldPrecedence();descriptionCountsAndSize();owningLimitsAndForbiddenXml();std::cout<<"PASS bounded original RSS document values\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}
+int main(){try{originalNodeAndHtmlValues();originalRelativeAndOrderedLinks();reconstructedNestedLinkConditions();realHeadDependencyIsUnavailable();dependentDetailUrlRemainsUnavailable();embeddedTitleMagnetIsFallback();inferredMagnetHashRequiresSettledDownloadLink();trackerCountsAndFieldPrecedence();descriptionCountsAndSize();owningLimitsAndForbiddenXml();std::cout<<"PASS bounded original RSS document values\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

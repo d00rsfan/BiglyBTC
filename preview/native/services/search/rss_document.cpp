@@ -284,11 +284,24 @@ struct Reader {
     if(itemHash&&!result.hash){setHash(*itemHash);}if(itemMagnet&&(!download||download->isEmpty())){download=xmlUnescape(*itemMagnet);}
     if(completed&&*completed>=0){result.completed=completed;}
     else if (descriptionCompleted) { result.completed=descriptionCompleted; }
-    if(reconstructedDownload().isEmpty()&&result.title&&result.title->contains(QStringLiteral("magnet:"),Qt::CaseInsensitive)){fallbackUnknown=true;issue(QStringLiteral("title magnet fallback"),RssIssueCode::UnsupportedFallback);}
+    if (reconstructedDownload().isEmpty()&&result.title) {
+      static const QRegularExpression magnetInTitle(QStringLiteral("[mM][aA][gG][nN][eE][tT]:\\?[a-zA-Z%0-9=_:&.]+"));
+      const auto& titleText=*result.title;
+      if (titleText.startsWith(QStringLiteral("magnet:"))) {
+        download=xmlUnescape(titleText);
+      } else if (const auto magnet=magnetInTitle.match(titleText);magnet.hasMatch()) {
+        download=xmlUnescape(magnet.captured());
+      } else if (titleText.contains(QStringLiteral("maggot:"),Qt::CaseInsensitive)
+          ||titleText.contains(QStringLiteral("bc://bt/"),Qt::CaseInsensitive)
+          ||titleText.contains(QStringLiteral("bctp://task/"),Qt::CaseInsensitive)) {
+        fallbackUnknown=true;
+        issue(QStringLiteral("title link fallback"),RssIssueCode::UnsupportedFallback);
+      }
+    }
     if(reconstructedDownload().isEmpty()){download=details?reconstruct(*details,context):QString{};}
     const auto dlink=download?reconstruct(*download,context):QString{};const auto cdp=details?reconstruct(*details,context):QString{};
     // The final CDP replacement is conditional on CDP==download. A missing
-    // HEAD (or deliberately unsupported title-magnet provider) can change that
+    // HEAD or an unresolved title link can change that
     // equality, so do not export a guessed final detail URL either.
     std::optional<QString> cdpReplacement;
     if(result.uid&&absoluteUrl(*result.uid)&&result.uid->toLower().startsWith(QStringLiteral("http"))){cdpReplacement=xmlUnescape(*result.uid);}
