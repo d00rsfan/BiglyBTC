@@ -478,6 +478,98 @@ void verifyArchiveTagMoves(TagMoveTest test) {
       "Keep the template rates and point the saved download at the final move destination");
 }
 
+enum class MetainfoMoveTest { Only, Both, InterruptedFiles, InterruptedRow, Occupied, OccupiedBackup, Missing };
+
+void verifyArchiveMetainfoMove(MetainfoMoveTest test, const std::filesystem::path& external = {}) {
+  QTemporaryDir work;
+  require(work.isValid(), "Create the isolated metainfo move fixture");
+  const std::filesystem::path base(work.path().toStdU16String());
+  const auto profile = base / "profile";
+  const auto data = base / "data";
+  const auto metadata = profile / "torrents";
+  const auto target = external.empty() ? base / "destination" : external / "destination";
+  for (const auto& directory : {profile / "active", profile / "dlarchive", metadata, data}) {
+    std::filesystem::create_directories(directory);
+  }
+  const auto info = "d6:lengthi7e4:name11:fixture.bin12:piece lengthi16384e6:pieces20:" + std::string(20, 'p') + 'e';
+  const auto torrent = "d4:info" + info + 'e';
+  const auto backup = "d7:comment6:backup4:info" + info + 'e';
+  const auto state = "d10:attributesd5:flagsi0e10:storetypesl1:Lee4:info" + info + 'e';
+  const auto document = core::Document::parse(state);
+  require(document.has_value(), "Read the archived metainfo identity");
+  const auto hash = storage::digestOriginalTorrentIdentity(*document).value().originalKey;
+  const auto digest = hash.bytes();
+  const auto identifier = encode({reinterpret_cast<const char*>(digest.data()), digest.size()});
+  const auto old = metadata / "saved.torrent";
+  const auto oldBackup = metadata / "saved.torrent.bak";
+  const auto moved = target / "saved.torrent";
+  const auto movedBackup = target / "saved.torrent.bak";
+  write(data / "fixture.bin", "payload");
+  if (test != MetainfoMoveTest::Missing) { write(old, torrent); }
+  write(oldBackup, backup);
+  if (test == MetainfoMoveTest::Occupied || test == MetainfoMoveTest::OccupiedBackup) {
+    std::filesystem::create_directories(target);
+    write(test == MetainfoMoveTest::Occupied ? moved : movedBackup, torrent);
+  }
+  write(profile / "dlarchive" / (hash.hex() + ".dat"), state);
+  const auto row = "d8:save_dir" + encode(platform::pathToUtf8(data)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
+      + encode(platform::pathToUtf8(old)) + "12:torrent_hash" + identifier + 'e';
+  write(profile / "dlarchive.config", "d5:stubsld2:gm" + row + "4:hash" + identifier + "1:l"
+      + encode(platform::pathToUtf8(data / "fixture.bin")) + "1:tl4:Moveeeee");
+  write(profile / "downloads.config", "d9:downloadslee");
+  write(profile / "tag.config", "d1:3d1:1d1:cd7:fl.init" + encode(platform::pathToUtf8(target)) + "9:fl.init.oi"
+      + (test == MetainfoMoveTest::Both ? "3e" : "2e") + "7:pp.1024i1ee1:n4:Move1:oleeee");
+
+  const bool interrupted = test == MetainfoMoveTest::InterruptedFiles || test == MetainfoMoveTest::InterruptedRow;
+  {
+    auto lease = storage::ProfileLease::acquire(profile);
+    require(lease.has_value(), "Open the archive metainfo move profile");
+    const auto tags = storage::TagManagerStartupMode::capture(*lease);
+    require(tags.has_value(), "Read original metainfo tag settings");
+    interruptAfter = test == MetainfoMoveTest::InterruptedFiles ? storage::DownloadArchiveRestoreStage::TagMetainfoPublished
+        : storage::DownloadArchiveRestoreStage::TagMetainfoInventoryPublished;
+    std::vector<storage::Error> warnings;
+    const auto outcome = storage::restoreArchivedDownload(*lease, hash, {}, interrupted ? interruptRestore : nullptr,
+        &*tags, false, nullptr, &warnings);
+    require(outcome.has_value() != interrupted, outcome ? "Expected an interrupted metainfo move" : outcome.error().message.c_str());
+    require(storage::hasPendingArchiveRestore(*lease) == interrupted, "Retain interrupted metainfo move state");
+    const bool occupied = test == MetainfoMoveTest::Occupied || test == MetainfoMoveTest::OccupiedBackup;
+    require(warnings.size() == static_cast<std::size_t>(occupied), "Report only occupied metainfo destinations");
+  }
+  if (interrupted) {
+    auto lease = storage::ProfileLease::acquire(profile);
+    require(lease.has_value() && read(moved) == torrent && read(movedBackup) == backup, "Reopen the interrupted metainfo move");
+    if (test == MetainfoMoveTest::InterruptedFiles) {
+      const auto saved = target / "witness";
+      std::filesystem::rename(moved, saved);
+      write(moved, torrent);
+      const auto rejected = storage::recoverArchiveRestore(*lease);
+      require(!rejected && rejected.error().code == storage::ErrorCode::Conflict && read(saved) == torrent,
+          "Recovery refuses a replacement at the destination even when the bytes match");
+      std::filesystem::remove(moved);
+      std::filesystem::rename(saved, moved);
+    }
+    const auto result = storage::recoverArchiveRestore(*lease);
+    require(result && *result && !storage::hasPendingArchiveRestore(*lease), result ? "Retire the metainfo move journal" : result.error().message.c_str());
+  }
+
+  const auto inventory = core::Document::parse(read(profile / "downloads.config"));
+  require(inventory.has_value(), "Read the restored metainfo path in the library");
+  const auto library = core::readLibrary(*inventory);
+  const bool movedPrimary = test != MetainfoMoveTest::Missing && test != MetainfoMoveTest::Occupied;
+  const bool movedData = test == MetainfoMoveTest::Both;
+  require(library && library->downloads.size() == 1 && library->downloads.front().torrentFile == platform::pathToUtf8(movedPrimary ? moved : old)
+      && library->downloads.front().saveDirectory == platform::pathToUtf8(movedData ? target : data), "Publish the correct torrent and payload paths");
+  require(read((movedData ? target : data) / "fixture.bin") == "payload", "Preserve the torrent payload bytes");
+  if (movedPrimary) { require(read(moved) == torrent && !std::filesystem::exists(old), "Relocate the exact primary metainfo bytes"); }
+  if (test == MetainfoMoveTest::Occupied) { require(read(moved) == torrent && read(old) == torrent, "Leave the occupied primary and source files in place"); }
+  if (movedPrimary && test != MetainfoMoveTest::OccupiedBackup) {
+    require(read(movedBackup) == backup && !std::filesystem::exists(oldBackup), "Relocate the exact companion backup bytes");
+  } else { require(read(oldBackup) == backup, "Preserve the original backup when it cannot move"); }
+  if (test == MetainfoMoveTest::OccupiedBackup) { require(read(movedBackup) == torrent, "Keep the occupied backup untouched"); }
+  if (test == MetainfoMoveTest::Missing) { require(!std::filesystem::exists(target), "A missing .torrent does not create a move destination"); }
+}
+
 void verifyArchiveOptionTemplates(std::optional<storage::DownloadArchiveRestoreStage> interruption, bool gzip) {
   QTemporaryDir work;
   require(work.isValid(), "Create an isolated options-template restore profile");
@@ -1046,6 +1138,16 @@ int main(int argc, char** argv) try {
   verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::InventoryPublished, false);
   for (const auto test : {TagMoveTest::Complete, TagMoveTest::CompletedStep, TagMoveTest::StagedCheckpoint,
       TagMoveTest::Relocation, TagMoveTest::ForeignRelocation}) { verifyArchiveTagMoves(test); }
+  for (const auto test : {MetainfoMoveTest::Only, MetainfoMoveTest::Both, MetainfoMoveTest::InterruptedFiles,
+      MetainfoMoveTest::InterruptedRow, MetainfoMoveTest::Occupied, MetainfoMoveTest::OccupiedBackup,
+      MetainfoMoveTest::Missing}) { verifyArchiveMetainfoMove(test); }
+#ifdef __linux__
+  QTemporaryDir metainfoMount(QStringLiteral("/dev/shm/biglybtc-metainfo-XXXXXX"));
+  if (metainfoMount.isValid()) {
+    verifyArchiveMetainfoMove(MetainfoMoveTest::InterruptedFiles, std::filesystem::path(metainfoMount.path().toStdU16String()));
+    std::cout << "Metainfo move through /dev/shm passed\n";
+  }
+#endif
   verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::ForceLast);
   verifyRestore(storage::DownloadArchiveRestoreStage::InventoryPublished, false, false, false,
       MovedMetainfo::None, ArchiveLifecycle::ClearLast);

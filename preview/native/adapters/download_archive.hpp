@@ -23,7 +23,7 @@ std::string archiveRowRevision(const ConfigFile&, std::size_t);
 std::string archiveRestoredTagName(const TagManagerStartupMode&);
 
 enum class DownloadArchiveRestoreStage { JournalSynced, StatePublished, InventoryPublished, CatalogPublished, TagsPublished,
-  TagMovesReady, TagMoveCompleted };
+  TagMovesReady, TagMoveCompleted, TagMetainfoPublished, TagMetainfoInventoryPublished };
 using DownloadArchiveRestoreObserver = void (*)(DownloadArchiveRestoreStage);
 
 struct ArchiveLifecycleStart {

@@ -34,6 +34,7 @@ constexpr std::size_t MaximumAssets = 1024;
 constexpr std::size_t MaximumDepth = 24;
 constexpr std::size_t MaximumTagMoves = 4096;
 constexpr std::string_view TagMoveJournalPrefix = "d6:schema27:BiglyBTC.ArchiveTagMoves.V1";
+constexpr std::string_view MetainfoTagMoveJournalPrefix = "d6:schema27:BiglyBTC.ArchiveTagMoves.V2";
 
 void require(bool condition, ErrorCode code, const char* message) {
   if (!condition) { throw Error{code, message}; }
@@ -112,41 +113,51 @@ struct Plan {
   std::optional<Image> tags;
   std::optional<MetainfoRemoval> metainfo{};
   std::optional<PayloadRemoval> payload{};
-  std::vector<std::string> tagMoves{};
+  std::vector<ArchiveTagMove> tagMoves{};
 };
 
 struct TagMoveJournal {
   core::TorrentHash hash;
   std::string profileId;
-  std::vector<std::string> directories;
+  std::vector<ArchiveTagMove> steps;
   std::size_t next = 0;
 };
 
-std::string encodeTagMoves(const std::vector<std::string>& directories) {
+bool hasMetainfoMoves(const std::vector<ArchiveTagMove>& moves) {
+  return std::ranges::any_of(moves, &ArchiveTagMove::metainfo);
+}
+
+std::string encodeTagMoves(const std::vector<ArchiveTagMove>& moves) {
   std::string out = "l";
-  for (const auto& directory : directories) { out += bytes(directory); }
+  for (const auto& move : moves) {
+    out += move.metainfo ? "d9:directory" + bytes(move.directory) + 'e' : bytes(move.directory);
+  }
   return out + 'e';
 }
 
-std::vector<std::string> decodeTagMoves(const Node& root) {
+std::vector<ArchiveTagMove> decodeTagMoves(const Node& root) {
   const auto* moves = root.find("tagMoves");
   require(moves && moves->type == Node::Type::List && !moves->children.empty() &&
       moves->children.size() <= MaximumTagMoves, ErrorCode::InvalidFormat, "Invalid archive tag move list");
-  std::vector<std::string> directories;
-  directories.reserve(moves->children.size());
+  std::vector<ArchiveTagMove> steps;
+  steps.reserve(moves->children.size());
   for (const auto& move : moves->children) {
-    require(move.type == Node::Type::Bytes && !move.bytes.empty() && move.bytes.size() <= 32768,
-        ErrorCode::InvalidFormat, "Invalid archive tag move directory");
-    directories.emplace_back(move.bytes);
+    const bool metainfo = move.type == Node::Type::Dictionary;
+    require(move.type == Node::Type::Bytes || (metainfo && move.children.size() == 2),
+        ErrorCode::InvalidFormat, "Invalid archive tag move entry");
+    const auto directory = metainfo ? value(move, "directory") : move.bytes;
+    require(!directory.empty() && directory.size() <= 32768, ErrorCode::InvalidFormat, "Invalid archive tag move directory");
+    steps.push_back({std::string(directory), metainfo});
   }
-  return directories;
+  return steps;
 }
 
 std::string encodeTagMoveJournal(const TagMoveJournal& plan) {
   const auto hash = plan.hash.bytes();
-  return std::string(TagMoveJournalPrefix) + "4:hash" + bytes({reinterpret_cast<const char*>(hash.data()), hash.size()})
+  const auto prefix = hasMetainfoMoves(plan.steps) ? MetainfoTagMoveJournalPrefix : TagMoveJournalPrefix;
+  return std::string(prefix) + "4:hash" + bytes({reinterpret_cast<const char*>(hash.data()), hash.size()})
       + "4:nexti" + std::to_string(plan.next) + "e7:profile" + bytes(plan.profileId)
-      + "8:tagMoves" + encodeTagMoves(plan.directories) + 'e';
+      + "8:tagMoves" + encodeTagMoves(plan.steps) + 'e';
 }
 
 TagMoveJournal decodeTagMoveJournal(const std::string& encoded) {
@@ -154,11 +165,11 @@ TagMoveJournal decodeTagMoveJournal(const std::string& encoded) {
   require(document.has_value(), ErrorCode::InvalidFormat, "Invalid archive tag move journal");
   const auto& root = document->root();
   const auto hash = core::TorrentHash::parse(value(root, "hash"));
-  auto directories = decodeTagMoves(root);
+  auto steps = decodeTagMoves(root);
   const auto* next = root.find("next");
   require(hash && hash->bytes().size() == 20 && next && next->type == Node::Type::Integer && next->integer >= 0 &&
-      static_cast<std::uint64_t>(next->integer) <= directories.size(), ErrorCode::InvalidFormat, "Invalid archive tag move progress");
-  TagMoveJournal plan{*hash, std::string(value(root, "profile")), std::move(directories), static_cast<std::size_t>(next->integer)};
+      static_cast<std::uint64_t>(next->integer) <= steps.size(), ErrorCode::InvalidFormat, "Invalid archive tag move progress");
+  TagMoveJournal plan{*hash, std::string(value(root, "profile")), std::move(steps), static_cast<std::size_t>(next->integer)};
   require(encodeTagMoveJournal(plan) == encoded, ErrorCode::InvalidFormat, "Noncanonical archive tag move journal");
   return plan;
 }
@@ -243,7 +254,7 @@ std::string encode(const Plan& plan) {
   }
   if (plan.metainfo) { return out+(plan.metainfo->configuredDirectory?"7:versioni6ee":"7:versioni5ee"); }
   if (plan.operation == Operation::Discard) { return out + "7:versioni4ee"; }
-  if (!plan.tagMoves.empty()) { return out + "7:versioni11ee"; }
+  if (!plan.tagMoves.empty()) { return out + (hasMetainfoMoves(plan.tagMoves) ? "7:versioni12ee" : "7:versioni11ee"); }
   if (plan.operation == Operation::Restore && !plan.sourceStateDigest.empty()) { return out + "7:versioni10ee"; }
   out += plan.tags ? "7:versioni3ee" : plan.operation == Operation::Export ? "7:versioni2ee" : "7:versioni1ee";
   return out;
@@ -288,7 +299,7 @@ Plan decode(const std::string& encoded) {
   require(document.has_value(), ErrorCode::InvalidFormat, "Archive restore journal is incomplete or unreadable");
   const auto& root = document->root();
   const auto* version = root.find("version");
-  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 11, ErrorCode::Unsupported,
+  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 12, ErrorCode::Unsupported,
       "Unknown archive restore journal version");
   const auto hash = core::TorrentHash::parse(value(root, "hash"));
   require(hash && hash->bytes().size() == 20, ErrorCode::InvalidFormat, "Invalid restore journal torrent identity");
@@ -301,7 +312,7 @@ Plan decode(const std::string& encoded) {
   const auto* state = root.find("state");
   require(tree && tree->type == Node::Type::List && tree->children.size() <= MaximumAssets && state,
       ErrorCode::InvalidFormat, "Invalid archive restore state manifest");
-  const bool restoreWithMoves = version->integer == 11;
+  const bool restoreWithMoves = version->integer >= 11;
   const bool restoreWithStateEdit = version->integer == 10 || (restoreWithMoves && root.find("stateDigest"));
   const auto operation = version->integer >= 4 && version->integer <= 9 ? Operation::Discard
       : version->integer == 2 ? Operation::Export : Operation::Restore;
@@ -447,6 +458,7 @@ void publish(StateHandle directory, const fs::path& leaf, const fs::path& tempor
     if (!pending.stamp) {
       const auto mode = current.stamp ? stateWriteMode(*current.stamp) : 0600;
       descriptor = take(stageStateFile(directory, temporary, data, mode));
+      take(syncStateFile(descriptor.get()));
       pending.stamp = take(stateStamp(descriptor.get()));
     }
     pending.releaseWitness();
@@ -629,7 +641,8 @@ void protectMetainfoPayload(const fs::path& path, std::string_view saveDirectory
       "The archived metainfo file overlaps a saved payload");
 }
 
-void verifyMetainfoReferences(StateHandle root, const fs::path& path, const core::Document& catalog) {
+void verifyMetainfoReferences(StateHandle root, const fs::path& path, const core::Document& catalog,
+    const core::TorrentHash* movingTorrent = nullptr) {
   const auto backup=metainfoBackup(path);
   const auto matches=[&](const fs::path& candidate, const fs::path& target) {
     if (!candidate.is_absolute()) { return sameFilesystemComponent(candidate.filename(),target.filename()); }
@@ -649,7 +662,7 @@ void verifyMetainfoReferences(StateHandle root, const fs::path& path, const core
     const auto library=core::readLibrary(*document);
     require(library&&library->issues.empty(),ErrorCode::InvalidFormat,"The library inventory is incomplete");
     for (const auto& row:library->downloads) {
-      protectReference(row.torrentFile);
+      if (!movingTorrent || row.hash != *movingTorrent) { protectReference(row.torrentFile); }
       protectMetainfoPayload(path,row.saveDirectory,row.saveFile.value_or(""));
     }
   }
@@ -1018,12 +1031,22 @@ core::SavedDownload restoredMoveSource(const ProfileLease& lease, const core::To
   return *row;
 }
 
-std::optional<Error> runArchiveTagMove(const ProfileLease& lease, const TagMoveJournal& moves) {
+#include "download_archive_metainfo_move.inc"
+
+std::optional<Error> runArchiveTagMove(const ProfileLease& lease, const TagMoveJournal& moves,
+    DownloadArchiveRestoreObserver observer) {
+  const auto root = lease.directoryHandle();
   try {
-    const auto& name = moves.directories[moves.next];
+    const auto& step = moves.steps[moves.next];
+    const auto& name = step.directory;
     require(!name.contains('\0'), ErrorCode::UnsafePath, "Invalid saved tag move path");
     const auto target = platform::pathFromUtf8(name);
     fileop::pathShape(target);
+    if (step.metainfo) {
+      require(!hasPendingFileOperation(lease), ErrorCode::Conflict, "A data relocation conflicts with the archive metainfo move");
+      return runMetainfoMove(lease, moves.hash, target, observer);
+    }
+    require(!hasPendingMetainfoMove(root), ErrorCode::Conflict, "An unrelated metainfo move conflicts with the archive data move");
     if (hasPendingFileOperation(lease)) {
       take(recoverArchiveTagRelocation(lease, moves.hash, target));
       return std::nullopt;
@@ -1046,13 +1069,13 @@ std::optional<Error> runArchiveTagMove(const ProfileLease& lease, const TagMoveJ
     static_cast<void>(take(applyFileOperation(lease, std::move(prepared), approval)));
     return std::nullopt;
   } catch (const Error& error) {
-    if (hasPendingFileOperation(lease)) { throw; }
+    if (hasPendingFileOperation(lease) || hasPendingMetainfoMove(root)) { throw; }
     return error;
   } catch (const fileop::Failure& failure) {
-    if (hasPendingFileOperation(lease)) { throw; }
+    if (hasPendingFileOperation(lease) || hasPendingMetainfoMove(root)) { throw; }
     return failure.error;
   } catch (const fs::filesystem_error&) {
-    if (hasPendingFileOperation(lease)) { throw; }
+    if (hasPendingFileOperation(lease) || hasPendingMetainfoMove(root)) { throw; }
     return Error{ErrorCode::UnsafePath, "Invalid saved tag move directory"};
   }
 }
@@ -1062,10 +1085,10 @@ void finishTagMoves(const ProfileLease& lease, TagMoveJournal moves, DownloadArc
   const auto root = lease.directoryHandle();
   require(stampId(take(stateStamp(root))) == moves.profileId, ErrorCode::Conflict, "Archive tag moves belong to another profile");
   auto encoded = encodeTagMoveJournal(moves);
-  while (moves.next < moves.directories.size()) {
+  while (moves.next < moves.steps.size()) {
     auto before = capture(root, Journal);
     require(before.bytes == encoded, ErrorCode::Conflict, "Archive tag move journal changed");
-    const auto failure = runArchiveTagMove(lease, moves);
+    const auto failure = runArchiveTagMove(lease, moves, observer);
     if (failure && warnings) { warnings->push_back(*failure); }
     if (!failure && observer) { observer(DownloadArchiveRestoreStage::TagMoveCompleted); }
     ++moves.next;
@@ -1073,7 +1096,7 @@ void finishTagMoves(const ProfileLease& lease, TagMoveJournal moves, DownloadArc
     publish(root, Journal, JournalTemp, encoded, std::move(before));
   }
   const auto completed = capture(root, Journal);
-  require(completed.bytes == encoded && completed.stamp && !hasPendingFileOperation(lease), ErrorCode::Conflict,
+  require(completed.bytes == encoded && completed.stamp && !hasPendingFileOperation(lease) && !hasPendingMetainfoMove(root), ErrorCode::Conflict,
       "Archive tag moves are not ready to retire");
   take(retireStateFile(root, Journal, *completed.stamp));
   take(syncStateDirectory(root));
@@ -1084,6 +1107,7 @@ void finish(const ProfileLease& lease, const Plan& plan, const std::string& enco
   const auto root = lease.directoryHandle();
   auto journal = capture(root, Journal);
   require(journal.bytes == encoded, ErrorCode::Conflict, "Archive restore journal changed");
+  require(!hasPendingMetainfoMove(root), ErrorCode::Conflict, "An unrelated metainfo move conflicts with the archive operation");
   if (!plan.tagMoves.empty()) {
     require(!hasPendingFileOperation(lease), ErrorCode::Conflict, "An unrelated file operation conflicts with archive restoration");
   }
@@ -1157,7 +1181,7 @@ std::expected<void, Error> restoreArchivedDownload(const ProfileLease& lease, co
   if (tagEdit) {
     plan.tags = Image{tagEdit->original ? fileop::digest(tagEdit->original->document().originalBytes()) : std::string{},
         std::move(tagEdit->after)};
-    plan.tagMoves = std::move(tagEdit->dataMoveDirectories);
+    plan.tagMoves = std::move(tagEdit->moves);
   }
   require(plan.tagMoves.empty() || !hasPendingFileOperation(lease), ErrorCode::Conflict,
       "Finish the current file operation before restoring archive tag moves");
@@ -1228,13 +1252,13 @@ std::expected<bool, Error> recoverArchiveRestore(const ProfileLease& lease,const
   require(journal.bytes || temporary.bytes, ErrorCode::Conflict, "No complete archive restore journal is available");
   const auto encoded = journal.bytes.value_or(temporary.bytes.value_or(std::string{}));
   const auto profileId = stampId(take(stateStamp(root)));
-  if (encoded.starts_with(TagMoveJournalPrefix)) {
+  if (encoded.starts_with(TagMoveJournalPrefix) || encoded.starts_with(MetainfoTagMoveJournalPrefix)) {
     require(journal.bytes.has_value(), ErrorCode::Conflict, "Archive tag move journal has no published predecessor");
     auto moves = decodeTagMoveJournal(encoded);
     require(moves.profileId == profileId, ErrorCode::Conflict, "Archive tag moves belong to another profile");
     if (temporary.bytes) {
       if (*temporary.bytes != encoded) {
-        require(moves.next < moves.directories.size() && !hasPendingFileOperation(lease), ErrorCode::Conflict,
+        require(moves.next < moves.steps.size() && !hasPendingFileOperation(lease) && !hasPendingMetainfoMove(root), ErrorCode::Conflict,
             "Unexpected archive tag move checkpoint");
         ++moves.next;
       }

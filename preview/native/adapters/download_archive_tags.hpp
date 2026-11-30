@@ -15,12 +15,17 @@ struct ArchiveTagOptions {
   bool empty() const { return !uploadRate && !downloadRate && parameters.empty(); }
 };
 
+struct ArchiveTagMove {
+  std::string directory;
+  bool metainfo = false;
+};
+
 struct ArchiveTagRestore {
   std::optional<ConfigFile> original;
   std::string after;
   std::optional<ArchiveTagLifecycle> lifecycle;
   ArchiveTagOptions options;
-  std::vector<std::string> dataMoveDirectories;
+  std::vector<ArchiveTagMove> moves;
 };
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease&,

@@ -191,7 +191,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   const auto initialLifecycle = lifecycle;
   std::deque<std::variant<assignment::Effect, ArchiveTagOptions, MembershipAction>> pending;
   ArchiveTagOptions options;
-  std::vector<std::string> dataMoves;
+  std::vector<ArchiveTagMove> moves;
   // Cyclic assignment and removal can keep re-adding the same member.
   std::size_t remainingActions = 32768;
   const auto readTags = [&] {
@@ -243,9 +243,14 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
       const auto* settings = record.find("c");
       const auto* path = settings->find("fl.init");
       const auto* flags = settings->find("fl.init.o");
-      if (path && !path->bytes.empty() && (!flags || (flags->integer & 1))) {
-        require(dataMoves.size() < 4096, ErrorCode::Unsupported, "Too many archived tag move actions");
-        dataMoves.emplace_back(path->bytes);
+      if (path && !path->bytes.empty()) {
+        const auto options = flags ? flags->integer : 1;
+        for (const auto bit : {1, 2}) {
+          if (options & bit) {
+            require(moves.size() < 4096, ErrorCode::Unsupported, "Too many archived tag move actions");
+            moves.push_back({std::string(path->bytes), bit == 2});
+          }
+        }
       }
     }
     scheduleMembershipActions(tags, record, enabled);
@@ -315,9 +320,9 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
     }
   }
   if (lifecycle == initialLifecycle) { lifecycle.reset(); }
-  if (current == original && !lifecycle && options.empty() && dataMoves.empty()) { return std::nullopt; }
+  if (current == original && !lifecycle && options.empty() && moves.empty()) { return std::nullopt; }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
-      std::move(current), lifecycle, std::move(options), std::move(dataMoves)};
+      std::move(current), lifecycle, std::move(options), std::move(moves)};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {
