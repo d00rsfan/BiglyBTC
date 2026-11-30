@@ -188,10 +188,12 @@ jobs:
               test "$status" -eq 124
               status=0
               test ! -e "$profile/.biglybt"
+              umask 0002
               timeout 15s runuser -u nobody -- env HOME="$profile" BiglyBTC > "$profile/default-launch.log" 2>&1 || status=$?
               cat "$profile/default-launch.log"
               test "$status" -eq 124
               test -f "$profile/.biglybt/.azlock"
+              test "$(stat -c %a "$profile/.biglybt")" = 700
               grep -Fq "Library opening: ready" "$profile/default-launch.log"
               grep -Fq "Public chat transport: ready" "$profile/default-launch.log"
               echo "Installed BiglyBTC started the torrent engine and chat on the default profile"

@@ -42,6 +42,9 @@ struct Fixture {
       path = root / platform::pathFromUtf8(
           "Mainline профиль " + std::to_string(tick) + '-' + std::to_string(++attempt));
     } while (!fs::create_directory(path));
+#ifndef _WIN32
+    fs::permissions(path, fs::perms::owner_all, fs::perm_options::replace);
+#endif
     lease.emplace(take(s::ProfileLease::acquire(path)));
   }
   ~Fixture() {

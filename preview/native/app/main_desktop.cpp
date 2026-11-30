@@ -36,6 +36,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
+#else
+#include <cerrno>
+#include <sys/stat.h>
 #endif
 
 #ifdef BIGLYBTC_BUILTIN_DESKTOP_MODULES
@@ -109,7 +112,10 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
     // Preserve the profile path policy before creating anything through a symlink.
     if (std::filesystem::weakly_canonical(profile, pathError) == profile && !pathError) {
-      std::filesystem::create_directories(profile, pathError);
+      std::filesystem::create_directories(profile.parent_path(), pathError);
+      if (!pathError && ::mkdir(profile.c_str(), S_IRWXU) != 0 && errno != EEXIST) {
+        pathError = {errno, std::generic_category()};
+      }
     }
 #else
     // The roaming known folder can be redirected by Windows or group policy.
