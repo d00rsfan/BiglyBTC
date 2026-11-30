@@ -32,7 +32,7 @@ QByteArray tracker(std::string_view marker, bool empty = false) {
   return QByteArray::fromStdString(map({{"torrents", empty ? "le" : "l" + record + 'e'},
       {"marker", bytes(marker)}, {"unknown", bytes(std::string("\0\xff", 2))}}));
 }
-QByteArray sharing(std::string_view marker, bool empty = false) {
+QByteArray sharingConfig(std::string_view marker, bool empty = false) {
   const auto record = map({{"type", "i1e"}, {"file", bytes("/not-opened/bridge-share")},
       {"ihash", bytes(std::string(16, 'F'))}, {"ifile", bytes("/not-opened/cache.torrent")},
       {"per_key", bytes("SYNTHETIC-PRIVATE-DATA-NOT-REAL")}});
@@ -165,7 +165,7 @@ private slots:
     std::optional<ui::SavedPageSource> sharingSource = ui::SavedPageSource::Primary;
     if (kind == 1) {
       expectedTracker = tracker("backup");
-      expectedSharing = sharing("saving");
+      expectedSharing = sharingConfig("saving");
       profile.write(QStringLiteral("tracker.config"), "invalid synthetic tracker");
       profile.write(QStringLiteral("tracker.config.bak"), expectedTracker);
       profile.write(QStringLiteral("sharing.config.saving"), expectedSharing);
@@ -176,7 +176,7 @@ private slots:
       hostingSource.reset(); sharingSource.reset();
     } else {
       expectedTracker = kind == 5 ? QByteArray{"de"} : tracker("primary", kind == 6);
-      expectedSharing = kind == 5 ? QByteArray{"de"} : sharing("primary", kind == 6);
+      expectedSharing = kind == 5 ? QByteArray{"de"} : sharingConfig("primary", kind == 6);
       profile.write(QStringLiteral("tracker.config"), kind == 3 ? QByteArray{"DO-NOT-EXPOSE-PERSONAL-INPUT"} : expectedTracker);
       profile.write(QStringLiteral("sharing.config"), kind == 4 ? QByteArray{"DO-NOT-EXPOSE-PERSONAL-INPUT"} : expectedSharing);
       if (kind == 3) { hostingState = ui::SavedPageState::Failed; hostingSource.reset(); }
@@ -269,7 +269,7 @@ private slots:
   void immediateCancelSuppressesPacketBeforeGuiProcessing() {
     Profile profile;
     profile.write(QStringLiteral("tracker.config"), tracker("cancel"));
-    profile.write(QStringLiteral("sharing.config"), sharing("cancel"));
+    profile.write(QStringLiteral("sharing.config"), sharingConfig("cancel"));
     app::SessionBridge bridge;
     QSignalSpy results(&bridge, &app::SessionBridge::savedServicesReady);
     QVERIFY(bridge.open(profile.native(), 0));
@@ -390,7 +390,7 @@ private slots:
   void destructionAfterAcceptedWorkDropsGuiDelivery() {
     Profile profile;
     profile.write(QStringLiteral("tracker.config"), tracker("teardown"));
-    profile.write(QStringLiteral("sharing.config"), sharing("teardown"));
+    profile.write(QStringLiteral("sharing.config"), sharingConfig("teardown"));
     for (int turn = 0; turn < 4; ++turn) {
       auto bridge = std::make_unique<app::SessionBridge>();
       QPointer guard(bridge.get());
@@ -415,7 +415,7 @@ private slots:
   void packetSnapshotsOutliveBridgeAndTemporaryFiles() {
     ui::SavedServicesPresentation retained;
     const auto hostingRaw = tracker("owned");
-    const auto sharingRaw = sharing("owned");
+    const auto sharingRaw = sharingConfig("owned");
     {
       Profile profile;
       profile.write(QStringLiteral("tracker.config"), hostingRaw);
