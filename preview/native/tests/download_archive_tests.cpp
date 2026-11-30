@@ -409,9 +409,11 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
   const auto directory=externalMetadata.value_or(metadataRoot/"torrents");
   const auto metadata=platform::pathToUtf8(directory/"original.torrent");
   const auto target = platform::pathToUtf8(root / "fixture.bin");
+  const std::string supplementaryTag = "\U00010400";
+  const std::string privateUseTag = "\uE000";
   const auto stub = "d2:gmd8:save_dir" + encode(platform::pathToUtf8(root)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
       + encode(metadata) + "12:torrent_hash" + encode(rawHash) + "e4:hash" + encode(rawHash) + "1:l" + encode(target)
-      + "1:tl4:Auto4:Kept5:Savedee";
+      + "1:tl4:Auto4:Kept5:Saved" + encode(supplementaryTag) + encode(privateUseTag) + encode(supplementaryTag) + "ee";
   const auto catalog = "d4:note4:kept5:stubsl" + stub + "ee";
   write(root / storage::DownloadArchiveFile, catalog);
   write(root / "downloads.config", "d9:downloadslee");
@@ -467,11 +469,16 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
       && std::filesystem::is_empty(archived) && read(root / "fixture.bin") == "payload",
       "Restore exact state while leaving payload content intact");
   const auto savedTags = core::readSavedDownloadTags(read(root / "tag.config"));
-  require(savedTags && savedTags->tags.size() == 4 && std::ranges::all_of(savedTags->tags, [&](const auto& tag) {
+  require(savedTags && savedTags->tags.size() == 6 && std::ranges::all_of(savedTags->tags, [&](const auto& tag) {
     return tag.rawName == "Auto" ? tag.uniqueHashes.empty() : tag.uniqueHashes == std::vector<core::TorrentHash>{hash};
   }), "Restore ordinary manual tags and leave automatic memberships to their owner");
   const auto created = std::ranges::find_if(savedTags->tags, [](const auto& tag) { return tag.rawName == "Saved"; });
   require(created != savedTags->tags.end(), "Recreate the archived tag missing from the current profile");
+  const auto supplementary = std::ranges::find_if(savedTags->tags, [&](const auto& tag) { return tag.rawName == supplementaryTag; });
+  const auto privateUse = std::ranges::find_if(savedTags->tags, [&](const auto& tag) { return tag.rawName == privateUseTag; });
+  require(supplementary != savedTags->tags.end() && privateUse != savedTags->tags.end()
+      && supplementary->id && privateUse->id && supplementary->id < privateUse->id,
+      "Restore manual tags once in serialized Java order, including supplementary Unicode characters");
   const auto* createdRecord = savedTags->source->find("3")->find(created->idKey);
   const auto* createdSettings = createdRecord ? createdRecord->find("c") : nullptr;
   require(createdRecord && (!createdSettings || (!createdSettings->find("gr") && !createdSettings->find("pub"))),

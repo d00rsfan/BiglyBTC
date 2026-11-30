@@ -129,7 +129,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
       "Resolve manual tag recovery before restoring archive tags");
   const auto original = config ? config->document().originalBytes() : std::string("de");
   auto current = original;
-  const std::set<std::string_view> distinct(names.begin(), names.end());
+  std::set<std::string_view> restoredNames;
   const auto& locale = mode.stockTagLocale();
   std::optional<std::int32_t> allocationCounter;
   const auto restoreName = [&](std::string_view name, bool marker) {
@@ -159,8 +159,8 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   };
   const auto marker = markRestored ? archiveRestoredTagName(mode) : std::string{};
   if (markRestored) { restoreName(marker, true); }
-  for (const auto name : distinct) {
-    if (!markRestored || name != marker) { restoreName(name, false); }
+  for (const auto& name : names) {
+    if ((!markRestored || name != marker) && restoredNames.insert(name).second) { restoreName(name, false); }
   }
   if (current == original) { return std::nullopt; }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt, std::move(current)};
