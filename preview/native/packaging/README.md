@@ -13,9 +13,10 @@ only the required Ubuntu packages for the system-Qt variant, run
 `sudo apt install --no-install-recommends ./<file>_system-qt.deb`. Add
 `qt6-wayland` if you want the native Wayland backend. Ubuntu’s Qt Wayland
 package also brings Qt Quick and QML libraries.
-The **BiglyBTC** menu entry and a bare `BiglyBTC` command open an existing
-`~/.biglybt` profile. Close any running BiglyBT or BiglyBTC instance first.
-To choose another directory, run `BiglyBTC --profile /absolute/profile`.
+The **BiglyBTC** menu entry and a bare `BiglyBTC` command open `~/.biglybt`
+and create it on first launch if it is missing. Close any running BiglyBT or
+BiglyBTC instance first. To open another existing profile, run
+`BiglyBTC --profile /absolute/profile`.
 GitHub release builds include the BiglyBTC torrent SDK and DB-IP Country and
 ASN data. Both Qt variants can start transfers, Mainline DHT and Public chat.
 The packages install no profile files, Java JARs, services, torrent/magnet

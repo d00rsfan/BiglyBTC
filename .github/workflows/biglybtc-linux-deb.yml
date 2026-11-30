@@ -180,9 +180,6 @@ jobs:
               mkdir "$profile/active"
               printf de > "$profile/biglybt.config"
               printf d9:downloadslee > "$profile/downloads.config"
-              mkdir -p "$profile/.biglybt/active"
-              printf de > "$profile/.biglybt/biglybt.config"
-              printf d9:downloadslee > "$profile/.biglybt/downloads.config"
               chown -R nobody:nogroup "$profile"
               runuser -u nobody -- env HOME="$profile" BiglyBTC --check-profile "$profile" | tee "$profile/check.json"
               grep -q METADATA_READABLE "$profile/check.json"
@@ -190,6 +187,7 @@ jobs:
               timeout 3s runuser -u nobody -- env HOME="$profile" BiglyBTC --experimental-local "$profile" 0 || status=$?
               test "$status" -eq 124
               status=0
+              test ! -e "$profile/.biglybt"
               timeout 15s runuser -u nobody -- env HOME="$profile" BiglyBTC > "$profile/default-launch.log" 2>&1 || status=$?
               cat "$profile/default-launch.log"
               test "$status" -eq 124
@@ -300,18 +298,19 @@ jobs:
             done
           done
           macos=packages/macos-release-arm64
+          base_version=${version%%~*}
+          test "$version" = "$base_version~dev.$GITHUB_RUN_NUMBER"
+          desktop_name="BiglyBTC-$base_version-dev_$GITHUB_RUN_NUMBER"
           test "$(cat "$macos/source-revision.txt")" = "$GITHUB_SHA"
-          images=("$macos"/*-macos-arm64.dmg)
-          test "${#images[@]}" -eq 1
-          (cd "$macos" && sha256sum -- "${images[0]##*/}" | cmp - SHA256SUMS)
-          cp -- "${images[0]}" "$bundle/source-revision.txt" downloads/
+          image="$desktop_name-macos-arm64.dmg"
+          (cd "$macos" && sha256sum -- "$image" | cmp - SHA256SUMS)
+          cp -- "$macos/$image" "$bundle/source-revision.txt" downloads/
           for arch in x64 arm64; do
             windows=packages/windows-release-$arch
             test "$(tr -d '\r\n' < "$windows/source-revision.txt")" = "$GITHUB_SHA"
-            archives=("$windows"/*-windows-"$arch".zip)
-            test "${#archives[@]}" -eq 1
-            (cd "$windows" && sha256sum -- "${archives[0]##*/}" | cmp - <(tr -d '\r' < SHA256SUMS))
-            cp -- "${archives[0]}" downloads/
+            archive="$desktop_name-windows-$arch.zip"
+            (cd "$windows" && sha256sum -- "$archive" | cmp - <(tr -d '\r' < SHA256SUMS))
+            cp -- "$windows/$archive" downloads/
           done
           (cd downloads && sha256sum -- *.deb *.tar.gz *.dmg *.zip source-revision.txt > SHA256SUMS)
 

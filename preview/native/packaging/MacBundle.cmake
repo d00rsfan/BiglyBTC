@@ -29,7 +29,7 @@ add_custom_target(biglybtc-macos-dmg
     --sdk-license "${BIGLYBTC_RELEASE_SDK_SOURCE}/COPYING"
     --geoip "${BIGLYBTC_RELEASE_GEOIP}"
     --macdeployqt "${BIGLYBTC_MACDEPLOYQT}"
-    --output "${PROJECT_BINARY_DIR}/BiglyBTC-${PROJECT_VERSION}-macos-${CMAKE_SYSTEM_PROCESSOR}.dmg"
+    --output "${PROJECT_BINARY_DIR}/BiglyBTC-${BIGLYBTC_DESKTOP_PACKAGE_VERSION}-macos-${CMAKE_SYSTEM_PROCESSOR}.dmg"
     ${vendor_arguments}
   DEPENDS BiglyBTC
   VERBATIM)

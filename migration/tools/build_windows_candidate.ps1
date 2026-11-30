@@ -139,6 +139,7 @@ cmake --install "$work/sdk-build" --config Release
 $desktopArgs = @(
     "-DCMAKE_PREFIX_PATH=$work/sdk;$qt;$vendor", '-DBIGLYBTC_LOCAL_ENGINE=ON', '-DBIGLYBTC_DESKTOP=ON',
     '-DBUILD_TESTING=ON', '-DBIGLYBTC_INSTALL_CORE=OFF', '-DBIGLYBTC_WINDOWS_PACKAGE=ON',
+    "-DBIGLYBTC_PACKAGE_BUILD_NUMBER=$env:GITHUB_RUN_NUMBER",
     "-DBIGLYBTC_WINDOWS_VENDOR_PREFIX=$vendor", "-DBIGLYBTC_WINDEPLOYQT=$qt/bin/windeployqt.exe",
     "-DBIGLYBTC_WINDOWS_OPENSSL_NOTICE=$work/openssl-3.5.5/LICENSE.txt",
     "-DBIGLYBTC_RELEASE_SDK_SOURCE=$source", "-DBIGLYBTC_SHARED_UDP_LIBRARY=$work/sdk/bin/torrent-rasterbar.dll",
@@ -165,7 +166,12 @@ cmake --build "$work/desktop" --config Release --parallel 2 --target biglybtc-wi
 $packages = @(Get-ChildItem "$work/desktop" -File -Filter "BiglyBTC-*-windows-$Architecture.zip")
 if ($packages.Count -ne 1) { throw "Expected one Windows $Architecture ZIP" }
 $package = $packages[0]
-python -B "$repo/preview/native/packaging/smoke_windows_zip.py" $package.FullName $Architecture
+$firstLaunch = @()
+if ($env:GITHUB_ACTIONS -eq 'true') {
+    $roaming = [Environment]::GetFolderPath('ApplicationData')
+    $firstLaunch = @('--fresh-default-profile', (Join-Path $roaming 'BiglyBT'))
+}
+python -B "$repo/preview/native/packaging/smoke_windows_zip.py" $package.FullName $Architecture @firstLaunch
 Copy-Item $package.FullName $Downloads
 "$((Get-FileHash -Algorithm SHA256 $package.FullName).Hash.ToLowerInvariant())  $($package.Name)" |
     Set-Content -Encoding ascii "$Downloads/SHA256SUMS"

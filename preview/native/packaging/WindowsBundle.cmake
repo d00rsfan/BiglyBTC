@@ -45,6 +45,6 @@ add_custom_target(biglybtc-windows-zip
     --cmake "${CMAKE_COMMAND}" --build "${PROJECT_BINARY_DIR}" --config "$<CONFIG>"
     --windeployqt "${BIGLYBTC_WINDEPLOYQT}" --arch "${package_arch}"
     --vendor-bin "${BIGLYBTC_WINDOWS_VENDOR_PREFIX}/bin" --vendor-share "${BIGLYBTC_WINDOWS_VENDOR_PREFIX}/share"
-    --output "${PROJECT_BINARY_DIR}/BiglyBTC-${PROJECT_VERSION}-windows-${package_arch}.zip"
+    --output "${PROJECT_BINARY_DIR}/BiglyBTC-${BIGLYBTC_DESKTOP_PACKAGE_VERSION}-windows-${package_arch}.zip"
   DEPENDS BiglyBTC BiglyBTC-headless
   VERBATIM)

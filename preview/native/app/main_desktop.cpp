@@ -18,6 +18,7 @@
 
 #include <QApplication>
 #include <QDir>
+#include <QFile>
 #include <QIcon>
 #include <QMessageBox>
 #include <QStandardPaths>
@@ -48,6 +49,17 @@ std::filesystem::path nativePath(const QString& value) {
   return std::filesystem::path(value.toStdWString());
 #else
   return std::filesystem::path(value.toStdString());
+#endif
+}
+
+void reportStartupFailure(const QString& message) {
+  std::cerr << message.toUtf8().constData() << '\n';
+#ifdef _WIN32
+  const auto errorOutput = ::GetStdHandle(STD_ERROR_HANDLE);
+  if (!errorOutput || errorOutput == INVALID_HANDLE_VALUE) {
+    ::MessageBoxW(nullptr, reinterpret_cast<const wchar_t*>(message.utf16()),
+        L"BiglyBTC could not start", MB_OK | MB_ICONERROR);
+  }
 #endif
 }
 } // namespace
@@ -93,17 +105,35 @@ int main(int argc, char** argv) {
   }();
   std::error_code pathError;
   profile.make_preferred();
-  const auto canonical = std::filesystem::canonical(profile, pathError).make_preferred();
+  if (defaultProfile && profile.is_absolute() && profile == profile.lexically_normal()) {
+#ifndef _WIN32
+    // Preserve the profile path policy before creating anything through a symlink.
+    if (std::filesystem::weakly_canonical(profile, pathError) == profile && !pathError) {
+      std::filesystem::create_directories(profile, pathError);
+    }
+#else
+    // The roaming known folder can be redirected by Windows or group policy.
+    std::filesystem::create_directories(profile, pathError);
+#endif
+  }
+  const auto canonical = pathError ? std::filesystem::path{} :
+      std::filesystem::canonical(profile, pathError).make_preferred();
 #ifdef _WIN32
   // The roaming known folder can be redirected by Windows or group policy.
   if (defaultProfile && !pathError && profile.is_absolute()) { profile = canonical; }
 #endif
   const auto normalized = profile.lexically_normal();
-  if (pathError || !profile.is_absolute() || canonical != profile || normalized != profile) {
+  if (pathError || !profile.is_absolute() || canonical != profile || normalized != profile
+      || !std::filesystem::is_directory(profile, pathError)) {
     if (defaultProfile) {
-      std::cerr << "BiglyBT's default profile directory is unavailable: " << profile << '\n';
+      reportStartupFailure(QObject::tr("BiglyBT's default profile directory is unavailable: %1")
+#ifdef _WIN32
+          .arg(QString::fromStdWString(profile.native())));
+#else
+          .arg(QFile::decodeName(profile.c_str())));
+#endif
     } else {
-      std::cerr << "Use an existing absolute profile directory without symbolic links\n";
+      reportStartupFailure(QObject::tr("Use an existing absolute profile directory without symbolic links"));
     }
     return 2;
   }
@@ -502,7 +532,7 @@ int main(int argc, char** argv) {
     window.show();
     return application.exec();
   } catch (const std::exception& error) {
-    std::cerr << error.what() << '\n';
+    reportStartupFailure(QString::fromLocal8Bit(error.what()));
     return 1;
   }
 }

@@ -76,6 +76,7 @@ cmake --install "$work/sdk-build"
 cmake -S "$repo/preview/native" -B "$work/desktop" "${cmake_common[@]}" \
   "-DCMAKE_PREFIX_PATH=$work/sdk;$qt;$deps" -DBUILD_TESTING=ON -DBIGLYBTC_INSTALL_CORE=OFF \
   -DBIGLYBTC_DESKTOP=ON -DBIGLYBTC_LOCAL_ENGINE=ON \
+  "-DBIGLYBTC_PACKAGE_BUILD_NUMBER=${GITHUB_RUN_NUMBER:-}" \
   "-DBIGLYBTC_RELEASE_SDK_SOURCE=$source" \
   "-DBIGLYBTC_SHARED_UDP_LIBRARY=$work/sdk/lib/libtorrent-rasterbar.2.0.dylib" \
   "-DBIGLYBTC_MSGSYNC_SIGNER_SOURCE_DIR=${signer_sources[0]%/}" \

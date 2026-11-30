@@ -19,14 +19,16 @@ def smoke_app(app, work):
     binary = app / "Contents/MacOS/BiglyBTC"
     run("/usr/bin/lipo", binary, "-verify_arch", "arm64")
     home = work / "test home"
+    home.mkdir()
     profile = home / "Library/Application Support/BiglyBT"
-    (profile / "active").mkdir(parents=True)
-    (profile / "biglybt.config").write_bytes(b"de")
-    (profile / "downloads.config").write_bytes(b"d9:downloadslee")
+    existing_profile = work / "preflight profile"
+    (existing_profile / "active").mkdir(parents=True)
+    (existing_profile / "biglybt.config").write_bytes(b"de")
+    (existing_profile / "downloads.config").write_bytes(b"d9:downloadslee")
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith(("DYLD_", "QT_", "QML"))}
     environment.update(HOME=str(home), QT_QPA_PLATFORM="cocoa")
-    report = json.loads(run(binary, "--check-profile", profile, cwd=home, env=environment))
+    report = json.loads(run(binary, "--check-profile", existing_profile, cwd=home, env=environment))
     if report["status"] != "METADATA_READABLE" or report["payload_reads"] or report["writes"]:
         raise RuntimeError(f"Packaged profile preflight failed: {report}")
 
