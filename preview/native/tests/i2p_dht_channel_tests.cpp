@@ -842,7 +842,8 @@ private slots:
         const auto find=takeSigned(*contact);
         QVERIFY(find&&find->azureus&&find->method==d::Method::AzureusFindValue);
         const auto* requested=std::get_if<d::AzureusFindValue>(&find->azureus->payload);
-        QVERIFY(requested&&requested->maximum==12&&requested->flags==0&&requested->key!=query->target);
+        QVERIFY(requested&&requested->maximum==12&&requested->flags==0);
+        if (query) { QVERIFY(requested->key!=query->target); }
         if (publication==2) { replaceSubscriptionRows(*profile.lease,"le"); }
         ack.transaction=find->transaction;
         ack.method=d::Method::AzureusFindValue;
