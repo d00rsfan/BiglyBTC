@@ -4159,13 +4159,16 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
     const bool blocked = owner.fileRecoveryRequired || owner.recoveryDrainStarted || guardedLibraryRecovery(owner.lease)
         || storage::hasPendingOriginalCompaction(owner.lease);
     const bool removing = action == ArchiveAction::Remove;
+    const bool replayLifecycle = owner.normalNetwork && owner.engine && owner.engine->managedAvailable();
     QStringList problems;
     QStringList restoredHashes;
+    std::vector<std::pair<core::TorrentHash, storage::ArchiveLifecycleStart>> lifecycleStarts;
     if (blocked) {
       problems.push_back(tr("Finish the pending profile recovery before changing the archive."));
     } else {
       for (const auto& hash : selected) {
         checkpoint(stop);
+        std::optional<storage::ArchiveLifecycleStart> lifecycleStart;
         const auto changed = owner.publishTarget(hash, [&] {
           if (removing) {
             const auto confirmedRow = confirmedRows.value(text(hash.hex())).toStdString();
@@ -4177,10 +4180,11 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
                 deletePayload, recycleArchivedPayload, confirmedRow);
           }
           return storage::restoreArchivedDownload(owner.lease, hash, stop, nullptr,
-              owner.tagManagerAtOpen ? &*owner.tagManagerAtOpen : nullptr, true);
+              owner.tagManagerAtOpen ? &*owner.tagManagerAtOpen : nullptr, true, replayLifecycle ? &lifecycleStart : nullptr);
         });
         if (changed) {
           if (!removing) { restoredHashes.push_back(text(hash.hex())); }
+          if (lifecycleStart) { lifecycleStarts.emplace_back(hash, *lifecycleStart); }
           continue;
         }
         const auto problem = removing ? tr("Could not remove %1 from the archive. %2") : tr("Could not restore %1. %2");
@@ -4200,10 +4204,21 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
         problems.push_back(tr("Saved tag view could not be refreshed. %1").arg(text(failure.error.message)));
       }
     }
+    if (!owner.fileRecoveryRequired) {
+      for (const auto& [hash, start] : lifecycleStarts) {
+        const auto result = owner.startSaved(hash, start.forceStart, start.queued);
+        if (!result) {
+          owner.admissionFailures.insert_or_assign(hash.hex(), result.error());
+          problems.push_back(tr("Restored %1. Its tag could not start the download. %2")
+              .arg(text(hash.hex()), text(result.error().message)));
+        }
+      }
+    }
     auto presentation = owner.query({});
     if (action == ArchiveAction::RestoreAndStart && !restoredHashes.empty() && !owner.fileRecoveryRequired) {
       ui::DownloadTargets targets;
       for (const auto& hash : restoredHashes) {
+        if (std::ranges::any_of(lifecycleStarts, [&](const auto& started) { return text(started.first.hex()) == hash; })) { continue; }
         const auto row = std::ranges::find_if(presentation->items, [&](const auto& item) { return item.hash == hash; });
         if (row != presentation->items.end() && (row->actionMask & actionBit(core::DownloadAction::Start))) {
           targets.push_back({hash, presentation->revision});

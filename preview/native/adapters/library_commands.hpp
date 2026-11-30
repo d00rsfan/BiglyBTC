@@ -2,6 +2,7 @@
 
 #include "biglybtc/download_action.hpp"
 #include "biglybtc/library.hpp"
+#include "biglybtc/tag_assignment_actions.hpp"
 #include "profile.hpp"
 
 #include <optional>
@@ -44,5 +45,10 @@ std::expected<LibraryCommandResult, Error> applyLibraryCommand(const ProfileLeas
 // Automatic completion transition: clear only original force fields, retaining
 // saved startup, pause ownership, position and every unknown value.
 std::expected<LibraryCommandResult, Error> clearLibraryForceStart(const ProfileLease&, const core::TorrentHash&);
+
+namespace detail {
+std::expected<core::SavedDownload, Error> replayStoppedArchiveLifecycle(core::Document&,
+    const core::SavedDownload&, std::span<const core::tags::assignment::Effect>);
+}
 
 } // namespace biglybtc::storage

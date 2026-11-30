@@ -25,11 +25,18 @@ std::string archiveRestoredTagName(const TagManagerStartupMode&);
 enum class DownloadArchiveRestoreStage { JournalSynced, StatePublished, InventoryPublished, CatalogPublished, TagsPublished };
 using DownloadArchiveRestoreObserver = void (*)(DownloadArchiveRestoreStage);
 
+struct ArchiveLifecycleStart {
+  bool forceStart;
+  bool queued;
+};
+
 // Runs on the serial profile owner. On interruption the exact intent can be
 // resumed under a freshly held lease before any ordinary library writers start.
+// A normal owner can request stopped lifecycle replay and admit the returned
+// start intent after the transaction publishes both the inventory and tags.
 std::expected<void, Error> restoreArchivedDownload(const ProfileLease&, const core::TorrentHash&,
     std::stop_token = {}, DownloadArchiveRestoreObserver = nullptr, const TagManagerStartupMode* = nullptr,
-    bool markRestored = false);
+    bool markRestored = false, std::optional<ArchiveLifecycleStart>* = nullptr);
 std::expected<void, Error> archiveStoppedDownload(const ProfileLease&, const core::TorrentHash&,
     std::int64_t archivedMillis, std::span<const std::string> manualTags = {}, std::stop_token = {},
     DownloadArchiveRestoreObserver = nullptr);

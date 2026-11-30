@@ -67,26 +67,31 @@ std::expected<void,Error> replace(core::Document& document, std::string_view key
   if (!document.replaceValue(key,std::move(value))) { return failure(ErrorCode::InvalidFormat,"Saved command exceeds structured-edit limits"); }
   return {};
 }
-std::expected<std::string,Error> editDownload(const core::Document& original, const core::SavedDownload& before,
-    const core::SavedDownload& after, bool legacy) {
-  auto row = core::Document::parse(raw(original,downloadNode(original,before,legacy)),compatibleConfigLimits());
-  if (!row) { return failure(ErrorCode::InvalidFormat,"Invalid saved-download edit source"); }
+std::expected<void,Error> editDownloadRow(core::Document& row, const core::SavedDownload& before,
+    const core::SavedDownload& after) {
   if (before.originalState != after.originalState || before.startup != after.startup) {
-    if (auto changed = replace(*row,"state",integer(after.originalState)); !changed) { return std::unexpected(changed.error()); }
-    if (row->find("stopped")) {
-      if (auto changed = replace(*row,"stopped",integer(after.startup == State::Stopped ? 1 : 0)); !changed) { return std::unexpected(changed.error()); }
+    if (auto changed = replace(row,"state",integer(after.originalState)); !changed) { return std::unexpected(changed.error()); }
+    if (row.find("stopped")) {
+      if (auto changed = replace(row,"stopped",integer(after.startup == State::Stopped ? 1 : 0)); !changed) { return std::unexpected(changed.error()); }
     }
   }
   if (before.forceStart != after.forceStart) {
-    if (auto changed = replace(*row,"forceStart",integer(after.forceStart ? 1 : 0)); !changed) { return std::unexpected(changed.error()); }
-    if (row->find("startStopLocked")) {
-      if (auto changed = replace(*row,"startStopLocked",integer(after.forceStart ? 1 : 0)); !changed) { return std::unexpected(changed.error()); }
+    if (auto changed = replace(row,"forceStart",integer(after.forceStart ? 1 : 0)); !changed) { return std::unexpected(changed.error()); }
+    if (row.find("startStopLocked")) {
+      if (auto changed = replace(row,"startStopLocked",integer(after.forceStart ? 1 : 0)); !changed) { return std::unexpected(changed.error()); }
     }
   }
   if (before.position != after.position) {
     if (!after.position) { return failure(ErrorCode::InvalidFormat,"Missing command position"); }
-    if (auto changed = replace(*row,"position",integer(*after.position)); !changed) { return std::unexpected(changed.error()); }
+    if (auto changed = replace(row,"position",integer(*after.position)); !changed) { return std::unexpected(changed.error()); }
   }
+  return {};
+}
+std::expected<std::string,Error> editDownload(const core::Document& original, const core::SavedDownload& before,
+    const core::SavedDownload& after, bool legacy) {
+  auto row = core::Document::parse(raw(original,downloadNode(original,before,legacy)),compatibleConfigLimits());
+  if (!row) { return failure(ErrorCode::InvalidFormat,"Invalid saved-download edit source"); }
+  if (auto changed = editDownloadRow(*row, before, after); !changed) { return std::unexpected(changed.error()); }
   return row->serialize();
 }
 void state(core::SavedDownload& value, State next) { value.startup = next; value.originalState = static_cast<std::int64_t>(next); }
@@ -139,6 +144,24 @@ std::expected<void,Error> reorder(const Snapshot& saved, const core::TorrentHash
   return {};
 }
 } // namespace
+
+std::expected<core::SavedDownload, Error> detail::replayStoppedArchiveLifecycle(core::Document& row,
+    const core::SavedDownload& before, std::span<const core::tags::assignment::Effect> effects) {
+  if (before.startup != State::Stopped) { return failure(ErrorCode::Conflict, "Archive lifecycle requires a stopped download"); }
+  auto after = before;
+  using Effect = core::tags::assignment::Effect;
+  for (const auto effect : effects) {
+    switch (effect) {
+      case Effect::Queue: state(after, State::Queued); break;
+      case Effect::Resume: break; // There is no paused-download registry entry in an archive.
+      case Effect::ForceStart: force(after); break;
+      case Effect::CancelForceStart: after.forceStart = false; break;
+      default: return failure(ErrorCode::Unsupported, "Unexpected action for a stopped archived download");
+    }
+  }
+  if (auto changed = editDownloadRow(row, before, after); !changed) { return std::unexpected(changed.error()); }
+  return after;
+}
 
 struct ControllerStopRequest {LibraryControllerStopTarget target;LibraryControllerState observed;};
 static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const ProfileLease& lease,

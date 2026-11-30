@@ -1000,21 +1000,19 @@ void detail::restoreRelocatedArchiveMetainfo(const ProfileLease& lease, Download
 
 std::expected<void, Error> restoreArchivedDownload(const ProfileLease& lease, const core::TorrentHash& hash,
     std::stop_token stop, DownloadArchiveRestoreObserver observer, const TagManagerStartupMode* tagMode,
-    bool markRestored) try {
+    bool markRestored, std::optional<ArchiveLifecycleStart>* lifecycleStart) try {
   auto access = take(lease.sourceAccess(true, stop));
   require(!hasPendingArchiveRestore(lease), ErrorCode::Conflict, "Recover the interrupted archive restoration first");
-  auto edits = take(detail::prepareDownloadArchiveRestore(lease, hash, stop));
-  std::optional<ArchiveTagRestore> tagEdit;
-  if (tagMode) {
-    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    tagEdit = take(prepareArchiveTagRestore(lease, *tagMode, hash, edits.source.manualTags, seconds, markRestored, stop));
-  }
+  auto edits = take(detail::prepareDownloadArchiveRestore(lease, hash, tagMode, markRestored, lifecycleStart != nullptr, stop));
+  auto tagEdit = std::move(edits.tags);
+  const auto start = edits.start;
   auto plan = makePlan(lease, std::move(edits));
   if (tagEdit) {
     plan.tags = Image{tagEdit->original ? fileop::digest(tagEdit->original->document().originalBytes()) : std::string{},
         std::move(tagEdit->after)};
   }
   commit(lease, plan, stop, observer);
+  if (lifecycleStart) { *lifecycleStart = start; }
   return {};
 } catch (const Error& error) {
   return std::unexpected(error);

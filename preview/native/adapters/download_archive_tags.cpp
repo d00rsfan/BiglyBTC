@@ -112,7 +112,7 @@ bool automaticAdded(const core::Node& record) {
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease& lease,
     const TagManagerStartupMode& mode, const core::TorrentHash& hash, std::span<const std::string> names,
-    std::int64_t addedSeconds, bool markRestored, std::stop_token stop) try {
+    std::int64_t addedSeconds, bool markRestored, bool replayStoppedLifecycle, std::stop_token stop) try {
   require(mode.matches(lease), ErrorCode::Conflict, "Archive tag startup settings belong to another profile");
   if (!mode.enabled() || (names.empty() && !markRestored)) { return std::nullopt; }
   require(names.size() <= 4096 && addedSeconds > 0, ErrorCode::InvalidFormat, "Invalid archived manual tag list");
@@ -132,12 +132,15 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   std::set<std::string_view> restoredNames;
   const auto& locale = mode.stockTagLocale();
   std::optional<std::int32_t> allocationCounter;
-  const auto restoreName = [&](std::string_view name, bool marker) {
+  namespace assignment = core::tags::assignment;
+  std::vector<assignment::Effect> actions;
+  const auto restoreName = [&](std::string_view name, bool marker, bool allocateOnly = false) {
     require(!stop.stop_requested(), ErrorCode::Cancelled, "Archive tag restoration cancelled");
     auto parsed = core::readSavedDownloadTags(current);
     require(parsed && parsed->issues.empty(), ErrorCode::InvalidFormat, "Original manual tag index is incomplete");
     const auto found = std::ranges::find_if(parsed->tags, [&](const auto& tag) { return tag.rawName && displayName(tag, locale) == name; });
-    std::optional<core::SavedTagEdit> edit;
+    std::int32_t id;
+    std::uint32_t enabled = 0;
     if (found == parsed->tags.end()) {
       const auto created = core::editSavedDownloadTags(current, core::SavedTagCreate{std::string(name), allocationCounter,
           std::nullopt, marker ? std::optional<bool>{false} : std::nullopt});
@@ -145,25 +148,40 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
           "Cannot create the original archived tag");
       allocationCounter = created->allocationCounter;
       current = created->value.source->originalBytes();
-      edit = core::SavedTagAddMember{*created->createdId, hash, addedSeconds};
+      id = *created->createdId;
     } else {
       require(found->id.has_value(), ErrorCode::InvalidFormat, "Original manual tag has no identity");
+      id = *found->id;
       const auto& record = parsed->source->find("3")->children.at(found->sourceIndex * 2 + 1);
-      if (automaticAdded(record) || !core::ordinarySavedTagMembershipEffects(*parsed, record)
-          || std::ranges::find(found->uniqueHashes, hash) != found->uniqueHashes.end()) { return; }
-      edit = core::SavedTagAddMember{*found->id, hash, addedSeconds};
+      if ((!marker && automaticAdded(record)) || std::ranges::find(found->uniqueHashes, hash) != found->uniqueHashes.end()) { return; }
+      if (!core::ordinarySavedTagMembershipEffects(*parsed, record)) {
+        if (!replayStoppedLifecycle || !core::lifecycleSavedTagMembershipEffects(*parsed, record)) { return; }
+        enabled = assignment::readSaved(record, 3).enabled;
+      }
     }
-    auto updated = core::editSavedDownloadTags(current, *edit);
+    if (allocateOnly) { return; }
+    auto updated = core::editSavedDownloadTags(current, core::SavedTagAddMember{id, hash, addedSeconds});
     require(updated.has_value(), ErrorCode::InvalidFormat, "Cannot restore an original archived tag");
     current = updated->value.source->originalBytes();
+    if (enabled != 0) {
+      const auto plan = assignment::plan(enabled, static_cast<std::int32_t>(core::StartupState::Stopped), false, false);
+      require(plan.has_value(), ErrorCode::InvalidFormat, "Cannot schedule the archived tag lifecycle actions");
+      for (const auto task : plan->tasks()) {
+        const auto effects = assignment::resolve(task, enabled);
+        require(effects.has_value(), ErrorCode::InvalidFormat, "Cannot restore the archived tag lifecycle actions");
+        actions.insert(actions.end(), effects->effects().begin(), effects->effects().end());
+      }
+    }
   };
   const auto marker = markRestored ? archiveRestoredTagName(mode) : std::string{};
-  if (markRestored) { restoreName(marker, true); }
+  if (markRestored) { restoreName(marker, true, true); }
   for (const auto& name : names) {
-    if ((!markRestored || name != marker) && restoredNames.insert(name).second) { restoreName(name, false); }
+    if (restoredNames.insert(name).second) { restoreName(name, false); }
   }
+  if (markRestored) { restoreName(marker, true); }
   if (current == original) { return std::nullopt; }
-  return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt, std::move(current)};
+  return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
+      std::move(current), std::move(actions)};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {

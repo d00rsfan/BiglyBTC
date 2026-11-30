@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "download_archive_restore.hpp"
 #include "encoded_document.hpp"
+#include "library_commands.hpp"
 #include "original_identity_digest.hpp"
 #include "profile_transaction_pending.hpp"
 #include "state_directory_listing.hpp"
@@ -8,6 +9,7 @@
 #include "biglybtc/state_cache.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <limits>
 #include <new>
@@ -37,7 +39,7 @@ std::string_view raw(const core::Document& document, const core::Node& value) {
   return std::string_view(document.originalBytes()).substr(value.begin, value.end - value.begin);
 }
 
-core::Document readInventoryRow(const core::Document& catalog, const core::Node& stub,
+std::pair<core::Document, core::SavedDownload> readInventoryRow(const core::Document& catalog, const core::Node& stub,
     const core::TorrentHash& hash) {
   const auto* row = stub.find("gm");
   require(row && row->type == core::Node::Type::Dictionary, ErrorCode::InvalidFormat,
@@ -72,7 +74,7 @@ core::Document readInventoryRow(const core::Document& catalog, const core::Node&
       }
     }
   }
-  return std::move(*result);
+  return {std::move(*result), download};
 }
 
 bool aliases(const OriginalTorrentIdentity& identity, const core::TorrentHash& candidate) {
@@ -296,7 +298,7 @@ std::expected<DownloadArchiveRestoreSource, Error> readDownloadArchiveRestoreSou
       "More than one archive entry has the selected identity");
   const auto index = static_cast<std::size_t>(found - archive.stubs.begin());
   const auto& catalog = archive.source->document();
-  auto inventoryRow = readInventoryRow(catalog, catalog.find("stubs")->children[index], hash);
+  auto [inventoryRow, saved] = readInventoryRow(catalog, catalog.find("stubs")->children[index], hash);
 
   const auto root = lease.directoryHandle();
   const auto stamp = take(stateStampAt(root, "dlarchive"));
@@ -322,7 +324,7 @@ std::expected<DownloadArchiveRestoreSource, Error> readDownloadArchiveRestoreSou
       "The archive state changed during restore preparation");
   checkCancellation(stop);
   return DownloadArchiveRestoreSource{identity, std::move(*archive.source), index, std::move(inventoryRow),
-      std::move(directory), *stamp, std::move(state), std::move(auxiliary), std::move(found->metadata.tags)};
+      std::move(saved), std::move(directory), *stamp, std::move(state), std::move(auxiliary), std::move(found->metadata.tags)};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {
@@ -332,7 +334,8 @@ std::expected<DownloadArchiveRestoreSource, Error> readDownloadArchiveRestoreSou
 }
 
 std::expected<DownloadArchiveRestoreEdits, Error> prepareDownloadArchiveRestore(
-    const ProfileLease& lease, const core::TorrentHash& hash, std::stop_token stop) try {
+    const ProfileLease& lease, const core::TorrentHash& hash, const TagManagerStartupMode* tagMode,
+    bool markRestored, bool replayLifecycle, std::stop_token stop) try {
   auto access = take(lease.sourceAccess(false, stop));
   checkCancellation(stop);
   const auto acquisition = requireNoPendingSubscriptionAcquisition(lease);
@@ -352,6 +355,19 @@ std::expected<DownloadArchiveRestoreEdits, Error> prepareDownloadArchiveRestore(
   }
   checkCache(active.get(), source.identity);
   restoreRelocatedArchiveMetainfo(lease, source);
+  std::optional<ArchiveTagRestore> tags;
+  std::optional<ArchiveLifecycleStart> start;
+  if (tagMode) {
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    tags = take(prepareArchiveTagRestore(lease, *tagMode, hash, source.manualTags, seconds, markRestored,
+        replayLifecycle && source.saved.startup == core::StartupState::Stopped, stop));
+    if (tags && !tags->actions.empty()) {
+      const auto saved = take(replayStoppedArchiveLifecycle(source.inventoryRow, source.saved, tags->actions));
+      if (saved.startup != core::StartupState::Stopped) {
+        start = ArchiveLifecycleStart{saved.forceStart, saved.startup == core::StartupState::Queued};
+      }
+    }
+  }
   const auto empty = core::Document::parse("d9:downloadslee", compatibleConfigLimits()).value();
   auto inventoryAfter = addInventoryRow(inventory ? inventory->document() : empty, source.inventoryRow, source.identity);
   auto archiveAfter = removeArchiveRow(source.configuration.document(), source.rowIndex);
@@ -360,7 +376,7 @@ std::expected<DownloadArchiveRestoreEdits, Error> prepareDownloadArchiveRestore(
       "Active state directory changed during restore preparation");
   checkCancellation(stop);
   return DownloadArchiveRestoreEdits{std::move(source), std::move(active), stamp, std::move(inventory),
-      std::move(inventoryAfter), std::move(archiveAfter)};
+      std::move(inventoryAfter), std::move(archiveAfter), std::move(tags), start};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {

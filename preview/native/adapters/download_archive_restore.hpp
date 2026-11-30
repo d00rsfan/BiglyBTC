@@ -3,6 +3,7 @@
 
 #include "download_archive.hpp"
 #include "download_archive_export.hpp"
+#include "download_archive_tags.hpp"
 #include "original_torrent_identity.hpp"
 #include "profile_file_snapshot.hpp"
 
@@ -22,6 +23,7 @@ struct DownloadArchiveRestoreSource {
   ConfigFile configuration;
   std::size_t rowIndex;
   core::Document inventoryRow;
+  core::SavedDownload saved;
   StateDescriptor archiveDirectory;
   StateStamp archiveDirectoryStamp;
   ProfileFileSnapshot state;
@@ -41,10 +43,13 @@ struct DownloadArchiveRestoreEdits {
   std::optional<ConfigFile> inventory;
   std::string inventoryAfter;
   std::string archiveAfter;
+  std::optional<ArchiveTagRestore> tags;
+  std::optional<ArchiveLifecycleStart> start;
 };
 
 std::expected<DownloadArchiveRestoreEdits, Error> prepareDownloadArchiveRestore(
-    const ProfileLease&, const core::TorrentHash&, std::stop_token = {});
+    const ProfileLease&, const core::TorrentHash&, const TagManagerStartupMode*,
+    bool markRestored, bool replayLifecycle, std::stop_token);
 
 struct DownloadArchiveDiscardEdits {
   DownloadArchiveRestoreSource source;

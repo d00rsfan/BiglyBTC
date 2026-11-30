@@ -368,9 +368,11 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
 }
 
 enum class MovedMetainfo { None, Valid, Foreign, OriginalStillPresent };
+enum class ArchiveLifecycle { None, ForceLast, ClearLast, Queue };
 
 void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt, bool existingMarker = false,
-    bool deleteMetainfo = false, bool externalMetainfo = false, MovedMetainfo moved = MovedMetainfo::None) {
+    bool deleteMetainfo = false, bool externalMetainfo = false, MovedMetainfo moved = MovedMetainfo::None,
+    ArchiveLifecycle actions = ArchiveLifecycle::None) {
   QTemporaryDir work;
   std::optional<QTemporaryDir> external;
   std::optional<std::filesystem::path> externalMetadata;
@@ -411,9 +413,11 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
   const auto target = platform::pathToUtf8(root / "fixture.bin");
   const std::string supplementaryTag = "\U00010400";
   const std::string privateUseTag = "\uE000";
+  const auto actionTags = actions == ArchiveLifecycle::ClearLast ? "5:Force5:Clear" :
+      actions == ArchiveLifecycle::ForceLast ? "5:Clear5:Force" : actions == ArchiveLifecycle::Queue ? "5:Queue" : "";
   const auto stub = "d2:gmd8:save_dir" + encode(platform::pathToUtf8(root)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
       + encode(metadata) + "12:torrent_hash" + encode(rawHash) + "e4:hash" + encode(rawHash) + "1:l" + encode(target)
-      + "1:tl4:Auto4:Kept5:Saved" + encode(supplementaryTag) + encode(privateUseTag) + encode(supplementaryTag) + "ee";
+      + "1:tl4:Auto4:Kept5:Saved" + encode(supplementaryTag) + encode(privateUseTag) + encode(supplementaryTag) + actionTags + "ee";
   const auto catalog = "d4:note4:kept5:stubsl" + stub + "ee";
   write(root / storage::DownloadArchiveFile, catalog);
   write(root / "downloads.config", "d9:downloadslee");
@@ -433,8 +437,10 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
     }
   }
   const std::string markerRecord = existingMarker ? "1:3d1:cd3:pubi1ee1:n" + encode(markerName) + "1:olee" : "";
+  const std::string actionRecords = actions == ArchiveLifecycle::None ? "" :
+      "1:4d1:cd4:pp.8i1ee1:n5:Force1:olee1:5d1:cd5:pp.16i1ee1:n5:Clear1:olee1:6d1:cd4:pp.2i1ee1:n5:Queue1:olee";
   write(root / "tag.config", "d1:3d1:1d1:cd11:pp.untaggedi1ee1:n4:Auto1:olee"
-      "1:2d1:cd6:b.downl4:2048e4:b.upl2:17e6:rl.alsi0e9:rl.maxadli2e9:rl.maxacdi1ee1:n4:Kept1:olee" + markerRecord + "ee");
+      "1:2d1:cd6:b.downl4:2048e4:b.upl2:17e6:rl.alsi0e9:rl.maxadli2e9:rl.maxacdi1ee1:n4:Kept1:olee" + markerRecord + actionRecords + "ee");
   {
     auto lease = storage::ProfileLease::acquire(root);
     require(lease.has_value(), "Acquire isolated original restore profile");
@@ -442,10 +448,15 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
     require(mode && mode->enabled(), "Capture original tag manager startup mode");
     require(storage::archiveRestoredTagName(*mode) == markerName, "Read the same localized marker for archive and restore");
     if (interrupt) { interruptAfter = *interrupt; }
+    std::optional<storage::ArchiveLifecycleStart> start;
     const auto result = storage::restoreArchivedDownload(*lease, hash, {}, interrupt ? interruptRestore : nullptr,
-        &*mode, true);
+        &*mode, true, actions == ArchiveLifecycle::None ? nullptr : &start);
     require(result.has_value() != interrupt.has_value(), result ? "Interruption was not observed" : result.error().message.c_str());
     require(storage::hasPendingArchiveRestore(*lease) == interrupt.has_value(), "Detect the actual restore journal");
+    if (actions != ArchiveLifecycle::None) {
+      require(interrupt ? !start : start && start->forceStart == (actions == ArchiveLifecycle::ForceLast)
+          && start->queued == (actions == ArchiveLifecycle::Queue), "Return the committed start intent to the normal worker");
+    }
   }
   if (interrupt) {
     auto lease = storage::ProfileLease::acquire(root);
@@ -457,8 +468,11 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
   const auto inventory = core::Document::parse(read(root / "downloads.config"));
   require(inventory.has_value(), "Reparse the restored Java library inventory");
   const auto saved = core::readLibrary(*inventory);
+  const auto expectedStartup = actions == ArchiveLifecycle::None ? core::StartupState::Stopped :
+      actions == ArchiveLifecycle::Queue ? core::StartupState::Queued : core::StartupState::Waiting;
   require(saved && saved->downloads.size() == 1 && saved->downloads.front().hash == hash
-      && saved->downloads.front().startup == core::StartupState::Stopped, "Restore one stopped original row");
+      && saved->downloads.front().startup == expectedStartup
+      && saved->downloads.front().forceStart == (actions == ArchiveLifecycle::ForceLast), "Restore one original row and ordered lifecycle intent");
   const auto expectedMetainfo = moved == MovedMetainfo::Valid
       ? platform::pathToUtf8(std::filesystem::canonical(movedDirectory) / "original.torrent") : metadata;
   require(saved->downloads.front().torrentFile == expectedMetainfo,
@@ -469,6 +483,17 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
       && std::filesystem::is_empty(archived) && read(root / "fixture.bin") == "payload",
       "Restore exact state while leaving payload content intact");
   const auto savedTags = core::readSavedDownloadTags(read(root / "tag.config"));
+  if (actions != ArchiveLifecycle::None) {
+    require(savedTags && savedTags->tags.size() == 9, "Recover the action tag memberships with the library row");
+    for (const auto& tag : savedTags->tags) {
+      if (tag.rawName == "Force" || tag.rawName == "Clear" || tag.rawName == "Queue") {
+        const bool expected = (tag.rawName == "Queue") == (actions == ArchiveLifecycle::Queue);
+        require(expected ? tag.uniqueHashes == std::vector<core::TorrentHash>{hash} : tag.uniqueHashes.empty(),
+            "Restore only action tags present in this archive entry");
+      }
+    }
+    return;
+  }
   require(savedTags && savedTags->tags.size() == 6 && std::ranges::all_of(savedTags->tags, [&](const auto& tag) {
     return tag.rawName == "Auto" ? tag.uniqueHashes.empty() : tag.uniqueHashes == std::vector<core::TorrentHash>{hash};
   }), "Restore ordinary manual tags and leave automatic memberships to their owner");
@@ -763,6 +788,10 @@ int main(int argc, char** argv) try {
   verifyDataDiscard(false,true,ArchiveFolderCase::IgnoreReplaced);
   verifyDataDiscard(false,false,ArchiveFolderCase::IgnoreTurkish);
   verifyRestore({});
+  verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::ForceLast);
+  verifyRestore(storage::DownloadArchiveRestoreStage::InventoryPublished, false, false, false,
+      MovedMetainfo::None, ArchiveLifecycle::ClearLast);
+  verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::Queue);
   verifyRestore({}, true);
   verifyRestore({}, false, false, false, MovedMetainfo::OriginalStillPresent);
   verifyRestore({}, false, false, false, MovedMetainfo::Foreign);
