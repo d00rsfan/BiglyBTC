@@ -287,6 +287,15 @@ std::optional<core::QueueTorrentState> publicActivity(const engine::ManagedDownl
   }
   return std::nullopt;
 }
+std::optional<std::array<int, 2>> swarmConnections(const engine::ManagedDownloadStatus& value) {
+  if (!value.retained || value.failure || value.manuallyPaused ||
+      (value.phase != engine::ManagedPhase::Downloading && value.phase != engine::ManagedPhase::Seeding)) { return {}; }
+  return std::array{value.connectedSeeds, value.connectedPeers};
+}
+std::optional<std::array<int, 2>> swarmConnections(const OwnedI2pService::Observation& value) {
+  if (value.phase != OwnedI2pService::Phase::Active || !value.checked || value.queued || !value.failure.empty()) { return {}; }
+  return std::array{std::max(0, value.seeds), std::max(0, value.peers - value.seeds)};
+}
 QString managedState(const engine::ManagedDownloadStatus& value){
   if(value.phase==engine::ManagedPhase::Checking&&!value.checkingProgressPpm){return SessionBridge::tr("Preparing");}
   if(value.phase==engine::ManagedPhase::Checking&&value.checkingProgressPpm){return SessionBridge::tr("Checking %1%").arg(static_cast<double>(*value.checkingProgressPpm)/10000.0,0,'f',1);}
@@ -2073,6 +2082,10 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       if(recheckTargets.contains(hash)){result->items.back().canContinue=false;result->items.back().actionMask=0;result->items.back().state=tr("Force Recheck");}
       if(retained){result->items.back().providerAdmission=active->second.admission;result->items.back().providerGeneration=columnLayoutSession;
         if(!active->second.failure){result->items.back().liveDownloadRate=active->second.downloadRate;result->items.back().liveUploadRate=active->second.uploadRate;}}
+      if (retained) { result->items.back().swarmConnections = swarmConnections(active->second); }
+      if (i2pRow && i2pFacts.contains(hash)) {
+        result->items.back().swarmConnections = swarmConnections(i2pFacts.at(hash));
+      }
       if(i2pRow&&i2pFacts.contains(hash)){result->items.back().providerAdmission=i2pFacts.at(hash).admission;result->items.back().providerGeneration=i2pFacts.at(hash).generation;}
       if(i2pRow&&i2pPackets.contains(hash)&&i2pPackets.at(hash).failure.isEmpty()){result->items.back().liveDownloadRate=i2pPackets.at(hash).downloadRate;result->items.back().liveUploadRate=i2pPackets.at(hash).uploadRate;}
       if(i2pRow){result->items.back().networkStatus=SessionBridge::tr("Network: I2P only");
@@ -2102,6 +2115,9 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       ui::TrackerStatusFacts trackerStatus;trackerStatus.live=retained;trackerStatus.queued=saved.startup==core::StartupState::Queued;trackerStatus.paused=paused;
       if(retained){const auto& current=active->second;trackerStatus.outcome=current.trackerState;trackerStatus.peers=current.trackerPeers;trackerStatus.configured=current.trackerConfigured;trackerStatus.error=text(current.trackerErrorDetail);trackerStatus.queued=current.phase==engine::ManagedPhase::Queued;trackerStatus.paused=current.manuallyPaused||current.phase==engine::ManagedPhase::Paused;trackerStatus.checking=current.phase==engine::ManagedPhase::Checking;}
       if(const auto& scrape=result->items.back().trackerScrape;scrape){if(scrape->seeds>=0){trackerStatus.scrapeSeeds=scrape->seeds;}if(scrape->peers>=0){trackerStatus.scrapePeers=scrape->peers;}trackerStatus.scrapeFailed=scrape->failed;}
+      auto& counts = result->items.back().originalValues;
+      if (trackerStatus.scrapeSeeds) { counts[3] = *trackerStatus.scrapeSeeds; }
+      if (trackerStatus.scrapePeers) { counts[4] = *trackerStatus.scrapePeers; }
       result->items.back().originalValues[1]=ui::presentTrackerStatus(trackerStatus);
       const core::Node* ratingAttributes=nullptr;
       if(const auto entry=cachedAttributes.find(hash);entry!=cachedAttributes.end()){ratingAttributes=entry->second->find("attributes");}
@@ -2431,7 +2447,7 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
             for (const auto& item : current) {
               if (host_->currentHashes.contains(item.hash.hex()) && item.phase != engine::ManagedPhase::Stopped) {
                 progress({{text(item.hash.hex()), host_->revision}, item.completed,
-                    item.downloadRate, item.uploadRate, managedState(item)});
+                    item.downloadRate, item.uploadRate, managedState(item), swarmConnections(item)});
               }
             }
           }
@@ -2440,7 +2456,11 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
           publishI2p();
           if(!host_->engine){const auto snapshot=host_->query(stop);const auto session=host_->columnLayoutSession;
             QMetaObject::invokeMethod(this,[this,snapshot,session]{if(!profileClosed_&&session==publishedColumnLayoutSession_){emit snapshotReady(snapshot);}},Qt::QueuedConnection);}
-          for(const auto& [hash,p]:host_->i2pPackets){progress({{text(hash),host_->revision},p.verifiedBytes,p.downloadRate,p.uploadRate,p.state});}
+          for (const auto& [hash,p] : host_->i2pPackets) {
+            const auto observed = host_->i2pFacts.find(hash);
+            const auto connections = observed == host_->i2pFacts.end() ? std::nullopt : swarmConnections(observed->second);
+            progress({{text(hash),host_->revision},p.verifiedBytes,p.downloadRate,p.uploadRate,p.state,connections});
+          }
         }
         publishPeers();
         publishTorrentDetail();

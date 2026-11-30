@@ -1051,6 +1051,8 @@ struct PersistentSession::Impl {
     }
     value.observedPeerCount = std::max(0, sample.num_peers);
     value.connectedLeechers = std::max(0, sample.num_peers - sample.num_seeds);
+    value.status.connectedSeeds = std::max(0, sample.num_seeds);
+    value.status.connectedPeers = value.connectedLeechers;
     const bool positionChecked=sample.state!=lt::torrent_status::checking_files
         &&sample.state!=lt::torrent_status::checking_resume_data&&sample.state!=lt::torrent_status::downloading_metadata;
     if(value.status.checked&&positionChecked&&sample.is_finished!=value.status.selectedComplete){

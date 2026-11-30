@@ -4,9 +4,11 @@
 #include <QApplication>
 #include <QItemSelectionModel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QMenu>
 #include <QPointer>
 #include <QSignalSpy>
+#include <QScopeGuard>
 #include <QSortFilterProxyModel>
 #include <QTableView>
 #include <QToolBar>
@@ -98,6 +100,47 @@ private slots:
   void trackerErrorHasSafeTooltipAndStableSortText(){
     ui::LibraryModel model;auto value=sample(1,{0,0,0,0});value->items[0].originalValues[1]=QVariantMap{{QStringLiteral("text"),QStringLiteral("Tracker error")},{QStringLiteral("detail"),QStringLiteral("Generated failure <img src='ignored'>")}};QVERIFY(model.apply(value));auto cell=model.index(0,16);QCOMPARE(model.data(cell,Qt::DisplayRole).toString(),QStringLiteral("Tracker error"));QCOMPARE(model.data(cell,Qt::UserRole).toString(),QStringLiteral("Tracker error"));QVERIFY(model.data(cell,Qt::ToolTipRole).toString().contains(QStringLiteral("&lt;img")));
     auto recovered=sample(2,{0,0,0,0});recovered->items[0].originalValues[1]=QStringLiteral("Working");QVERIFY(model.apply(recovered));QVERIFY(model.data(cell,Qt::ToolTipRole).toString().isEmpty());
+  }
+  void librarySwarmCountsFollowConnectionsAndScrapeInBothTables() {
+    const auto previous = QLocale();
+    const auto restoreLocale = qScopeGuard([&] { QLocale::setDefault(previous); });
+    QLocale::setDefault(QLocale(QLocale::English, QLocale::UnitedStates));
+    auto view = sample(1, {0, 0, 0, 0});
+    view->items.resize(2);
+    view->items[0].assumedComplete = false;
+    view->items[1].assumedComplete = true;
+    for (auto& item : view->items) {
+      item.swarmConnections = std::array{2, 3};
+      item.originalValues[3] = 9;
+      item.originalValues[4] = 1;
+    }
+    ui::LibraryWindow window;
+    window.setPresentation(view);
+    for (auto* table : {&window.incompleteTable(), &window.completeTable()}) {
+      const auto* model = table->model();
+      QCOMPARE(model->rowCount(), 1);
+      QCOMPARE(model->index(0, 18).data().toString(), QStringLiteral("2(9)"));
+      QCOMPARE(model->index(0, 19).data().toString(), QStringLiteral("3(1)"));
+    }
+    auto changed = std::make_shared<ui::LibraryPresentation>(*view);
+    changed->revision = 2;
+    changed->items[0].swarmConnections = std::array{0, 2};
+    changed->items[0].originalValues[4].clear();
+    changed->items[1].swarmConnections.reset();
+    window.setPresentation(changed);
+    const auto* incomplete = window.incompleteTable().model();
+    const auto* complete = window.completeTable().model();
+    QCOMPARE(incomplete->index(0, 18).data().toString(), QStringLiteral("0(9)"));
+    QCOMPARE(incomplete->index(0, 19).data().toString(), QStringLiteral("2"));
+    QCOMPARE(complete->index(0, 18).data().toString(), QStringLiteral("0(9)"));
+    const auto target = window.model().targetAt(0);
+    QVERIFY(target);
+    window.setTelemetry({*target, 20, 0, 0, QStringLiteral("Downloading"), std::array{1, 4}});
+    QCOMPARE(incomplete->index(0, 18).data().toString(), QStringLiteral("1(9)"));
+    QCOMPARE(incomplete->index(0, 19).data().toString(), QStringLiteral("4"));
+    QLocale::setDefault(QLocale(QLocale::Russian, QLocale::Russia));
+    QCOMPARE(incomplete->index(0, 18).data().toString(), QStringLiteral("1 из 9"));
+    QCOMPARE(complete->index(0, 18).data().toString(), QStringLiteral("9"));
   }
   void mainlineEstimateIsSeparateStateTooltipAndWithdrawsWithSnapshot(){
     ui::LibraryModel model;auto value=sample(1,{0,0,0,0});

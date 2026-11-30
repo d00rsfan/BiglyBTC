@@ -86,6 +86,8 @@ struct LibraryItem {
   std::optional<bool> assumedComplete{};
   QString trackerName{};
   std::array<QVariant,19> originalValues{};
+  // Present only while the owning peer manager is downloading or seeding.
+  std::optional<std::array<int, 2>> swarmConnections{};
   std::optional<qint64> goodReceived{};
   QString resumeStatus{};
   // Actual current provider observations, not restored counters or saved rates.
@@ -112,6 +114,7 @@ struct Telemetry {
   qint64 down;
   qint64 up;
   QString state;
+  std::optional<std::array<int, 2>> swarmConnections{};
 };
 struct Details {
   Target target;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <QDateTime>
+#include <QLocale>
 #include <limits>
 #include <biglybtc/queue_target_statistics.hpp>
 
@@ -14,6 +15,25 @@ QVariant number(std::optional<qint64> value, int role) {
 }
 QString savedSelectedTooltip() {
   return LibraryModel::tr("Saved snapshot of selected files, excluding skipped files. These values are not live progress. An em dash means the saved data is unavailable or inconsistent.");
+}
+
+QVariant swarmCount(const LibraryItem& item, int column, int role) {
+  const auto& totalValue = item.originalValues[column - 15];
+  const auto total = totalValue.isValid() ? totalValue.toLongLong() : -1;
+  const auto connected = item.swarmConnections ? (*item.swarmConnections)[column - 18] : 0;
+  const auto locale = QLocale();
+  if (role == Qt::UserRole) {
+    return QVariant::fromValue(qint64{connected} * 10000000 + std::max<qint64>(0, total));
+  }
+  if (role != Qt::DisplayRole && role != Qt::AccessibleTextRole) { return {}; }
+  if (total < 0) { return item.swarmConnections ? locale.toString(connected) : QString{}; }
+  if (locale.language() == QLocale::English || locale.language() == QLocale::C) {
+    return QStringLiteral("%1(%2)").arg(locale.toString(connected), locale.toString(total));
+  }
+  if (!item.swarmConnections) { return locale.toString(total); }
+  if (connected > total) { return locale.toString(connected); }
+  const auto format = locale.language() == QLocale::Russian ? QStringLiteral("%1 из %2") : LibraryModel::tr("%1 of %2");
+  return format.arg(locale.toString(connected), locale.toString(total));
 }
 }
 
@@ -43,6 +63,7 @@ QVariant LibraryModel::data(const QModelIndex& index, int role) const {
     if(!tooltip.isEmpty()){return tooltip;}
   }
   if(index.column()>=15){
+    if (index.column() == 18 || index.column() == 19) { return swarmCount(row.item, index.column(), role); }
     const auto& value=row.item.originalValues[static_cast<std::size_t>(index.column()-15)];
     if(index.column()==33&&value.metaType().id()==QMetaType::QVariantMap){const auto info=value.toMap();if(role==RatingGraphicRole){return info;}if(role==Qt::AccessibleTextRole){return info.value(QStringLiteral("text"));}if(role==Qt::AccessibleDescriptionRole){return info.value(QStringLiteral("detail"));}if(role==Qt::UserRole){return info.value(QStringLiteral("sort"));}if(role==Qt::DisplayRole){return info.value(QStringLiteral("text"));}if(role==Qt::ToolTipRole){return QStringLiteral("<qt>")+info.value(QStringLiteral("detail")).toString().toHtmlEscaped().replace(QLatin1Char('\n'),QStringLiteral("<br>"))+QStringLiteral("</qt>");}return {};}
     if(index.column()==16&&value.metaType().id()==QMetaType::QVariantMap){const auto info=value.toMap();if(role==Qt::DisplayRole||role==Qt::UserRole){return info.value(QStringLiteral("text"));}if(role==Qt::ToolTipRole){auto detail=info.value(QStringLiteral("detail")).toString();if(detail.isEmpty()){detail=info.value(QStringLiteral("text")).toString();}return QStringLiteral("<qt>")+detail.toHtmlEscaped().replace(QLatin1Char('\n'),QStringLiteral("<br>"))+QStringLiteral("</qt>");}return {};}
@@ -204,7 +225,9 @@ bool LibraryModel::apply(const Telemetry& update) {
   value.item.state = update.state;
   value.down = update.down;
   value.up = update.up;
-  emit dataChanged(index(row, 1), index(row, 5));
+  const bool connectionsChanged = value.item.swarmConnections != update.swarmConnections;
+  value.item.swarmConnections = update.swarmConnections;
+  emit dataChanged(index(row, 1), index(row, connectionsChanged ? 19 : 5));
   return true;
 }
 bool LibraryModel::apply(const Details& details) {
