@@ -358,7 +358,12 @@ std::expected<std::shared_ptr<ProfileSource>,storage::Error> ProfileSource::open
     impl->pluginStat = take(io::stateStamp(impl->plugin.get()));
     require(bootstrapSettled(impl->plugin.get(), mixed), ErrorCode::Conflict,
         "Pending native I2P bootstrap; review preserved files and reopen before creating a source");
-    impl->key = take(io::openStateWitness(impl->plugin.get(), impl->keyName(), true));
+    impl->key = take(io::openStateWitness(impl->plugin.get(), impl->keyName(), true).transform_error(
+        [mixed](storage::Error error) {
+          error.message = (mixed ? "Cannot open the saved mixed I2P identity. "
+                                 : "Cannot open the saved I2P-only identity. ") + error.message;
+          return error;
+        }));
     impl->keyStat = take(io::stateStamp(impl->key.get()));
     require(namedFile(impl->plugin.get(), impl->keyName(), impl->keyStat)
         && io::stateAccessRestricted(impl->key.get(), false)

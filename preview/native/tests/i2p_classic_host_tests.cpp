@@ -30,10 +30,130 @@
 #include <QLabel>
 #include <QSignalSpy>
 #include <QtTest>
+#if BIGLYBTC_HOST_I2P_OWNER
+#include "i2p_subscription_discovery_host_fixture.hpp"
+#include "../services/i2p_provider/owner_runtime_guard.hpp"
+#include <QAction>
+#include <QDialog>
+#include <QListWidget>
+#include <QPushButton>
+#include <QTableView>
+#endif
 using namespace biglybtc;
 class I2pClassicHostTests final:public QObject {
   Q_OBJECT
 private slots:
+  void findsAndSubscribesToAnI2pFeedThroughThePlatform() {
+#if BIGLYBTC_HOST_I2P_OWNER
+    namespace test=search::test;
+    namespace profile=owned_i2p_test;
+    if (!services::i2p::provider::privateOwnerRuntimePin()) { QSKIP("Approved private I2P SDK required"); }
+    profile::Fixture area;
+    const auto signedReply=test::signedPlatformReply(QString::fromUtf8(BIGLYBTC_I2P_TEST_KEYS_DIR)
+        +QStringLiteral("/../subscription-seed-reference.dat"));
+    const auto contactWire=profile::read(std::filesystem::path(BIGLYBTC_I2P_TEST_KEYS_DIR)/"dsa.sender");
+    const auto contact=services::i2p::decodeDestination({reinterpret_cast<const std::uint8_t*>(contactWire.data()), contactWire.size()});
+    QVERIFY(contact);
+    test::AssociationRouter router(*contact,area.hash,signedReply);
+    QVERIFY(router.listen(QHostAddress::LocalHost,0));
+
+    const auto certificate=update::test::generatedCertificate("rpc.biglybt.com","DNS:rpc.biglybt.com");
+    const auto previousTls=QSslConfiguration::defaultConfiguration();
+    auto configuredTrust=previousTls;
+    configuredTrust.setCaCertificates({certificate.certificate});
+    QSslConfiguration::setDefaultConfiguration(configuredTrust);
+    const auto restoreTrust=qScopeGuard([&] { QSslConfiguration::setDefaultConfiguration(previousTls); });
+    auto serverTls=previousTls;
+    serverTls.setPeerVerifyMode(QSslSocket::VerifyNone);
+    serverTls.setLocalCertificate(certificate.certificate);
+    serverTls.setPrivateKey(certificate.key);
+    test::LoopbackSocks proxy(serverTls,signedReply.form,signedReply.response);
+    QVERIFY(proxy.listen(QHostAddress::LocalHost,0));
+
+    auto config=storage::ConfigFile::load(*area.lease,"biglybt.config");
+    QVERIFY(config);
+    auto& document=config->document();
+    QVERIFY(document.replaceValue("Plugin.azneti2phelper.azi2phelper.dht.enable","i1e"));
+    QVERIFY(document.replaceValue("Plugin.DHT.dht.enabled","i0e"));
+    QVERIFY(document.replaceValue("Plugin.mldht.enable","i0e"));
+    QVERIFY(document.replaceValue("Plugin.aznettor.ext_tor","i1e"));
+    QVERIFY(document.replaceValue("Plugin.aznettor.ext_socks_port","i"+std::to_string(proxy.serverPort())+"e"));
+    QVERIFY(config->save(*area.lease));
+    auto state=core::Document::parse(profile::read(area.state()));
+    QVERIFY(state&&state->replaceValue("attributes",profile::dict({
+        {"networks","l3:I2Pe"},{"peersources","l3:DHTe"}})));
+    profile::write(area.state(),state->serialize());
+    area.lease.reset();
+
+    using Bridge=app::SessionBridge;
+    using Window=ui::LibraryWindow;
+    Bridge bridge(nullptr,{},{},{},router.options());
+    Window window;
+    window.setOfflinePreview(false);
+    QObject::connect(&bridge,&Bridge::columnLayoutSessionReady,&window,&Window::beginColumnLayoutSession);
+    QObject::connect(&bridge,&Bridge::busyChanged,&window,&Window::setBusy);
+    QObject::connect(&bridge,&Bridge::snapshotReady,&window,&Window::setPresentation);
+    QObject::connect(&bridge,&Bridge::subscriptionDiscoveryReady,&window,&Window::setSubscriptionDiscovery);
+    QObject::connect(&window,&Window::subscriptionDiscoveryRequested,&bridge,[&](ui::SubscriptionDiscoveryCommand command) {
+      const auto key=command.key;
+      if (!bridge.findI2pSubscriptions(std::move(command))) { window.refuseSubscriptionDiscovery(key); }
+    });
+    QObject::connect(&window,&Window::subscribeToDiscoveryRequested,&bridge,[&](ui::SubscriptionDiscoveryKey key,QByteArray sid) {
+      if (!bridge.subscribeToI2pDiscovery(key,std::move(sid))) { window.refuseSubscriptionDiscovery(key); }
+    });
+    QSignalSpy messages(&bridge,&Bridge::messageReady);
+    QSignalSpy packets(&bridge,&Bridge::subscriptionDiscoveryReady);
+    QSignalSpy closed(&bridge,&Bridge::sessionClosed);
+    const auto context=[&] {
+      QStringList details{router.failure,QStringLiteral("I2P lookups %1, SOCKS connections %2, HTTPS requests %3")
+          .arg(router.lookups).arg(proxy.destinations.size()).arg(proxy.requests.size())};
+      for (const auto& notice:messages) { details.push_back(notice.front().toString()); }
+      for (const auto& packet:packets) {
+        if (auto value=qvariant_cast<ui::SubscriptionDiscoveryPresentation>(packet.front())) { details.push_back(value->status); }
+      }
+      return details.join(u'\n');
+    };
+    QVERIFY(bridge.openNormal(area.path));
+    auto* table=window.findChild<QTableView*>("incomplete-torrents");
+    auto* action=window.findChild<QAction*>("classic-find-i2p-subscriptions");
+    QVERIFY(table&&action);
+    window.show();
+    QTRY_VERIFY2_WITH_TIMEOUT(!bridge.busy()&&table->model()->rowCount()==1,qPrintable(context()),15000);
+    table->setCurrentIndex(table->model()->index(0,0));
+    table->selectRow(0);
+    QTRY_VERIFY2_WITH_TIMEOUT(action->isEnabled(),qPrintable(context()),15000);
+    action->trigger();
+    auto* dialog=window.findChild<QDialog*>("i2p-subscription-discovery");
+    QVERIFY(dialog);
+    auto* list=dialog->findChild<QListWidget*>("i2p-subscription-matches");
+    auto* subscribe=dialog->findChild<QPushButton*>("i2p-subscribe-discovered");
+    QVERIFY(list&&subscribe&&!subscribe->isEnabled());
+    QTRY_VERIFY2_WITH_TIMEOUT(subscribe->isEnabled(),qPrintable(context()),25000);
+    QCOMPARE(router.lookups,1U);
+    QCOMPARE(proxy.destinations,QList<QByteArray>{"rpc.biglybt.com:443"});
+    QCOMPARE(proxy.requests.size(),1);
+    QVERIFY(proxy.requests.front().endsWith(signedReply.form));
+    QCOMPARE(list->count(),1);
+    const auto id=QByteArray(signedReply.shortId.data(),signedReply.shortId.size());
+    QCOMPARE(list->item(0)->data(Qt::UserRole).toByteArray(),id);
+    QVERIFY(!list->item(0)->data(Qt::UserRole+1).toBool());
+    subscribe->click();
+    QTRY_VERIFY_WITH_TIMEOUT(list->count()==1&&list->item(0)->data(Qt::UserRole+1).toBool(),5000);
+    QVERIFY(!subscribe->isEnabled());
+    QVERIFY(router.failure.isEmpty());
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+    const auto readback=core::Document::parse(profile::read(area.path/"subscriptions.config"));
+    const auto* registry=readback?readback->find("subs"):nullptr;
+    QVERIFY(registry&&registry->children.size()==1);
+    const auto& saved=registry->children.front();
+    QVERIFY(saved.find("subscribed")&&saved.find("subscribed")->integer==1);
+    QCOMPARE(profile::read(area.path/"subs"/(id.toHex().toUpper().toStdString()+".biglybt")),signedReply.body);
+#else
+    QSKIP("The original I2P discovery owner is unavailable");
+#endif
+  }
+
 // Included in the actual Host test's private slots. No Mode/grant/factory hook.
   void normalProfileBootstrapsIdentityOnly_data(){
     QTest::addColumn<bool>("coexist");QTest::newRow("pure-normal")<<false;QTest::newRow("mixed-normal")<<true;
@@ -46,6 +166,7 @@ private slots:
     auto row=core::Document::parse(core::encodeValue(inventory->find("downloads")->children[0]).value());QVERIFY(row&&row->replaceValue("state","i70e"));QVERIFY(inventory->replaceValue("downloads","l"+row->serialize()+"e"));test::write(f.path/"downloads.config",inventory->serialize());
     auto config=core::Document::parse(test::read(f.path/"biglybt.config"));QVERIFY(config);
     for(const auto* key:{"TCP.Listen.Port.Enable","peercontrol.udp.public.enable","Plugin.DHT.dht.enabled","Plugin.mldht.enable","PluginInfo.mldht.enabled","Peer Source Selection Default.DHT","Peer Source Selection Default.PeerExchange","Peer Source Selection Default.Tracker","Plugin.UPnP.upnp.enable","Plugin.UPnP.natpmp.enable"}){QVERIFY(config->replaceValue(key,"i0e"));}
+    if (coexist) { QVERIFY(config->replaceValue("rcm.random.id","i317e")); }
     QVERIFY(config->replaceValue("Bind IP",test::b("127.0.0.1")));QVERIFY(config->replaceValue("Enforce Bind IP","i1e"));test::write(f.path/"biglybt.config",config->serialize());
     const auto beforeConfig=test::read(f.path/"biglybt.config"),beforeState=test::read(f.state());
     const auto payload=std::filesystem::path(f.payloadDirectory.path().toStdString())/"owned.bin";QVERIFY(!std::filesystem::exists(payload));
@@ -121,6 +242,7 @@ private slots:
     if(pendingPure){auto state=core::Document::parse(test::read(f.state()));QVERIFY(state);QVERIFY(state->replaceValue("attributes",test::dict({{"networks","l6:Public3:I2Pe"},{"peersources","l7:Trackere"}})));test::write(f.state(),state->serialize());}
     auto config=core::Document::parse(test::read(f.path/"biglybt.config"));QVERIFY(config);
     for(const auto* key:{"TCP.Listen.Port.Enable","peercontrol.udp.public.enable","Plugin.DHT.dht.enabled","Plugin.mldht.enable","PluginInfo.mldht.enabled","Peer Source Selection Default.DHT","Peer Source Selection Default.PeerExchange","Peer Source Selection Default.Tracker","Plugin.UPnP.upnp.enable","Plugin.UPnP.natpmp.enable"}){QVERIFY(config->replaceValue(key,"i0e"));}
+    QVERIFY(config->replaceValue("rcm.random.id","i317e"));
     QVERIFY(config->replaceValue("Bind IP",test::b("127.0.0.1")));QVERIFY(config->replaceValue("Enforce Bind IP","i1e"));test::write(f.path/"biglybt.config",config->serialize());
     const auto beforeConfig=config->serialize(),beforeState=test::read(f.state()),beforeInventory=test::read(f.path/"downloads.config");
     const auto directory=f.key.parent_path();QVERIFY(std::filesystem::remove(f.key));f.lease.reset();
@@ -569,6 +691,10 @@ private slots:
     auto settings=core::Document::parse(owned_i2p_test::read(f.path/"biglybt.config"));QVERIFY(settings);
     QVERIFY(settings->replaceValue("Bind IP",owned_i2p_test::b("127.0.0.1")));
     for(const auto* field:{"TCP.Listen.Port.Enable","peercontrol.udp.public.enable","Plugin.DHT.dht.enabled","Peer Source Selection Default.DHT","Peer Source Selection Default.PeerExchange"}){QVERIFY(settings->replaceValue(field,"i0e"));}
+    if (mode==2) {
+      QVERIFY(settings->replaceValue("rcm.random.id","i317e"));
+      QVERIFY(settings->replaceValue("donations.donated","i1e"));
+    }
     owned_i2p_test::write(f.path/"biglybt.config",settings->serialize());const auto config=settings->serialize(),key=owned_i2p_test::read(f.key),input=owned_i2p_test::read(f.path/"fixture.torrent");const auto destination=std::filesystem::path(f.payloadDirectory.path().toStdString())/"new-import";f.lease.reset();
     QTcpServer router;QVERIFY(router.listen(QHostAddress::LocalHost,0));QSignalSpy connections(&router,&QTcpServer::newConnection);
     std::optional<app::I2pServiceOptions> options;if(mode){options.emplace();options->routerPort=router.serverPort();options->publicCoexistence=mode==2;}
