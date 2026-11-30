@@ -362,7 +362,7 @@ struct Network {
     },Qt::QueuedConnection);
   }
 };
-struct LibraryHostSource { state::StateStamp inventory, stateFile; };
+struct LibraryHostSource { state::StateStamp inventory, stateFile; bool decentralized; };
 struct Witness {
   fs::path file;
   std::string bytes;
@@ -407,8 +407,12 @@ std::optional<Witness> libraryHostWitness(const storage::ProfileLease& lease, co
   require(networks && networks->type == Node::Type::List && networks->children.size() == 1
       && networks->children.front().type == Node::Type::Bytes && networks->children.front().bytes == "Public",
       Code::Unsupported, "Hosting requires an explicitly Public saved torrent");
+  const auto* announce = document.find("announce");
+  const bool decentralized = !announce || announce->type != Node::Type::Bytes
+      || QString::fromUtf8(announce->bytes.data(), announce->bytes.size()).startsWith(
+          QStringLiteral("dht:"), Qt::CaseInsensitive);
   return Witness{{}, std::string(take(storage::originalTorrentInfoSubject(document))), {},
-      LibraryHostSource{*inventoryStamp, *stateStamp}};
+      LibraryHostSource{*inventoryStamp, *stateStamp, decentralized}};
 }
 std::string rowChange(const core::Document& source,std::size_t selected,std::optional<std::string> replacement){const auto* rows=source.find("torrents");require(!rows||rows->type==Node::Type::List,Code::InvalidFormat,"Malformed saved tracker rows");std::string out="l";if(rows){for(std::size_t i=0;i<rows->children.size();++i){if(i==selected){if(replacement){out+=*replacement;}}else{out+=raw(source,rows->children[i]);}}}if(replacement&&(!rows||selected==rows->children.size())){out+=*replacement;}return out+'e';}
 std::string statsEncoded(const Node* old,const core::Document& source,const TrackerRuntimeStats& s){auto value=doc(old?raw(source,*old):"de");for(const auto& [key,n]:std::initializer_list<std::pair<const char*,std::int64_t>>{{"completed",s.completed},{"announces",s.announces},{"scrapes",s.scrapes},{"uploaded",s.uploaded},{"downloaded",s.downloaded},{"bytesin",s.bytesIn},{"bytesout",s.bytesOut}}){put(value,key,integer(n));}return value.serialize();}
@@ -650,6 +654,43 @@ std::expected<void, Error> EmbeddedTrackerService::acceptArchiveTrackerChange(co
   return std::unexpected(error.error);
 } catch (...) {
   return std::unexpected(Error{Code::Io, "Cannot activate the restored tracker record"});
+}
+
+std::expected<std::optional<std::string>, Error> EmbeddedTrackerService::libraryHostAnnounce(
+    const storage::ProfileLease& lease, std::uint64_t session, const core::TorrentHash& hash) try {
+  impl_->guard(lease, session, true);
+  if (!impl_->network) { return std::nullopt; }
+  const auto key = hashBytes(hash);
+  const auto host = impl_->torrents.find(key);
+  const auto witness = impl_->witnesses.find(key);
+  if (host == impl_->torrents.end() || !host->second.serving
+      || witness == impl_->witnesses.end() || !witness->second.library) { return std::nullopt; }
+
+  const OwnedTrackerEndpoint accepted(impl_->endpoint);
+  const auto revision = take(accepted.current(lease, session));
+  auto gate = take(lease.sourceAccess());
+  require(gate.revision() == revision, Code::Conflict, "Owned tracker source changed before announce selection");
+  impl_->reload();
+  if (!impl_->network || impl_->sourceKind != storage::RecoverySource::Primary) { return std::nullopt; }
+  const auto settings = config(lease, "biglybt.config");
+  if (!settings || !flag(settings->document().root(), "Tracker Host Add Our Announce URLs", true)) {
+    return std::nullopt;
+  }
+  if (auto fresh = libraryHostWitness(lease, hash, &*witness->second.library)) {
+    require(fresh->bytes == witness->second.bytes, Code::Conflict, "Owned tracker library metainfo changed");
+    witness->second = std::move(*fresh);
+  }
+  if (witness->second.library->decentralized) { return std::nullopt; }
+  const auto& urls = accepted.description();
+  // Java uses the first enabled transport group, in this order.
+  for (const auto* url : {&urls.httpAnnounceUrl, &urls.httpsAnnounceUrl, &urls.udpAnnounceUrl}) {
+    if (!url->empty()) { return *url; }
+  }
+  return std::nullopt;
+} catch (const Failure& error) {
+  return std::unexpected(error.error);
+} catch (...) {
+  return std::unexpected(Error{Code::Io, "Cannot select the owned library host announce URL"});
 }
 
 std::expected<TrackerCatalog,Error> EmbeddedTrackerService::registerShare(const storage::ProfileLease& lease,std::uint64_t session,const sharing::SavedShareHandle& handle,engine::PersistentSession& engine,std::stop_token stop){try{

@@ -255,9 +255,11 @@ private slots:
  void normalWorkerRestoresAndRunsForceStartTag_data() {
   QTest::addColumn<bool>("hostTorrent");
   QTest::addColumn<bool>("listenerRunning");
-  QTest::newRow("force-start") << false << false;
-  QTest::newRow("host-starts-listener") << true << false;
-  QTest::newRow("host-preserves-listener") << true << true;
+  QTest::addColumn<bool>("addHostAnnounce");
+  QTest::newRow("force-start") << false << false << false;
+  QTest::newRow("host-starts-listener") << true << false << true;
+  QTest::newRow("host-preserves-listener") << true << true << true;
+  QTest::newRow("host-keeps-original-announce") << true << false << false;
  }
  void archivePublishShowsRemoteCountsInMyTracker() {
   Profile area;
@@ -370,7 +372,27 @@ private slots:
  void normalWorkerRestoresAndRunsForceStartTag(){
   QFETCH(bool, hostTorrent);
   QFETCH(bool, listenerRunning);
+  QFETCH(bool, addHostAnnounce);
   Profile area;
+  QTcpServer originalTracker;
+  QVERIFY(originalTracker.listen(QHostAddress::LocalHost, 0));
+  const auto originalAnnounce = "http://127.0.0.1:" + std::to_string(originalTracker.serverPort()) + "/announce";
+  int originalAnnounces = 0;
+  QObject::connect(&originalTracker, &QTcpServer::newConnection, &originalTracker, [&] {
+   while (auto* peer = originalTracker.nextPendingConnection()) {
+    auto header = std::make_shared<QByteArray>();
+    QObject::connect(peer, &QTcpSocket::disconnected, peer, &QObject::deleteLater);
+    QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer, header] {
+     *header += peer->readAll();
+     if (!header->contains("\r\n\r\n")) { return; }
+     if (header->startsWith("GET /announce?")) { ++originalAnnounces; }
+     const QByteArray body = "d8:intervali300e5:peers0:e";
+     peer->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+         + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+     peer->disconnectFromHost();
+    });
+   }
+  });
   std::optional<core::TorrentHash> archivedHash;
   std::uint16_t trackerPort = 0;
   {
@@ -395,6 +417,15 @@ private slots:
    const auto active=area.path+"/active/"+QString::fromStdString(hash->hex())+".dat";
    auto state=core::Document::parse(test::read(active).toStdString());
    QVERIFY(state);
+   if (hostTorrent) {
+    QVERIFY(state->replaceValue("announce", b(originalAnnounce)));
+    if (!addHostAnnounce) {
+     const auto configFile = area.path + "/biglybt.config";
+     auto config = core::Document::parse(test::read(configFile).toStdString());
+     QVERIFY(config && config->replaceValue("Tracker Host Add Our Announce URLs", "i0e"));
+     test::write(configFile, QByteArray::fromStdString(config->serialize()));
+    }
+   }
    const auto& layout=held->metadata().layout();
    const auto pieceCount=(layout.bytes+layout.pieceLength-1)/layout.pieceLength;
    // The share fixture just hashed this complete payload. Save the complete
@@ -453,6 +484,7 @@ private slots:
   QVERIFY(saved&&saved->downloads.size()==1&&saved->downloads.front().forceStart);
   const auto binaryHash = QByteArray::fromHex(hash.toUtf8());
   const auto scrape = "GET /scrape?info_hash=" + binaryHash.toPercentEncoding() + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  int localSeeds = 0;
   const auto checkScrape = [&](QTcpSocket& socket) {
    if (socket.state() != QAbstractSocket::ConnectedState) {
     socket.connectToHost(QHostAddress::LocalHost, trackerPort);
@@ -465,11 +497,33 @@ private slots:
    QVERIFY(reply.startsWith("HTTP/1.1 200") && header >= 0);
    const auto response = core::Document::parse(reply.mid(header + 4).toStdString());
    const auto* files = response ? response->find("files") : nullptr;
-   QVERIFY(files && files->find({binaryHash.constData(), static_cast<std::size_t>(binaryHash.size())}));
+   const auto* row = files ? files->find({binaryHash.constData(), static_cast<std::size_t>(binaryHash.size())}) : nullptr;
+   const auto* complete = row ? row->find("complete") : nullptr;
+   QVERIFY(complete && complete->type == core::Node::Type::Integer);
+   localSeeds = static_cast<int>(complete->integer);
+  };
+  const auto checkHostedSeed = [&] {
+   QElapsedTimer announceTime;
+   announceTime.start();
+   while (localSeeds != 1 && announceTime.elapsed() < 15000) {
+    QTest::qWait(200);
+    QTcpSocket probe;
+    checkScrape(probe);
+   }
+   QCOMPARE(localSeeds, 1);
+   QCOMPARE(originalAnnounces, 0);
   };
   if (hostTorrent) {
    if (listenerRunning) { QCOMPARE(retainedConnection.state(), QAbstractSocket::ConnectedState); }
    checkScrape(retainedConnection);
+   if (addHostAnnounce) {
+    checkHostedSeed();
+   } else {
+    QTRY_VERIFY_WITH_TIMEOUT(originalAnnounces > 0, 10000);
+    QTcpSocket probe;
+    checkScrape(probe);
+    QCOMPARE(localSeeds, 0);
+   }
    const auto tracker = core::readSavedHosting(core::Document::parse(test::read(area.path+"/tracker.config").toStdString()).value());
    QVERIFY(tracker && tracker->records.size() == 1 && tracker->records.front().status == 2
        && tracker->records.front().passive == false);
@@ -477,6 +531,9 @@ private slots:
   QVERIFY(bridge.closeSession());
   QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
   if (hostTorrent) {
+   const auto state = core::Document::parse(test::read(area.path + "/active/" + hash + ".dat").toStdString());
+   QVERIFY(state && state->find("announce") && state->find("announce")->bytes == originalAnnounce
+       && !state->find("announce-list"));
    app::SessionBridge reopened;
    QSignalSpy ready(&reopened, &app::SessionBridge::columnLayoutSessionReady);
    QSignalSpy closedAgain(&reopened, &app::SessionBridge::sessionClosed);
@@ -484,6 +541,7 @@ private slots:
    QTRY_VERIFY_WITH_TIMEOUT(!reopened.busy() && ready.size() == 1, 15000);
    QTcpSocket socket;
    checkScrape(socket);
+   if (addHostAnnounce) { checkHostedSeed(); }
    QVERIFY(reopened.closeSession());
    QTRY_COMPARE_WITH_TIMEOUT(closedAgain.size(), 1, 15000);
   }

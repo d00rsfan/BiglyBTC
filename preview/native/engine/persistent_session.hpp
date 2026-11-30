@@ -343,6 +343,10 @@ public:
   // Worker-affine, nonblocking admission/control. The sole poll pump advances
   // checking, transfer, flush/removal and compatible checkpoints for every hash.
   std::expected<void, storage::Error> startManaged(const storage::ProfileLease&, const ManagedDownloadOptions&, const RetainedPayloads& external = {});
+  // The profile owner supplies the live Host preference. Normal Public policy
+  // still qualifies this URL. It is never written to torrent state.
+  std::expected<void, storage::Error> startManaged(const storage::ProfileLease&,
+      const ManagedDownloadOptions&, const RetainedPayloads&, std::string_view libraryHostAnnounce);
   std::expected<void, storage::Error> pauseManaged(const core::TorrentHash&, bool paused);
   std::expected<void, storage::Error> queueManaged(const core::TorrentHash&, bool forceStart, bool queued);
   std::expected<void, storage::Error> stopManaged(const core::TorrentHash&);
@@ -490,7 +494,7 @@ private:
   friend class detail::PersistentCall;
   friend class detail::PersistentOperation;
   std::expected<void,storage::Error> startManagedImpl(const storage::ProfileLease&,
-      const ManagedDownloadOptions&,const RetainedPayloads&,bool,std::stop_token);
+      const ManagedDownloadOptions&,const RetainedPayloads&,bool,std::stop_token,std::string_view libraryHostAnnounce = {});
   std::expected<bool,storage::Error> rebaseMetadata(
       const storage::ProfileLease&,const core::TorrentHash&,bool swarmTags);
   struct Impl;

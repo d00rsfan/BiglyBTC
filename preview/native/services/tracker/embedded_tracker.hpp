@@ -100,6 +100,9 @@ public:
       engine::PersistentSession&,std::stop_token);
   std::expected<void,storage::Error> acceptArchiveTrackerChange(const storage::ProfileLease&, std::uint64_t,
       const core::TorrentHash&, const storage::ArchiveTrackerChange&, std::stop_token);
+  // Preferred announce URL for a live nonpassive Host on this worker.
+  std::expected<std::optional<std::string>,storage::Error> libraryHostAnnounce(
+      const storage::ProfileLease&, std::uint64_t, const core::TorrentHash&);
   std::expected<TrackerCatalog,storage::Error> start(
       const storage::ProfileLease&,std::uint64_t,TrackerRowKey,std::stop_token);
   std::expected<TrackerCatalog,storage::Error> stop(

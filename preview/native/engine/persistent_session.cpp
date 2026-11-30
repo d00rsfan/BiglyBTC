@@ -119,6 +119,35 @@ constexpr auto CertificationBudget = 5s;
 constexpr std::array<std::string_view, 4> MetricNames{
     "net.recv_bytes", "net.sent_bytes", "net.recv_payload_bytes", "net.sent_payload_bytes"};
 
+void preferLibraryHostTracker(lt::add_torrent_params& params, const NetworkPolicy& policy,
+    std::string_view announce) {
+  if (policy.mode != NetworkMode::Normal || policy.context != NetworkPolicyContext::ExistingLibraryPublic
+      || params.tracker_tiers.size() != params.trackers.size()) { return; }
+  lt::add_torrent_params candidate;
+  candidate.trackers.emplace_back(announce);
+  if (!applyTorrentNetworkPolicy(policy, {}, candidate) || candidate.trackers.empty()) { return; }
+  const auto& url = candidate.trackers.front();
+  const auto existing = std::ranges::find(params.trackers, url);
+  // libtorrent stores tier numbers in one byte.
+  constexpr auto TierLimit = std::numeric_limits<std::uint8_t>::max();
+  if (existing == params.trackers.end()) {
+    if (std::ranges::find(params.tracker_tiers, TierLimit) != params.tracker_tiers.end()) { return; }
+    for (auto& tier : params.tracker_tiers) { ++tier; }
+    params.trackers.insert(params.trackers.begin(), url);
+    params.tracker_tiers.insert(params.tracker_tiers.begin(), 0);
+    return;
+  }
+  const auto position = existing - params.trackers.begin();
+  const auto selected = params.tracker_tiers[position];
+  for (auto& tier : params.tracker_tiers) {
+    if (tier == selected) { tier = 0; }
+    else if (tier < selected) { ++tier; }
+  }
+  std::rotate(params.trackers.begin(), existing, existing + 1);
+  std::rotate(params.tracker_tiers.begin(), params.tracker_tiers.begin() + position,
+      params.tracker_tiers.begin() + position + 1);
+}
+
 bool subtract(const core::EngineCounters& value, const core::EngineCounters& baseline,
     core::EngineCounters& result) noexcept {
   // Each subtraction is within [0,MAX]; the accumulator independently checks
@@ -2453,9 +2482,14 @@ std::expected<void, storage::Error> PersistentSession::startManaged(
     const storage::ProfileLease& lease,const ManagedDownloadOptions& options,const RetainedPayloads& external){
   return startManagedImpl(lease,options,external,false,{});
 }
+std::expected<void, storage::Error> PersistentSession::startManaged(
+    const storage::ProfileLease& lease, const ManagedDownloadOptions& options, const RetainedPayloads& external,
+    std::string_view libraryHostAnnounce) {
+  return startManagedImpl(lease, options, external, false, {}, libraryHostAnnounce);
+}
 std::expected<void, storage::Error> PersistentSession::startManagedImpl(
     const storage::ProfileLease& lease,const ManagedDownloadOptions& options,const RetainedPayloads& external,
-    bool recheck,std::stop_token recheckStop) {
+    bool recheck,std::stop_token recheckStop,std::string_view libraryHostAnnounce) {
   if (!impl_->onWorker() || impl_->call || impl_->registered || impl_->closed || impl_->poisoned) {
     return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Managed admission is unavailable"});
   }
@@ -2629,6 +2663,9 @@ std::expected<void, storage::Error> PersistentSession::startManagedImpl(
         &&impl_->queuePolicy&&!impl_->externalQueue&&impl_->network->mode==NetworkMode::Normal
         &&impl_->network->context==NetworkPolicyContext::ExistingLibraryPublic;
     auto parameters = value->storage.parameters();
+    if (!libraryHostAnnounce.empty() && !intent && !recheck && !options.mixedNetworks) {
+      preferLibraryHostTracker(parameters, *impl_->network, libraryHostAnnounce);
+    }
     if(const auto reservation=impl_->selectedLightSeeds.find(key);reservation!=impl_->selectedLightSeeds.end()){
       const auto receipt=std::move(reservation->second);
       impl_->selectedLightSeeds.erase(reservation);

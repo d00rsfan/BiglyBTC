@@ -687,10 +687,16 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     const auto historyWarning=consumeHistoryCompletions({},true);
     if(!historyWarning.isEmpty()){downloadHistoryIntakeNotice=historyWarning;}
     const auto hash=options.hash;
+    std::string libraryHostAnnounce;
+    if (selected == Route::Public && trackerService && !options.verifyExisting
+        && options.allocationMode == core::TorrentAllocationMode::None) {
+      auto announce = trackerService->libraryHostAnnounce(lease, columnLayoutSession, hash);
+      if (announce && *announce) { libraryHostAnnounce = std::move(**announce); }
+    }
     if(both){options.mixedNetworks=true;const auto prepared=prepareMixed(hash);
       if(prepared){mixedBindingTargets.insert(hash.hex());}else{rememberMixedFailure(hash,prepared.error());}
     }
-    const auto started=engine->startManaged(lease,std::move(options),i2p?i2p->retainedPayloads():engine::RetainedPayloads{});
+    const auto started=engine->startManaged(lease, options, i2p?i2p->retainedPayloads():engine::RetainedPayloads{}, libraryHostAnnounce);
     mixedBindingTargets.erase(hash.hex());
     if(both){if(started){attachMixed(hash);pollMixed();}else{static_cast<void>(removeMixed(hash));}}
     return started;
