@@ -2087,6 +2087,13 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
         result->items.back().swarmConnections = swarmConnections(i2pFacts.at(hash));
       }
       if(i2pRow&&i2pFacts.contains(hash)){result->items.back().providerAdmission=i2pFacts.at(hash).admission;result->items.back().providerGeneration=i2pFacts.at(hash).generation;}
+#ifdef BIGLYBTC_HOST_GENERAL_CHATS
+      if (i2pRow&&i2pFacts.contains(hash)) {
+        const auto& current=i2pFacts.at(hash);
+        result->items.back().canFindSubscriptions=normalNetwork&&!guardedFileReview&&current.current&&
+            current.phase==OwnedI2pService::Phase::Active&&current.failure.empty();
+      }
+#endif
       if(i2pRow&&i2pPackets.contains(hash)&&i2pPackets.at(hash).failure.isEmpty()){result->items.back().liveDownloadRate=i2pPackets.at(hash).downloadRate;result->items.back().liveUploadRate=i2pPackets.at(hash).uploadRate;}
       if(i2pRow){result->items.back().networkStatus=SessionBridge::tr("Network: I2P only");
         if(i2pPackets.contains(hash)&&!i2pPackets.at(hash).failure.isEmpty()){result->items.back().networkStatus+='\n'+i2pPackets.at(hash).failure;}
@@ -2366,6 +2373,9 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
         const auto subscriptionReady=storage::requireNoPendingSubscriptionAcquisition(host_->lease);
         const bool fileRecovery=guardedLibraryRecovery(host_->lease);
         host_->pollSubscriptionSeeds(subscriptionReady.has_value()&&!fileRecovery&&!host_->recoveryDrainStarted);
+        if (host_->subscriptionDiscovery) {
+          pollSubscriptionDiscovery(subscriptionReady.has_value()&&!fileRecovery&&!host_->recoveryDrainStarted);
+        }
         if (subscriptionReady&&!fileRecovery&&!host_->recoveryDrainStarted) { pollSubscriptionUpgrade(); }
         take(subscriptionReady);pollRssFetch();pollMetasearch();pollMetasearchDownload();if(!host_->metasearchProviderActive()){pollAutomaticSubscriptionQueue();if(!host_->subscriptionAcquisition){pollSubscriptions();}}
         if(host_->recoveryDrainStarted){throw Failure{{storage::ErrorCode::Busy,"Explicit close without checkpoint is incomplete; retained owners may remain live"}};}
@@ -4256,6 +4266,7 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
 }
 #include "rss_sources_bridge.inc"
 #include "subscriptions_bridge.inc"
+#include "subscription_discovery_bridge.inc"
 #include "metasearch_bridge.inc"
 #include "metasearch_magnet_bridge.inc"
 #include "publication_bridge.inc"

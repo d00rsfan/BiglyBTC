@@ -3,6 +3,8 @@ class QToolButton;
 #include "activity_centre.hpp"
 #include "file_merge_presentation.hpp"
 class QDialog;
+class QListWidget;
+class QPushButton;
 #include "i2p_presentation.hpp"
 #include "chat_page.hpp"
 #include "chat_windows.hpp"
@@ -149,6 +151,8 @@ public:
   void rejectSubscriptionCatalog(SubscriptionCatalogKey);
   void rejectSubscriptionCommand(const SubscriptionCommand&);
   void subscriptionHistoryChanged(quint64 session);
+  void setSubscriptionDiscovery(SubscriptionDiscoveryPresentation);
+  void refuseSubscriptionDiscovery(SubscriptionDiscoveryKey);
   MetasearchPage* metasearchPage()const;
   void setMetasearchCatalog(MetasearchCatalogPresentation);
   void setMetasearchResult(MetasearchPresentation);
@@ -308,6 +312,8 @@ signals:
   void automaticProfileBackupRequested(quint64 session);
   void restoreProfileBackupRequested(quint64 session, QString backup, QString destination);
   void stageProfileRestoreRequested(quint64 session, QString backup);
+  void subscriptionDiscoveryRequested(biglybtc::ui::SubscriptionDiscoveryCommand);
+  void subscribeToDiscoveryRequested(biglybtc::ui::SubscriptionDiscoveryKey,QByteArray sid);
   void subscriptionCatalogRequested(biglybtc::ui::SubscriptionCatalogKey);
   void subscriptionCommandRequested(biglybtc::ui::SubscriptionCommand);
   void subscriptionCancelRequested(biglybtc::ui::SubscriptionCommandKey);
@@ -451,6 +457,10 @@ private:
   std::unique_ptr<LibraryChatNotifications> chatNotifications_;
   void showDownloadHistory();
   void showSubscriptions();
+  std::optional<Target> subscriptionDiscoveryTarget() const;
+  void showSubscriptionDiscovery();
+  void closeSubscriptionDiscovery();
+  void updateSubscriptionDiscoveryButton();
   bool onSubscriptionsPage()const;
   void showRssSources();
   void showMetasearch();
@@ -554,6 +564,17 @@ private:
   QPointer<StatisticsPage> statisticsPage_;
   QPointer<ConsolePage> consolePage_;
   QPointer<SubscriptionsPage> subscriptionsPage_;
+  QPointer<QAction> findSubscriptions_;
+  struct SubscriptionDiscoveryView {
+    SubscriptionDiscoveryKey key;
+    std::shared_ptr<std::stop_source> receiver;
+    QPointer<QDialog> dialog;
+    QListWidget* choices=nullptr;
+    QLabel* status=nullptr;
+    QPushButton* subscribe=nullptr;
+    bool finished=false,pending=false;
+  };
+  std::optional<SubscriptionDiscoveryView> subscriptionDiscovery_;
   QAction* subscriptionsAction_=nullptr;
   QPointer<RssSourcesPage> rssPage_;
   QPointer<MetasearchPage> metasearchPage_;

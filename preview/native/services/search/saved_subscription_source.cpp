@@ -360,6 +360,48 @@ std::expected<void,E> installDiscoveredI2pSubscription(const storage::ProfileLea
   return recoverDiscovery(lease,intent,*journal);
 } catch (const std::bad_alloc&) { return std::unexpected(E::Memory); }
 
+std::expected<void,E> subscribeDiscoveredI2pSubscription(const storage::ProfileLease& lease,
+    const SavedSubscriptionSelector& selected) try {
+  const auto access=lease.sourceAccess(true);
+  if (!access||!lease.authorizesMutation(*access)) { return std::unexpected(E::Lease); }
+  const auto root=lease.directoryHandle();
+  if (subscriptionSeedWritePending(root)||!storage::requireNoPendingSubscriptionAcquisition(lease)) {
+    return std::unexpected(E::SourceChanged);
+  }
+  auto configuration=storage::ConfigFile::load(lease,"subscriptions.config",ConfigLimits);
+  if (!configuration||configuration->recoverySource()!=storage::RecoverySource::Primary) {
+    return std::unexpected(E::SourceChanged);
+  }
+  const auto index=parseSubscriptionIndex(configuration->document().originalBytes());
+  if (!index||selected.sourceIndex>=index->rows.size()) { return std::unexpected(E::Ambiguous); }
+  const auto& row=index->rows[selected.sourceIndex];
+  if (row.selected!=selected||!row.anonymous||selected.singletonKey||
+      (row.issue&&*row.issue!=SubscriptionValueError::Unsupported)) { return std::unexpected(E::Ambiguous); }
+  if (row.subscribed) { return {}; }
+
+  auto& source=configuration->document();
+  const auto& list=*source.find("subs");
+  const auto& entry=list.children[selected.sourceIndex];
+  const std::string_view original=source.originalBytes();
+  auto changed=core::Document::parse(std::string(original.substr(entry.begin,entry.end-entry.begin)),ConfigLimits);
+  if (!changed||!changed->replaceValue("subscribed","i1e")) { return std::unexpected(E::Malformed); }
+  const auto leaf=QByteArray::fromStdString(selected.shortId).toHex().toUpper().toStdString()+".biglybt";
+  StateStamp stamp;
+  auto subs=subscriptionDirectory(lease,stamp);
+  if (!subs) { return std::unexpected(subs.error()); }
+  const auto body=named(subs->get(),leaf,MetaBytes);
+  if (!body||!body->present) { return std::unexpected(E::SourceChanged); }
+  const auto seed=makeSubscriptionSeed(changed->root(),body->bytes,0);
+  const auto observed=state::stateStampAt(root,"subs");
+  if (!seed||!seed->anonymous||!seed->presence||!observed||!*observed||!sameDirectory(**observed,stamp)
+      ||!stillNamed(subs->get(),*body)) { return std::unexpected(E::SourceChanged); }
+  auto replacement=std::string(original.substr(list.begin,entry.begin-list.begin));
+  replacement+=changed->serialize();
+  replacement+=original.substr(entry.end,list.end-entry.end);
+  if (!source.replaceValue("subs",replacement)||!configuration->save(lease)) { return std::unexpected(E::SourceChanged); }
+  return {};
+} catch (const std::bad_alloc&) { return std::unexpected(E::Memory); }
+
 std::expected<void,E> recoverI2pSubscriptionUpgrade(const storage::ProfileLease& lease) try {
   if (!lease.valid()) { return std::unexpected(E::Lease); }
   const auto root=lease.directoryHandle();

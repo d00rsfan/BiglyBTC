@@ -70,6 +70,10 @@ std::expected<std::optional<PreparedSubscriptionSeed>,SavedRssSourceError> resol
     const storage::ProfileLease&,const storage::ProfileSourceAccess&,std::string_view publicationHash,
     SubscriptionSeedNetwork,std::int64_t creationSeconds,SubscriptionSeedFile);
 
+struct SavedSubscriptionSelector;
+std::expected<void,SavedRssSourceError> subscribeDiscoveredI2pSubscription(
+    const storage::ProfileLease&,const SavedSubscriptionSelector&);
+
 // Publish a verified, unsubscribed lookup result or retain its existing registry entry.
 std::expected<void,SavedRssSourceError> installDiscoveredI2pSubscription(
     const storage::ProfileLease&,const DiscoveredSubscriptionPublication&,std::string definition);

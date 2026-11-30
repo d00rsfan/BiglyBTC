@@ -82,6 +82,7 @@
 #include <QToolTip>
 #include <QApplication>
 #include <QClipboard>
+#include <QListWidget>
 #include <QVBoxLayout>
 #include <QUrl>
 #include <QUrlQuery>
@@ -172,6 +173,11 @@ void applySavedResult(Page& page, quint64 request, const Result& result) {
 
 LibraryWindow::~LibraryWindow(){
   closing_=true;
+  if (subscriptionDiscovery_) {
+    subscriptionDiscovery_->receiver->request_stop();
+    if (subscriptionDiscovery_->dialog) { QObject::disconnect(subscriptionDiscovery_->dialog,nullptr,this,nullptr); }
+    subscriptionDiscovery_.reset();
+  }
   if(chatWindows_){auto* registry=chatWindows_.data();chatWindows_.clear();QObject::disconnect(registry,&ChatWindows::readingChanged,this,nullptr);registry->clear();QObject::disconnect(registry,nullptr,this,nullptr);delete registry;}
   if(activeRecheck_&&activeRecheck_->receiver){activeRecheck_->receiver->request_stop();}activeRecheck_.reset();
   const auto recheck=recheckDialog_;recheckDialog_.clear();if(recheck){QObject::disconnect(recheck.data(),nullptr,this,nullptr);delete recheck.data();}
@@ -632,6 +638,10 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
   reviewReplacement_=torrent->addAction(tr("Review interrupted file replacement…"));
   reviewReplacement_->setObjectName(QStringLiteral("classic-review-replacement"));reviewReplacement_->setEnabled(false);
   connect(reviewReplacement_,&QAction::triggered,this,[this]{openFileOperation(FileOperation::ReviewReplacement);});
+  findSubscriptions_=torrent->addAction(tr("Find I2P Subscriptions…"));
+  findSubscriptions_->setObjectName(QStringLiteral("classic-find-i2p-subscriptions"));
+  findSubscriptions_->setEnabled(false);
+  connect(findSubscriptions_,&QAction::triggered,this,&LibraryWindow::showSubscriptionDiscovery);
   localRatingAction_=torrent->addAction(tr("My rating…"));
   localRatingAction_->setObjectName(QStringLiteral("classic-my-rating"));
   localRatingAction_->setEnabled(false);
@@ -1460,6 +1470,8 @@ void LibraryWindow::beginColumnLayoutSession(quint64 session) {
     donation->reject();
     if (!guard) { return; }
   }
+  closeSubscriptionDiscovery();
+  if (!guard) { return; }
   if(peersPage_){closePage(mainTabs_->indexOf(peersPage_));if(!guard){return;}}
   if(activityPage_){closePage(mainTabs_->indexOf(activityPage_));if(!guard){return;}}
   const auto sessionBeforeDetails=columnSession_;
@@ -2033,6 +2045,8 @@ void LibraryWindow::updateDownloadActions() {
     if (!current()) { return; }
   }
   if(forceRecheck_){forceRecheck_->setEnabled(recheckAllowed);}if(!current()){return;}
+  if (findSubscriptions_) { findSubscriptions_->setEnabled(subscriptionDiscoveryTarget().has_value()); }
+  if (!current()) { return; }
   if (startAll_) { startAll_->setEnabled(startAll); }
   if (!current()) { return; }
   if (stopAll_) { stopAll_->setEnabled(stopAll); }
@@ -2686,6 +2700,8 @@ void LibraryWindow::closeEvent(QCloseEvent* event) {
   closing_ = true;
   updateStatusMessage();
   if (!optionsGuard) { return; }
+  closeSubscriptionDiscovery();
+  if (!optionsGuard) { return; }
   if(subscriptionsPage_){subscriptionsPage_->invalidateSession();if(!optionsGuard){return;}}
   if(rssPage_){rssPage_->invalidateSession();if(!optionsGuard){return;}}
   if(metasearchPage_){metasearchPage_->invalidateSession();if(!optionsGuard){return;}}
@@ -2738,6 +2754,7 @@ void LibraryWindow::popup(QTableView* table, const QPoint& point) {
   for (const auto& item : downloadActions_) { if (item) { menu->addAction(item.data()); } }
   menu->addSeparator();
   if(localRatingAction_){menu->addAction(localRatingAction_);}
+  if(findSubscriptions_){menu->addAction(findSubscriptions_);}
   auto* related=menu->addAction(tr("Discover related torrents"));related->setObjectName("classic-discover-related");related->setEnabled(swarmSnapshot_.profile&&swarmSnapshot_.profile->settings.enabled&&selectedHashes().size()==1);connect(related,&QAction::triggered,this,[this]{const auto hashes=selectedHashes();if(hashes.size()!=1){return;}const auto hash=QByteArray::fromHex(hashes.front().toLatin1()).first(20);if(hash.size()!=20){return;}showSwarmDiscoveries();swarmPage_->filterRelated(hash);emit swarmLookupRequested(hash);});
   auto* findSwarmTags=menu->addAction(tr("Find Swarm Tags"));
   findSwarmTags->setObjectName(QStringLiteral("classic-find-swarm-tags"));

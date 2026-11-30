@@ -157,6 +157,8 @@ public:
   bool stageProfileRestore(quint64 session, QString backup);
   bool subscriptionCatalog(ui::SubscriptionCatalogKey);
   bool subscriptionCommand(ui::SubscriptionCommand);
+  bool findI2pSubscriptions(ui::SubscriptionDiscoveryCommand);
+  bool subscribeToI2pDiscovery(ui::SubscriptionDiscoveryKey,QByteArray sid);
   bool answerSubscriptionUpgrade(quint64 session,quint64 request,bool accepted);
   void cancelSubscription(ui::SubscriptionCommandKey);
   bool metasearchCatalog(ui::MetasearchCatalogKey);
@@ -257,6 +259,7 @@ signals:
   void subscriptionCatalogReady(biglybtc::ui::SubscriptionCatalogPresentation);
   void subscriptionReady(biglybtc::ui::SubscriptionPresentation);
   void subscriptionHistoryChanged(quint64 session);
+  void subscriptionDiscoveryReady(biglybtc::ui::SubscriptionDiscoveryPresentation);
   void subscriptionUpgradeAvailable(quint64 session,quint64 request,QString name,quint32 version);
   void metasearchCatalogReady(biglybtc::ui::MetasearchCatalogPresentation);
   void metasearchReady(biglybtc::ui::MetasearchPresentation);
@@ -349,6 +352,9 @@ private:
   void closeWorkerSubscriptions();
   void stopSubscriptionReceiver()noexcept;
   void subscriptionsDispatchInterrupted();
+  void pollSubscriptionDiscovery(bool profileReady);
+  void finishSubscriptionDiscovery(QString status);
+  void postSubscriptionDiscovery(ui::SubscriptionDiscoveryPresentation);
   void pollSubscriptionUpgrade();
   void finishSubscriptionDispatch();
   void deliverSubscriptionCatalog(ui::SubscriptionCatalogPresentation);

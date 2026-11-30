@@ -20,6 +20,27 @@ enum class SubscriptionState {Started,Ready,Rejected,Cancelled};
 struct SubscriptionResultRow {QByteArray key;bool read=false;QString title,size,seeds,peers,publication,link;};
 struct SubscriptionPacket {SubscriptionCommandKey key;SubscriptionState state=SubscriptionState::Rejected;bool committed=false,truncated=false;std::vector<SubscriptionResultRow> rows;QString message;};
 using SubscriptionPresentation=std::shared_ptr<const SubscriptionPacket>;
+struct SubscriptionDiscoveryKey {
+  quint64 session=0,request=0;
+  bool operator==(const SubscriptionDiscoveryKey&) const=default;
+};
+struct SubscriptionDiscoveryCommand {
+  SubscriptionDiscoveryKey key;
+  QString hash;
+  std::shared_ptr<std::stop_source> receiver;
+};
+struct SubscriptionDiscoveryRow {
+  QByteArray sid;
+  QString name;
+  bool subscribed=false;
+};
+struct SubscriptionDiscoveryPacket {
+  SubscriptionDiscoveryKey key;
+  bool finished=false;
+  QString status;
+  std::vector<SubscriptionDiscoveryRow> rows;
+};
+using SubscriptionDiscoveryPresentation=std::shared_ptr<const SubscriptionDiscoveryPacket>;
 inline constexpr std::size_t MaximumSubscriptionRows=256;
 }
 Q_DECLARE_METATYPE(biglybtc::ui::SubscriptionKey)
@@ -28,3 +49,6 @@ Q_DECLARE_METATYPE(biglybtc::ui::SubscriptionCatalogPresentation)
 Q_DECLARE_METATYPE(biglybtc::ui::SubscriptionCommandKey)
 Q_DECLARE_METATYPE(biglybtc::ui::SubscriptionCommand)
 Q_DECLARE_METATYPE(biglybtc::ui::SubscriptionPresentation)
+Q_DECLARE_METATYPE(biglybtc::ui::SubscriptionDiscoveryCommand)
+Q_DECLARE_METATYPE(biglybtc::ui::SubscriptionDiscoveryKey)
+Q_DECLARE_METATYPE(biglybtc::ui::SubscriptionDiscoveryPresentation)

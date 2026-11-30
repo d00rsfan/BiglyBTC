@@ -480,6 +480,26 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
     const auto candidates=search::savedSubscriptionSeedCandidates(*lease,Network::I2P);
     require(candidates&&candidates->empty(),"Discovery does not start a seed for an unsubscribed row");
     if (!blank) { completed=configuration; }
+    else {
+      const auto catalog=search::parseSubscriptionIndex(configuration);
+      require(catalog&&catalog->rows.size()==1,"Select the saved discovery");
+      const auto selected=catalog->rows.front().selected;
+      auto stale=selected;
+      ++stale.version;
+      require(!search::subscribeDiscoveredI2pSubscription(*lease,stale)&&read(primary)==configuration,
+          "A stale version cannot subscribe");
+      write(root/"subs"/leaf,wrong);
+      require(!search::subscribeDiscoveredI2pSubscription(*lease,selected)&&read(primary)==configuration,
+          "A changed definition cannot be enabled");
+      write(root/"subs"/leaf,body);
+      require(search::subscribeDiscoveredI2pSubscription(*lease,selected).has_value(),"Explicitly subscribe");
+      const auto activated=search::parseSubscriptionIndex(read(primary));
+      require(activated&&activated->rows.front().subscribed&&read(root/"subs"/leaf)==body,
+          "Save the subscribed bit and preserve the signed body");
+      const auto seeds=search::savedSubscriptionSeedCandidates(*lease,Network::I2P);
+      require(seeds&&seeds->size()==1&&seeds->front().hash==seed->publicationHash,
+          "The explicit subscription enters the existing private seed catalogue");
+    }
   }
   require(!completed.empty(),"Capture the committed configuration for restart tests");
   const auto accepted=core::Document::parse(completed);

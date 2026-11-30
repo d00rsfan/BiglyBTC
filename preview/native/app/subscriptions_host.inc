@@ -12,3 +12,17 @@
   std::set<std::string> automaticCandidateKeys;
   std::optional<search::SavedSubscriptionResultSelector> automaticCandidate;
   std::shared_ptr<std::stop_source> automaticReceiver;
+  struct SubscriptionDiscovery {
+    enum class Stage { Associations,Publication,Metainfo,Body,Finished };
+    ui::SubscriptionDiscoveryCommand command;
+    std::chrono::steady_clock::time_point deadline;
+    OwnedI2pService* privateOwner=nullptr;
+    std::uint64_t providerGeneration=0,torrentAdmission=0,associationRequest=0,publicRequest=0;
+    Stage stage=Stage::Associations;
+    bool bodyRequested=false,unresolved=false;
+    std::deque<search::SubscriptionAssociationHint> hints;
+    std::deque<search::DiscoveredSubscriptionPublication> candidates;
+    std::optional<search::DiscoveredSubscriptionPublication> publication;
+    std::vector<search::SubscriptionSavedRow> rows;
+  };
+  std::optional<SubscriptionDiscovery> subscriptionDiscovery;

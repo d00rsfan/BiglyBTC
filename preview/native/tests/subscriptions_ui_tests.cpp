@@ -5,6 +5,9 @@
 #include <QAction>
 #include <QComboBox>
 #include <QLabel>
+#include <QDialog>
+#include <QListWidget>
+#include <QTableView>
 #include <QFileDialog>
 #include <QTimer>
 #include <QTemporaryDir>
@@ -30,6 +33,70 @@ class SubscriptionsUiTests final:public QObject {
   Q_OBJECT
 private slots:
   void initTestCase(){QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);}
+  void i2pDiscoveryUsesTheSelectedTorrentAndOffersAnExplicitSubscribeAction() {
+    ui::LibraryWindow window;
+    window.setOfflinePreview(false);
+    window.beginColumnLayoutSession(811);
+    auto presentation=std::make_shared<ui::LibraryPresentation>();
+    const auto hash=QString(40,QLatin1Char('A'));
+    presentation->revision=1;
+    presentation->items.push_back({.key=hash,.hash=hash,.name=QStringLiteral("Private torrent"),
+        .state=QStringLiteral("Downloading"),.bytes=100,.completed=20,.canFindSubscriptions=true});
+    window.setPresentation(presentation);
+    window.resize(1000,760);
+    window.show();
+    auto* table=window.findChild<QTableView*>("incomplete-torrents");
+    QVERIFY(table);
+    table->setCurrentIndex(table->model()->index(0,0));
+    table->selectRow(0);
+    auto* action=window.findChild<QAction*>("classic-find-i2p-subscriptions");
+    QVERIFY(action);
+    QTRY_VERIFY(action->isEnabled());
+    QSignalSpy requests(&window,&ui::LibraryWindow::subscriptionDiscoveryRequested);
+    QSignalSpy subscriptions(&window,&ui::LibraryWindow::subscribeToDiscoveryRequested);
+    action->trigger();
+    QCOMPARE(requests.count(),1);
+    const auto command=qvariant_cast<ui::SubscriptionDiscoveryCommand>(requests.first().front());
+    QCOMPARE(command.hash,hash);
+    QCOMPARE(command.key.session,quint64{811});
+    QVERIFY(command.receiver&&!command.receiver->stop_requested());
+    auto* dialog=window.findChild<QDialog*>("i2p-subscription-discovery");
+    QVERIFY(dialog);
+    auto* list=dialog->findChild<QListWidget*>("i2p-subscription-matches");
+    auto* subscribe=dialog->findChild<QPushButton*>("i2p-subscribe-discovered");
+    QVERIFY(list&&subscribe&&!subscribe->isEnabled());
+    auto packet=std::make_shared<ui::SubscriptionDiscoveryPacket>();
+    packet->key=command.key;
+    ++packet->key.request;
+    packet->finished=true;
+    const auto sid=QByteArray(10,'p');
+    packet->rows.push_back({sid,QStringLiteral("I2P release feed"),false});
+    window.setSubscriptionDiscovery(packet);
+    QCOMPARE(list->count(),0);
+    packet->key=command.key;
+    packet->status=QStringLiteral("Select a subscription to subscribe.");
+    window.setSubscriptionDiscovery(packet);
+    QCOMPARE(list->count(),1);
+    QVERIFY(subscribe->isEnabled());
+    const auto capture=qEnvironmentVariable("BIGLYBTC_DISCOVERY_UI_CAPTURE_PATH");
+    if (!capture.isEmpty()) {
+      QCoreApplication::processEvents();
+      QVERIFY(dialog->grab().save(capture,"PNG"));
+    }
+    QTest::mouseClick(subscribe,Qt::LeftButton);
+    QCOMPARE(subscriptions.count(),1);
+    QCOMPARE(qvariant_cast<ui::SubscriptionDiscoveryKey>(subscriptions.first()[0]),command.key);
+    QCOMPARE(subscriptions.first()[1].toByteArray(),sid);
+    QVERIFY(!subscribe->isEnabled());
+    packet->rows.front().subscribed=true;
+    packet->status=QStringLiteral("Subscribed.");
+    window.setSubscriptionDiscovery(packet);
+    QVERIFY(!subscribe->isEnabled());
+    QVERIFY(list->item(0)->text().contains(QStringLiteral("Subscribed")));
+    window.beginColumnLayoutSession(812);
+    QVERIFY(command.receiver->stop_requested());
+    QVERIFY(!dialog->isVisible());
+  }
   void classicViewReadsSavedResultsAndUsesExactResultKeysWithoutAutomaticCheck(){
     ui::LibraryWindow window;window.setOfflinePreview(false);window.beginColumnLayoutSession(101);window.resize(1280,800);window.show();
     QSignalSpy catalogs(&window,&ui::LibraryWindow::subscriptionCatalogRequested),commands(&window,&ui::LibraryWindow::subscriptionCommandRequested);
