@@ -15,6 +15,30 @@
 
 namespace biglybtc::services::i2p::provider {
 
+// The first association for each short ID is the version used for a new lookup.
+// These hints do not establish a subscription identity or admit a download.
+class SubscriptionAssociationRead final {
+public:
+  using Outcome = std::vector<search::SubscriptionAssociationHint>;
+
+  explicit SubscriptionAssociationRead(dht::Actor& actor) noexcept : actor_(actor) {}
+  SubscriptionAssociationRead(const SubscriptionAssociationRead&) = delete;
+  SubscriptionAssociationRead& operator=(const SubscriptionAssociationRead&) = delete;
+  ~SubscriptionAssociationRead() { cancel(); }
+
+  bool start(const dht::Id&, unsigned timeoutMilliseconds);
+  void advance();
+  void cancel() noexcept;
+  bool active() const noexcept { return operation_ != 0; }
+  std::optional<Outcome> take() noexcept { return std::exchange(outcome_,{}); }
+
+private:
+  dht::Actor& actor_;
+  dht::Id key_{};
+  std::uint64_t operation_ = 0;
+  std::optional<Outcome> outcome_;
+};
+
 // Composes one source-authorized version lookup and signed DDB metadata read.
 // All calls stay on the owning Actor's QObject thread. The owner cancels when
 // its signed profile selection or route changes.

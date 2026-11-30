@@ -371,6 +371,57 @@ private slots:
     QVERIFY(associationDhtKey);
     d::Id associationKey{};
     std::ranges::copy(*associationDhtKey,associationKey.begin());
+    search::SubscriptionAssociationHint firstHint;
+    constexpr std::string_view versionPrefix="subscription:publish:";
+    const auto sid=QByteArray::fromHex(QByteArray::fromStdString(signedVersion.applicationKey).mid(versionPrefix.size(),20));
+    QCOMPARE(sid.size(),static_cast<qsizetype>(firstHint.shortId.size()));
+    std::copy_n(sid.cbegin(),firstHint.shortId.size(),firstHint.shortId.begin());
+    firstHint.version=signedVersion.version;
+    const auto associationValue=[](const search::SubscriptionAssociationHint& hint) {
+      d::AzureusValue value;
+      if (const auto wire=search::encodeSubscriptionAssociationHint(hint)) { value.bytes.assign(wire->begin(),wire->end()); }
+      return value;
+    };
+    if (!peerReplies) {
+      provider::SubscriptionAssociationRead initial(actor);
+      QVERIFY(initial.start(associationKey,5000));
+      QVERIFY(!initial.start(associationKey,5000));
+      QTRY_VERIFY(router.next());
+      const auto packet=cp::decodeDhtSendDatagram(router.take());
+      QVERIFY(packet&&packet->recipient.wire==peer.destination->wire);
+      const auto mux=cp::decodeDhtMuxDatagram(packet->payload);
+      QVERIFY(mux&&mux->protocol==17);
+      const auto signedPacket=i2p::decode1(mux->datagram);
+      QVERIFY(signedPacket);
+      const auto request=d::decode(signedPacket->payload);
+      QVERIFY(request&&request->azureus&&request->method==d::Method::AzureusFindValue);
+      const auto* lookup=std::get_if<d::AzureusFindValue>(&request->azureus->payload);
+      QVERIFY(lookup&&lookup->key==associationKey&&lookup->maximum==30&&lookup->flags==0);
+      auto newer=firstHint;
+      ++newer.version;
+      auto another=firstHint;
+      another.shortId.front()^=1;
+      d::AzureusValue malformed;
+      malformed.bytes={0x41,0x42};
+      hit.transaction=request->transaction;
+      hit.azureus=d::AzureusMessage{100,0,d::AzureusValueHit{{malformed,associationValue(firstHint),
+          associationValue(newer),associationValue(another)}}};
+      const auto encoded=d::encode(hit);
+      QVERIFY(encoded);
+      const auto response=cp::encodeDhtMuxDatagram({18,10002,10001,*encoded},cp::GzipMode::Deflate);
+      QVERIFY(response);
+      const auto frame=cp::encodeMessagePayload({7,973,*response});
+      QVERIFY(frame&&router.send(*frame));
+      QTRY_COMPARE(actor.observation().phase,d::Phase::Complete);
+      initial.advance();
+      const auto found=initial.take();
+      QVERIFY(found&&found->size()==2&&found->front()==firstHint&&found->back()==another);
+      QVERIFY(!initial.take());
+      QVERIFY(initial.start(associationKey,5000));
+      initial.cancel();
+      QCOMPARE(actor.observation().phase,d::Phase::Cancelled);
+      QVERIFY(!initial.take());
+    }
     QVERIFY(reader.startFromAssociation(publicKey,signedVersion.version-1,associationKey,
         provider::SubscriptionVersionRead::Clock::now()+std::chrono::seconds(10)));
     QTRY_VERIFY(router.next());
@@ -384,22 +435,11 @@ private slots:
     QVERIFY(findAssociation&&findAssociation->azureus&&findAssociation->method==d::Method::AzureusFindValue);
     const auto* association=std::get_if<d::AzureusFindValue>(&findAssociation->azureus->payload);
     QVERIFY(association&&association->key==associationKey);
-    search::SubscriptionAssociationHint hint;
-    constexpr std::string_view versionPrefix="subscription:publish:";
-    const auto sid=QByteArray::fromHex(QByteArray::fromStdString(signedVersion.applicationKey).mid(versionPrefix.size(),20));
-    QCOMPARE(sid.size(),static_cast<qsizetype>(hint.shortId.size()));
-    std::copy_n(sid.cbegin(),hint.shortId.size(),hint.shortId.begin());
-    hint.version=signedVersion.version;
-    const auto associationWire=search::encodeSubscriptionAssociationHint(hint);
+    auto hint=firstHint;
     hint.version+=10;
     hint.shortId[0]^=1;
-    const auto wrongAssociationWire=search::encodeSubscriptionAssociationHint(hint);
-    QVERIFY(associationWire&&wrongAssociationWire);
-    d::AzureusValue correctAssociation,wrongAssociation;
-    correctAssociation.bytes.assign(associationWire->begin(),associationWire->end());
-    wrongAssociation.bytes.assign(wrongAssociationWire->begin(),wrongAssociationWire->end());
     hit.transaction=findAssociation->transaction;
-    hit.azureus=d::AzureusMessage{100,0,d::AzureusValueHit{{wrongAssociation,correctAssociation}}};
+    hit.azureus=d::AzureusMessage{100,0,d::AzureusValueHit{{associationValue(hint),associationValue(firstHint)}}};
     const auto associations=d::encode(hit);
     QVERIFY(associations);
     const auto associationResponse=cp::encodeDhtMuxDatagram({18,10002,10001,*associations},cp::GzipMode::Deflate);

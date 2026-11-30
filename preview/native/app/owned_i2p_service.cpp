@@ -305,6 +305,33 @@ std::optional<std::expected<std::string,storage::Error>> OwnedI2pService::takeSu
   }
   return result;
 }
+std::expected<std::uint64_t,storage::Error> OwnedI2pService::findSubscriptionAssociations(const core::TorrentHash& hash) {
+  auto& state=*impl_;
+  std::lock_guard lock(state.mutex);
+  std::expected<std::uint64_t,Error> result=std::unexpected(Error{Code::Conflict,"The original I2P session is unavailable"});
+  if (!state.closed&&!state.checkpointOmitted&&QThread::currentThread()==state.caller) {
+    state.onOwner([&]{result=state.owner->findSubscriptionAssociations(hash);});
+  }
+  return result;
+}
+std::expected<std::optional<std::vector<search::SubscriptionAssociationHint>>,storage::Error>
+OwnedI2pService::takeSubscriptionAssociations(std::uint64_t request) {
+  auto& state=*impl_;
+  std::lock_guard lock(state.mutex);
+  std::expected<std::optional<std::vector<search::SubscriptionAssociationHint>>,Error> result=
+      std::unexpected(Error{Code::Conflict,"The original I2P session is unavailable"});
+  if (!state.closed&&!state.checkpointOmitted&&QThread::currentThread()==state.caller) {
+    state.onOwner([&]{result=state.owner->takeSubscriptionAssociations(request);});
+  }
+  return result;
+}
+void OwnedI2pService::cancelSubscriptionAssociations(std::uint64_t request) {
+  auto& state=*impl_;
+  std::lock_guard lock(state.mutex);
+  if (!state.closed&&!state.checkpointOmitted&&QThread::currentThread()==state.caller) {
+    state.onOwner([&]{state.owner->cancelSubscriptionAssociations(request);});
+  }
+}
 std::expected<std::string,storage::Error> OwnedI2pService::takeCompletedMetadata(const core::TorrentHash& hash){
   auto& s=*impl_;std::lock_guard lock(s.mutex);std::expected<std::string,Error> result=std::unexpected(Error{Code::Io,"I2P metadata event loop unavailable"});
   if(!(s.closed||s.checkpointOmitted)&&QThread::currentThread()==s.caller){s.onOwner([&]{result=s.owner->takeCompletedMetadata(hash);});}return result;
@@ -593,6 +620,14 @@ std::expected<void,storage::Error> OwnedI2pService::downloadSubscriptionUpgrade(
   return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"Private I2P is unavailable"});
 }
 std::optional<std::expected<std::string,storage::Error>> OwnedI2pService::takeSubscriptionUpgradePayload(){return {};}
+std::expected<std::uint64_t,storage::Error> OwnedI2pService::findSubscriptionAssociations(const core::TorrentHash&) {
+  return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"Private I2P is unavailable"});
+}
+std::expected<std::optional<std::vector<search::SubscriptionAssociationHint>>,storage::Error>
+OwnedI2pService::takeSubscriptionAssociations(std::uint64_t) {
+  return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"Private I2P is unavailable"});
+}
+void OwnedI2pService::cancelSubscriptionAssociations(std::uint64_t) {}
 std::expected<std::string,storage::Error> OwnedI2pService::takeCompletedMetadata(const core::TorrentHash&){return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"I2P metadata provider unavailable"});}
 std::expected<void,storage::Error> OwnedI2pService::releaseMagnet(const core::TorrentHash&){return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"I2P metadata provider unavailable"});}
 std::expected<void,storage::Error> OwnedI2pService::publishPendingMagnet(const core::TorrentHash&,const std::function<std::expected<void,storage::Error>()>&){return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"I2P metadata provider unavailable"});}

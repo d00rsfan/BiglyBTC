@@ -57,6 +57,10 @@ private:
   bool subscriptionDiscoveryWindowElapsed(std::uint64_t admission,
       std::chrono::steady_clock::time_point now) const;
   std::optional<search::I2pSubscriptionUpgrade> takeSubscriptionUpgrade();
+  using AssociationHints = SubscriptionAssociationRead::Outcome;
+  std::optional<std::uint64_t> findSubscriptionAssociations(const core::TorrentHash&,std::uint64_t admission);
+  std::expected<std::optional<AssociationHints>,storage::Error> takeSubscriptionAssociations(std::uint64_t request);
+  void cancelSubscriptionAssociations(std::uint64_t request);
   void cancelDiscovery(std::uint64_t admission);
   bool installProvider(std::function<bool(void*)>);
   bool installMixedProvider(std::function<bool(void*)>);

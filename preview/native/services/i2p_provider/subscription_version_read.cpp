@@ -34,6 +34,41 @@ dht::Id versionKey(std::string_view publicKey,std::uint32_t version) {
 }
 }
 
+bool SubscriptionAssociationRead::start(const dht::Id& key, unsigned timeoutMilliseconds) {
+  if (active() || outcome_ || timeoutMilliseconds == 0 || timeoutMilliseconds > 120000) { return false; }
+  // SubscriptionManagerImpl uses the single-value lookup with distinct origins
+  // and a maximum of 30 reports on the selected I2P route.
+  const auto operation = actor_.lookupAzureusValues(key, {30,0,true}, timeoutMilliseconds);
+  if (!operation) { return false; }
+  key_ = key;
+  operation_ = *operation;
+  return true;
+}
+
+void SubscriptionAssociationRead::advance() {
+  if (!active()) { return; }
+  const auto received = actor_.observation();
+  if (received.operation != operation_ || received.target != key_) { cancel(); return; }
+  if (received.phase == dht::Phase::Running) { return; }
+  operation_ = 0;
+  if (received.phase != dht::Phase::Complete && received.phase != dht::Phase::TimedOut) { return; }
+
+  Outcome found;
+  for (const auto& report : received.azureusValues) {
+    const std::string_view bytes(reinterpret_cast<const char*>(report.bytes.data()),report.bytes.size());
+    const auto hint = search::decodeSubscriptionAssociationHint(bytes);
+    if (hint && std::ranges::none_of(found,[&](const auto& value) { return value.shortId == hint->shortId; })) {
+      found.push_back(*hint);
+    }
+  }
+  outcome_ = std::move(found);
+}
+
+void SubscriptionAssociationRead::cancel() noexcept {
+  if (const auto operation = std::exchange(operation_,0)) { static_cast<void>(actor_.cancel(operation)); }
+  outcome_.reset();
+}
+
 SubscriptionVersionRead::~SubscriptionVersionRead() { cancel(); }
 
 bool SubscriptionVersionRead::startFromAssociation(std::string publicKey,std::uint32_t currentVersion,

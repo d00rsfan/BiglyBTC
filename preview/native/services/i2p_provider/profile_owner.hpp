@@ -101,6 +101,10 @@ public:
   std::expected<void,storage::Error> downloadSubscriptionUpgrade(
       const std::array<char,20>& previous,std::uint32_t version); // Confirmed offer, owner Qt.
   std::optional<std::expected<std::string,storage::Error>> takeSubscriptionUpgradePayload();
+  std::expected<std::uint64_t,storage::Error> findSubscriptionAssociations(const core::TorrentHash&);
+  std::expected<std::optional<std::vector<search::SubscriptionAssociationHint>>,storage::Error>
+      takeSubscriptionAssociations(std::uint64_t request);
+  void cancelSubscriptionAssociations(std::uint64_t request);
   bool subscriptionSeedSlotAvailable(std::chrono::steady_clock::time_point now) const; // Owner Qt, passive SDK observation.
   class TagSourceUpdate final {
   public:~TagSourceUpdate();

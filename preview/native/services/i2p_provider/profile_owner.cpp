@@ -1121,6 +1121,31 @@ std::optional<std::expected<std::string,Error>> OwnedProfile::takeSubscriptionUp
   state.subscriptionDownload.reset();
   return result;
 }
+std::expected<std::uint64_t,Error> OwnedProfile::findSubscriptionAssociations(const core::TorrentHash& hash) {
+  auto& state = *impl_;
+  if (!state.onThread() || state.phase != Phase::Active || state.sourcePaused || !state.bridge) {
+    return std::unexpected(Error{Code::Conflict,"The original I2P session is unavailable"});
+  }
+  const auto* member = state.find(hash);
+  if (!member || !member->installed || member->retired.requested || !member->data().source->discoveryAllowed()) {
+    return std::unexpected(Error{Code::Conflict,"The selected torrent has no active I2P discovery source"});
+  }
+  const auto request = state.bridge->findSubscriptionAssociations(hash,member->data().admission);
+  if (!request) { return std::unexpected(Error{Code::Busy,"The I2P association lookup is unavailable or already running"}); }
+  return *request;
+}
+std::expected<std::optional<std::vector<search::SubscriptionAssociationHint>>,Error>
+OwnedProfile::takeSubscriptionAssociations(std::uint64_t request) {
+  auto& state = *impl_;
+  if (!state.onThread() || !state.bridge) {
+    return std::unexpected(Error{Code::Conflict,"The original I2P session is unavailable"});
+  }
+  return state.bridge->takeSubscriptionAssociations(request);
+}
+void OwnedProfile::cancelSubscriptionAssociations(std::uint64_t request) {
+  auto& state = *impl_;
+  if (state.onThread() && state.bridge) { state.bridge->cancelSubscriptionAssociations(request); }
+}
 std::expected<std::unique_ptr<OwnedProfile::PreparedMagnet>,Error> OwnedProfile::prepareMagnetWithTagRates(
     const engine::PendingMagnet& intent,engine::ProfileTagRates& rates){
  if(impl_->ioWorker!=std::this_thread::get_id()||!impl_->session||!impl_->source->matchesTagControllerProfile(rates)){return std::unexpected(Error{Code::Conflict,"Pending tag preparation requires its original I/O worker/session"});}

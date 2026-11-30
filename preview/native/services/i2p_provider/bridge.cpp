@@ -129,6 +129,20 @@ struct Bridge::Impl {
   std::unique_ptr<SubscriptionVersionRead> upgradeReader;
   std::optional<SubscriptionVersionRead::Outcome> upgradeResult;
   bool upgradeRetirementFailed=false;
+  struct AssociationSearch {
+    core::TorrentHash hash;
+    std::uint64_t admission,request;
+    dht::Id key;
+    Clock::time_point deadline;
+    SubscriptionAssociationRead reader;
+    std::optional<std::expected<AssociationHints,storage::Error>> result;
+
+    AssociationSearch(const core::TorrentHash& target,std::uint64_t route,std::uint64_t requestId,const dht::Id& wire,
+        Clock::time_point end,dht::Actor& actor)
+        :hash(target),admission(route),request(requestId),key(wire),deadline(end),reader(actor) {}
+  };
+  std::optional<AssociationSearch> associationSearch;
+  std::uint64_t nextAssociationSearch = 0;
   struct PublicationTransport {
     std::unique_ptr<i2cp::InitialChannel> channel;
     std::unique_ptr<dht::Actor> actor;
@@ -288,8 +302,53 @@ struct Bridge::Impl {
     }
     return true;
   }
+  bool associationTargetCurrent(const core::TorrentHash& hash,std::uint64_t route) const {
+    const auto found = std::ranges::find(discoveries,route,&Discovery::admission);
+    return found != discoveries.end() && found->selected == hash
+        && std::holds_alternative<std::shared_ptr<ProfileSource>>(found->source) && discoveryCurrent(*found);
+  }
+  std::optional<std::uint64_t> findSubscriptionAssociations(const core::TorrentHash& hash,std::uint64_t route) {
+    if (!onThread()) { return {}; }
+    const auto now = Clock::now();
+    if (associationSearch && now >= associationSearch->deadline + std::chrono::seconds(30)) { associationSearch.reset(); }
+    if (phase != Phase::Ready || !current() || !discovery || sourcePaused || source->mixedMode()
+        || associationSearch || !associationTargetCurrent(hash,route) || nextAssociationSearch == UINT64_MAX) { return {}; }
+    const auto key = search::subscriptionAssociationDhtKey(hash);
+    if (!key) { return {}; }
+    dht::Id wire{};
+    std::ranges::copy(*key,wire.begin());
+    const auto request = ++nextAssociationSearch;
+    associationSearch.emplace(hash,route,request,wire,now + std::chrono::minutes(2),*discovery);
+    schedule();
+    return request;
+  }
+  bool advanceSubscriptionAssociations(Clock::time_point now,bool slotAvailable) {
+    if (!associationSearch) { return false; }
+    auto& lookup = *associationSearch;
+    if (!associationTargetCurrent(lookup.hash,lookup.admission)) { associationSearch.reset(); return false; }
+    if (lookup.result) { return false; }
+    if (lookup.reader.active()) {
+      lookup.reader.advance();
+      if (lookup.reader.active()) { return true; }
+      if (auto hints = lookup.reader.take()) { lookup.result.emplace(std::move(*hints)); }
+      else { lookup.result.emplace(std::unexpected(storage::Error{storage::ErrorCode::Io,"I2P association lookup failed"})); }
+      notify();
+      return false;
+    }
+    if (now >= lookup.deadline) {
+      lookup.result.emplace(std::unexpected(storage::Error{storage::ErrorCode::Busy,"I2P association lookup did not start before its deadline"}));
+      notify();
+      return false;
+    }
+    if (slotAvailable && discovery->inboundEnabled()) {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(lookup.deadline - now).count();
+      lookup.reader.start(lookup.key,static_cast<unsigned>(std::max<std::int64_t>(1,left)));
+    }
+    return true;
+  }
   void cancelDiscovery(std::uint64_t route){
     if(discoveryAdmission&&*discoveryAdmission==route){cancelDiscoveryOperation();}
+    if (associationSearch && associationSearch->admission==route) { associationSearch.reset(); }
     if (upgradeSource&&upgradeSource->admission==route) { clearUpgrade(); }
     if (mixedRelay&&mixedRelay->source.admission==route) { finishMixedRelay(false); }
     if (associationPublication&&associationPublication->source.admission==route) { cancelAssociation(); }
@@ -607,7 +666,14 @@ struct Bridge::Impl {
     refreshPresenceJobs(now);
     if (mixedRelay) { advanceMixedRelay(now); }
     advanceAssociation(now);
+    if (associationSearch && !associationSearch->result && !associationSearch->reader.active()
+        && now < associationSearch->deadline && associationTargetCurrent(associationSearch->hash,associationSearch->admission)) {
+      if (upgradeReader) { clearUpgrade(); }
+      if (discoveryAdmission && !publishingVersion) { cancelDiscoveryOperation(); }
+    }
     const bool upgrading=advanceUpgrade(now);
+    const bool associationReading = advanceSubscriptionAssociations(now,!upgrading &&
+        (!discoveryAdmission || publishingVersion.has_value()));
     if(discoveryAdmission){
       auto job=std::find_if(discoveries.begin(),discoveries.end(),[&](const auto& v){return v.admission==*discoveryAdmission;});
       if(job==discoveries.end()||!discoveryCurrent(*job)||(publishingVersion&&publishingVersion!=job->versionKey)) {
@@ -650,13 +716,13 @@ struct Bridge::Impl {
       auto due=Clock::time_point::max();
       const bool publisherBusy=mixedRelay||associationPublication;
       for (auto candidate=discoveries.begin();candidate!=discoveries.end();++candidate) {
-        const auto peerDue=upgrading?Clock::time_point::max():candidate->next;
+        const auto peerDue=upgrading||associationReading?Clock::time_point::max():candidate->next;
         const auto presenceDue=publisherBusy?Clock::time_point::max():candidate->nextPresence;
         const auto candidateDue=std::min(peerDue,presenceDue);
         if (discoveryCurrent(*candidate)&&candidateDue<due) { job=candidate;due=candidateDue; }
       }
       if(job!=discoveries.end()&&now>=due){
-        const bool publish=!publisherBusy&&job->versionKey&&(upgrading||job->nextPresence<job->next);
+        const bool publish=!publisherBusy&&job->versionKey&&(upgrading||associationReading||job->nextPresence<job->next);
         if (publish&&!publisher.actor) {
           const bool starting=startPublisher();
           job->nextPresence=now+(starting?std::chrono::seconds(1):std::chrono::seconds(30));
@@ -670,7 +736,7 @@ struct Bridge::Impl {
         } else {
           (publish?job->nextPresence:job->next)=now+std::chrono::seconds(30);
         }
-      } else if (!upgrading) {
+      } else if (!upgrading && !associationReading) {
         startUpgrade(now);
       }
     }
@@ -758,7 +824,7 @@ struct Bridge::Impl {
     else { source->revoke(); }
     if(channel){channel->closeStreamListener();for(auto& item:sockets){if(item&&item->operation){channel->cancelStream(item->operation);}if(item&&item->lookup){channel->cancelDestinationLookup(item->lookup);}}}
     for(auto& item:sockets){if(item){QObject::disconnect(item->tcp.get(),nullptr,q,nullptr);item->tcp->abort();item.reset();}}
-    clearUpgrade();closePublisher();if(contactExchange){contactExchange->stop();}if(discovery){discovery->close();}discoveries.clear();finishDiscovery();control.reset();peers.clear();resolved.clear();retired.clear();sessionId.clear();if(permit){permit->stop();}OPENSSL_cleanse(capability.data(),capability.size());OPENSSL_cleanse(peerIdMask.data(),peerIdMask.size());notify();
+    associationSearch.reset();clearUpgrade();closePublisher();if(contactExchange){contactExchange->stop();}if(discovery){discovery->close();}discoveries.clear();finishDiscovery();control.reset();peers.clear();resolved.clear();retired.clear();sessionId.clear();if(permit){permit->stop();}OPENSSL_cleanse(capability.data(),capability.size());OPENSSL_cleanse(peerIdMask.data(),peerIdMask.size());notify();
   }
   void schedule(bool work=true){
     if(phase==Phase::Idle||phase==Phase::Withdrawn){return;}wanted|=work;if(queued){return;}queued=true;bool ok=false;
@@ -774,7 +840,7 @@ struct Bridge::Impl {
         if(!item->lookup||now>=item->end){end=std::min(end,now+std::chrono::milliseconds(250));}
       }else{end=std::min(end,item->end);}
     }}
-    if(discoveryAdmission||upgradeReader||mixedRelay||associationPublication){
+    if(discoveryAdmission||upgradeReader||mixedRelay||associationPublication||(associationSearch&&!associationSearch->result)){
       end=std::min(end,Clock::now()+std::chrono::seconds(1));
     }
     else{for(const auto& job:discoveries){
@@ -1175,6 +1241,40 @@ std::optional<search::I2pSubscriptionUpgrade> Bridge::takeSubscriptionUpgrade() 
  std::ranges::transform(previous,result.previous.begin(),[](std::byte part){return std::to_integer<char>(part);});
  s.clearUpgrade();
  return result;
+}
+std::optional<std::uint64_t> Bridge::findSubscriptionAssociations(const core::TorrentHash& hash,std::uint64_t admission) {
+  return impl_->findSubscriptionAssociations(hash,admission);
+}
+std::expected<std::optional<Bridge::AssociationHints>,storage::Error> Bridge::takeSubscriptionAssociations(std::uint64_t request) {
+  auto& s = *impl_;
+  using Code = storage::ErrorCode;
+  if (!s.onThread() || !s.associationSearch || s.associationSearch->request != request) {
+    return std::unexpected(storage::Error{Code::Conflict,"The I2P association lookup is no longer current"});
+  }
+  auto& lookup = *s.associationSearch;
+  if (!s.current() || !s.associationTargetCurrent(lookup.hash,lookup.admission)) {
+    s.associationSearch.reset();
+    return std::unexpected(storage::Error{Code::Conflict,"The torrent's I2P admission changed during subscription lookup"});
+  }
+  if (Impl::Clock::now() >= lookup.deadline + std::chrono::seconds(30)) {
+    s.associationSearch.reset();
+    return std::unexpected(storage::Error{Code::Busy,"The I2P association lookup expired"});
+  }
+  if (!lookup.result) { return std::nullopt; }
+  if (s.sourcePaused || !s.source->revisionCurrent(s.activeRevision)) {
+    s.schedule();
+    return std::nullopt;
+  }
+  auto result = std::move(*lookup.result);
+  s.associationSearch.reset();
+  if (!result) { return std::unexpected(std::move(result.error())); }
+  return std::optional{std::move(*result)};
+}
+void Bridge::cancelSubscriptionAssociations(std::uint64_t request) {
+  auto& s = *impl_;
+  if (!s.onThread() || !s.associationSearch || s.associationSearch->request != request) { return; }
+  s.associationSearch.reset();
+  s.schedule();
 }
 const char* Bridge::failureReason()const noexcept{return impl_->failure?impl_->failure:"I2P bridge withdrew";}
 bool Bridge::pauseSourceValidation(){

@@ -98,6 +98,10 @@ public:
   std::optional<search::I2pSubscriptionUpgrade> takeSubscriptionUpgrade();
   std::expected<void,storage::Error> downloadSubscriptionUpgrade(const std::array<char,20>& previous,std::uint32_t version);
   std::optional<std::expected<std::string,storage::Error>> takeSubscriptionUpgradePayload();
+  std::expected<std::uint64_t,storage::Error> findSubscriptionAssociations(const core::TorrentHash&);
+  std::expected<std::optional<std::vector<search::SubscriptionAssociationHint>>,storage::Error>
+      takeSubscriptionAssociations(std::uint64_t request);
+  void cancelSubscriptionAssociations(std::uint64_t request);
   std::expected<void,storage::Error> addMagnet(const engine::PendingMagnet&);
   std::expected<void,storage::Error> cancelMagnet(const core::TorrentHash&);
   std::vector<engine::PendingMagnetStatus> pendingMagnets()const;

@@ -1270,6 +1270,94 @@ private slots:
     (*owner)->close();
     (*owner)->join();
   }
+  void findsAssociationsForTheCurrentPrivateTorrent() {
+    namespace original=owned_i2p_test;
+    namespace provider=i2p::provider;
+    namespace search=biglybtc::search;
+    if (!provider::privateOwnerRuntimePin()) { QSKIP("Approved private I2P SDK required"); }
+    original::Fixture fixture;
+    original::write(fixture.state(),original::dict({{"info",fixture.info},{"attributes",original::dict({
+        {"networks","l3:I2Pe"},{"peersources","l3:DHTe"},{"storetypes","l1:Le"}})}}));
+    original::write(fixture.path/"fixture.torrent",original::dict({{"info",fixture.info}}));
+    auto owner=provider::OwnedProfile::prepare(*fixture.lease,fixture.hash);
+    QVERIFY2(owner,owner?"":owner.error().message.c_str());
+    Router router;
+    auto remote=signer("dsa");
+    const auto contact=seedContact(remote);
+    QVERIFY(contact);
+    registerSeedOwner(router,**owner,*contact);
+    QTRY_COMPARE((*owner)->phase(),provider::OwnedProfile::Phase::Active);
+
+    const auto absent=original::core::TorrentHash::parse(std::string(20,'x'));
+    QVERIFY(absent&&!(*owner)->findSubscriptionAssociations(*absent));
+    std::optional<std::uint64_t> request;
+    const auto begin=[&] {
+      if (request) { return true; }
+      const auto started=(*owner)->findSubscriptionAssociations(fixture.hash);
+      if (started) { request=*started; }
+      return request.has_value();
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(begin(),6000);
+    QVERIFY(!(*owner)->findSubscriptionAssociations(fixture.hash));
+    const auto early=(*owner)->takeSubscriptionAssociations(*request);
+    QVERIFY(early&&!*early);
+
+    const auto key=search::subscriptionAssociationDhtKey(fixture.hash);
+    QVERIFY(key);
+    d::Id expectedKey{};
+    std::ranges::copy(*key,expectedKey.begin());
+    std::optional<d::Message> lookup;
+    const auto takeLookup=[&] {
+      while (router.next()&&!lookup) {
+        const auto sent=cp::decodeDhtSendDatagram(router.take());
+        if (!sent||sent->recipient.wire!=contact->destination->wire) { continue; }
+        const auto mux=cp::decodeDhtMuxDatagram(sent->payload);
+        if (!mux||mux->protocol!=17) { continue; }
+        const auto signedQuery=i2p::decode1(mux->datagram);
+        if (!signedQuery) { continue; }
+        auto query=d::decode(signedQuery->payload);
+        if (query&&query->azureus&&query->method==d::Method::AzureusFindValue) { lookup=std::move(*query); }
+      }
+      return lookup.has_value();
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(takeLookup(),6000);
+    QCOMPARE(std::get<d::AzureusFindValue>(lookup->azureus->payload).key,expectedKey);
+    search::SubscriptionAssociationHint hint;
+    hint.shortId.fill('s');
+    hint.version=4;
+    const auto wire=search::encodeSubscriptionAssociationHint(hint);
+    QVERIFY(wire);
+    d::AzureusValue value;
+    value.bytes.assign(wire->begin(),wire->end());
+    d::Message hit;
+    hit.kind=d::Kind::Reply;
+    hit.id=contact->id;
+    hit.transaction=lookup->transaction;
+    hit.method=d::Method::AzureusFindValue;
+    hit.azureus=d::AzureusMessage{191,0,d::AzureusValueHit{{std::move(value)}}};
+    replyToSeed(router,1305,hit);
+    std::expected<std::optional<std::vector<search::SubscriptionAssociationHint>>,biglybtc::storage::Error> found;
+    const auto finished=[&] {
+      if (!found||found->has_value()) { return true; }
+      found=(*owner)->takeSubscriptionAssociations(*request);
+      return !found||found->has_value();
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(finished(),6000);
+    QVERIFY2(found,found?"":found.error().message.c_str());
+    QVERIFY(**found==std::vector{hint});
+    QVERIFY(!(*owner)->takeSubscriptionAssociations(*request));
+
+    const auto cancelled=(*owner)->findSubscriptionAssociations(fixture.hash);
+    QVERIFY(cancelled&&*cancelled!=*request);
+    (*owner)->cancelSubscriptionAssociations(*cancelled);
+    QVERIFY(!(*owner)->takeSubscriptionAssociations(*cancelled));
+    const auto retiring=(*owner)->findSubscriptionAssociations(fixture.hash);
+    QVERIFY(retiring);
+    QVERIFY((*owner)->retire(fixture.hash,std::chrono::steady_clock::now()+std::chrono::seconds(5)));
+    QTRY_VERIFY_WITH_TIMEOUT(!(*owner)->takeSubscriptionAssociations(*retiring),6000);
+    (*owner)->close();
+    (*owner)->join();
+  }
   void actualPrivateProfileTransferInBackup_data() {
     QTest::addColumn<bool>("receive");
     QTest::addColumn<bool>("pause");
