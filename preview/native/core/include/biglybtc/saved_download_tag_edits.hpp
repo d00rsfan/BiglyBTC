@@ -26,6 +26,8 @@ bool savedTagLifecycleProperty(std::string_view key,const Node& value)noexcept;
 // Exact bounded ASCII property list. Value-only; no event or effect authority.
 bool supportedSavedTrackerTagNames(const Node& value)noexcept;
 bool ordinarySavedTagMembershipEffects(const SavedDownloadTags&,const Node& record)noexcept;
+// The archive owns the assignment and removal of other saved manual tag memberships.
+bool archiveSavedTagMembershipEffects(const SavedDownloadTags&, const Node& record) noexcept;
 // Value policy only;the private actual lifecycle owner must handle every action.
 bool lifecycleSavedTagMembershipEffects(const SavedDownloadTags&,const Node& record)noexcept;
 // Value schema only;actual source/SDK preparation is required by private writers.

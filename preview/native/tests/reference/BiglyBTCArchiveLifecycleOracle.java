@@ -94,6 +94,12 @@ public final class BiglyBTCArchiveLifecycleOracle {
         System.out.println("JAVA_ARCHIVED " + hash);
     }
 
+    private static AsyncDispatcher assignmentDispatcher() throws ReflectiveOperationException {
+        Field field = Class.forName("com.biglybt.core.tag.impl.TagDownloadWithState").getDeclaredField("rs_async");
+        field.setAccessible(true);
+        return (AsyncDispatcher) field.get(null);
+    }
+
     private static Download restoreWithTagActions(DownloadStub stub, boolean forceLast) throws Exception {
         TagFeatureExecOnAssign early = (TagFeatureExecOnAssign) manualTagType().getTag(EARLY_ACTION_TAG, true);
         TagFeatureExecOnAssign late = (TagFeatureExecOnAssign) manualTagType().getTag(LATE_ACTION_TAG, true);
@@ -101,9 +107,7 @@ public final class BiglyBTCArchiveLifecycleOracle {
                 : TagFeatureExecOnAssign.ACTION_FORCE_START, true);
         late.setActionEnabled(forceLast ? TagFeatureExecOnAssign.ACTION_FORCE_START
                 : TagFeatureExecOnAssign.ACTION_NOT_FORCE_START, true);
-        Field field = Class.forName("com.biglybt.core.tag.impl.TagDownloadWithState").getDeclaredField("rs_async");
-        field.setAccessible(true);
-        AsyncDispatcher dispatcher = (AsyncDispatcher) field.get(null);
+        AsyncDispatcher dispatcher = assignmentDispatcher();
         CountDownLatch barrier = new CountDownLatch(1);
         TagManager manager = TagManagerFactory.getTagManager();
         manager.setProcessingEnabled(false);
@@ -120,14 +124,73 @@ public final class BiglyBTCArchiveLifecycleOracle {
         }
     }
 
+    private static Download restoreWithMembershipActions(DownloadStub stub) throws Exception {
+        TagType type = manualTagType();
+        Tag source = type.getTag("On restore", true);
+        Tag second = type.getTag("Second", true);
+        Tag victim = type.getTag("Victim", true);
+        Tag stage = type.createTag("Stage", true);
+        Tag transientTag = type.createTag("Transient", true);
+        Tag finalTag = type.createTag("Final", true);
+        Tag disabledTarget = type.createTag("Disabled target", true);
+        ((TagFeatureExecOnAssign) source).setTagAssigns(List.of(stage, transientTag));
+        ((TagFeatureExecOnAssign) source).setTagRemoves(List.of(transientTag, victim));
+        ((TagFeatureExecOnAssign) second).setTagAssigns(List.of(victim));
+        ((TagFeatureExecOnAssign) stage).setTagAssigns(List.of(source, transientTag, finalTag));
+        ((TagFeatureExecOnAssign) stage).setTagRemoves(List.of(victim));
+        TagFeatureExecOnAssign disabled = (TagFeatureExecOnAssign) finalTag;
+        disabled.setTagAssigns(List.of(disabledTarget));
+        disabled.setActionEnabled(TagFeatureExecOnAssign.ACTION_ASSIGN_TAGS, false);
+
+        AsyncDispatcher dispatcher = assignmentDispatcher();
+        CountDownLatch hold = new CountDownLatch(1);
+        TagManager manager = TagManagerFactory.getTagManager();
+        manager.setProcessingEnabled(false);
+        dispatcher.dispatch((Runnable) () -> {
+            try {
+                hold.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        try {
+            Download restored = stub.destubbify();
+            hold.countDown();
+            // The first barrier is behind the root tasks. The second is behind the
+            // operations they queued while assigning Stage.
+            for (int pass = 0; pass < 2; pass++) {
+                CountDownLatch barrier = new CountDownLatch(1);
+                dispatcher.dispatch((Runnable) barrier::countDown);
+                require(barrier.await(10, TimeUnit.SECONDS), "Original membership actions did not settle");
+            }
+            DownloadManager download = PluginCoreUtils.unwrap(restored);
+            for (Tag tag : List.of(source, second, stage, transientTag, finalTag)) {
+                require(tag.hasTaggable(download), "Expected original membership in " + tag.getTagName(true));
+            }
+            for (Tag tag : List.of(victim, disabledTarget)) {
+                require(!tag.hasTaggable(download), "Unexpected original membership in " + tag.getTagName(true));
+            }
+            System.out.println("JAVA_ARCHIVE_MEMBERSHIP_ACTIONS assigned=Stage,Transient,Final removed=Victim disabled=Disabled_target");
+            return restored;
+        } finally {
+            hold.countDown();
+            manager.setProcessingEnabled(true);
+        }
+    }
+
     private static void restore(Core core, Path profile, String step) throws Exception {
         DownloadStub[] stubs = core.getPluginManager().getDefaultPluginInterface().getDownloadManager().getDownloadStubs();
         require(stubs.length == 1, "Exactly one persisted original stub is required");
         DownloadStub stub = stubs[0];
         String hash = ByteFormatter.encodeString(stub.getTorrentHash());
         Path expected = Paths.get(stub.getSavePath());
-        Download restored = step.equals("restore") ? stub.destubbify()
-                : restoreWithTagActions(stub, step.equals("restore-force-last"));
+        Download restored;
+        if (step.equals("restore-membership-actions")) {
+            restored = restoreWithMembershipActions(stub);
+        } else {
+            restored = step.equals("restore") ? stub.destubbify()
+                    : restoreWithTagActions(stub, step.equals("restore-force-last"));
+        }
         Path restoredPath = Paths.get(restored.getSavePath());
         require(restoredPath.equals(expected) && Arrays.equals(Files.readAllBytes(restoredPath), PAYLOAD),
                 "Restore changed the save path or payload");
@@ -163,7 +226,7 @@ public final class BiglyBTCArchiveLifecycleOracle {
     public static void main(String[] args) throws Exception {
         require(args.length == 2 && System.getSecurityManager() instanceof ReferenceFence,
                 "Usage under ReferenceFence: archive|archive-tagged|archive-actions|restore|restore-force-last|"
-                        + "restore-clear-last|observe|observe-tagged PORT");
+                        + "restore-clear-last|archive-membership-actions|restore-membership-actions|observe|observe-tagged PORT");
         Path root = Paths.get(System.getProperty("biglybtc.test.root")).toRealPath();
         Path profile = root.resolve("profile");
         require(profile.equals(Paths.get(System.getProperty("azureus.config.path"))), "Use the isolated profile");
@@ -176,8 +239,10 @@ public final class BiglyBTCArchiveLifecycleOracle {
                 archive(core, root, profile, List.of("Kept"));
             } else if (args[0].equals("archive-actions")) {
                 archive(core, root, profile, List.of(LATE_ACTION_TAG, "Kept", EARLY_ACTION_TAG));
+            } else if (args[0].equals("archive-membership-actions")) {
+                archive(core, root, profile, List.of("Victim", "Second", "On restore"));
             } else if (args[0].equals("restore") || args[0].equals("restore-force-last")
-                    || args[0].equals("restore-clear-last")) {
+                    || args[0].equals("restore-clear-last") || args[0].equals("restore-membership-actions")) {
                 restore(core, profile, args[0]);
             } else if (args[0].equals("observe") || args[0].equals("observe-tagged")) {
                 observe(core, root, profile, args[0].equals("observe-tagged"));

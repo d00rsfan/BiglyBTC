@@ -6,6 +6,9 @@
 #include "state_file_io.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <deque>
+#include <limits>
 #include <new>
 #include <set>
 
@@ -108,6 +111,28 @@ bool automaticAdded(const core::Node& record) {
   }
   return true;
 }
+// TagBase encodes the tag type in the upper 32 bits of a decimal UID.
+std::optional<std::int32_t> manualTagId(std::string_view uid) {
+  if (uid.starts_with('+')) { uid.remove_prefix(1); }
+  if (uid.empty()) { return std::nullopt; }
+  std::uint64_t value = 0;
+  const auto end = uid.data() + uid.size();
+  const auto parsed = std::from_chars(uid.data(), end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || value >> 32 != 3) { return std::nullopt; }
+  const auto id = static_cast<std::uint32_t>(value);
+  if (id > std::numeric_limits<std::int32_t>::max()) { return std::nullopt; }
+  return static_cast<std::int32_t>(id);
+}
+
+const core::Node& savedRecord(const core::SavedDownloadTags& tags, const core::SavedDownloadTag& tag) {
+  return tags.source->find("3")->children.at(tag.sourceIndex * 2 + 1);
+}
+
+struct MembershipAction {
+  std::int32_t id;
+  bool add;
+};
+
 } // namespace
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease& lease,
@@ -134,14 +159,44 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   std::optional<std::int32_t> allocationCounter;
   namespace assignment = core::tags::assignment;
   std::vector<assignment::Effect> actions;
-  const auto restoreName = [&](std::string_view name, bool marker, bool allocateOnly = false) {
+  std::deque<MembershipAction> membershipActions;
+  // Cyclic assignment and removal can keep re-adding the same member.
+  std::size_t remainingActions = 32768;
+  const auto readTags = [&] {
     require(!stop.stop_requested(), ErrorCode::Cancelled, "Archive tag restoration cancelled");
     auto parsed = core::readSavedDownloadTags(current);
     require(parsed && parsed->issues.empty(), ErrorCode::InvalidFormat, "Original manual tag index is incomplete");
-    const auto found = std::ranges::find_if(parsed->tags, [&](const auto& tag) { return tag.rawName && displayName(tag, locale) == name; });
+    return std::move(*parsed);
+  };
+  const auto changeMembership = [&](const core::SavedTagEdit& edit) {
+    auto updated = core::editSavedDownloadTags(current, edit);
+    require(updated.has_value(), ErrorCode::InvalidFormat, "Cannot restore an original archived tag membership");
+    current = updated->value.source->originalBytes();
+  };
+  const auto scheduleMembershipActions = [&](const core::SavedDownloadTags& tags, const core::Node& record,
+      std::uint32_t enabled) {
+    const auto* settings = record.find("c");
+    if (!settings) { return; }
+    for (const auto add : {true, false}) {
+      if (!(enabled & (add ? assignment::AssignTags : assignment::RemoveTags))) { continue; }
+      const auto* list = settings->find(add ? "eos.at" : "eos.rt");
+      if (!list) { continue; }
+      for (const auto& entry : list->children) {
+        require(remainingActions != 0, ErrorCode::Unsupported, "The archived tag action sequence did not settle within its limit");
+        --remainingActions;
+        const auto id = manualTagId(entry.bytes);
+        if (id && std::ranges::find(tags.tags, id, &core::SavedDownloadTag::id) != tags.tags.end()) {
+          membershipActions.push_back({*id, add});
+        }
+      }
+    }
+  };
+  const auto restoreName = [&](std::string_view name, bool marker, bool allocateOnly = false) {
+    const auto parsed = readTags();
+    const auto found = std::ranges::find_if(parsed.tags, [&](const auto& tag) { return tag.rawName && displayName(tag, locale) == name; });
     std::int32_t id;
-    std::uint32_t enabled = 0;
-    if (found == parsed->tags.end()) {
+    std::uint32_t lifecycle = 0;
+    if (found == parsed.tags.end()) {
       const auto created = core::editSavedDownloadTags(current, core::SavedTagCreate{std::string(name), allocationCounter,
           std::nullopt, marker ? std::optional<bool>{false} : std::nullopt});
       require(created && created->createdId && created->allocationCounter, ErrorCode::InvalidFormat,
@@ -152,22 +207,26 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
     } else {
       require(found->id.has_value(), ErrorCode::InvalidFormat, "Original manual tag has no identity");
       id = *found->id;
-      const auto& record = parsed->source->find("3")->children.at(found->sourceIndex * 2 + 1);
+      const auto& record = savedRecord(parsed, *found);
       if ((!marker && automaticAdded(record)) || std::ranges::find(found->uniqueHashes, hash) != found->uniqueHashes.end()) { return; }
-      if (!core::ordinarySavedTagMembershipEffects(*parsed, record)) {
-        if (!replayStoppedLifecycle || !core::lifecycleSavedTagMembershipEffects(*parsed, record)) { return; }
-        enabled = assignment::readSaved(record, 3).enabled;
+      if (!allocateOnly) {
+        const auto enabled = assignment::readSaved(record, 3).enabled;
+        if (core::archiveSavedTagMembershipEffects(parsed, record)) {
+          scheduleMembershipActions(parsed, record, enabled);
+        } else if (replayStoppedLifecycle && core::lifecycleSavedTagMembershipEffects(parsed, record)) {
+          lifecycle = enabled;
+        } else {
+          return;
+        }
       }
     }
     if (allocateOnly) { return; }
-    auto updated = core::editSavedDownloadTags(current, core::SavedTagAddMember{id, hash, addedSeconds});
-    require(updated.has_value(), ErrorCode::InvalidFormat, "Cannot restore an original archived tag");
-    current = updated->value.source->originalBytes();
-    if (enabled != 0) {
-      const auto plan = assignment::plan(enabled, static_cast<std::int32_t>(core::StartupState::Stopped), false, false);
+    changeMembership(core::SavedTagAddMember{id, hash, addedSeconds});
+    if (lifecycle != 0) {
+      const auto plan = assignment::plan(lifecycle, static_cast<std::int32_t>(core::StartupState::Stopped), false, false);
       require(plan.has_value(), ErrorCode::InvalidFormat, "Cannot schedule the archived tag lifecycle actions");
       for (const auto task : plan->tasks()) {
-        const auto effects = assignment::resolve(task, enabled);
+        const auto effects = assignment::resolve(task, lifecycle);
         require(effects.has_value(), ErrorCode::InvalidFormat, "Cannot restore the archived tag lifecycle actions");
         actions.insert(actions.end(), effects->effects().begin(), effects->effects().end());
       }
@@ -179,6 +238,28 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
     if (restoredNames.insert(name).second) { restoreName(name, false); }
   }
   if (markRestored) { restoreName(marker, true); }
+
+  // The original dispatcher queues actions from a cascaded add after the
+  // assignments and removals it has already received from other tags.
+  while (!membershipActions.empty()) {
+    const auto action = membershipActions.front();
+    membershipActions.pop_front();
+    const auto parsed = readTags();
+    const auto found = std::ranges::find(parsed.tags, std::optional{action.id}, &core::SavedDownloadTag::id);
+    if (found == parsed.tags.end()) { continue; }
+    const bool member = std::ranges::find(found->uniqueHashes, hash) != found->uniqueHashes.end();
+    if (member == action.add) { continue; }
+    const auto& record = savedRecord(parsed, *found);
+    if (!core::archiveSavedTagMembershipEffects(parsed, record)
+        && (action.add || !core::lifecycleSavedTagMembershipEffects(parsed, record))) { continue; }
+    if (action.add) {
+      if (automaticAdded(record)) { continue; }
+      changeMembership(core::SavedTagAddMember{action.id, hash, addedSeconds});
+      scheduleMembershipActions(parsed, record, assignment::readSaved(record, 3).enabled);
+    } else {
+      changeMembership(core::SavedTagRemoveMember{action.id, hash});
+    }
+  }
   if (current == original) { return std::nullopt; }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
       std::move(current), std::move(actions)};

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 
@@ -372,7 +373,7 @@ enum class ArchiveLifecycle { None, ForceLast, ClearLast, Queue };
 
 void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt, bool existingMarker = false,
     bool deleteMetainfo = false, bool externalMetainfo = false, MovedMetainfo moved = MovedMetainfo::None,
-    ArchiveLifecycle actions = ArchiveLifecycle::None) {
+    ArchiveLifecycle actions = ArchiveLifecycle::None, bool membershipActions = false) {
   QTemporaryDir work;
   std::optional<QTemporaryDir> external;
   std::optional<std::filesystem::path> externalMetadata;
@@ -417,7 +418,8 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
       actions == ArchiveLifecycle::ForceLast ? "5:Clear5:Force" : actions == ArchiveLifecycle::Queue ? "5:Queue" : "";
   const auto stub = "d2:gmd8:save_dir" + encode(platform::pathToUtf8(root)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
       + encode(metadata) + "12:torrent_hash" + encode(rawHash) + "e4:hash" + encode(rawHash) + "1:l" + encode(target)
-      + "1:tl4:Auto4:Kept5:Saved" + encode(supplementaryTag) + encode(privateUseTag) + encode(supplementaryTag) + actionTags + "ee";
+      + "1:tl4:Auto4:Kept5:Saved" + encode(supplementaryTag) + encode(privateUseTag) + encode(supplementaryTag) + actionTags
+      + (membershipActions ? "10:On restore6:Second6:Victim" : "") + "ee";
   const auto catalog = "d4:note4:kept5:stubsl" + stub + "ee";
   write(root / storage::DownloadArchiveFile, catalog);
   write(root / "downloads.config", "d9:downloadslee");
@@ -439,8 +441,26 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
   const std::string markerRecord = existingMarker ? "1:3d1:cd3:pubi1ee1:n" + encode(markerName) + "1:olee" : "";
   const std::string actionRecords = actions == ArchiveLifecycle::None ? "" :
       "1:4d1:cd4:pp.8i1ee1:n5:Force1:olee1:5d1:cd5:pp.16i1ee1:n5:Clear1:olee1:6d1:cd4:pp.2i1ee1:n5:Queue1:olee";
+  std::string membershipRecords;
+  if (membershipActions) {
+    const auto tag = [&](int id, std::string_view name, std::string_view settings = {}) {
+      membershipRecords += encode(std::to_string(id)) + "d1:cd" + std::string(settings) + "e1:n" + encode(name) + "1:olee";
+    };
+    const auto uids = [](std::initializer_list<int> ids) {
+      std::string list = "l";
+      for (const auto id : ids) { list += encode(std::to_string((3LL << 32) | id)); }
+      return list + 'e';
+    };
+    tag(10, "On restore", "6:eos.at" + uids({11, 12, 9999}) + "6:eos.rt" + uids({12, 13}) + "7:pp.2048i1e8:pp.16384i1e");
+    tag(11, "Stage", "6:eos.at" + uids({10, 12, 14}) + "6:eos.rt" + uids({13}) + "7:pp.2048i1e8:pp.16384i1e");
+    tag(12, "Transient");
+    tag(13, "Victim");
+    tag(14, "Final", "6:eos.at" + uids({16}) + "7:pp.2048i0e");
+    tag(15, "Second", "6:eos.at" + uids({13}) + "7:pp.2048i1e");
+    tag(16, "Disabled target");
+  }
   write(root / "tag.config", "d1:3d1:1d1:cd11:pp.untaggedi1ee1:n4:Auto1:olee"
-      "1:2d1:cd6:b.downl4:2048e4:b.upl2:17e6:rl.alsi0e9:rl.maxadli2e9:rl.maxacdi1ee1:n4:Kept1:olee" + markerRecord + actionRecords + "ee");
+      "1:2d1:cd6:b.downl4:2048e4:b.upl2:17e6:rl.alsi0e9:rl.maxadli2e9:rl.maxacdi1ee1:n4:Kept1:olee" + markerRecord + actionRecords + membershipRecords + "ee");
   {
     auto lease = storage::ProfileLease::acquire(root);
     require(lease.has_value(), "Acquire isolated original restore profile");
@@ -491,6 +511,15 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
         require(expected ? tag.uniqueHashes == std::vector<core::TorrentHash>{hash} : tag.uniqueHashes.empty(),
             "Restore only action tags present in this archive entry");
       }
+    }
+    return;
+  }
+  if (membershipActions) {
+    require(savedTags && savedTags->tags.size() == 13, "Recover original definitions and cascaded memberships");
+    for (const auto& tag : savedTags->tags) {
+      const bool member = tag.rawName != "Victim" && tag.rawName != "Disabled target" && tag.rawName != "Auto";
+      require(member ? tag.uniqueHashes == std::vector<core::TorrentHash>{hash} : tag.uniqueHashes.empty(),
+          "Replay explicit assign and remove actions in original FIFO order");
     }
     return;
   }
@@ -792,6 +821,9 @@ int main(int argc, char** argv) try {
   verifyRestore(storage::DownloadArchiveRestoreStage::InventoryPublished, false, false, false,
       MovedMetainfo::None, ArchiveLifecycle::ClearLast);
   verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::Queue);
+  verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::None, true);
+  verifyRestore(storage::DownloadArchiveRestoreStage::TagsPublished, false, false, false,
+      MovedMetainfo::None, ArchiveLifecycle::None, true);
   verifyRestore({}, true);
   verifyRestore({}, false, false, false, MovedMetainfo::OriginalStillPresent);
   verifyRestore({}, false, false, false, MovedMetainfo::Foreign);

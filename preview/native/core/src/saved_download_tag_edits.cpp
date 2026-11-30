@@ -266,7 +266,7 @@ static bool savedTagByteTotals(std::string_view key, const Node& value) noexcept
   });
 }
 
-static bool membershipEffectsPolicy(const SavedDownloadTags& tags,const Node& record,bool lifecycle,bool positiveRates=false)noexcept{
+static bool membershipEffectsPolicy(const SavedDownloadTags& tags,const Node& record,bool lifecycle,bool positiveRates=false,bool archiveActions=false)noexcept{
   if(!ordinarySavedTagGroup(tags,record)){return false;}
   const auto* config=record.find("c");if(!config){return true;}
   for(std::size_t i=0;i<config->children.size();i+=2){
@@ -298,6 +298,11 @@ static bool membershipEffectsPolicy(const SavedDownloadTags& tags,const Node& re
       }continue;
     }
     if(savedTagLifecycleProperty(key,value)&&(lifecycle||value.integer!=1)){continue;}
+    if (archiveActions) {
+      if ((key == "pp.2048" || key == "pp.16384") && value.type == Node::Type::Integer) { continue; }
+      if ((key == "eos.at" || key == "eos.rt") && value.type == Node::Type::List
+          && std::ranges::all_of(value.children, [](const Node& uid) { return uid.type == Node::Type::Bytes; })) { continue; }
+    }
     if(key=="pp.constraint"&&value.type==Node::Type::List&&value.children.size()<=64){
       bool valid=true;for(const auto& text:value.children){if(text.type!=Node::Type::Bytes||text.bytes.size()>65536||!utf8(text.bytes)){valid=false;break;}}
       if(valid){continue;}
@@ -310,6 +315,9 @@ static bool membershipEffectsPolicy(const SavedDownloadTags& tags,const Node& re
 }
 
 bool ordinarySavedTagMembershipEffects(const SavedDownloadTags& tags,const Node& record)noexcept{return membershipEffectsPolicy(tags,record,false);}
+bool archiveSavedTagMembershipEffects(const SavedDownloadTags& tags, const Node& record) noexcept {
+  return membershipEffectsPolicy(tags, record, false, false, true);
+}
 bool lifecycleSavedTagMembershipEffects(const SavedDownloadTags& tags,const Node& record)noexcept{return membershipEffectsPolicy(tags,record,true);}
 bool rateOnlySavedTagMembershipEffects(const SavedDownloadTags& tags,const Node& record)noexcept{return membershipEffectsPolicy(tags,record,false,true);}
 bool rateReadyLifecycleSavedTagMembershipEffects(const SavedDownloadTags& tags,const Node& record)noexcept{return membershipEffectsPolicy(tags,record,true,true); }
