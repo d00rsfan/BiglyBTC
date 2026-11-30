@@ -475,16 +475,48 @@ std::expected<void,SubscriptionSeedError> validateSubscriptionSeedPayload(std::s
 
 std::expected<std::string,SubscriptionSeedError> verifyDiscoveredSubscriptionPayload(std::string_view payload,
     const SubscriptionAssociationHint& association,std::string_view publication,bool anonymous) try {
+  const auto candidate=DiscoveredSubscriptionPublication::parse(association,publication);
+  if (!candidate) { return std::unexpected(candidate.error()); }
+  return candidate->verifyPayload(payload,anonymous);
+} catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
+
+std::expected<Hash,SubscriptionSeedError> subscriptionPublicationDhtKey(const SubscriptionAssociationHint& association) try {
+  if (!association.version||association.version>MaxAssociationVersion) { return std::unexpected(Error::Malformed); }
+  const auto key=sha1(presenceKey(shortSubscriptionId(std::span(association.shortId)),association.version));
+  return key?std::expected<Hash,Error>{*key}:std::unexpected(Error::Crypto);
+} catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
+
+DiscoveredSubscriptionPublication::DiscoveredSubscriptionPublication(SignedSubscriptionPresence presence)
+    :presence_(std::move(presence)) {}
+
+std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError> DiscoveredSubscriptionPublication::parse(
+    const SubscriptionAssociationHint& association,std::string_view publication) try {
   if (!association.version||association.version>MaxAssociationVersion) { return std::unexpected(Error::Malformed); }
   const auto fields=readPresenceFields(publication);
   if (!fields) { return std::unexpected(fields.error()); }
-  if (fields->version!=association.version) { return std::unexpected(Error::Malformed); }
-  const auto candidate=signedPresence(shortSubscriptionId(std::span(association.shortId)),fields->signature,
+  if (fields->version!=association.version||std::ranges::all_of(fields->hash,[](char value){return value==0;})) {
+    return std::unexpected(Error::Malformed);
+  }
+  auto candidate=signedPresence(shortSubscriptionId(std::span(association.shortId)),fields->signature,
       fields->hash,fields->version,fields->size);
   if (!candidate) { return std::unexpected(candidate.error()); }
+  return DiscoveredSubscriptionPublication(std::move(*candidate));
+} catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
+
+std::expected<std::string,SubscriptionSeedError> DiscoveredSubscriptionPublication::openMetainfo(std::string_view wire) const {
+  return openSubscriptionSeedDdbResponse(wire,presence_);
+}
+
+std::expected<std::string,SubscriptionSeedError> DiscoveredSubscriptionPublication::verifyPayload(
+    std::string_view payload,bool anonymous) const try {
   std::string publicKey;
-  const auto verified=checkSubscriptionPayload(payload,*candidate,std::nullopt,anonymous,&publicKey);
+  const auto verified=checkSubscriptionPayload(payload,presence_,std::nullopt,anonymous,&publicKey);
   if (!verified) { return std::unexpected(verified.error()); }
   return publicKey;
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
+
+bool DiscoveredSubscriptionPublication::operator==(const DiscoveredSubscriptionPublication& other) const noexcept {
+  return presence_.applicationKey==other.presence_.applicationKey && presence_.publicationHash==other.presence_.publicationHash
+      && presence_.signedSize==other.presence_.signedSize && presence_.signature==other.presence_.signature;
+}
 } // namespace biglybtc::search

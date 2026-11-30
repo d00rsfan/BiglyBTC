@@ -191,6 +191,88 @@ private slots:
   client.close();
  }
 #endif
+ void readsPublicationForAnUnseenSubscription_data() {
+  QTest::addColumn<bool>("v6");
+  QTest::newRow("IPv4-second-hop")<<false;
+  QTest::newRow("IPv6-second-hop")<<true;
+ }
+ void readsPublicationForAnUnseenSubscription() {
+  QFETCH(bool,v6);
+  const auto fixturePath=qEnvironmentVariable("BIGLYBTC_SUBSCRIPTION_SEED_FIXTURE");
+  if (fixturePath.isEmpty()) { QSKIP("Subscription fixture was not supplied"); }
+  const auto fixture=core::Document::parse(read(fixturePath));
+  QVERIFY(fixture&&fixture->find("i2p"));
+  const auto& original=*fixture->find("i2p");
+  const auto config=core::Document::parse(std::string(original.find("config")->bytes));
+  QVERIFY(config&&config->find("subs")&&config->find("subs")->children.size()==1);
+  const std::string payload(original.find("payload")->bytes);
+  const auto seed=search::makeSubscriptionSeed(config->find("subs")->children.front(),payload,1000);
+  QVERIFY(seed&&seed->anonymous&&seed->presence);
+  const auto publication=search::encodeSubscriptionPresence(*seed->presence,123);
+  QVERIFY(publication);
+  search::SubscriptionAssociationHint hint;
+  constexpr std::size_t prefix=std::string_view("subscription:publish:").size();
+  const auto sid=QByteArray::fromHex(QByteArray::fromStdString(seed->presence->applicationKey).mid(prefix,20));
+  QCOMPARE(sid.size(),static_cast<qsizetype>(hint.shortId.size()));
+  std::ranges::copy(sid,hint.shortId.begin());
+  hint.version=seed->presence->version;
+
+  const auto network=v6?3:0;
+  Seed contactOnly(network,v6);
+  const auto relayId=contact(contactOnly.endpoint()).id;
+  std::unique_ptr<Seed> publisher;
+  for (int attempt=0;attempt<32;++attempt) {
+   auto candidate=std::make_unique<Seed>(network,v6);
+   if (contact(candidate->endpoint()).id!=relayId) { publisher=std::move(candidate);break; }
+  }
+  QVERIFY(publisher);
+  const auto& expected=seed->presence->dhtKey;
+  Wall wall;
+  QVERIFY(publisher->database->putLocal(std::string_view(expected.data(),expected.size()),*publication,1,wall));
+  QVERIFY(contactOnly.actor->attachKnownPeer(publisher->endpoint(),55,std::chrono::steady_clock::now()+30s));
+  QVERIFY(contactOnly.actor->integrateKnownRouting(5s));
+  const auto relayReady=[&] {
+   const auto routing=contactOnly.actor->routingSnapshot();
+   return routing&&routing->contactCount>0;
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(relayReady(),5000);
+
+  Client client(true,v6,false,{unsigned(contactOnly.endpoint().port%(v6?8:5)),unsigned(publisher->endpoint().port%(v6?8:5))});
+  client.open(false);
+  std::array<Seed*,1> bootstrap{&contactOnly};
+  client.network(bootstrap);
+  QTRY_VERIFY_WITH_TIMEOUT(client.chats->snapshot()&&client.chats->snapshot()->routers[v6?1:0],10000);
+  auto invalid=hint;
+  invalid.version=0;
+  QVERIFY(!client.chats->findSubscriptionPublication(*client.lease,invalid));
+  const auto cancelled=client.chats->findSubscriptionPublication(*client.lease,hint);
+  QVERIFY(cancelled);
+  QVERIFY(!client.chats->findSubscriptionPublication(*client.lease,hint));
+  client.chats->cancelSubscriptionPublication(*client.lease,*cancelled);
+  const auto requested=client.chats->findSubscriptionPublication(*client.lease,hint);
+  QVERIFY(requested&&*requested!=*cancelled);
+  QVERIFY(!client.chats->takeSubscriptionPublications(*client.lease,*cancelled));
+  std::expected<std::optional<std::vector<search::DiscoveredSubscriptionPublication>>,storage::Error> result;
+  const auto complete=[&] {
+   if (!result||result->has_value()) { return true; }
+   client.pump();
+   result=client.chats->takeSubscriptionPublications(*client.lease,*requested);
+   return !result||result->has_value();
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(complete(),15000);
+  QVERIFY2(result,result?"":result.error().message.c_str());
+  QVERIFY(*result&&(**result).size()==1);
+  const auto& match=(**result).front();
+  QCOMPARE(match.hash(),seed->publicationHash);
+  QCOMPARE(match.signedSize(),seed->presence->signedSize);
+  QVERIFY(match.verifyPayload(payload,true));
+  QVERIFY(!match.verifyPayload(payload,false));
+  const auto metainfo=search::subscriptionSeedDdbResponse(*seed);
+  QVERIFY(metainfo&&match.openMetainfo(*metainfo)==seed->metainfo);
+  QVERIFY(!client.chats->takeSubscriptionPublications(*client.lease,*requested));
+  QVERIFY(!QFileInfo::exists(client.profile+"/subscriptions.config"));
+  client.close();
+ }
  void dormantSubscriptionAnnouncesAndWithdraws_data() {
   QTest::addColumn<bool>("v6");
   QTest::newRow("IPv4")<<false;

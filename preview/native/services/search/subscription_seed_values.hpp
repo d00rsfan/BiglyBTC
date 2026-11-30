@@ -43,6 +43,22 @@ struct SubscriptionAssociationKey {
   std::string application;
   std::array<char,20> dht;
 };
+std::expected<std::array<char,20>,SubscriptionSeedError> subscriptionPublicationDhtKey(const SubscriptionAssociationHint&);
+// A publication from an untrusted directory. It only constrains metainfo
+// retrieval. Authenticity is established after verifying the entire body.
+class DiscoveredSubscriptionPublication final {
+public:
+  static std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError> parse(
+      const SubscriptionAssociationHint&,std::string_view wire);
+  const std::array<char,20>& hash() const noexcept { return presence_.publicationHash; }
+  std::uint32_t signedSize() const noexcept { return presence_.signedSize; }
+  std::expected<std::string,SubscriptionSeedError> openMetainfo(std::string_view wire) const;
+  std::expected<std::string,SubscriptionSeedError> verifyPayload(std::string_view payload,bool anonymous) const;
+  bool operator==(const DiscoveredSubscriptionPublication&) const noexcept;
+private:
+  explicit DiscoveredSubscriptionPublication(SignedSubscriptionPresence presence);
+  SignedSubscriptionPresence presence_;
+};
 std::expected<SubscriptionAssociationKey,SubscriptionSeedError> subscriptionAssociationKey(const core::TorrentHash&);
 std::expected<std::array<char,20>,SubscriptionSeedError> subscriptionAssociationDhtKey(const core::TorrentHash&);
 std::expected<std::array<char,14>,SubscriptionSeedError> encodeSubscriptionAssociationHint(const SubscriptionAssociationHint&) noexcept;

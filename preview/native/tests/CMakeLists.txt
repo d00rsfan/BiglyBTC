@@ -3525,6 +3525,9 @@ if(TARGET biglybtc_general_chats AND TARGET biglybtc_azureus_torrent)
  endif()
  add_test(NAME azureus-torrent-actual-network COMMAND biglybtc-azureus-torrent-network-tests)
  if(TARGET biglybtc_saved_subscription_source)
+  add_test(NAME azureus-subscription-first-publication-lookup COMMAND biglybtc-azureus-torrent-network-tests readsPublicationForAnUnseenSubscription)
+  set_tests_properties(azureus-subscription-first-publication-lookup PROPERTIES TIMEOUT 80 LABELS "network;owned-loopback;subscriptions"
+   ENVIRONMENT "BIGLYBTC_SUBSCRIPTION_SEED_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/subscription-seed-reference.dat")
   add_test(NAME azureus-subscription-seed-announcement COMMAND biglybtc-azureus-torrent-network-tests dormantSubscriptionAnnouncesAndWithdraws)
   set_tests_properties(azureus-subscription-seed-announcement PROPERTIES TIMEOUT 100 LABELS "network;owned-loopback;subscriptions"
    ENVIRONMENT "BIGLYBTC_SUBSCRIPTION_SEED_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/subscription-seed-reference.dat")

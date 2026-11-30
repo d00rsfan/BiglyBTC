@@ -6,6 +6,7 @@
 #include "chat_transport_factory.hpp"
 #include "azureus_torrent.hpp"
 #include "subscription_seed_runtime.hpp"
+#include "../services/search/subscription_seed_values.hpp"
 #include "swarm_discovery_profile.hpp"
 #include "search.hpp"
 #include "../adapters/local_rating.hpp"
@@ -150,6 +151,11 @@ public:
  void updateSubscriptionCatalog(std::span<const engine::SubscriptionSeedHash> publications,
      std::span<const engine::SubscriptionSeedHash> serving, std::int64_t creationSeconds=0);
  std::function<bool(std::string_view,std::string_view)> subscriptionRelay(const storage::ProfileLease&)const;
+ std::expected<std::uint64_t,storage::Error> findSubscriptionPublication(const storage::ProfileLease&,
+     const search::SubscriptionAssociationHint&);
+ std::expected<std::optional<std::vector<search::DiscoveredSubscriptionPublication>>,storage::Error>
+     takeSubscriptionPublications(const storage::ProfileLease&,std::uint64_t request);
+ void cancelSubscriptionPublication(const storage::ProfileLease&,std::uint64_t request);
  std::vector<engine::AzureusPeerBatch> takeTorrentPeers();
  void recordDeliveredTorrentPeers(std::size_t)noexcept;
  // Worker-only, bounded best-effort publication withdrawal before hard stop.

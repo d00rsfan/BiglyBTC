@@ -84,6 +84,160 @@ std::vector<nodes::Contact> Owner::subscriptionDestinations(std::size_t lane,std
  return contacts;
 }
 
+bool Owner::subscriptionPublicationCurrent(const PublicationLookup& job)const {
+ return publicationLookup_.get()==&job&&!closing_&&!resettingNetwork_&&!shared_->stop
+     &&!job.request->cancelled&&job.epoch==networkEpoch_&&lanes_[job.lane]&&lanes_[job.lane]->ready
+     &&lanes_[job.lane]->actor;
+}
+
+DiscoveredPublications Owner::collectSubscriptionPublications(const PublicationLookup& job)const {
+ DiscoveredPublications values;
+ const auto snapshot=job.control.snapshot();
+ if (!snapshot) { return values; }
+ for (const auto& result:snapshot->results) {
+  auto selected=search::DiscoveredSubscriptionPublication::parse(job.request->hint,result.value.bytes);
+  if (selected&&std::ranges::find(values,*selected)==values.end()) { values.push_back(std::move(*selected)); }
+ }
+ return values;
+}
+
+void Owner::finishSubscriptionPublication(const std::shared_ptr<PublicationLookup>& job,
+    std::expected<DiscoveredPublications,storage::Error> result) {
+ if (publicationLookup_!=job) { return; }
+ publicationLookup_.reset();
+ if (job->epoch==networkEpoch_&&lanes_[job->lane]&&lanes_[job->lane]->actor) {
+  auto& actor=*lanes_[job->lane]->actor;
+  for (const auto& [node,ticket]:job->tickets) { (void)node;actor.cancel(ticket); }
+ }
+ std::lock_guard lock(shared_->mutex);
+ if (shared_->subscriptionPublicationRequest==job->request&&!job->request->cancelled) {
+  job->request->result.emplace(std::move(result));
+ }
+}
+
+void Owner::subscriptionPublicationLookupTick() {
+ namespace control=services::azureus_control;
+ const auto now=Clock::now();
+ if (publicationLookup_) {
+  const auto job=publicationLookup_;
+  if (!subscriptionPublicationCurrent(*job)) {
+   finishSubscriptionPublication(job,std::unexpected(failure(storage::ErrorCode::Conflict,"Subscription lookup source changed")));
+  } else if (now>=job->request->end||control::lookupTerminal(job->control.state())) {
+   finishSubscriptionPublication(job,collectSubscriptionPublications(*job));
+  } else { pumpSubscriptionPublication(job); }
+  return;
+ }
+ std::shared_ptr<SubscriptionPublicationRequest> request;
+ {
+  std::lock_guard lock(shared_->mutex);
+  request=shared_->subscriptionPublicationRequest;
+  if (!request||request->result||request->cancelled) { return; }
+  if (now>=request->end) {
+   request->result.emplace(std::unexpected(failure(storage::ErrorCode::Busy,"Public subscription lookup could not start before its deadline")));
+   return;
+  }
+ }
+ if (closing_||resettingNetwork_) { return; }
+ const std::string_view key(reinterpret_cast<const char*>(request->target.data()),request->target.size());
+ for (std::size_t index=0;index<2;++index) {
+  const auto& lane=lanes_[index];
+  if (!lane||!lane->ready||!lane->actor||!lane->policy) { continue; }
+  std::vector<control::AdmittedContact> seeds;
+  for (const auto& contact:subscriptionDestinations(index,key)) { seeds.push_back({contact,true}); }
+  if (seeds.empty()) { continue; }
+  auto job=std::make_shared<PublicationLookup>();
+  job->request=request;
+  job->lane=index;
+  job->epoch=networkEpoch_;
+  control::LookupOptions options;
+  options.target=request->target;
+  options.localId=lane->local.id;
+  options.maximumValues=12;
+  options.timeoutMillis=std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::milliseconds>(request->end-now).count());
+  options.addressScope=owned_?control::LookupAddressScope::OwnedLoopback:control::LookupAddressScope::PublicValue;
+  if (!owned_) { options.maximumContacts=control::LookupController::MaximumContacts; }
+  if (!job->control.start(shared_->generation,++lookupId_,options,seeds,monotonic())) { continue; }
+  publicationLookup_=job;
+  pumpSubscriptionPublication(job);
+  return;
+ }
+}
+
+void Owner::pumpSubscriptionPublication(const std::shared_ptr<PublicationLookup>& job) {
+ namespace control=services::azureus_control;
+ if (job->gated||!job->needsPump||!subscriptionPublicationCurrent(*job)) { return; }
+ job->gated=true;
+ const auto end=std::min(job->request->end,Clock::now()+std::chrono::seconds(5));
+ const auto failed=[this,job] {
+  job->gated=false;
+  finishSubscriptionPublication(job,std::unexpected(failure(storage::ErrorCode::Conflict,"Public subscription lookup lost its source")));
+ };
+ if (!gateWithSourceAccess(end,[this,job,failed] {
+  job->gated=false;
+  if (!subscriptionPublicationCurrent(*job)) { return; }
+  job->needsPump=false;
+  active_->operation->data.lanes[job->lane]=true;
+  if (!allowed(job->lane)) { failed();return; }
+  auto& actor=*lanes_[job->lane]->actor;
+  const auto intents=job->control.takeIntents(monotonic());
+  if (!intents) { failed();return; }
+  for (const auto& intent:*intents) {
+   if (job->request->cancelled) { return; }
+   const auto peer=peerOf(intent.contact);
+   if (!actor.attachKnownPeer(peer,intent.contact.protocol,job->request->end)) {
+    static_cast<void>(job->control.finish(intent.node,control::LookupNodeState::Rejected,monotonic()));
+    job->needsPump=true;
+    continue;
+   }
+   const auto time=std::min(std::chrono::milliseconds(15000),
+       std::chrono::duration_cast<std::chrono::milliseconds>(job->request->end-Clock::now()));
+   auto sent=actor.findValue(peer,intent.contact.protocol,intent.target,intent.flags,intent.maximumValues,this,
+       [this,job,node=intent.node](auto reply){receiveSubscriptionPublication(job,node,std::move(reply));},time);
+   if (sent) {
+    job->tickets.emplace(intent.node,*sent);
+    if (!job->control.sent(intent.node,sent->value,monotonic())) { failed();return; }
+   } else {
+    static_cast<void>(job->control.finish(intent.node,control::LookupNodeState::Failed,monotonic()));
+    job->needsPump=true;
+   }
+  }
+  if (const auto cancels=job->control.cancellationIntents()) {
+   for (const auto& cancel:*cancels) {
+    const auto at=job->tickets.find(cancel.node);
+    if (at!=job->tickets.end()) { actor.cancel(at->second); }
+   }
+  }
+ },[policy=lanes_[job->lane]->policy,request=job->request](std::stop_token stop,
+      const storage::ProfileSourceAccess&)->Broker::Result {
+  if (stop.stop_requested()||request->cancelled) {
+   return std::unexpected(failure(storage::ErrorCode::Cancelled,"Public subscription lookup was cancelled"));
+  }
+  if (auto permitted=policy->validate();!permitted) { return std::unexpected(permitted.error()); }
+  return Broker::Data{};
+ },failed)) { job->gated=false; }
+}
+
+void Owner::receiveSubscriptionPublication(const std::shared_ptr<PublicationLookup>& job,std::uint64_t node,
+    udp::FindValueOutcome outcome) {
+ namespace control=services::azureus_control;
+ if (!subscriptionPublicationCurrent(*job)||!job->tickets.contains(node)) { return; }
+ const auto* reply=outcome?std::get_if<udp::lookup::ReplyBody>(&outcome->body()):nullptr;
+ if (!reply) {
+  static_cast<void>(job->control.finish(node,control::LookupNodeState::Failed,monotonic()));
+ } else if (const auto* found=std::get_if<udp::lookup::FoundValues>(&reply->result)) {
+  static_cast<void>(job->control.values(node,found->values,reply->continuation,found->diversification,monotonic()));
+ } else if (const auto* found=std::get_if<udp::lookup::FoundContacts>(&reply->result)) {
+  std::vector<control::AdmittedContact> contacts;
+  for (const auto& contact:found->contacts) {
+   const auto peer=peerOf(contact);
+   if (owned_?peer.address.isLoopback():publicAddress(peer)) { contacts.push_back({contact,true}); }
+  }
+  static_cast<void>(job->control.contacts(node,contacts,reply->continuation,monotonic()));
+ } else { static_cast<void>(job->control.finish(node,control::LookupNodeState::Failed,monotonic())); }
+ if (!reply||!reply->continuation) { job->tickets.erase(node); }
+ job->needsPump=true;
+}
+
 bool Owner::subscriptionRelayPermit(std::size_t lane,std::uint64_t epoch,
     const std::shared_ptr<const SubscriptionRelayRequest>& request,biglybtc::core::MoveOnlyFunction<void()> effect,
     const std::shared_ptr<std::optional<std::int32_t>>& version) {
