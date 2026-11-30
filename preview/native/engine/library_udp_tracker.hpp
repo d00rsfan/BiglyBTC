@@ -56,7 +56,8 @@ inline std::expected<LibraryUdpRoute,storage::Error> libraryUdpRoute(const Netwo
 
 class LibraryUdpTracker final {
 public:
-  struct Request {core::TorrentHash hash;std::string responseKey,scope,configuration;std::uint64_t nonce=0;bool regularAuthority=false;};
+  struct Request {core::TorrentHash hash;std::string responseKey,scope,configuration;std::uint64_t nonce=0;bool regularAuthority=false;
+    bool publishedStopped=false;};
   struct Result {Request request;core::QueueTrackerTerminal terminal;std::int64_t observedNanos=0;};
   static constexpr std::int64_t StageTimeoutMillis=30000; // Original DEFAULT_UDP_TIMEOUT, one retry-count1.
   LibraryUdpTracker()=default;LibraryUdpTracker(const LibraryUdpTracker&)=delete;LibraryUdpTracker& operator=(const LibraryUdpTracker&)=delete;

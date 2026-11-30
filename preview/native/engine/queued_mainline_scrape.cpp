@@ -5,6 +5,8 @@
 #include "queue_positions.hpp"
 #include "original_filename_policy.hpp"
 #include "biglybtc/saved_dnd.hpp"
+#include "biglybtc/saved_services.hpp"
+#include "download_archive.hpp"
 #include "torrent_state.hpp"
 #include "state_file_io.hpp"
 #include "original_torrent_identity_lt.hpp"
@@ -112,6 +114,52 @@ std::optional<std::string> digest(std::string_view bytes){
   for(auto value:out){result+=hex[value>>4];result+=hex[value&15];}return result;
 }
 void append(std::string& scope,std::string_view value){scope+=std::to_string(value.size())+":";scope+=value;}
+
+struct PublishedScrapes {
+  bool omitNeverStarted = true;
+  std::map<std::string, std::int64_t> stoppedRows;
+};
+
+PublishedScrapes publishedScrapes(const storage::ProfileLease& lease) {
+  const auto saving = storage::detail::stateStampAt(lease.directoryHandle(), "tracker.config.saving");
+  if (!saving || *saving || storage::hasPendingArchiveRestore(lease)) { return {}; }
+  const auto tracker = storage::ConfigFile::load(lease, "tracker.config");
+  if (!tracker || tracker->recoverySource() != storage::RecoverySource::Primary) { return {}; }
+  const auto rows = core::readSavedHosting(tracker->document());
+  if (!rows) { return {}; }
+  const auto settingsSaving = storage::detail::stateStampAt(lease.directoryHandle(), "biglybt.config.saving");
+  if (!settingsSaving || *settingsSaving) { return {}; }
+  const auto settings = storage::ConfigFile::load(lease, "biglybt.config");
+  if ((!settings && settings.error().code != Code::Missing)
+      || (settings && settings->recoverySource() != storage::RecoverySource::Primary)) { return {}; }
+  const auto flag = [&](const char* name) {
+    const auto* node = settings ? settings->document().find(name) : nullptr;
+    return !node || (node->type == Node::Type::Integer && node->integer == 1);
+  };
+  if (!flag("Tracker Client Scrape Stopped Enable")) { return {}; }
+  PublishedScrapes result{flag("Tracker Client Scrape Never Started Disable"), {}};
+  for (const auto& row : rows->records) {
+    if (row.status != 3 || row.persistent != true || row.passive != false || row.duplicateIdentity || !row.hash) { continue; }
+    const auto hash = core::TorrentHash::parse(*row.hash);
+    if (hash && hash->bytes().size() == 20) { result.stoppedRows.emplace(hash->hex(), row.dateAdded.value_or(0)); }
+  }
+  return result;
+}
+
+std::optional<std::vector<TrackerUrl>> publishedTracker(const core::Document& source) {
+  const auto* primary = source.find("announce");
+  if (primary && primary->type != Node::Type::Bytes) { return {}; }
+  if (!primary || primary->bytes.empty()) {
+    auto urls = configuredTrackerTiers(source);
+    if (urls) { urls->resize(1); }
+    return urls;
+  }
+  const auto url = primary->bytes;
+  if (url.size() > 2048 || url.contains('\0') ||
+      (!url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with("udp://"))) { return {}; }
+  return std::vector<TrackerUrl>{{std::string(url), 0}};
+}
+
 std::expected<bool,storage::Error> activeScrapeOnly(const Node& attributes){
   const auto* options=attributes.find("pluginoptions");if(!options){return false;}
   if(!unique(*options)){return error(Code::InvalidFormat,"Ambiguous active Mainline plugin options");}
@@ -214,6 +262,10 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       if(cache){cache->inventory_=inventory;cache->source_=librarySource;cache->sourceStamp_=*currentSourceStamp;}
     }
     const auto* library=&librarySource->view;
+    const bool monitorStopped = purpose == SavedTrackerPurpose::RegularHttp || purpose == SavedTrackerPurpose::RegularUdp;
+    const auto published = monitorStopped && std::ranges::any_of(library->items, [&](const auto& item) {
+      return item.saved.originalState == 70 && (!onlyHash || item.saved.hash == *onlyHash);
+    }) ? publishedScrapes(lease) : PublishedScrapes{};
     std::map<std::string_view,const Node*,std::less<>> cachedAttributes;
     if(librarySource->cacheDocument){
       if(const auto* entries=librarySource->cacheDocument->document().find("state");entries&&entries->type==Node::Type::List){
@@ -239,14 +291,16 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       if(onlyHash&&key!=*onlyHash){continue;}
       const auto admitted=active.find(key.hex());
       const auto* observation=admitted==active.end()?nullptr:admitted->second;
-      if(!row.saved.persistent||paused.contains(key.hex())||(purpose==SavedTrackerPurpose::RegularSavedTiers&&observation)
+      const auto publishedRow = published.stoppedRows.find(key.hex());
+      const bool publishedStopped = !observation && row.saved.originalState == 70 && publishedRow != published.stoppedRows.end();
+      if(!row.saved.persistent||(paused.contains(key.hex())&&!publishedStopped)||(purpose==SavedTrackerPurpose::RegularSavedTiers&&observation)
           ||(purpose==SavedTrackerPurpose::ActiveSingleUdpTier&&!observation)){continue;}
       if(observation){
         // Current checked Downloading/Seeding comes from the owner, not this
         // persisted number. Stop/error/unknown saved intent still withdraws it.
         if(row.saved.originalState!=0&&row.saved.originalState!=50
             &&row.saved.originalState!=60&&row.saved.originalState!=75){continue;}
-      }else if(row.saved.startup!=core::StartupState::Queued||row.saved.originalState!=75||row.saved.forceStart){continue;}
+      }else if(!publishedStopped&&(row.saved.startup!=core::StartupState::Queued||row.saved.originalState!=75||row.saved.forceStart)){continue;}
       if(result.size()==MaximumSavedScrapeTargets){return error(Code::Unsupported,"Saved Mainline scrape target bound");}
       const Node* savedRow=nullptr;
       if(row.saved.legacyKey){
@@ -266,6 +320,10 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
         // Statistics/queue positions do not alter scrape authority. Bind every
         // saved intent/path/selection field consumed by the classifier.
         append(input,row.saved.torrentFile);append(input,row.saved.saveDirectory);append(input,row.saved.saveFile?"file:"+*row.saved.saveFile:"no-file");append(input,row.saved.legacySavePath?"legacy":"current");append(input,std::to_string(row.saved.originalState));append(input,row.saved.completedBytes?std::to_string(*row.saved.completedBytes):"unknown");
+        if (publishedStopped) {
+          append(input, std::to_string(publishedRow->second));
+          append(input, std::to_string(row.saved.downloaded.value_or(0)));
+        }
         for(const auto* field:{"file_priorities","file_priorities_c"}){const auto* value=savedRow->find(field);if(value){const auto encoded=core::encodeValue(*value,storage::compatibleConfigLimits());if(!encoded){return error(Code::InvalidFormat,"Invalid cached file selection");}append(input,*encoded);}else{append(input,"");}}
         for(const auto* field:{"attributes","azp","azpp"}){const auto* value=cached!=cachedAttributes.end()?cached->second->find(field):nullptr;if(value){const auto& rawCache=librarySource->cacheDocument->document().originalBytes();append(input,std::string_view(rawCache).substr(value->begin,value->end-value->begin));}else{append(input,"");}}
         if(observation){append(input,std::to_string(observation->admission));append(input,observation->wholeComplete?"complete":"partial");append(input,observation->storage->capturedQueueMappingScope());for(const auto& policy:observation->storage->capturedFilePolicy()){append(input,std::to_string(policy.priority));append(input,policy.skipped?"skipped":"selected");}}else{append(input,"saved");}
@@ -278,7 +336,7 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       auto state=store->load(lease,key);if(!state){return std::unexpected(state.error());}
       if(state->recoveredBackup()){continue;}
       auto doc=state->document();
-      if(cached!=cachedAttributes.end()){
+      if(!publishedStopped&&cached!=cachedAttributes.end()){
         for(const auto& [from,to]:{std::pair{"attributes","attributes"},std::pair{"azp","azureus_properties"},std::pair{"azpp","azureus_private_properties"}}){
           if(const auto* section=cached->second->find(from)){
             if(section->type!=Node::Type::Dictionary){return error(Code::InvalidFormat,"Invalid cached state properties");}
@@ -311,7 +369,7 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       if(const auto* flags=attrs->find("flags");flags&&(flags->type!=Node::Type::Integer||(!regular&&(static_cast<std::uint64_t>(flags->integer)&0x200u)))){continue;}
       std::optional<std::vector<TrackerUrl>> configured;
       if(!withoutRealTracker(doc,key)){
-        if(!configuredCandidates){continue;}configured=configuredTrackerTiers(doc);
+        if(!configuredCandidates){continue;}configured=publishedStopped?publishedTracker(doc):configuredTrackerTiers(doc);
         // This returns an authenticated candidate, not network permission.
         // The sole owner additionally requires its actual library response.
         if(!configured||!listIncludes(attrs->find("peersources"),"Tracker",true)
@@ -339,6 +397,19 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       if(!filenameContext){auto context=storage::readOriginalFilenameContext(lease);if(!context){return std::unexpected(context.error());}filenameContext=std::move(*context);}
       auto layout=compat::originalLayout(doc,100000,filenameContext->conversions,filenameContext->decoderShowAll);
       if(!layout){return std::unexpected(storage::Error{Code::Unsupported,layout.error().message});}
+      if (publishedStopped && published.omitNeverStarted && row.saved.downloaded.value_or(0) <= 0) {
+        auto facts = core::readSavedDndFacts(attrs);
+        if (!facts.skippedBytesPresent || facts.skippedBytes == -1) {
+          // Java reconstructs missing skip counters from the saved files.
+          const auto selection = compat::originalFilePolicy(*savedRow, layout->files.size());
+          if (selection && std::ranges::none_of(*selection, &compat::FilePolicy::skipped)) {
+            facts.skippedBytesPresent = true;
+            facts.skippedBytes = 0;
+          }
+        }
+        if (core::projectSavedDndProgress(layout->bytes, row.saved.completedBytes, facts)
+            .percentThousandths.value_or(0) <= 0) { continue; }
+      }
       bool noSeeds=false;
       std::string mapping;
       if(observation){
@@ -399,6 +470,7 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       if(purpose==SavedTrackerPurpose::RegularUdp){append(scope,"regular-udp-v1");}
       if(purpose==SavedTrackerPurpose::RegularSavedTiers){append(scope,"regular-saved-tiers-v1");}
       if(purpose==SavedTrackerPurpose::ActiveSingleUdpTier){append(scope,"active-single-udp-tier-counts-v1");}
+      if (publishedStopped) { append(scope, "published-stopped"); append(scope, std::to_string(publishedRow->second)); }
       auto hashed=digest(scope);if(!hashed){return error(Code::Io,observation?"Cannot authenticate managed Mainline scope":"Cannot authenticate saved Mainline scope");}
       std::string responseKey;std::vector<SavedMainlineTracker> trackers;
       if(configured){
@@ -412,14 +484,14 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       if(trackers.size()==1){trackers.clear();} // Keep the established single-URL scope/API.
       const auto* resume=doc.find("resume");const auto* data=resume?resume->find("data"):nullptr;
       const auto* valid=data?data->find("valid"):nullptr;const auto* pieces=data?data->find("resume data"):nullptr;
-      const bool privateV1=regular&&!observation&&metadata.priv()&&identity->selected==storage::OriginalSelectedHash::V1;
+      const bool privateV1=regular&&!publishedStopped&&!observation&&metadata.priv()&&identity->selected==storage::OriginalSelectedHash::V1;
       // This saved classification only enables listener observation after startup.
       // The managed owner independently authenticates and verifies payload at admission.
       const bool completeResume=privateV1&&row.saved.completedBytes==layout->bytes&&resume&&data&&unique(*resume)
           &&unique(*data)&&valid&&valid->type==Node::Type::Integer&&valid->integer==1
           &&pieces&&pieces->type==Node::Type::Bytes&&pieces->bytes.size()==static_cast<std::size_t>(metadata.num_pieces())
           &&!pieces->bytes.empty()&&std::ranges::all_of(pieces->bytes,[](char value){return value==1;});
-      result.push_back({key,identity->full,std::move(*hashed),noSeeds,observation?observation->admission:0,std::move(responseKey),first,std::move(trackers),privateV1,completeResume});
+      result.push_back({key,identity->full,std::move(*hashed),noSeeds,observation?observation->admission:0,std::move(responseKey),first,std::move(trackers),privateV1,completeResume,publishedStopped});
     }
     if(cache){if(sourceStamp()!=currentSourceStamp){return error(Code::Conflict,"Saved tracker sources changed during background scan");}}
     else{auto current=storage::ConfigFile::load(lease,"downloads.config");

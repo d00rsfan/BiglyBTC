@@ -11,6 +11,7 @@
 #include "owned_engine_fixture.hpp"
 #include "torrent_intake.hpp"
 #include <QAction>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QLabel>
 #include <QLineEdit>
@@ -257,6 +258,114 @@ private slots:
   QTest::newRow("force-start") << false << false;
   QTest::newRow("host-starts-listener") << true << false;
   QTest::newRow("host-preserves-listener") << true << true;
+ }
+ void archivePublishShowsRemoteCountsInMyTracker() {
+  Profile area;
+  QTcpServer remote;
+  QVERIFY(remote.listen(QHostAddress::LocalHost, 0));
+  const auto announce = "http://127.0.0.1:" + std::to_string(remote.serverPort()) + "/announce";
+  const auto payload = test::read(area.source);
+  const auto torrent = area.root.path() + "/remote.torrent";
+  const auto name = QFileInfo(area.source).fileName().toStdString();
+  std::string pieces;
+  for (qsizetype offset = 0; offset < payload.size(); offset += 16384) {
+   pieces += QCryptographicHash::hash(payload.mid(offset, 16384), QCryptographicHash::Sha1).toStdString();
+  }
+  test::write(torrent, QByteArray::fromStdString("d8:announce" + b(announce) + "4:infod6:lengthi"
+      + std::to_string(payload.size()) + "e4:name" + b(name) + "12:piece lengthi16384e6:pieces" + b(pieces) + "ee"));
+  QByteArray hash;
+  {
+   auto lease = storage::ProfileLease::acquire(area.path.toStdString());
+   QVERIFY(lease);
+   const auto imported = storage::importTorrent(*lease, torrent.toStdString(), area.payload.toStdString(), true);
+   QVERIFY(imported);
+   hash = QByteArray::fromStdString(imported->hex());
+   const auto stateFile = area.path + "/active/" + QString::fromUtf8(hash) + ".dat";
+   auto state = core::Document::parse(test::read(stateFile).toStdString());
+   QVERIFY(state && state->replaceValue("resume", "d4:datad11:resume data4:\1\1\1\1" "5:validi1eee"));
+   auto attrs = core::Document::parse(core::encodeValue(*state->find("attributes")).value());
+   QVERIFY(attrs && attrs->replaceValue("skipfss", "i0e") && state->replaceValue("attributes", attrs->serialize()));
+   test::write(stateFile, QByteArray::fromStdString(state->serialize()));
+   const auto inventoryFile = area.path + "/downloads.config";
+   auto inventory = core::Document::parse(test::read(inventoryFile).toStdString());
+   QVERIFY(inventory);
+   auto row = core::Document::parse(core::encodeValue(inventory->find("downloads")->children.front()).value());
+   QVERIFY(row && row->replaceValue("downloaded", "i1024e") && inventory->replaceValue("downloads", "l" + row->serialize() + "e"));
+   test::write(inventoryFile, QByteArray::fromStdString(inventory->serialize()));
+   const std::array<std::string, 1> tags{"Publish"};
+   const auto archived = storage::archiveStoppedDownload(*lease, *imported, 1700000000000, tags);
+   QVERIFY2(archived, archived ? "" : archived.error().message.c_str());
+   test::write(area.path + "/tag.config", "d1:3d1:1d1:cd7:pp.8192i1ee1:n7:Publish1:oleeee");
+  }
+  int scrapes = 0;
+  QString failure;
+  const auto key = QByteArray::fromHex(hash);
+  QObject::connect(&remote, &QTcpServer::newConnection, &remote, [&] {
+   while (auto* socket = remote.nextPendingConnection()) {
+    auto header = std::make_shared<QByteArray>();
+    QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+    QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket, header] {
+     *header += socket->readAll();
+     if (!header->contains("\r\n\r\n")) { return; }
+     const auto line = header->left(header->indexOf("\r\n"));
+     const auto prefix = QByteArray("GET /scrape?info_hash=");
+     if (!line.startsWith(prefix) || QByteArray::fromPercentEncoding(line.mid(prefix.size()).split(' ').front()) != key) {
+      failure = QString::fromUtf8(line);
+      socket->abort();
+      return;
+     }
+     ++scrapes;
+     const auto body = QByteArray("d5:filesd20:") + key + "d8:completei5e10:downloadedi9e10:incompletei6eeee";
+     socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+     socket->disconnectFromHost();
+    });
+   }
+  });
+  app::SessionBridge bridge;
+  ui::LibraryWindow window;
+  wire(bridge, window);
+  QSignalSpy sessions(&bridge, &app::SessionBridge::columnLayoutSessionReady);
+  QSignalSpy restores(&bridge, &app::SessionBridge::downloadArchiveLoaded);
+  QSignalSpy catalogs(&bridge, &app::SessionBridge::publicationCatalogReady);
+  QSignalSpy packets(&bridge, &app::SessionBridge::publicationReady);
+  QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && sessions.size() == 1, 15000);
+  QVERIFY(bridge.restoreArchivedDownloads(sessions.first().first().toULongLong(), {QString::fromUtf8(hash)}, false));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !restores.empty(), 15000);
+  const auto restored = qvariant_cast<ui::DownloadArchivePresentation>(restores.last().first());
+  QVERIFY(restored && restored->rows.empty() && restored->error.isEmpty());
+  navigate(window, ui::PublicationKind::Tracker);
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !catalogs.empty(), 10000);
+  QTRY_COMPARE_WITH_TIMEOUT(scrapes, 1, 25000);
+  QVERIFY2(failure.isEmpty(), qPrintable(failure));
+  QElapsedTimer timer;
+  timer.start();
+  while (timer.elapsed() < 20000) {
+   const auto catalog = qvariant_cast<ui::PublicationCatalogPresentation>(catalogs.last().first());
+   QVERIFY(catalog && !catalog->listenerRunning && catalog->rows.size() == 1);
+   if (catalog->rows.front().reason.contains("5 seeds, 6 leechers")) { break; }
+   const auto count = catalogs.size();
+   button(window, ui::PublicationKind::Tracker, "publication-refresh")->click();
+   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && catalogs.size() > count, 5000);
+   QTest::qWait(200);
+  }
+  auto* controls = window.publicationControls(ui::PublicationKind::Tracker);
+  auto* page = static_cast<ui::SavedHostingPage*>(controls->parentWidget());
+  page->table().selectRow(0);
+  QVERIFY(controls->findChild<QLabel*>("publication-status")->text().contains("5 seeds, 6 leechers"));
+  auto* remove = button(window, ui::PublicationKind::Tracker, "tracker-remove-row");
+  QVERIFY(remove->isEnabled());
+  remove->click();
+  QTRY_VERIFY_WITH_TIMEOUT(terminal(packets), 10000);
+  QVERIFY2(last(packets)->committed, qPrintable(diagnostic(packets)));
+  const auto saved = core::Document::parse(test::read(area.path + "/tracker.config").toStdString());
+  QVERIFY(saved && saved->find("torrents") && saved->find("torrents")->children.empty());
+  QCOMPARE(scrapes, 1);
+  QCOMPARE(test::read(area.source), payload);
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(), 10000);
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
  }
  void normalWorkerRestoresAndRunsForceStartTag(){
   QFETCH(bool, hostTorrent);

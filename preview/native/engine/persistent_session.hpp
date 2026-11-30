@@ -231,6 +231,9 @@ public:
   };
   std::map<std::string,SavedTrackerSwarm> savedTrackerSwarms() const;
   std::vector<LibraryTrackerResponse> libraryTrackerResponses() const; // Passive last successful worker refresh, no IO/drain.
+  // My Tracker consumes the current per-torrent result. A stopped recording
+  // needs its current saved Publish and route authority even when cached.
+  std::optional<LibraryTrackerResponse> publishedTrackerResponse(const core::TorrentHash&) const;
   void revokeMainlineScrape(const core::TorrentHash&) noexcept;
   // Call only after a successful explicit saved-intent/controller transaction.
   std::expected<void,storage::Error> rearmMainlineScrape(const core::TorrentHash&);

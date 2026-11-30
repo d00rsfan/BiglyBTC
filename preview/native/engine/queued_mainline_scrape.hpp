@@ -33,7 +33,7 @@ struct SavedMainlineScrapeTarget {
   storage::OriginalFullInfoHashes full;
   std::string scope;
   bool noSeeds=false;
-  std::uint64_t admission=0; // Zero is explicit saved/unadmitted queued authority.
+  std::uint64_t admission=0; // Zero denotes a saved row without a live owner.
   std::string trackerResponseKey{}; // Empty is the established trackerless path.
   std::string configuredTracker{};
   // Original declared tier/URL order; the owner applies its retained Java seed.
@@ -41,6 +41,7 @@ struct SavedMainlineScrapeTarget {
   std::vector<SavedMainlineTracker> configuredTrackers{};
   bool privateV1=false;
   bool completePrivateV1Resume=false;
+  bool publishedStopped=false; // Publish supplies a stopped scrape only.
 };
 // Resolve a member only from a freshly authenticated complete URL inventory.
 std::optional<SavedMainlineScrapeTarget> selectConfiguredMainlineTracker(

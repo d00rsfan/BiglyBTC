@@ -3775,12 +3775,38 @@ std::vector<LibraryTrackerResponse> PersistentSession::libraryTrackerResponses()
   }
   return result;
 }
+
+std::optional<LibraryTrackerResponse> PersistentSession::publishedTrackerResponse(const core::TorrentHash& hash) const {
+  if(!impl_->onWorker()||impl_->closed||impl_->poisoned||impl_->closingAdmission||!impl_->mainlineLease
+      ||!impl_->libraryRegularTrackerMode()||!impl_->networkBinding||!networkBindingCurrent(*impl_->networkBinding)) { return {}; }
+  const auto stopped = std::ranges::find_if(impl_->stoppedPublishViews, [&](const auto& entry) { return entry.view.hash == hash; });
+  if (stopped != impl_->stoppedPublishViews.end() && impl_->libraryUdpUnadmitted(hash)) {
+    const auto targets = impl_->regularTrackerTargets(nullptr, &hash);
+    if (targets && std::ranges::any_of(*targets, [&](const auto& target) {
+      if (!target.publishedStopped || target.trackerResponseKey != stopped->responseKey) { return false; }
+      if (target.configuredTracker.starts_with("udp://")) {
+        return detail::libraryUdpRoute(impl_->networkBinding->effective, target.configuredTracker, true).has_value()
+            && detail::libraryUdpConfiguration(*impl_->mainlineLease, &impl_->networkBinding->effective).has_value();
+      }
+      const auto route = detail::libraryHttpRoute(impl_->networkBinding->effective, target.configuredTracker);
+      return route && detail::libraryHttpConfiguration(*impl_->mainlineLease, route->scrape.scheme() == "https",
+          nullptr, &impl_->networkBinding->effective).has_value();
+    })) { return stopped->view; }
+  }
+  std::optional<LibraryTrackerResponse> latest;
+  for (auto row : libraryTrackerResponses()) {
+    if (row.hash == hash && (!latest || row.observedWallMillis > latest->observedWallMillis)) { latest = std::move(row); }
+  }
+  return latest;
+}
+
 void PersistentSession::revokeMainlineScrape(const core::TorrentHash& hash) noexcept {
   if(!impl_->onWorker()){return;}
   if(impl_->dormantSeedDemand&&hash.bytes().size()==20){impl_->dormantSeedDemand->invalidate(impl_->discoveryHash(hash));}
   std::erase_if(impl_->mainlineStatus.admittedScrapeCandidates,[&](const auto& row){return row.hash==hash;});
   impl_->cancelLibraryUdp(&hash);impl_->cancelLibraryHttp(&hash);
   std::erase_if(impl_->regularTrackerViews,[&](const auto& row){return row.hash==hash;});
+  std::erase_if(impl_->stoppedPublishViews,[&](const auto& row){return row.view.hash==hash;});
   if(!impl_->mainline){impl_->mainlineScrapes.revoke(hash);return;}
   try{
     const auto active=impl_->mainlineScrapes.activeTarget();

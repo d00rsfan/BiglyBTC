@@ -16,11 +16,13 @@ bool libraryUdpUnadmitted(const core::TorrentHash& hash)const {
 bool libraryUdpAuthorise(const detail::LibraryUdpTracker::Request& request) noexcept {
   try{
     if(!mainlineLease||!networkBinding||!network||network->mode!=NetworkMode::Normal||!network->udpTrackers||network->proxy.kind!=NetworkProxyKind::None
-        ||(request.regularAuthority?!libraryUdpRegularMode():(!mainline||!network->dht))||!networkBindingCurrent(*networkBinding)||mainlineScrapes.revoked(request.hash)){return false;}
+        ||(request.regularAuthority?!libraryUdpRegularMode():(!mainline||!network->dht))||!networkBindingCurrent(*networkBinding)
+        ||(!request.publishedStopped&&mainlineScrapes.revoked(request.hash))){return false;}
     auto fresh=request.regularAuthority?regularUdpTargets(nullptr,true,&request.hash):readCurrentMainlineScrapeTargets(*mainlineLease,{},true,nullptr,SavedTrackerPurpose::MainlineBackup,&request.hash);if(!fresh){return false;}
     const auto row=std::ranges::find(*fresh,request.hash,&SavedMainlineScrapeTarget::hash);
     const auto target=row==fresh->end()?std::nullopt:selectConfiguredMainlineTracker(*row,request.responseKey);
-    if(!target||target->scope!=request.scope||(request.regularAuthority?!libraryHttpAdmissionCurrent(*target):(target->admission||!libraryUdpUnadmitted(request.hash)))){return false;}
+    if(!target||target->publishedStopped!=request.publishedStopped||target->scope!=request.scope
+        ||(request.regularAuthority?!libraryHttpAdmissionCurrent(*target):(target->admission||!libraryUdpUnadmitted(request.hash)))){return false;}
     auto route=detail::libraryUdpRoute(networkBinding->effective,target->configuredTracker,request.regularAuthority);if(!route){return false;}
     auto config=detail::libraryUdpConfiguration(*mainlineLease,&networkBinding->effective);if(!config){return false;}
     return detail::libraryUdpRouteScope(*route,*config)==request.configuration;
@@ -62,7 +64,8 @@ bool prepareLibraryUdp(SavedMainlineScrapeTarget& target,std::int64_t now,std::s
   if(dispatch&&!libraryUdp.active()&&!libraryHttp.active()&&(regularPoll?
       found->second->regularPollDue(now,dormantTrackerActivation(target,regularAuthority)):found->second->regularDue(now))){
     if(libraryUdpNonce==UINT64_MAX){return false;}
-    detail::LibraryUdpTracker::Request request{target.hash,target.trackerResponseKey,target.scope,configuration,++libraryUdpNonce,regularAuthority};
+    detail::LibraryUdpTracker::Request request{target.hash,target.trackerResponseKey,target.scope,configuration,
+        ++libraryUdpNonce,regularAuthority,target.publishedStopped};
     const auto wall=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     if(!libraryUdpAuthorise(request)){return false;} // Fresh authority before socket/bind/first CONNECT.
     const DormantRequest dormantRequest{DormantTransport::Udp,request.nonce};

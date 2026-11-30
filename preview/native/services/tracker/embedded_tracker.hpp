@@ -32,6 +32,7 @@ struct TrackerRuntimeRow {
   bool eligible=false,registered=false,serving=false;
   std::string reason;
   std::optional<TrackerRuntimeStats> runtime;
+  bool published=false;
 };
 struct TrackerListenerObservation {
   bool running=false,joined=true;

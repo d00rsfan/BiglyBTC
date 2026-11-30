@@ -63,6 +63,7 @@ class LibraryHttpTracker final {
 public:
   struct Request {core::TorrentHash hash;std::string responseKey,scope,configuration;std::uint64_t nonce=0;
     bool regularAuthority=false; // Explicit producer role; network replies never choose this.
+    bool publishedStopped=false;
   };
   struct Result {Request request;core::QueueTrackerTerminal terminal;std::int64_t observedNanos=0;};
   using Authentication=std::function<std::expected<std::optional<QByteArray>,storage::Error>(

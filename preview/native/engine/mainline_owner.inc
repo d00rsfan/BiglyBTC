@@ -88,7 +88,7 @@ std::shared_ptr<MainlinePortQueue> attachMainlinePort(lt::add_torrent_params& pa
 }
 static void retireMainlinePort(const std::shared_ptr<MainlinePortQueue>& queue) noexcept {if(queue){queue->retire();}}
 void retireMainlinePorts() noexcept {
-  cancelLibraryUdp();cancelLibraryHttp();libraryHttp.close();regularTrackerViews.clear();dormantTrackerReceipts.clear();
+  cancelLibraryUdp();cancelLibraryHttp();libraryHttp.close();regularTrackerViews.clear();stoppedPublishViews.clear();dormantTrackerReceipts.clear();
   for(auto& [key,value]:managed){(void)key;retireMainlinePort(value->mainlinePort);}
   for(auto& [key,value]:magnets){(void)key;retireMainlinePort(value->mainlinePort);}
 }
@@ -512,9 +512,14 @@ void advanceMainlineScrapes(Clock::time_point now) noexcept {
 // reducer; no DHT, lookup, PORT, announce or hidden torrent can be started here.
 std::map<std::uint64_t,std::uint64_t> regularTrackerSequences;
 void advanceRegularTrackers(Clock::time_point now)noexcept {
-  if(!libraryRegularTrackerMode()){regularTrackerViews.clear();dormantTrackerReceipts.clear();for(auto& [key,value]:managed){(void)key;value->activeUdpTrackerScope.reset();}return;}
+  if(!libraryRegularTrackerMode()){
+    if (const auto* request=libraryHttp.active();request&&request->publishedStopped) { cancelLibraryHttp(); }
+    if (const auto* request=libraryUdp.active();request&&request->publishedStopped) { cancelLibraryUdp(); }
+    regularTrackerViews.clear();stoppedPublishViews.clear();dormantTrackerReceipts.clear();for(auto& [key,value]:managed){(void)key;value->activeUdpTrackerScope.reset();}return;
+  }
   try{
     advanceLibraryUdp(now);advanceLibraryHttp(now);if(now<regularTrackerRefresh){return;}bool pending=false;const auto refreshDone=qScopeGuard([&]{regularTrackerRefresh=Clock::now()+(pending?100ms:10s);});
+    stoppedPublishViews.clear();
     if(!mainlineLease||!networkBinding||!networkBindingCurrent(*networkBinding)){cancelLibraryUdp();cancelLibraryHttp();regularTrackerViews.clear();dormantTrackerReceipts.clear();for(auto& [key,value]:managed){(void)key;value->activeUdpTrackerScope.reset();}return;}
     refreshActiveUdpTrackerCounts();
     std::vector<std::string> inventory;
@@ -536,7 +541,8 @@ void advanceRegularTrackers(Clock::time_point now)noexcept {
     std::vector<LibraryTrackerResponse> next;
     dormantTrackerReceipts.clear();
     for(auto target:*targets){
-      if(mainlineScrapes.revoked(target.hash)||!libraryHttpAdmissionCurrent(target)||!trackerSelectionSeed(target.hash)){continue;}
+      if(!libraryHttpAdmissionCurrent(target)||(!target.publishedStopped&&
+          (mainlineScrapes.revoked(target.hash)||!trackerSelectionSeed(target.hash)))){continue;}
       if(target.admission){
         const auto& value=*managed.at(target.hash.hex());auto& ring=*value.trackerResponse;
         if(!ring.sole()||!ring.drain()){continue;}
@@ -559,6 +565,10 @@ void advanceRegularTrackers(Clock::time_point now)noexcept {
       if(response==trackerResponses.end()||observed==libraryHttpObservedWall.end()||observed->second<0){continue;}
       const auto content=response->second->response();
       if(content.type!=core::QueueOriginalScrapeType::Unknown&&content.content){
+        if (target.publishedStopped) {
+          stoppedPublishViews.push_back({{target.hash,content,observed->second},target.trackerResponseKey});
+          continue;
+        }
         const auto stamp=libraryHttpObservedNanos.find(target.trackerResponseKey);
         const bool confirmed=stamp!=libraryHttpObservedNanos.end()&&dormantSeedDemand&&!target.admission
             &&target.hash.bytes().size()==20&&content.type==core::QueueOriginalScrapeType::Success
@@ -568,7 +578,7 @@ void advanceRegularTrackers(Clock::time_point now)noexcept {
       }
     }
     regularTrackerViews=std::move(next);
-  }catch(...){cancelLibraryUdp();cancelLibraryHttp();regularTrackerViews.clear();dormantTrackerReceipts.clear();for(auto& [key,value]:managed){(void)key;value->activeUdpTrackerScope.reset();}}
+  }catch(...){cancelLibraryUdp();cancelLibraryHttp();regularTrackerViews.clear();stoppedPublishViews.clear();dormantTrackerReceipts.clear();for(auto& [key,value]:managed){(void)key;value->activeUdpTrackerScope.reset();}}
 }
 
 bool currentDormantTracker(const core::TorrentHash& hash,const DormantTrackerReceipt& expected){

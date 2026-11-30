@@ -384,6 +384,103 @@ private slots:
     owner->revokeMainlineScrape(*saved.hash);QVERIFY(owner->libraryTrackerResponses().empty());QVERIFY(pump());QCOMPARE(server.requests,1);QVERIFY(inventory.unchanged()&&state.unchanged()&&statistics.unchanged()&&tables.unchanged());
     const auto closed=owner->close(std::chrono::steady_clock::now()+10s);QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased&&!closed.checkpointFailure);QVERIFY(watch.untouched());watch.stop();QCOMPARE(test::read(saved.payload+"/sample.bin"),payload);QVERIFY(saved.intact(false));auto reacquired=storage::ProfileLease::acquire(saved.native());QVERIFY(reacquired);
   }
+  void stoppedPublishUsesOnlyItsSavedPrimaryTracker_data() {
+    QTest::addColumn<int>("scenario");
+    QTest::newRow("HTTP-primary") << 0;
+    QTest::newRow("UDP-primary") << 1;
+    QTest::newRow("remove-while-held") << 2;
+    QTest::newRow("stopped-scrapes-disabled") << 3;
+    QTest::newRow("never-started") << 4;
+    QTest::newRow("explicit-never-started-override") << 5;
+    QTest::newRow("stopped-after-verified-progress") << 6;
+    QTest::newRow("I2P-only") << 7;
+    QTest::newRow("legacy-progress-without-skip-counts") << 8;
+  }
+  void stoppedPublishUsesOnlyItsSavedPrimaryTracker() {
+    QFETCH(int, scenario);
+    test::OwnedEngineFixture fixture(false);
+    HttpServer primary, alternate;
+    MixedTierUdp udp;
+    udp.hold = false;
+    udp.failed = false;
+    primary.hold = scenario == 2;
+    const auto url = scenario == 1 ? udp.url() : primary.url(true);
+    prepareDirectHttp(fixture, url, false, false, true);
+    const QByteArray key(reinterpret_cast<const char*>(fixture.hash->bytes().data()), 20);
+    primary.expectedHash = key;
+    primary.body = counts(*fixture.hash);
+    udp.expectedHash = key;
+    const auto trackerFile = fixture.profile + "/tracker.config";
+    test::write(trackerFile, "d8:torrentsld9:dateaddedi100e4:hash20:" + key + "7:passivei0e10:persistenti1e6:statusi3eeee");
+    auto state = core::Document::parse(test::read(fixture.stateFile).toStdString());
+    QVERIFY(state);
+    auto attrs = core::Document::parse(core::encodeValue(*state->find("attributes")).value());
+    QVERIFY(attrs);
+    if (scenario != 8) { QVERIFY(attrs->replaceValue("skipfss", "i0e")); }
+    if (scenario == 7) { QVERIFY(attrs->replaceValue("networks", "l3:I2Pe")); }
+    QVERIFY(state->replaceValue("attributes", attrs->serialize()));
+    const auto tier = [](const std::string& url) { return "l" + krpc::string(QByteArray::fromStdString(url)).toStdString() + "e"; };
+    QVERIFY(state->replaceValue("announce-list", "l" + tier(alternate.url(true)) + tier(url) + "e"));
+    test::write(fixture.stateFile, QByteArray::fromStdString(state->serialize()));
+    const auto inventoryFile = fixture.profile + "/downloads.config";
+    auto inventory = core::Document::parse(test::read(inventoryFile).toStdString());
+    QVERIFY(inventory);
+    auto row = core::Document::parse(core::encodeValue(inventory->find("downloads")->children.front()).value());
+    QVERIFY(row && row->replaceValue("state", "i70e"));
+    QVERIFY(row->replaceValue("downloaded", (scenario >= 4 && scenario <= 6) || scenario == 8 ? "i0e" : "i1000e"));
+    if (scenario == 6 || scenario == 8) { QVERIFY(row->replaceValue("completedbytes", "i65536e")); }
+    QVERIFY(inventory->replaceValue("downloads", "l" + row->serialize() + "e"));
+    test::write(inventoryFile, QByteArray::fromStdString(inventory->serialize()));
+    auto settings = core::Document::parse(directSettings(false).toStdString());
+    QVERIFY(settings);
+    if (scenario == 3) { QVERIFY(settings->replaceValue("Tracker Client Scrape Stopped Enable", "i0e")); }
+    if (scenario == 5) { QVERIFY(settings->replaceValue("Tracker Client Scrape Never Started Disable", "i0e")); }
+    test::write(fixture.profile + "/biglybt.config", QByteArray::fromStdString(settings->serialize()));
+
+    const auto lease = storage::ProfileLease::acquire(fixture.native());
+    QVERIFY(lease);
+    const auto purpose = scenario == 1 ? engine::SavedTrackerPurpose::RegularUdp : engine::SavedTrackerPurpose::RegularHttp;
+    const bool refused = scenario == 3 || scenario == 4 || scenario == 7;
+    const auto candidates = engine::readCurrentMainlineScrapeTargets(*lease, {}, true, nullptr, purpose);
+    QVERIFY(candidates && candidates->size() == (refused ? 0U : 1U));
+    if (!refused) { QVERIFY(candidates->front().publishedStopped && candidates->front().configuredTracker == url); }
+
+    const SavedBytes stateBefore(fixture.stateFile), inventoryBefore(inventoryFile);
+    PayloadWatch watch(fixture);
+    auto owner = engine::PersistentSession::create({8931,8932,8933});
+    QVERIFY(owner);
+    auto network = directPolicy(false);
+    network.udpTrackers = scenario == 1;
+    QVERIFY((*owner)->configureNetwork(network) && (*owner)->configureMainlineBootstrap({}) && (*owner)->startIdle(*lease));
+    QVERIFY((*owner)->poll());
+    if (refused) {
+      QTest::qWait(150);
+      QVERIFY((*owner)->poll());
+      QCOMPARE(primary.connections + udp.connects + alternate.connections, 0);
+    } else if (scenario == 2) {
+      QTRY_VERIFY_WITH_TIMEOUT((*owner)->poll() && primary.requests == 1, 20000);
+      test::write(trackerFile, "d8:torrentslee");
+      QVERIFY((*owner)->poll());
+      primary.release();
+      QVERIFY((*owner)->poll());
+      QVERIFY(!(*owner)->publishedTrackerResponse(*fixture.hash));
+    } else {
+      QTRY_VERIFY_WITH_TIMEOUT((*owner)->poll() && (*owner)->publishedTrackerResponse(*fixture.hash), 22000);
+      const auto view = (*owner)->publishedTrackerResponse(*fixture.hash);
+      QVERIFY(view->response.content);
+      QCOMPARE(view->response.content->seeds, scenario == 1 ? 7 : 5);
+      QCOMPARE(view->response.content->peers, scenario == 1 ? 8 : 6);
+      test::write(trackerFile, "d8:torrentslee");
+      QVERIFY(!(*owner)->publishedTrackerResponse(*fixture.hash));
+    }
+    QCOMPARE(alternate.connections, 0);
+    QVERIFY(primary.failure.isEmpty() && udp.failure.isEmpty());
+    QVERIFY((*owner)->managedDownloads().empty() && (*owner)->pendingMagnets().empty());
+    QVERIFY((*owner)->libraryTrackerResponses().empty() && (*owner)->savedTrackerSwarms().empty());
+    QVERIFY(watch.untouched() && stateBefore.unchanged() && inventoryBefore.unchanged());
+    const auto closed = (*owner)->close(std::chrono::steady_clock::now() + 10s);
+    QVERIFY(closed.sessionJoined && closed.retirement.storageReleased && !closed.checkpointFailure);
+  }
   void directAdmittedTrackerUsesActualAnnounceOrSavedTrustWithoutMainline_data(){
     QTest::addColumn<bool>("encrypted");QTest::newRow("DHT-disabled-healthy-announce-no-redundant-scrape")<<false;QTest::newRow("private-HTTPS-saved-JKS-regular-scrape")<<true;
   }

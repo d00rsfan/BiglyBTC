@@ -43,6 +43,11 @@ void observeLibraryHttpTime(const std::string& key,const core::QueueTrackerTermi
     libraryHttpObservedNanos.insert_or_assign(key,stamp);libraryHttpObservedWall.insert_or_assign(key,terminal.observedWallMillis);}
 }
 std::vector<LibraryTrackerResponse> regularTrackerViews;
+struct StoppedPublishObservation {
+  LibraryTrackerResponse view;
+  std::string responseKey;
+};
+std::vector<StoppedPublishObservation> stoppedPublishViews;
 struct DormantTrackerReceipt {
   std::string key, scope;
   std::int64_t stamp, wallMillis;
@@ -203,11 +208,11 @@ bool libraryHttpAuthorise(const detail::LibraryHttpTracker::Request& request) no
   try{
     if(!mainlineLease||!networkBinding||!network||network->mode!=NetworkMode::Normal||!network->httpTrackers
         ||(request.regularAuthority?!libraryHttpRegularMode():(!mainline||!network->dht||network->proxy.kind!=NetworkProxyKind::None))||!networkBindingCurrent(*networkBinding)
-        ||mainlineScrapes.revoked(request.hash)){return false;}
+        ||(!request.publishedStopped&&mainlineScrapes.revoked(request.hash))){return false;}
     auto fresh=request.regularAuthority?regularHttpTargets(nullptr,true,&request.hash):readCurrentMainlineScrapeTargets(*mainlineLease,{},true,nullptr,SavedTrackerPurpose::MainlineBackup,&request.hash);if(!fresh){return false;}
     const auto row=std::ranges::find(*fresh,request.hash,&SavedMainlineScrapeTarget::hash);
     const auto target=row==fresh->end()?std::nullopt:selectConfiguredMainlineTracker(*row,request.responseKey);
-    if(!target||!libraryHttpAdmissionCurrent(*target)||target->scope!=request.scope){return false;}
+    if(!target||target->publishedStopped!=request.publishedStopped||!libraryHttpAdmissionCurrent(*target)||target->scope!=request.scope){return false;}
     const auto route=detail::libraryHttpRoute(networkBinding->effective,target->configuredTracker);
     const auto config=detail::libraryHttpConfiguration(*mainlineLease,route&&route->scrape.scheme()=="https",nullptr,&networkBinding->effective);
     return route&&config&&detail::libraryHttpRouteScope(*route,config->scope)==request.configuration;
@@ -221,7 +226,7 @@ std::expected<std::optional<QByteArray>,storage::Error> libraryHttpAuthenticate(
     auto targets=request.regularAuthority?regularHttpTargets(nullptr,true,&request.hash):readCurrentMainlineScrapeTargets(*mainlineLease,{},true,nullptr,SavedTrackerPurpose::MainlineBackup,&request.hash);if(!targets){return changed();}
     const auto row=std::ranges::find(*targets,request.hash,&SavedMainlineScrapeTarget::hash);
     const auto target=row==targets->end()?std::nullopt:selectConfiguredMainlineTracker(*row,request.responseKey);
-    if(!target||!libraryHttpAdmissionCurrent(*target)||target->scope!=request.scope){return changed();}
+    if(!target||target->publishedStopped!=request.publishedStopped||!libraryHttpAdmissionCurrent(*target)||target->scope!=request.scope){return changed();}
     const auto base=detail::libraryHttpRoute(networkBinding->effective,target->configuredTracker);if(!base){return changed();}
     std::optional<storage::ConfigFile> snapshot;
     auto config=detail::libraryHttpConfiguration(*mainlineLease,base->scrape.scheme()=="https",&snapshot,&networkBinding->effective);
@@ -263,7 +268,8 @@ bool prepareLibraryHttp(SavedMainlineScrapeTarget& target,std::int64_t now,bool&
   if(dispatch&&!libraryHttp.active()&&!libraryUdp.active()&&(regularPoll?
       found->second->regularPollDue(now,dormantTrackerActivation(target,regularAuthority)):found->second->regularDue(now))){
     if(libraryHttpNonce==UINT64_MAX){return false;}
-    detail::LibraryHttpTracker::Request request{target.hash,target.trackerResponseKey,target.scope,configuration,++libraryHttpNonce,regularAuthority};
+    detail::LibraryHttpTracker::Request request{target.hash,target.trackerResponseKey,target.scope,configuration,
+        ++libraryHttpNonce,regularAuthority,target.publishedStopped};
     const auto wall=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const DormantRequest dormantRequest{DormantTransport::Http,request.nonce};
     if(dormantSeedDemand&&regularAuthority&&target.privateV1){

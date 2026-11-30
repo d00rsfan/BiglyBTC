@@ -309,7 +309,7 @@ void SavedServicePage::ready(SavedPageSource source, bool listPresent, std::size
 
 SavedHostingPage::SavedHostingPage(QWidget* parent)
     : SavedServicePage(QStringLiteral("saved-hosting-page"), tr("My Tracker"),
-          tr("Saved tracker.config data only. This page does not start or control a tracker service."), parent),
+          tr("Select a tracker record to see its available runtime status."), parent),
       model_(new SavedHostingModel(this)) {
   installModel(model_);
   initialColumnWidth(table(), 1, tr("Statistics backup"));

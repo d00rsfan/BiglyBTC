@@ -34,7 +34,47 @@ ui::PublicationCatalogPresentation SessionBridge::readPublicationCatalog(ui::Pub
  auto p=std::make_shared<ui::PublicationCatalogPacket>();p->key=key;p->generation=key.request;
  if(!host_||key.session!=host_->columnLayoutSession){p->warning=tr("Profile changed");return p;}p->normal=host_->normalNetwork&&!host_->fileRecoveryRequired&&!host_->recoveryDrainStarted&&!host_->privateOnly()&&!host_->coexistence();
  if(key.kind==ui::PublicationKind::Shares){auto actual=take(host_->sharing().catalog(host_->lease,key.session));host_->shareCatalog.emplace(std::move(actual));host_->shareCatalogUi=key.request;const auto& catalog=*host_->shareCatalog;p->shares=catalog.source;p->source=publicationSource(catalog.sourceKind);p->needsReview=catalog.needsRecovery;p->warning=text(catalog.warning);quint64 id=0;for(const auto& row:catalog.rows){const auto owned=std::ranges::any_of(host_->publishedShares,[&](const auto& v){return v.second->description().selected.file==row.selected.file&&v.second->description().selected.cacheFile==row.selected.cacheFile;});p->rows.push_back({++id,static_cast<quint64>(row.selected.sourceIndex),row.available,false,owned,row.removable,text(row.refusal)});}auto tracker=take(host_->tracker().catalog(host_->lease,key.session));p->listenerRunning=tracker.listener.running;p->runtime=trackerObservation(tracker);if(tracker.listener.endpoint){p->announceUrl=text(tracker.listener.endpoint->announceUrl);}}
- else{auto actual=take(host_->tracker().catalog(host_->lease,key.session));host_->trackerCatalog.emplace(std::move(actual));host_->trackerCatalogUi=key.request;const auto& catalog=*host_->trackerCatalog;if(catalog.saved){p->hosting=std::make_shared<const core::SavedHosting>(*catalog.saved);}p->source=publicationSource(catalog.sourceKind);p->needsReview=catalog.needsReview;p->warning=text(catalog.failure);p->listenerRunning=catalog.listener.running;p->runtime=trackerObservation(catalog);if(catalog.listener.endpoint){p->announceUrl=text(catalog.listener.endpoint->announceUrl);}if(catalog.configuredEndpoint){p->configuredBind=text(catalog.configuredEndpoint->numericBind);p->configuredPort=catalog.configuredEndpoint->port;}quint64 id=0;for(const auto& row:catalog.rows){auto reason=text(row.reason);if(row.runtime){if(!reason.isEmpty()){reason+=QStringLiteral("\n");}reason+=tr("Actual owned runtime at last refresh: %1 seeds, %2 leechers; %3 announces, %4 scrapes.").arg(row.runtime->seeds).arg(row.runtime->leechers).arg(row.runtime->announces).arg(row.runtime->scrapes);}p->rows.push_back({++id,static_cast<quint64>(row.key.sourceIndex),row.eligible,row.eligible&&!row.serving,row.serving,row.eligible,std::move(reason)});}}
+ else {
+   auto actual = take(host_->tracker().catalog(host_->lease, key.session));
+   host_->trackerCatalog.emplace(std::move(actual));
+   host_->trackerCatalogUi = key.request;
+   const auto& catalog = *host_->trackerCatalog;
+   if (catalog.saved) { p->hosting = std::make_shared<const core::SavedHosting>(*catalog.saved); }
+   p->source = publicationSource(catalog.sourceKind);
+   p->needsReview = catalog.needsReview;
+   p->warning = text(catalog.failure);
+   p->listenerRunning = catalog.listener.running;
+   p->runtime = trackerObservation(catalog);
+   if (catalog.listener.endpoint) { p->announceUrl = text(catalog.listener.endpoint->announceUrl); }
+   if (catalog.configuredEndpoint) {
+     p->configuredBind = text(catalog.configuredEndpoint->numericBind);
+     p->configuredPort = catalog.configuredEndpoint->port;
+   }
+   quint64 id = 0;
+   for (const auto& row : catalog.rows) {
+     auto reason = text(row.reason);
+     if (row.published && p->normal && host_->engine && catalog.saved) {
+       const auto& savedRow = catalog.saved->records.at(row.key.sourceIndex);
+       const auto hash = core::TorrentHash::parse(*savedRow.hash);
+       const auto observed = hash ? host_->engine->publishedTrackerResponse(*hash) : std::nullopt;
+       if (observed && observed->response.content) {
+         const auto& counts = *observed->response.content;
+         if (observed->response.type == core::QueueOriginalScrapeType::Success && counts.seeds >= 0 && counts.peers >= 0) {
+           reason = tr("Remote tracker at last scrape: %1 seeds, %2 leechers.").arg(counts.seeds).arg(counts.peers);
+         } else if (observed->response.type == core::QueueOriginalScrapeType::Error) {
+           reason = tr("The remote tracker scrape failed.");
+         }
+       }
+     }
+     if (row.runtime) {
+       if (!reason.isEmpty()) { reason += QLatin1Char('\n'); }
+       reason += tr("Actual owned runtime at last refresh: %1 seeds, %2 leechers; %3 announces, %4 scrapes.")
+           .arg(row.runtime->seeds).arg(row.runtime->leechers).arg(row.runtime->announces).arg(row.runtime->scrapes);
+     }
+     p->rows.push_back({++id, static_cast<quint64>(row.key.sourceIndex), row.eligible,
+         row.eligible && !row.serving, row.serving, row.eligible || row.published, std::move(reason)});
+   }
+ }
  return p;
 }
 bool SessionBridge::publicationCatalog(ui::PublicationCatalogKey key){if(profileClosed_||closingSession_||busy_||guiPublicationCatalog_||!key.session||!key.page||!key.request||key.session!=publishedColumnLayoutSession_){return false;}guiPublicationCatalog_=key;QPointer<SessionBridge> alive(this);const auto accepted=dispatch([this,key](std::stop_token stop){auto p=std::make_shared<ui::PublicationCatalogPacket>();p->key=key;try{checkpoint(stop);if(!host_||host_->columnLayoutSession!=key.session||key.request<=host_->publicationLastRequest){throw Failure{{storage::ErrorCode::Conflict,"Service catalog request is stale"}};}host_->publicationLastRequest=key.request;p=std::make_shared<ui::PublicationCatalogPacket>(*readPublicationCatalog(key));}catch(const Failure& e){p->warning=text(e.error.message);}catch(...){p->warning=tr("Owned service catalog could not be read");}QMetaObject::invokeMethod(this,[this,p]{QPointer<SessionBridge> guard(this);finishPublicationDispatch();if(guard){deliverPublicationCatalog(p);}},Qt::QueuedConnection);},false);if(alive&&!accepted){guiPublicationCatalog_.reset();}return accepted;}
@@ -139,7 +179,7 @@ bool SessionBridge::publicationCommand(ui::PublicationCommand command){
     beginSharePublication(take(std::move(retained)), *p, token, savedMutationEntered);
     host_->publicationCommand=command;
    }else{throw Failure{{storage::ErrorCode::Unsupported,"Unsupported share action"}};}
-  }else{if(!host_->trackerCatalog||!command.row||command.row>host_->trackerCatalog->rows.size()){throw Failure{{storage::ErrorCode::Conflict,"The selected tracker key is stale"}};}const auto row=host_->trackerCatalog->rows[static_cast<std::size_t>(command.row-1)].key;if(command.key.action==A::StartHost){static_cast<void>(take(host_->tracker().start(host_->lease,command.key.session,row,token)));}else if(command.key.action==A::StopHost){static_cast<void>(take(host_->tracker().stop(host_->lease,command.key.session,row,token)));}else if(command.key.action==A::RemoveHost){static_cast<void>(take(host_->tracker().remove(host_->lease,command.key.session,row,token)));}else{throw Failure{{storage::ErrorCode::Unsupported,"Unsupported tracker action"}};}p->state=ui::PublicationState::Completed;p->message=tr("Actual tracker registration updated.");}
+  }else{if(!host_->trackerCatalog||!command.row||command.row>host_->trackerCatalog->rows.size()){throw Failure{{storage::ErrorCode::Conflict,"The selected tracker key is stale"}};}const auto row=host_->trackerCatalog->rows[static_cast<std::size_t>(command.row-1)].key;if(command.key.action==A::StartHost){static_cast<void>(take(host_->tracker().start(host_->lease,command.key.session,row,token)));}else if(command.key.action==A::StopHost){static_cast<void>(take(host_->tracker().stop(host_->lease,command.key.session,row,token)));}else if(command.key.action==A::RemoveHost){static_cast<void>(take(host_->tracker().remove(host_->lease,command.key.session,row,token)));}else{throw Failure{{storage::ErrorCode::Unsupported,"Unsupported tracker action"}};}p->committed=true;p->state=ui::PublicationState::Completed;p->message=tr("Actual tracker registration updated.");}
  }catch(const Failure& e){p->state=e.error.code==storage::ErrorCode::Cancelled?ui::PublicationState::Cancelled:ui::PublicationState::Rejected;p->message=text(e.error.message);if(p->committed){p->message=tr("Accepted saved library/share changes are retained. This action did not finish: %1").arg(p->message);}notePublicationUncertainty(*p);}catch(...){p->message=tr("Owned publication action failed; inspect recovery state before retrying.");}
  if(p->state==ui::PublicationState::Rejected||p->state==ui::PublicationState::Cancelled||p->state==ui::PublicationState::NeedsReview){
   if(savedMutationEntered&&p->state!=ui::PublicationState::Cancelled){p->uncertain=true;p->state=ui::PublicationState::NeedsReview;}
