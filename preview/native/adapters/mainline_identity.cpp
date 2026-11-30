@@ -297,15 +297,40 @@ std::expected<OriginalMainlineIdentity, Error> OriginalMainlineIdentity::createM
   try {
     auto ownership = lease.retain(); if (!ownership) { return std::unexpected(ownership.error()); }
     const ProfileLease& held = **ownership;
-    auto source = load(held, std::move(pluginDirectory), true);
+    auto source = load(held, pluginDirectory, true);
     if (!source) { return std::unexpected(source.error()); }
     if (source->snapshot().state != OriginalMainlineIdentityState::Missing) {
       return error(ErrorCode::Conflict, "Original Mainline first creation requires an absent primary");
     }
-    const auto& captured = *source->impl_;
-    if (captured.plugins.get() == detail::InvalidStateHandle || captured.directory.get() == detail::InvalidStateHandle) {
-      return error(ErrorCode::Missing, "Original Mainline first creation requires existing plugin directories");
+    if (source->impl_->directory.get() == detail::InvalidStateHandle) {
+      auto parent = held.directoryHandle();
+      if (!fileop::nonOwnerWritesBlocked(parent)) {
+        return error(ErrorCode::UnsafePath, "Original Mainline creation profile must not allow other writers");
+      }
+      StateDescriptor createdPlugins;
+      if (source->impl_->plugins.get() == detail::InvalidStateHandle) {
+        auto created = detail::createDirectoryAt(parent, "plugins");
+        if (!created) { return std::unexpected(created.error()); }
+        if (auto synced = detail::syncStateDirectory(parent); !synced) { return std::unexpected(synced.error()); }
+        createdPlugins = std::move(*created);
+        parent = createdPlugins.get();
+      } else {
+        parent = source->impl_->plugins.get();
+      }
+      if (!fileop::nonOwnerWritesBlocked(parent)) {
+        return error(ErrorCode::UnsafePath, "Original Mainline creation directory must not allow other writers");
+      }
+      auto created = detail::createDirectoryAt(parent, platform::pathFromUtf8(source->snapshot().pluginDirectory));
+      if (!created) { return std::unexpected(created.error()); }
+      if (auto synced = detail::syncStateDirectory(parent); !synced) { return std::unexpected(synced.error()); }
+      source = load(held, pluginDirectory, true);
+      if (!source) { return std::unexpected(source.error()); }
+      if (source->snapshot().state != OriginalMainlineIdentityState::Missing
+          || source->impl_->directory.get() == detail::InvalidStateHandle) {
+        return error(ErrorCode::Conflict, "Original Mainline identity appeared during first creation");
+      }
     }
+    const auto& captured = *source->impl_;
     const auto parent = captured.directory.get();
     const bool protectedDirectories = fileop::nonOwnerWritesBlocked(held.directoryHandle())
         && fileop::nonOwnerWritesBlocked(captured.plugins.get()) && fileop::nonOwnerWritesBlocked(parent);

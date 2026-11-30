@@ -202,6 +202,7 @@ std::shared_ptr<const storage::ProfileLease> mainlineOriginalLease;
 // Explicit numeric service/Host callers keep their established route contract.
 std::optional<MainlineBindCapture> mainlineBindCapture;
 std::optional<NetworkPolicy> mainlineResolvedPolicy;
+std::optional<Clock::time_point> mainlineRebindAt;
 struct OriginalBindSource {NetworkPolicy policy;MainlineBindOptions options;};
 std::expected<OriginalBindSource,storage::Error> originalBindSource() const {
   if(!mainlineOriginalLease||!network){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Original Mainline bind source has no held profile"});}
@@ -229,9 +230,7 @@ bool sameOriginalBindPolicy(const NetworkPolicy& fresh) const {
       &&fresh.mainlineOriginalAutostart6==network->mainlineOriginalAutostart6
       &&fresh.mainlineMultihoming4==network->mainlineMultihoming4&&fresh.mainlineMultihoming6==network->mainlineMultihoming6;
 }
-std::expected<void,storage::Error> currentMainlineBind() const {
-  if(!mainlineBindCapture){return {};}
-  auto valid=mainlineBindCapture->validate();if(!valid){return valid;}
+std::expected<void,storage::Error> validateOriginalMainlineBindSource() const {
   auto source=originalBindSource();if(!source){return std::unexpected(source.error());}
   if(!sameOriginalBindPolicy(source->policy)||source->options!=mainlineBindCapture->options()){
     return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Original Mainline bind settings changed"});
@@ -244,9 +243,19 @@ std::expected<void,storage::Error> currentMainlineBind() const {
 #endif
 }
 bool checkMainlineBind() {
-  auto current=currentMainlineBind();if(current){return true;}
+  if (!mainlineBindCapture) { return true; }
+  auto current = validateOriginalMainlineBindSource();
+  bool rebind = false;
+  if (current) {
+    current = mainlineBindCapture->validate();
+    if (current) { return true; }
+    rebind = current.error().code == storage::ErrorCode::Conflict;
+  }
   mainlineStatus.failure=current.error();mainlineStatus.state=MainlineDiscoveryStatus::State::Unavailable;
-  silenceMainlinePorts();closeMainline();return false;
+  silenceMainlinePorts();
+  closeMainline(rebind);
+  if (rebind) { mainlineRebindAt = Clock::now() + 1s; }
+  return false;
 }
 
 void observeOriginalMainline() noexcept {
@@ -257,7 +266,7 @@ void observeOriginalMainline() noexcept {
   mainlineStatus.originalIdentityAdoptions=observed.originalIdentityAdoptions;
   mainlineStatus.originalIdentityRetirements=observed.originalIdentityRetirements;
 }
-void closeMainline() noexcept {
+void closeMainline(bool retainBindSource = false) noexcept {
   mainlineStatus.admittedScrapeCandidates.clear();
   if(mainline){
     try{const auto closed=mainline->close();observeOriginalMainline();
@@ -265,6 +274,8 @@ void closeMainline() noexcept {
     catch(...){try{mainlineStatus.failure=storage::Error{storage::ErrorCode::Io,"Original Mainline service join could not be acknowledged"};}catch(...){}}
     mainline.reset(); // Joins before releasing the source/SAME-OFD token below.
   }
+  if (retainBindSource) { return; }
+  mainlineRebindAt.reset();
   if(mainlineLease==mainlineOriginalLease.get()){mainlineLease=regularTrackerLease.get();}
   mainlineBindCapture.reset();mainlineResolvedPolicy.reset();
   mainlineOriginalSource.reset();mainlineOriginalLease.reset();
@@ -635,6 +646,7 @@ void startMainline() noexcept {
     mainlineStatus.checkpointLoaded=!options.restoredState.empty();
     mainlineStatus.legacyHints=options.restoredNodes.size();
     mainlineStatus.state=MainlineDiscoveryStatus::State::Running;
+    mainlineStatus.failure.reset();
     mainlineCheckpointNext=Clock::now()+5min;
   } catch (...) {
     silenceMainlinePorts();closeMainline(); mainlineStatus.state=MainlineDiscoveryStatus::State::Unavailable;
@@ -656,6 +668,35 @@ void persistMainline() noexcept {
     try { mainlineStatus.checkpointFailure=storage::Error{storage::ErrorCode::Io,"Optional Mainline checkpoint failed; original data preserved"}; } catch (...) {}
   }
 }
+void rebindMainline(Clock::time_point now) {
+  if (!mainlineRebindAt || now < *mainlineRebindAt) { return; }
+  mainlineRebindAt = now + 1s;
+  const auto source = validateOriginalMainlineBindSource();
+  if (!source) {
+    mainlineStatus.failure = source.error();
+    closeMainline();
+    return;
+  }
+  auto capture = MainlineBindCapture::capture(*mainlineOriginalLease, *network, mainlineBindCapture->options());
+  if (!capture) { mainlineStatus.failure = capture.error(); return; }
+  auto resolved = projectMainlineBindPlan(*network, capture->plan());
+  if (!resolved) { mainlineStatus.failure = resolved.error(); return; }
+  mainlineBindCapture.emplace(std::move(*capture));
+  mainlineResolvedPolicy.emplace(std::move(*resolved));
+  mainlineCheckpoint.reset();
+  startMainline();
+  if (!mainline) { return; }
+  mainlineRebindAt.reset();
+  mainlineActive.clear();
+  mainlinePortProgress = 0;
+  mainlineScrapeRefresh = {};
+  if (const auto round = mainlineScrapes.active()) {
+    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    mainlineScrapes.completed(*round, {}, {}, millis, 0);
+  }
+  for (auto& [key, value] : managed) { (void)key; value->mainlineNext = now; }
+  for (auto& [key, value] : magnets) { (void)key; value->mainlineNext = now; }
+}
 bool discoverable(const Managed& value) const {
   return value.status.retained && !value.stop && !value.removing && !value.manualPaused
       && !value.policyHeld && !value.status.verificationHeld && !value.status.recheck && value.handle.is_valid()
@@ -670,8 +711,9 @@ bool discoverable(const Magnet& value) const {
 void advanceMainline() noexcept {
   if(closingAdmission||poisoned||closed){return;}
   advanceRegularTrackers(Clock::now());
-  if (!mainline) { return; }
   try {
+    if (!mainline) { rebindMainline(Clock::now()); }
+    if (!mainline) { return; }
     if(!checkMainlineBind()){return;}
     const auto now=Clock::now();
     if (now>=mainlineCheckpointNext) { persistMainline(); mainlineCheckpointNext=now+5min; }

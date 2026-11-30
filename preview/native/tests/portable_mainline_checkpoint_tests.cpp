@@ -139,6 +139,17 @@ void discoverAndRecoverOriginalIdentity() {
   const auto duplicate = s::OriginalMainlineIdentity::createMissing(*profile.lease, discovered);
   check(!duplicate && duplicate.error().code == s::ErrorCode::Conflict, "Original Mainline identity was replaced");
 }
+
+void createOriginalIdentityInFreshProfile() {
+  Fixture profile;
+  const auto metadata = profile.path / "plugins" / "mldht" / "baseID.config";
+  check(!fs::exists(profile.path / "plugins"), "Fresh profile already has plugin state");
+  const auto created = take(s::OriginalMainlineIdentity::createMissing(*profile.lease, "mldht"));
+  check(created.snapshot().state == s::OriginalMainlineIdentityState::Imported && fs::is_regular_file(metadata),
+      "Create original Mainline state in a fresh profile");
+  const auto reopened = take(s::OriginalMainlineIdentity::load(*profile.lease, "mldht"));
+  check(reopened.snapshot().originalBytes == created.snapshot().originalBytes, "First-launch identity must survive reopen");
+}
 #endif
 
 }
@@ -149,6 +160,7 @@ int main() {
     readLegacyWithoutModification();
 #ifdef BIGLYBTC_TEST_MAINLINE_IDENTITY
     discoverAndRecoverOriginalIdentity();
+    createOriginalIdentityInFreshProfile();
 #endif
     return 0;
   } catch (const std::exception& error) {

@@ -18,6 +18,7 @@ using namespace biglybtc::engine;
 namespace {
 int interfaceCalls=0,socketCalls=0;
 bool useInjectedInterface=false;
+std::uint32_t injectedIpv4=0x08080808;
 ifaddrs injected{};sockaddr_in injectedAddress{};
 void require(bool ok,const char* message){if(!ok){throw std::runtime_error(message);}}
 MainlineBindOptions options(){MainlineBindOptions o;o.pluginDirectory="mldht";o.originalBinds={"0.0.0.0"};return o;}
@@ -136,6 +137,14 @@ void captureRetainsActualLeaseAndRejectsReplacementBeforeAnyResample(){
   struct Inject {Inject(){useInjectedInterface=true;interfaceCalls=0;socketCalls=0;}~Inject(){useInjectedInterface=false;}} inject;
   auto capture=MainlineBindCapture::capture(*borrowed,policy,o);require(capture.has_value(),"Injected interface capture, actual retained lease");
   require(capture->plan().families[0].bindings.size()==1&&socketCalls==0,"Multihome capture never probes route");
+  injectedIpv4=0xc0000209;
+  const auto changed=capture->validate();
+  require(!changed&&changed.error().code==storage::ErrorCode::Conflict,"A changed multihome address invalidates the old plan");
+  const auto refreshed=MainlineBindCapture::capture(*borrowed,policy,o);
+  require(refreshed.has_value()&&refreshed->validate().has_value(),"The same lease can capture the replacement address");
+  const auto binding=projectMainlineBindPlan(policy,refreshed->plan());
+  require(binding.has_value()&&binding->bindAddresses==std::vector<std::string>{"192.0.2.9"},"The replacement plan binds exactly the new address");
+  injectedIpv4=0x08080808;
   borrowed.reset();require(capture->validate().has_value(),"Caller object destruction preserves SAME OFD");
   auto excluded=storage::ProfileLease::acquire(root.path);require(!excluded&&excluded.error().code==storage::ErrorCode::Busy,"Capture retains actual exclusion");
   std::filesystem::rename(root.path/".azlock",root.path/".retained-lock");
@@ -150,7 +159,7 @@ extern "C" void __real_freeifaddrs(ifaddrs*);
 extern "C" unsigned __real_if_nametoindex(const char*);
 extern "C" int __wrap_getifaddrs(ifaddrs** out){
   ++interfaceCalls;if(!useInjectedInterface){errno=EIO;return -1;}
-  injectedAddress={};injectedAddress.sin_family=AF_INET;injectedAddress.sin_addr.s_addr=htonl(0x08080808);
+  injectedAddress={};injectedAddress.sin_family=AF_INET;injectedAddress.sin_addr.s_addr=htonl(injectedIpv4);
   injected={};injected.ifa_name=const_cast<char*>("fixture0");injected.ifa_flags=IFF_UP;injected.ifa_addr=reinterpret_cast<sockaddr*>(&injectedAddress);*out=&injected;return 0;
 }
 extern "C" void __wrap_freeifaddrs(ifaddrs* list){if(list!=&injected){__real_freeifaddrs(list);}}
