@@ -508,6 +508,34 @@ std::expected<std::string,SubscriptionSeedError> DiscoveredSubscriptionPublicati
   return encodeSubscriptionPresence(presence_,0);
 }
 
+std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError>
+DiscoveredSubscriptionPublication::verifyAnonymousDefinition(
+    const std::array<char,10>& shortId,std::string_view definition) try {
+  if (definition.size()>MaxBytes) { return std::unexpected(Error::Limit); }
+  const core::Limits limits{MaxBytes,MaxBytes,4096,32};
+  const auto body=core::Document::parse(std::string(definition),limits);
+  const auto* content=body?subscriptionBodyContent(*body):nullptr;
+  const auto* details=content?content->find("details"):nullptr;
+  if (!details||!core::encodeValue(body->root(),limits)) { return std::unexpected(Error::Malformed); }
+  const auto hash=bytes(*content,"hash");
+  const auto signature=bytes(*content,"sig");
+  const auto size=integer(*content,"size").value_or(0);
+  const auto version=integer(*details,"version").value_or(0);
+  if (!hash||hash->size()!=Hash{}.size()||!signature||size<=0||
+      size>static_cast<std::int64_t>(MaxBytes)||version<=0||version>MaxVersion) {
+    return std::unexpected(Error::Malformed);
+  }
+  Hash publicationHash;
+  std::ranges::copy(*hash,publicationHash.begin());
+  auto presence=signedPresence(shortSubscriptionId(std::span(shortId)),*signature,publicationHash,
+      static_cast<std::uint32_t>(version),static_cast<std::uint32_t>(size));
+  if (!presence) { return std::unexpected(presence.error()); }
+  DiscoveredSubscriptionPublication publication(shortId,std::move(*presence));
+  const auto verified=publication.verifyPayload(definition,true);
+  if (!verified) { return std::unexpected(verified.error()); }
+  return publication;
+} catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
+
 bool DiscoveredSubscriptionPublication::matchesAssociation(const SubscriptionAssociationHint& hint) const noexcept {
   return shortId_==hint.shortId&&presence_.version==hint.version;
 }

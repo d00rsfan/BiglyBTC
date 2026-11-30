@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 constexpr std::string_view DiscoverySchema="BiglyBTC.Subscription.Discovery.V1";
+constexpr std::string_view PlatformDiscoverySchema="BiglyBTC.Subscription.Discovery.V2";
 struct DiscoveryIntent {
   DiscoveredSubscriptionPublication publication;
   std::string definition;
@@ -7,6 +8,7 @@ struct DiscoveryIntent {
   std::string directoryIdentity;
   std::int64_t added;
   std::int32_t random;
+  std::optional<std::int32_t> platformPopularity;
 };
 
 struct DiscoveryPlan {
@@ -60,7 +62,8 @@ std::expected<DiscoveryPlan,E> planDiscovery(const DiscoveryIntent& intent) {
       {"public_key",bString(*publicKey)},{"version",bInteger(identity.version)},
       {"az_version",bInteger(format?format->integer:1)},{"is_public","i1e"},{"is_anonymous","i1e"},
       {"hash",bString(hash)},{"sig",bString(signature->bytes)},{"sig_data_size",bInteger(intent.publication.signedSize())},
-      {"add_type","i3e"},{"add_time",bInteger(intent.added)},{"subscribed","i0e"},{"pop","i-1e"},
+      {"add_type","i3e"},{"add_time",bInteger(intent.added)},{"subscribed","i0e"},
+      {"pop",bInteger(intent.platformPopularity.value_or(-1))},
       {"rand",bInteger(intent.random)},{"hupv","i0e"},{"sp","i0e"},{"spo","i0e"},{"history","de"}});
   auto configuration=*index->source;
   auto list=configuration.originalBytes().substr(entries.begin,entries.end-entries.begin-1);
@@ -75,37 +78,63 @@ std::expected<DiscoveryPlan,E> planDiscovery(const DiscoveryIntent& intent) {
 }
 
 std::expected<std::string,E> serializeDiscovery(const DiscoveryIntent& intent) {
-  const auto association=encodeSubscriptionAssociationHint(intent.publication.associationIdentity());
-  const auto publication=intent.publication.encodePublication();
-  if (!association||!publication) { return std::unexpected(E::Malformed); }
-  return bDictionary({{"schema",bString(DiscoverySchema)},{"definition",bString(intent.definition)},
+  const auto identity=intent.publication.associationIdentity();
+  std::map<std::string,std::string> fields{{"definition",bString(intent.definition)},
       {"configuration",intent.oldConfiguration?bString(*intent.oldConfiguration):"i0e"},
       {"configuration_backup",intent.configurationBackup?bString(*intent.configurationBackup):"i0e"},
       {"directory",bString(intent.directoryIdentity)},{"added",bInteger(intent.added)},
-      {"random",bInteger(intent.random)},{"association",bString({association->data(),association->size()})},
-      {"publication",bString(*publication)}});
+      {"random",bInteger(intent.random)}};
+  if (intent.platformPopularity) {
+    fields["schema"]=bString(PlatformDiscoverySchema);
+    fields["short_id"]=bString({identity.shortId.data(),identity.shortId.size()});
+    fields["popularity"]=bInteger(*intent.platformPopularity);
+  } else {
+    const auto association=encodeSubscriptionAssociationHint(identity);
+    const auto publication=intent.publication.encodePublication();
+    if (!association||!publication) { return std::unexpected(E::Malformed); }
+    fields["schema"]=bString(DiscoverySchema);
+    fields["association"]=bString({association->data(),association->size()});
+    fields["publication"]=bString(*publication);
+  }
+  return bDictionary(fields);
 }
 
-std::expected<DiscoveryIntent,E> parseDiscovery(const core::Document& document) {
+std::expected<DiscoveryIntent,E> parseDiscovery(const core::Document& document,bool platform) {
   if (document.root().type!=core::Node::Type::Dictionary||document.root().children.size()!=18||
       !unique(document.root())) { return std::unexpected(E::Malformed); }
   const auto* definition=document.find("definition");
-  const auto* association=document.find("association");
-  const auto* publication=document.find("publication");
   const auto* directory=document.find("directory");
   const auto* added=document.find("added");
   const auto* random=document.find("random");
-  if (!bytes(definition,MetaBytes,true)||!bytes(association,14,true)||!bytes(publication,512,true)||
-      !bytes(directory,41,true)||!integer(document.root(),"added",0,INT64_MAX,-1)||
+  if (!bytes(definition,MetaBytes,true)||!bytes(directory,41,true)||!integer(document.root(),"added",0,INT64_MAX,-1)||
       !integer(document.root(),"random",INT32_MIN,INT32_MAX,INT64_MAX)) {
     return std::unexpected(E::Malformed);
   }
-  const auto hint=decodeSubscriptionAssociationHint(association->bytes);
-  if (!hint) { return std::unexpected(E::Malformed); }
-  auto candidate=DiscoveredSubscriptionPublication::parse(*hint,publication->bytes);
+  std::optional<std::int32_t> popularity;
+  auto candidate=[&]()->std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError> {
+    if (platform) {
+      std::array<char,10> shortId;
+      const auto* id=document.find("short_id");
+      if (!bytes(id,shortId.size())||id->bytes.size()!=shortId.size()||
+          !integer(document.root(),"popularity",-1,INT32_MAX,INT64_MAX)) {
+        return std::unexpected(SubscriptionSeedError::Malformed);
+      }
+      std::ranges::copy(id->bytes,shortId.begin());
+      popularity=static_cast<std::int32_t>(document.find("popularity")->integer);
+      return DiscoveredSubscriptionPublication::verifyAnonymousDefinition(shortId,definition->bytes);
+    }
+    const auto* association=document.find("association");
+    const auto* publication=document.find("publication");
+    if (!bytes(association,14,true)||!bytes(publication,512,true)) {
+      return std::unexpected(SubscriptionSeedError::Malformed);
+    }
+    const auto hint=decodeSubscriptionAssociationHint(association->bytes);
+    if (!hint) { return std::unexpected(hint.error()); }
+    return DiscoveredSubscriptionPublication::parse(*hint,publication->bytes);
+  }();
   if (!candidate) { return std::unexpected(E::Malformed); }
   DiscoveryIntent intent{std::move(*candidate),std::string(definition->bytes),{},{},std::string(directory->bytes),
-      added->integer,static_cast<std::int32_t>(random->integer)};
+      added->integer,static_cast<std::int32_t>(random->integer),popularity};
   const auto readOptional=[&](std::string_view key,std::optional<std::string>& value) {
     const auto* encoded=document.find(key);
     if (bytes(encoded,MetaBytes,true)) {

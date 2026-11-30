@@ -77,6 +77,8 @@ std::expected<void,SavedRssSourceError> subscribeDiscoveredI2pSubscription(
 // Publish a verified, unsubscribed lookup result or retain its existing registry entry.
 std::expected<void,SavedRssSourceError> installDiscoveredI2pSubscription(
     const storage::ProfileLease&,const DiscoveredSubscriptionPublication&,std::string definition);
+std::expected<void,SavedRssSourceError> installPlatformI2pSubscription(
+    const storage::ProfileLease&,const std::array<char,10>& shortId,std::string_view reply);
 
 // The definition journal also protects the first import of a signed subscription.
 // Host worker after the user accepts the verified version and its payload is present.

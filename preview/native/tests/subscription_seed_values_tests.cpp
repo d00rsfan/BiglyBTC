@@ -2,11 +2,15 @@
 #include "biglybtc/bencode.hpp"
 #include "biglybtc/library.hpp"
 #include "saved_subscription_seed.hpp"
+#include "subscription_platform.hpp"
 #include "subscription_values.hpp"
 #include "subscription_seed_values.hpp"
 #include "subscription_upgrade_values.hpp"
 
 #include <QByteArray>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTemporaryDir>
 #include <algorithm>
 #include <filesystem>
@@ -432,7 +436,7 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
   require(sibling.has_value(),"Retain the unrelated row bytes");
   const auto previous="d4:subsl"+*sibling+"e6:future4:teste";
 
-  const auto inspect=[&](const std::string& raw,bool hasSibling) {
+  const auto inspect=[&](const std::string& raw,bool hasSibling,int popularity=-1) {
     const auto saved=search::parseSubscriptionIndex(raw);
     const auto total=hasSibling?2u:1u;
     require(saved&&saved->rows.size()==total,"Read the appended subscription in the normal catalogue");
@@ -443,7 +447,7 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
         &&!original.find("private_key")&&!original.find("assoc"),"Offer the original anonymous subscription before subscribing");
     require(original.find("history")&&original.find("history")->children.empty()&&
         original.find("add_type")&&original.find("add_type")->integer==3&&
-        original.find("pop")&&original.find("pop")->integer==-1&&
+        original.find("pop")&&original.find("pop")->integer==popularity&&
         original.find("hupv")&&original.find("hupv")->integer==0,
         "Java lookup row defaults and empty local history");
     require(field(original,"name")==field(reference,"name")&&field(original,"hash")==field(reference,"hash")
@@ -502,20 +506,86 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
     }
   }
   require(!completed.empty(),"Capture the committed configuration for restart tests");
+  const auto platformId=[](const std::array<char,10>& id) {
+    const auto request=search::makeI2pSubscriptionPlatformRequest(id);
+    const QByteArray prefix="service=rpc&payload=";
+    require(request.url.toEncoded()=="https://rpc.biglybt.com/rpc.php?msg=subscription:get-subscriptions"&&
+        request.form.startsWith(prefix),"Use the original single-command POST endpoint and form");
+    const auto rpc=QJsonDocument::fromJson(QByteArray::fromPercentEncoding(request.form.mid(prefix.size()))).object();
+    const auto commands=rpc.value("commands").toArray();
+    const auto command=commands.first().toObject();
+    const auto values=command.value("values").toObject();
+    const auto ids=values.value("subscription_ids").toArray();
+    require(rpc.size()==2&&rpc.value("azv")=="4.1.0.1_B07"&&commands.size()==1&&command.size()==4&&
+        command.value("seq-id")==0&&command.value("listener-id")=="subscription"&&
+        command.value("op-id")=="get-subscriptions"&&values.size()==1&&ids.size()==1,
+        "Send the short ID without an installation ID, version, or torrent hash");
+    return ids.first().toString();
+  };
+  const std::array<char,10> exampleId{0,1,2,3,4,5,6,7,8,9};
+  require(platformId(exampleId)=="AAAQEAYEAUDAOCAJ","Encode the short binary ID with Java Base32");
+  const auto id=platformId(hint.shortId);
+  const auto rpcReply=[](const QString& key,const std::string& definition,int popularity,bool flat=false,int sequence=0) {
+    const QJsonObject row{{"content",QString::fromLatin1(QByteArray::fromStdString(definition).toBase64())},
+        {"popularity",popularity}};
+    const QJsonValue payload=flat?QJsonValue(QJsonArray{key,row}):QJsonValue(QJsonObject{{key,row}});
+    return QJsonDocument(QJsonObject{{"replies",QJsonArray{QJsonObject{{"seq-id",sequence},{"payload",payload}}}}})
+        .toJson(QJsonDocument::Compact).toStdString();
+  };
+  const auto parsedBody=core::Document::parse(body);
+  const auto& component=parsedBody->find("vuze")->find("components")->children.front();
+  const auto otherBody=core::Document::parse(std::string(field(unrelated,"payload")));
+  const auto& otherComponent=otherBody->find("vuze")->find("components")->children.front();
+  const auto bundle="d4:vuzed10:componentsl"+core::encodeValue(otherComponent).value()+
+      core::encodeValue(component).value()+"d7:contentde4:typei1eeeee";
+  const auto response=rpcReply(id,body,74);
+  const auto flatResponse=rpcReply(id,bundle,74,true);
+  const auto decoded=search::parseI2pSubscriptionPlatformReply(hint.shortId,flatResponse);
+  require(decoded&&decoded->definition==body&&decoded->publication==*candidate&&decoded->popularity==74,
+      "Match the anonymous signed component in a Java bundle and retain its popularity");
+  const auto negative=search::parseI2pSubscriptionPlatformReply(hint.shortId,rpcReply(id,body,-9));
+  require(negative&&negative->popularity==-1,"Unknown platform popularity retains the original default");
+  const auto missing=search::parseI2pSubscriptionPlatformReply(hint.shortId,rpcReply(id,body,74,false,1));
+  require(!missing&&missing.error()==Error::Unsupported,"An unrelated platform sequence cannot complete the request");
+  const auto* signature=component.find("content")->find("sig");
+  auto badSignature=body;
+  badSignature[signature->end-1]^=1;
+
+  QTemporaryDir platformProfile;
+  require(platformProfile.isValid(),"Own an isolated platform discovery profile");
+  const fs::path platformRoot(platformProfile.path().toStdU16String());
+  const auto platformPrimary=platformRoot/"subscriptions.config";
+  write(platformPrimary,previous);
+  auto platformLease=storage::ProfileLease::acquire(platformRoot);
+  require(platformLease.has_value(),"Open the platform discovery profile");
+  require(!search::installPlatformI2pSubscription(*platformLease,exampleId,rpcReply(platformId(exampleId),body,74))&&
+      !search::installPlatformI2pSubscription(*platformLease,hint.shortId,rpcReply(id,badSignature,74))&&
+      read(platformPrimary)==previous&&!fs::exists(platformRoot/"subs"),
+      "A mismatched signed ID or invalid signature cannot modify the profile");
+  require(search::installPlatformI2pSubscription(*platformLease,hint.shortId,response).has_value(),
+      "Commit a verified platform reply in the original profile");
+  const auto platformCompleted=read(platformPrimary);
+  inspect(platformCompleted,true,74);
+  require(read(platformRoot/"subs"/leaf)==body&&
+      search::installPlatformI2pSubscription(*platformLease,hint.shortId,rpcReply(id,body,12)).has_value()&&
+      read(platformPrimary)==platformCompleted,"A second lookup preserves the existing cached popularity and definition");
+
   const auto accepted=core::Document::parse(completed);
   require(accepted&&accepted->find("subs"),"Read the staged lookup row");
-  const auto& acceptedRow=accepted->find("subs")->children.back();
+  const auto acceptedPlatform=core::Document::parse(platformCompleted);
+  require(acceptedPlatform&&acceptedPlatform->find("subs"),"Read the staged platform lookup row");
   const auto bencoded=[](std::string_view value){return std::to_string(value.size())+":"+std::string(value);};
-  const auto encodedField=[&](std::string_view name) {
+  const auto encodedField=[](const core::Node& acceptedRow,std::string_view name) {
     const auto* value=acceptedRow.find(name);
     require(value&&value->type==core::Node::Type::Integer,"Capture the original import time or random value");
     return core::encodeValue(*value).value();
   };
 
   enum class Point {Intent,BodyStaged,BodyWritten,BackupRenamed,ConfigurationWritten,PartialJournal,
-                    InvalidBody,ExternalEdit,ForeignBody,ReplacedDirectory};
+                    InvalidBody,ExternalEdit,ForeignBody,ReplacedDirectory,PlatformBackupRenamed,PlatformWrongId};
   for (const auto point:{Point::Intent,Point::BodyStaged,Point::BodyWritten,Point::BackupRenamed,Point::ConfigurationWritten,
-                        Point::PartialJournal,Point::InvalidBody,Point::ExternalEdit,Point::ForeignBody,Point::ReplacedDirectory}) {
+                        Point::PartialJournal,Point::InvalidBody,Point::ExternalEdit,Point::ForeignBody,Point::ReplacedDirectory,
+                        Point::PlatformBackupRenamed,Point::PlatformWrongId}) {
     QTemporaryDir temporary;
     require(temporary.isValid(),"Create an isolated recovery profile");
     const fs::path root(temporary.path().toStdU16String());
@@ -535,10 +605,21 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
     const auto identity=std::to_string((**stamp).device)+":"+std::to_string((**stamp).inode);
     auto journalBody=body;
     if (point==Point::InvalidBody) { journalBody.back()='x'; }
-    const std::map<std::string,std::string> fields{{"schema",bencoded("BiglyBTC.Subscription.Discovery.V1")},
-        {"definition",bencoded(journalBody)},{"configuration",bencoded(previous)},{"configuration_backup","i0e"},
-        {"directory",bencoded(identity)},{"added",encodedField("add_time")},{"random",encodedField("rand")},
-        {"association",bencoded({wire->data(),wire->size()})},{"publication",bencoded(*publication)}};
+    const bool platform=point==Point::PlatformBackupRenamed||point==Point::PlatformWrongId;
+    const auto& acceptedRow=(platform?acceptedPlatform:accepted)->find("subs")->children.back();
+    std::map<std::string,std::string> fields{{"definition",bencoded(journalBody)},
+        {"configuration",bencoded(previous)},{"configuration_backup","i0e"},{"directory",bencoded(identity)},
+        {"added",encodedField(acceptedRow,"add_time")},{"random",encodedField(acceptedRow,"rand")}};
+    if (platform) {
+      const auto& platformShortId=point==Point::PlatformWrongId?exampleId:hint.shortId;
+      fields["schema"]=bencoded("BiglyBTC.Subscription.Discovery.V2");
+      fields["short_id"]=bencoded({platformShortId.data(),platformShortId.size()});
+      fields["popularity"]=encodedField(acceptedRow,"pop");
+    } else {
+      fields["schema"]=bencoded("BiglyBTC.Subscription.Discovery.V1");
+      fields["association"]=bencoded({wire->data(),wire->size()});
+      fields["publication"]=bencoded(*publication);
+    }
     std::string journal="d";
     for (const auto& [key,value]:fields) { journal+=bencoded(key)+value; }
     journal+='e';
@@ -550,11 +631,16 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
       fs::rename(primary,backup);
       write(point==Point::BackupRenamed?root/"subscriptions.config.saving":primary,completed);
     }
+    if (point==Point::PlatformBackupRenamed) {
+      write(file,body);
+      fs::rename(primary,backup);
+      write(root/"subscriptions.config.saving",platformCompleted);
+    }
     if (point==Point::ExternalEdit) { write(primary,"d4:subslee"); }
     if (point==Point::ForeignBody) { write(file,"foreign"); }
     if (point==Point::ReplacedDirectory) { fs::rename(subs,root/"old-subs");fs::create_directory(subs); }
     const auto recovered=search::recoverI2pSubscriptionUpgrade(*lease);
-    if (point==Point::InvalidBody) {
+    if (point==Point::InvalidBody||point==Point::PlatformWrongId) {
       require(!recovered&&recovered.error()==Error::Malformed&&read(marker)==journal&&read(primary)==previous&&
           !fs::exists(file),"Recovery rechecks the signed definition before writing anything");
       continue;
@@ -570,7 +656,8 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
     if (point==Point::PartialJournal) {
       require(read(primary)==previous&&!fs::exists(file),"Incomplete journal stage leaves the original files intact");
     } else {
-      require(read(primary)==completed&&read(file)==body&&read(backup)==previous,"Finish the body and catalogue together");
+      require(read(primary)==(platform?platformCompleted:completed)&&read(file)==body&&read(backup)==previous,
+          "Finish the body and catalogue together");
     }
     require(read(subs/"retained.results")=="d7:resultslee","Preserve existing result history during recovery");
   }

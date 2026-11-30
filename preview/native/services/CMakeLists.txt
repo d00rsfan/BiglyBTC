@@ -488,6 +488,7 @@ if(TARGET biglybtc_saved_rss_source)
     search/rss_get_description.hpp search/rss_source_internal.inc)
   add_library(biglybtc_saved_subscription_source STATIC
     search/saved_subscription_source.hpp search/saved_subscription_source.cpp
+    search/subscription_platform.hpp search/subscription_platform.cpp
     search/subscription_values.hpp search/subscription_values.cpp
     search/subscription_store_internal.hpp search/subscription_store_internal.inc)
   target_include_directories(biglybtc_saved_subscription_source PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/search" PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../engine")

@@ -6,6 +6,7 @@
 #include "saved_subscription_seed.hpp"
 #include "subscription_values.hpp"
 #include "subscription_literal_filter.hpp"
+#include "subscription_platform.hpp"
 #include "subscription_automatic_values.hpp"
 #include "subscription_store_internal.hpp"
 #include "subscription_upgrade_values.hpp"
@@ -317,8 +318,10 @@ std::expected<void,E> rememberI2pSubscriptionUpgrade(const storage::ProfileLease
   return writeI2pSubscriptionUpgrade(lease,update,std::nullopt);
 }
 
-std::expected<void,E> installDiscoveredI2pSubscription(const storage::ProfileLease& lease,
-    const DiscoveredSubscriptionPublication& publication,std::string definition) try {
+namespace {
+std::expected<void,E> writeDiscoveredI2pSubscription(const storage::ProfileLease& lease,
+    const DiscoveredSubscriptionPublication& publication,std::string definition,
+    std::optional<std::int32_t> platformPopularity) try {
   const auto access=lease.sourceAccess(true);
   if (!access||!lease.authorizesMutation(*access)) { return std::unexpected(E::Lease); }
   const auto root=lease.directoryHandle();
@@ -332,7 +335,7 @@ std::expected<void,E> installDiscoveredI2pSubscription(const storage::ProfileLea
   DiscoveryIntent intent{publication,std::move(definition),
       primary->present?std::optional{primary->bytes}:std::nullopt,fileDigest(*backup),{},
       std::max<std::int64_t>(0,QDateTime::currentMSecsSinceEpoch()),
-      std::bit_cast<std::int32_t>(QRandomGenerator::system()->generate())};
+      std::bit_cast<std::int32_t>(QRandomGenerator::system()->generate()),platformPopularity};
   const auto planned=planDiscovery(intent);
   if (!planned) { return std::unexpected(planned.error()); }
   if (planned->alreadyPresent) { return {}; }
@@ -360,6 +363,19 @@ std::expected<void,E> installDiscoveredI2pSubscription(const storage::ProfileLea
   if (!journal) { return std::unexpected(journal.error()); }
   return recoverDiscovery(lease,intent,*journal);
 } catch (const std::bad_alloc&) { return std::unexpected(E::Memory); }
+} // namespace
+
+std::expected<void,E> installDiscoveredI2pSubscription(const storage::ProfileLease& lease,
+    const DiscoveredSubscriptionPublication& publication,std::string definition) {
+  return writeDiscoveredI2pSubscription(lease,publication,std::move(definition),std::nullopt);
+}
+
+std::expected<void,E> installPlatformI2pSubscription(const storage::ProfileLease& lease,
+    const std::array<char,10>& shortId,std::string_view reply) {
+  auto entry=parseI2pSubscriptionPlatformReply(shortId,reply);
+  if (!entry) { return std::unexpected(entry.error()); }
+  return writeDiscoveredI2pSubscription(lease,entry->publication,std::move(entry->definition),entry->popularity);
+}
 
 std::expected<void,E> subscribeDiscoveredI2pSubscription(const storage::ProfileLease& lease,
     const SavedSubscriptionSelector& selected) try {
@@ -425,8 +441,8 @@ std::expected<void,E> recoverI2pSubscriptionUpgrade(const storage::ProfileLease&
   const auto document=core::Document::parse(journal->bytes,{UpgradeJournalBytes,MetaBytes,64,4});
   if (!document) { return std::unexpected(E::Malformed); }
   const auto* schema=document->find("schema");
-  if (bytes(schema,128,true)&&schema->bytes==DiscoverySchema) {
-    const auto intent=parseDiscovery(*document);
+  if (bytes(schema,128,true)&&(schema->bytes==DiscoverySchema||schema->bytes==PlatformDiscoverySchema)) {
+    const auto intent=parseDiscovery(*document,schema->bytes==PlatformDiscoverySchema);
     if (!intent) { return std::unexpected(intent.error()); }
     return recoverDiscovery(lease,*intent,*journal);
   }
