@@ -47,8 +47,17 @@ std::expected<LibraryCommandResult, Error> applyLibraryCommand(const ProfileLeas
 std::expected<LibraryCommandResult, Error> clearLibraryForceStart(const ProfileLease&, const core::TorrentHash&);
 
 namespace detail {
-std::expected<core::SavedDownload, Error> replayStoppedArchiveLifecycle(core::Document&,
-    const core::SavedDownload&, std::span<const core::tags::assignment::Effect>);
+struct ArchiveTagLifecycle {
+  core::StartupState startup = core::StartupState::Stopped;
+  bool forceStart = false;
+  std::optional<bool> pausedForceStart;
+
+  void apply(core::tags::assignment::Effect) noexcept;
+  bool operator==(const ArchiveTagLifecycle&) const = default;
+};
+std::expected<void, Error> writeArchiveTagLifecycle(core::Document& row,
+    const core::SavedDownload& before, const ArchiveTagLifecycle&);
+std::expected<void, Error> writeArchiveTagPause(core::Document& inventory, const core::TorrentHash&, bool forceOnResume);
 }
 
 } // namespace biglybtc::storage

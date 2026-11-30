@@ -67,6 +67,23 @@ std::expected<void,Error> replace(core::Document& document, std::string_view key
   if (!document.replaceValue(key,std::move(value))) { return failure(ErrorCode::InvalidFormat,"Saved command exceeds structured-edit limits"); }
   return {};
 }
+std::string pauseDataAfter(const core::Document& document, const core::TorrentHash& hash,
+    const std::optional<core::SavedPause>& replacement) {
+  std::string encoded = "l";
+  const auto key = hashBytes(hash);
+  if (const auto* pauses = document.find("pause_data")) {
+    for (const auto& pause : pauses->children) {
+      const auto* existing = pause.type == Node::Type::Bytes ? &pause : pause.find("hash");
+      if (existing->bytes != key) { encoded += raw(document, pause); }
+    }
+  }
+  if (replacement) {
+    encoded += "d4:hash" + bytes(key) + "5:force" + integer(replacement->forceStart ? 1 : 0)
+        + "5:owner" + integer(replacement->owner) + "e";
+  }
+  return encoded + 'e';
+}
+
 std::expected<void,Error> editDownloadRow(core::Document& row, const core::SavedDownload& before,
     const core::SavedDownload& after) {
   if (before.originalState != after.originalState || before.startup != after.startup) {
@@ -145,22 +162,60 @@ std::expected<void,Error> reorder(const Snapshot& saved, const core::TorrentHash
 }
 } // namespace
 
-std::expected<core::SavedDownload, Error> detail::replayStoppedArchiveLifecycle(core::Document& row,
-    const core::SavedDownload& before, std::span<const core::tags::assignment::Effect> effects) {
+void detail::ArchiveTagLifecycle::apply(core::tags::assignment::Effect effect) noexcept {
+  using Effect = core::tags::assignment::Effect;
+  const auto startForced = [&] {
+    if (!forceStart && (startup == State::Stopped || startup == State::Queued)) { startup = State::Waiting; }
+    forceStart = true;
+  };
+  switch (effect) {
+    case Effect::Queue:
+      if (std::exchange(pausedForceStart, std::nullopt).value_or(false)) { startForced(); }
+      else { startup = State::Queued; }
+      break;
+    case Effect::Resume:
+      if (const auto paused = std::exchange(pausedForceStart, std::nullopt); paused && startup == State::Stopped) {
+        if (*paused) { startForced(); }
+        else { startup = State::Queued; }
+      }
+      break;
+    case Effect::Stop:
+    case Effect::QueueAfterStop:
+      if (startup != State::Stopped) { forceStart = false; }
+      startup = effect == Effect::Stop ? State::Stopped : State::Queued;
+      break;
+    case Effect::Pause:
+      if (startup != State::Stopped && !pausedForceStart) {
+        pausedForceStart = forceStart;
+        startup = State::Stopped;
+        forceStart = false;
+      }
+      break;
+    case Effect::ForceStart:
+      pausedForceStart.reset();
+      startForced();
+      break;
+    case Effect::CancelForceStart:
+      forceStart = false;
+      break;
+    case Effect::CheckMaximum:
+      // The archive membership policy excludes maximum tag counts and their actions.
+      break;
+  }
+}
+
+std::expected<void, Error> detail::writeArchiveTagLifecycle(core::Document& row,
+    const core::SavedDownload& before, const ArchiveTagLifecycle& lifecycle) {
   if (before.startup != State::Stopped) { return failure(ErrorCode::Conflict, "Archive lifecycle requires a stopped download"); }
   auto after = before;
-  using Effect = core::tags::assignment::Effect;
-  for (const auto effect : effects) {
-    switch (effect) {
-      case Effect::Queue: state(after, State::Queued); break;
-      case Effect::Resume: break; // There is no paused-download registry entry in an archive.
-      case Effect::ForceStart: force(after); break;
-      case Effect::CancelForceStart: after.forceStart = false; break;
-      default: return failure(ErrorCode::Unsupported, "Unexpected action for a stopped archived download");
-    }
-  }
-  if (auto changed = editDownloadRow(row, before, after); !changed) { return std::unexpected(changed.error()); }
-  return after;
+  if (after.startup != lifecycle.startup) { state(after, lifecycle.startup); }
+  after.forceStart = lifecycle.forceStart;
+  return editDownloadRow(row, before, after);
+}
+
+std::expected<void, Error> detail::writeArchiveTagPause(core::Document& document, const core::TorrentHash& hash,
+    bool forceOnResume) {
+  return replace(document, "pause_data", pauseDataAfter(document, hash, core::SavedPause{hash, forceOnResume, 1}));
 }
 
 struct ControllerStopRequest {LibraryControllerStopTarget target;LibraryControllerState observed;};
@@ -253,18 +308,7 @@ static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const P
       encoded += 'e'; replacements.emplace_back("downloads",std::move(encoded));
     }
     if (pauseChanged) {
-      std::string encoded = "l";
-      if (const auto* pauses = file->document().find("pause_data")) {
-        for (const auto& pause : pauses->children) {
-          const auto* key = pause.type == Node::Type::Bytes ? &pause : pause.find("hash");
-          if (key->bytes != hashBytes(hash)) { encoded += raw(file->document(),pause); }
-        }
-      }
-      if (result.pauseAfter) {
-        encoded += "d4:hash" + bytes(hashBytes(hash)) + "5:force" + integer(result.pauseAfter->forceStart ? 1 : 0)
-            + "5:owner" + integer(result.pauseAfter->owner) + "e";
-      }
-      encoded += 'e'; replacements.emplace_back("pause_data",std::move(encoded));
+      replacements.emplace_back("pause_data", pauseDataAfter(file->document(), hash, result.pauseAfter));
     }
     for (auto& [key,value] : replacements) {
       if (auto changed = replace(file->document(),key,std::move(value)); !changed) { return std::unexpected(changed.error()); }

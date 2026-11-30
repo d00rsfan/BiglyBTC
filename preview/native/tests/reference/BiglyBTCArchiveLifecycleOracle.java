@@ -7,6 +7,7 @@ import com.biglybt.core.tag.TagManager;
 import com.biglybt.core.tag.TagManagerFactory;
 import com.biglybt.core.tag.TagType;
 import com.biglybt.core.util.AsyncDispatcher;
+import com.biglybt.core.util.BDecoder;
 import com.biglybt.core.util.BEncoder;
 import com.biglybt.core.util.ByteFormatter;
 import com.biglybt.pif.download.Download;
@@ -19,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -124,7 +126,7 @@ public final class BiglyBTCArchiveLifecycleOracle {
         }
     }
 
-    private static Download restoreWithMembershipActions(DownloadStub stub) throws Exception {
+    private static Download restoreWithMembershipActions(DownloadStub stub, String phase) throws Exception {
         TagType type = manualTagType();
         Tag source = type.getTag("On restore", true);
         Tag second = type.getTag("Second", true);
@@ -136,7 +138,30 @@ public final class BiglyBTCArchiveLifecycleOracle {
         ((TagFeatureExecOnAssign) source).setTagAssigns(List.of(stage, transientTag));
         ((TagFeatureExecOnAssign) source).setTagRemoves(List.of(transientTag, victim));
         ((TagFeatureExecOnAssign) second).setTagAssigns(List.of(victim));
-        ((TagFeatureExecOnAssign) stage).setTagAssigns(List.of(source, transientTag, finalTag));
+        List<Tag> assignedByStage = new ArrayList<>(List.of(source, transientTag, finalTag));
+        List<Tag> expectedMembers = new ArrayList<>(List.of(source, second, stage, transientTag, finalTag));
+        boolean mixed = phase.startsWith("restore-mixed-");
+        if (mixed) {
+            ((TagFeatureExecOnAssign) source).setActionEnabled(TagFeatureExecOnAssign.ACTION_FORCE_START, true);
+            Tag lifecycle = type.createTag("Lifecycle", true);
+            TagFeatureExecOnAssign effect = (TagFeatureExecOnAssign) lifecycle;
+            int action = switch (phase) {
+                case "restore-mixed-pause", "restore-mixed-resume" -> TagFeatureExecOnAssign.ACTION_PAUSE;
+                case "restore-mixed-stop" -> TagFeatureExecOnAssign.ACTION_STOP;
+                case "restore-mixed-queue" -> TagFeatureExecOnAssign.ACTION_QUEUE;
+                default -> throw new IllegalArgumentException(phase);
+            };
+            effect.setActionEnabled(action, true);
+            if (phase.equals("restore-mixed-resume")) {
+                Tag resume = type.createTag("Resume", true);
+                ((TagFeatureExecOnAssign) resume).setActionEnabled(TagFeatureExecOnAssign.ACTION_RESUME, true);
+                effect.setTagAssigns(List.of(resume));
+                expectedMembers.add(resume);
+            }
+            assignedByStage.add(lifecycle);
+            expectedMembers.add(lifecycle);
+        }
+        ((TagFeatureExecOnAssign) stage).setTagAssigns(assignedByStage);
         ((TagFeatureExecOnAssign) stage).setTagRemoves(List.of(victim));
         TagFeatureExecOnAssign disabled = (TagFeatureExecOnAssign) finalTag;
         disabled.setTagAssigns(List.of(disabledTarget));
@@ -156,21 +181,34 @@ public final class BiglyBTCArchiveLifecycleOracle {
         try {
             Download restored = stub.destubbify();
             hold.countDown();
-            // The first barrier is behind the root tasks. The second is behind the
-            // operations they queued while assigning Stage.
-            for (int pass = 0; pass < 2; pass++) {
+            // Each new barrier also waits for the next layer of cascaded actions.
+            for (int pass = 0; pass < (mixed ? 5 : 2); pass++) {
                 CountDownLatch barrier = new CountDownLatch(1);
                 dispatcher.dispatch((Runnable) barrier::countDown);
                 require(barrier.await(10, TimeUnit.SECONDS), "Original membership actions did not settle");
             }
             DownloadManager download = PluginCoreUtils.unwrap(restored);
-            for (Tag tag : List.of(source, second, stage, transientTag, finalTag)) {
+            for (Tag tag : expectedMembers) {
                 require(tag.hasTaggable(download), "Expected original membership in " + tag.getTagName(true));
             }
             for (Tag tag : List.of(victim, disabledTarget)) {
                 require(!tag.hasTaggable(download), "Unexpected original membership in " + tag.getTagName(true));
             }
-            System.out.println("JAVA_ARCHIVE_MEMBERSHIP_ACTIONS assigned=Stage,Transient,Final removed=Victim disabled=Disabled_target");
+            if (mixed) {
+                boolean expectPause = phase.equals("restore-mixed-pause");
+                boolean expectForce = phase.equals("restore-mixed-resume");
+                require(download.isPaused() == expectPause && restored.isForceStart() == expectForce,
+                        "Original pause or force result differs from dispatch order");
+                if (!expectForce) {
+                    int expectedState = phase.equals("restore-mixed-queue")
+                            ? DownloadManager.STATE_QUEUED : DownloadManager.STATE_STOPPED;
+                    require(download.getState() == expectedState, "Unexpected original final lifecycle state " + download.getState());
+                }
+                System.out.println("JAVA_ARCHIVE_MIXED step=" + phase + " paused=" + download.isPaused()
+                        + " forced=" + restored.isForceStart() + " state=" + download.getState());
+            } else {
+                System.out.println("JAVA_ARCHIVE_MEMBERSHIP_ACTIONS assigned=Stage,Transient,Final removed=Victim disabled=Disabled_target");
+            }
             return restored;
         } finally {
             hold.countDown();
@@ -185,8 +223,8 @@ public final class BiglyBTCArchiveLifecycleOracle {
         String hash = ByteFormatter.encodeString(stub.getTorrentHash());
         Path expected = Paths.get(stub.getSavePath());
         Download restored;
-        if (step.equals("restore-membership-actions")) {
-            restored = restoreWithMembershipActions(stub);
+        if (step.equals("restore-membership-actions") || step.startsWith("restore-mixed-")) {
+            restored = restoreWithMembershipActions(stub, step);
         } else {
             restored = step.equals("restore") ? stub.destubbify()
                     : restoreWithTagActions(stub, step.equals("restore-force-last"));
@@ -226,7 +264,8 @@ public final class BiglyBTCArchiveLifecycleOracle {
     public static void main(String[] args) throws Exception {
         require(args.length == 2 && System.getSecurityManager() instanceof ReferenceFence,
                 "Usage under ReferenceFence: archive|archive-tagged|archive-actions|restore|restore-force-last|"
-                        + "restore-clear-last|archive-membership-actions|restore-membership-actions|observe|observe-tagged PORT");
+                        + "restore-clear-last|archive-membership-actions|restore-membership-actions|restore-mixed-{pause,resume,stop,queue}|"
+                        + "observe|observe-tagged PORT");
         Path root = Paths.get(System.getProperty("biglybtc.test.root")).toRealPath();
         Path profile = root.resolve("profile");
         require(profile.equals(Paths.get(System.getProperty("azureus.config.path"))), "Use the isolated profile");
@@ -242,7 +281,8 @@ public final class BiglyBTCArchiveLifecycleOracle {
             } else if (args[0].equals("archive-membership-actions")) {
                 archive(core, root, profile, List.of("Victim", "Second", "On restore"));
             } else if (args[0].equals("restore") || args[0].equals("restore-force-last")
-                    || args[0].equals("restore-clear-last") || args[0].equals("restore-membership-actions")) {
+                    || args[0].equals("restore-clear-last") || args[0].equals("restore-membership-actions")
+                    || args[0].startsWith("restore-mixed-")) {
                 restore(core, profile, args[0]);
             } else if (args[0].equals("observe") || args[0].equals("observe-tagged")) {
                 observe(core, root, profile, args[0].equals("observe-tagged"));
@@ -251,6 +291,15 @@ public final class BiglyBTCArchiveLifecycleOracle {
             }
         } finally {
             core.stop();
+        }
+        if (args[0].equals("restore-mixed-pause")) {
+            Map<String, Object> inventory = BDecoder.decode(Files.readAllBytes(profile.resolve("downloads.config")));
+            List<?> paused = (List<?>) inventory.get("pause_data");
+            require(paused != null && paused.size() == 1 && paused.get(0) instanceof Map, "Original did not save one pause");
+            Map<?, ?> pause = (Map<?, ?>) paused.get(0);
+            require(Long.valueOf(1).equals(pause.get("force")) && Long.valueOf(1).equals(pause.get("owner")),
+                    "Original did not retain forced resume and the general pause owner");
+            System.out.println("JAVA_ARCHIVE_MIXED_PERSISTED pause_owner=1 force_on_resume=1");
         }
     }
 }

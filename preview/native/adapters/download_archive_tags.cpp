@@ -11,6 +11,7 @@
 #include <limits>
 #include <new>
 #include <set>
+#include <variant>
 
 namespace biglybtc::storage::detail {
 namespace {
@@ -137,7 +138,7 @@ struct MembershipAction {
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease& lease,
     const TagManagerStartupMode& mode, const core::TorrentHash& hash, std::span<const std::string> names,
-    std::int64_t addedSeconds, bool markRestored, bool replayStoppedLifecycle, std::stop_token stop) try {
+    std::int64_t addedSeconds, bool markRestored, std::optional<ArchiveTagLifecycle> lifecycle, std::stop_token stop) try {
   require(mode.matches(lease), ErrorCode::Conflict, "Archive tag startup settings belong to another profile");
   if (!mode.enabled() || (names.empty() && !markRestored)) { return std::nullopt; }
   require(names.size() <= 4096 && addedSeconds > 0, ErrorCode::InvalidFormat, "Invalid archived manual tag list");
@@ -158,8 +159,8 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   const auto& locale = mode.stockTagLocale();
   std::optional<std::int32_t> allocationCounter;
   namespace assignment = core::tags::assignment;
-  std::vector<assignment::Effect> actions;
-  std::deque<MembershipAction> membershipActions;
+  const auto initialLifecycle = lifecycle;
+  std::deque<std::variant<assignment::Effect, MembershipAction>> pending;
   // Cyclic assignment and removal can keep re-adding the same member.
   std::size_t remainingActions = 32768;
   const auto readTags = [&] {
@@ -186,16 +187,29 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
         --remainingActions;
         const auto id = manualTagId(entry.bytes);
         if (id && std::ranges::find(tags.tags, id, &core::SavedDownloadTag::id) != tags.tags.end()) {
-          membershipActions.push_back({*id, add});
+          pending.emplace_back(MembershipAction{*id, add});
         }
       }
     }
+  };
+  const auto scheduleActions = [&](const core::SavedDownloadTags& tags, const core::Node& record) {
+    const auto enabled = assignment::readSaved(record, 3).enabled;
+    if (lifecycle && (enabled & assignment::LifecycleMask)) {
+      const auto flags = enabled & assignment::LifecycleMask;
+      const auto plan = assignment::plan(flags, static_cast<std::int32_t>(lifecycle->startup), false, false);
+      require(plan.has_value(), ErrorCode::InvalidFormat, "Cannot schedule the archived tag lifecycle actions");
+      for (const auto task : plan->tasks()) {
+        const auto effects = assignment::resolve(task, flags);
+        require(effects.has_value(), ErrorCode::InvalidFormat, "Cannot restore the archived tag lifecycle actions");
+        pending.insert(pending.end(), effects->effects().begin(), effects->effects().end());
+      }
+    }
+    scheduleMembershipActions(tags, record, enabled);
   };
   const auto restoreName = [&](std::string_view name, bool marker, bool allocateOnly = false) {
     const auto parsed = readTags();
     const auto found = std::ranges::find_if(parsed.tags, [&](const auto& tag) { return tag.rawName && displayName(tag, locale) == name; });
     std::int32_t id;
-    std::uint32_t lifecycle = 0;
     if (found == parsed.tags.end()) {
       const auto created = core::editSavedDownloadTags(current, core::SavedTagCreate{std::string(name), allocationCounter,
           std::nullopt, marker ? std::optional<bool>{false} : std::nullopt});
@@ -210,27 +224,12 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
       const auto& record = savedRecord(parsed, *found);
       if ((!marker && automaticAdded(record)) || std::ranges::find(found->uniqueHashes, hash) != found->uniqueHashes.end()) { return; }
       if (!allocateOnly) {
-        const auto enabled = assignment::readSaved(record, 3).enabled;
-        if (core::archiveSavedTagMembershipEffects(parsed, record)) {
-          scheduleMembershipActions(parsed, record, enabled);
-        } else if (replayStoppedLifecycle && core::lifecycleSavedTagMembershipEffects(parsed, record)) {
-          lifecycle = enabled;
-        } else {
-          return;
-        }
+        if (!core::archiveSavedTagMembershipEffects(parsed, record, lifecycle.has_value())) { return; }
+        scheduleActions(parsed, record);
       }
     }
     if (allocateOnly) { return; }
     changeMembership(core::SavedTagAddMember{id, hash, addedSeconds});
-    if (lifecycle != 0) {
-      const auto plan = assignment::plan(lifecycle, static_cast<std::int32_t>(core::StartupState::Stopped), false, false);
-      require(plan.has_value(), ErrorCode::InvalidFormat, "Cannot schedule the archived tag lifecycle actions");
-      for (const auto task : plan->tasks()) {
-        const auto effects = assignment::resolve(task, lifecycle);
-        require(effects.has_value(), ErrorCode::InvalidFormat, "Cannot restore the archived tag lifecycle actions");
-        actions.insert(actions.end(), effects->effects().begin(), effects->effects().end());
-      }
-    }
   };
   const auto marker = markRestored ? archiveRestoredTagName(mode) : std::string{};
   if (markRestored) { restoreName(marker, true, true); }
@@ -241,28 +240,34 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
 
   // The original dispatcher queues actions from a cascaded add after the
   // assignments and removals it has already received from other tags.
-  while (!membershipActions.empty()) {
-    const auto action = membershipActions.front();
-    membershipActions.pop_front();
+  while (!pending.empty()) {
+    require(!stop.stop_requested(), ErrorCode::Cancelled, "Archive tag restoration cancelled");
+    const auto next = pending.front();
+    pending.pop_front();
+    if (const auto* effect = std::get_if<assignment::Effect>(&next)) {
+      lifecycle->apply(*effect);
+      continue;
+    }
+    const auto action = std::get<MembershipAction>(next);
     const auto parsed = readTags();
     const auto found = std::ranges::find(parsed.tags, std::optional{action.id}, &core::SavedDownloadTag::id);
     if (found == parsed.tags.end()) { continue; }
     const bool member = std::ranges::find(found->uniqueHashes, hash) != found->uniqueHashes.end();
     if (member == action.add) { continue; }
     const auto& record = savedRecord(parsed, *found);
-    if (!core::archiveSavedTagMembershipEffects(parsed, record)
-        && (action.add || !core::lifecycleSavedTagMembershipEffects(parsed, record))) { continue; }
+    if (!core::archiveSavedTagMembershipEffects(parsed, record, !action.add || lifecycle.has_value())) { continue; }
     if (action.add) {
       if (automaticAdded(record)) { continue; }
       changeMembership(core::SavedTagAddMember{action.id, hash, addedSeconds});
-      scheduleMembershipActions(parsed, record, assignment::readSaved(record, 3).enabled);
+      scheduleActions(parsed, record);
     } else {
       changeMembership(core::SavedTagRemoveMember{action.id, hash});
     }
   }
-  if (current == original) { return std::nullopt; }
+  if (lifecycle == initialLifecycle) { lifecycle.reset(); }
+  if (current == original && !lifecycle) { return std::nullopt; }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
-      std::move(current), std::move(actions)};
+      std::move(current), lifecycle};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {

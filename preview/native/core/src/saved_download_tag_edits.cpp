@@ -315,8 +315,8 @@ static bool membershipEffectsPolicy(const SavedDownloadTags& tags,const Node& re
 }
 
 bool ordinarySavedTagMembershipEffects(const SavedDownloadTags& tags,const Node& record)noexcept{return membershipEffectsPolicy(tags,record,false);}
-bool archiveSavedTagMembershipEffects(const SavedDownloadTags& tags, const Node& record) noexcept {
-  return membershipEffectsPolicy(tags, record, false, false, true);
+bool archiveSavedTagMembershipEffects(const SavedDownloadTags& tags, const Node& record, bool lifecycle) noexcept {
+  return membershipEffectsPolicy(tags, record, lifecycle, false, true);
 }
 bool lifecycleSavedTagMembershipEffects(const SavedDownloadTags& tags,const Node& record)noexcept{return membershipEffectsPolicy(tags,record,true);}
 bool rateOnlySavedTagMembershipEffects(const SavedDownloadTags& tags,const Node& record)noexcept{return membershipEffectsPolicy(tags,record,false,true);}

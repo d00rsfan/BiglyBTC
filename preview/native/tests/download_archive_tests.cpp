@@ -370,10 +370,17 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
 
 enum class MovedMetainfo { None, Valid, Foreign, OriginalStillPresent };
 enum class ArchiveLifecycle { None, ForceLast, ClearLast, Queue };
+enum class ArchiveMembership { None, Assign, Pause, Resume, Stop, Queue };
 
 void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt, bool existingMarker = false,
     bool deleteMetainfo = false, bool externalMetainfo = false, MovedMetainfo moved = MovedMetainfo::None,
-    ArchiveLifecycle actions = ArchiveLifecycle::None, bool membershipActions = false) {
+    ArchiveLifecycle actions = ArchiveLifecycle::None, ArchiveMembership membership = ArchiveMembership::None) {
+  const bool membershipActions = membership != ArchiveMembership::None;
+  const bool mixed = membershipActions && membership != ArchiveMembership::Assign;
+  const bool paused = membership == ArchiveMembership::Pause;
+  const bool forced = actions == ArchiveLifecycle::ForceLast || membership == ArchiveMembership::Resume;
+  const bool queued = actions == ArchiveLifecycle::Queue || membership == ArchiveMembership::Queue;
+  const bool starts = actions != ArchiveLifecycle::None || forced || queued;
   QTemporaryDir work;
   std::optional<QTemporaryDir> external;
   std::optional<std::filesystem::path> externalMetadata;
@@ -422,7 +429,8 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
       + (membershipActions ? "10:On restore6:Second6:Victim" : "") + "ee";
   const auto catalog = "d4:note4:kept5:stubsl" + stub + "ee";
   write(root / storage::DownloadArchiveFile, catalog);
-  write(root / "downloads.config", "d9:downloadslee");
+  const std::string existingPause = "d4:hash20:" + std::string(20, 'q') + "5:forcei1e5:owneri2e6:opaque1:xe";
+  write(root / "downloads.config", mixed ? "d9:downloadsle10:pause_datal" + existingPause + "ee" : "d9:downloadslee");
   write(root / "fixture.bin", "payload");
   const auto useRussian = existingMarker || interrupt == storage::DownloadArchiveRestoreStage::TagsPublished;
   const std::string markerName = useRussian ? "Восстановлено" : "Restored";
@@ -451,13 +459,27 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
       for (const auto id : ids) { list += encode(std::to_string((3LL << 32) | id)); }
       return list + 'e';
     };
-    tag(10, "On restore", "6:eos.at" + uids({11, 12, 9999}) + "6:eos.rt" + uids({12, 13}) + "7:pp.2048i1e8:pp.16384i1e");
-    tag(11, "Stage", "6:eos.at" + uids({10, 12, 14}) + "6:eos.rt" + uids({13}) + "7:pp.2048i1e8:pp.16384i1e");
+    tag(10, "On restore", "6:eos.at" + uids({11, 12, 9999}) + "6:eos.rt" + uids({12, 13})
+        + (mixed ? "4:pp.8i1e" : "") + "7:pp.2048i1e8:pp.16384i1e");
+    tag(11, "Stage", "6:eos.at" + (mixed ? uids({10, 12, 14, 17}) : uids({10, 12, 14}))
+        + "6:eos.rt" + uids({13}) + "7:pp.2048i1e8:pp.16384i1e");
     tag(12, "Transient");
     tag(13, "Victim");
     tag(14, "Final", "6:eos.at" + uids({16}) + "7:pp.2048i0e");
     tag(15, "Second", "6:eos.at" + uids({13}) + "7:pp.2048i1e");
     tag(16, "Disabled target");
+    if (mixed) {
+      std::string lifecycle;
+      switch (membership) {
+        case ArchiveMembership::Pause: lifecycle = "5:pp.64i1e"; break;
+        case ArchiveMembership::Resume: lifecycle = "6:eos.at" + uids({18}) + "5:pp.64i1e7:pp.2048i1e"; break;
+        case ArchiveMembership::Stop: lifecycle = "4:pp.4i1e"; break;
+        case ArchiveMembership::Queue: lifecycle = "8:pp.32768i1e"; break;
+        default: break;
+      }
+      tag(17, "Lifecycle", lifecycle);
+      if (membership == ArchiveMembership::Resume) { tag(18, "Resume", "6:pp.128i1e"); }
+    }
   }
   write(root / "tag.config", "d1:3d1:1d1:cd11:pp.untaggedi1ee1:n4:Auto1:olee"
       "1:2d1:cd6:b.downl4:2048e4:b.upl2:17e6:rl.alsi0e9:rl.maxadli2e9:rl.maxacdi1ee1:n4:Kept1:olee" + markerRecord + actionRecords + membershipRecords + "ee");
@@ -470,13 +492,11 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
     if (interrupt) { interruptAfter = *interrupt; }
     std::optional<storage::ArchiveLifecycleStart> start;
     const auto result = storage::restoreArchivedDownload(*lease, hash, {}, interrupt ? interruptRestore : nullptr,
-        &*mode, true, actions == ArchiveLifecycle::None ? nullptr : &start);
+        &*mode, true, actions != ArchiveLifecycle::None || mixed ? &start : nullptr);
     require(result.has_value() != interrupt.has_value(), result ? "Interruption was not observed" : result.error().message.c_str());
     require(storage::hasPendingArchiveRestore(*lease) == interrupt.has_value(), "Detect the actual restore journal");
-    if (actions != ArchiveLifecycle::None) {
-      require(interrupt ? !start : start && start->forceStart == (actions == ArchiveLifecycle::ForceLast)
-          && start->queued == (actions == ArchiveLifecycle::Queue), "Return the committed start intent to the normal worker");
-    }
+    require(interrupt || !starts ? !start : start && start->forceStart == forced && start->queued == queued,
+        "Return only the final committed start intent to the normal worker");
   }
   if (interrupt) {
     auto lease = storage::ProfileLease::acquire(root);
@@ -488,11 +508,20 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
   const auto inventory = core::Document::parse(read(root / "downloads.config"));
   require(inventory.has_value(), "Reparse the restored Java library inventory");
   const auto saved = core::readLibrary(*inventory);
-  const auto expectedStartup = actions == ArchiveLifecycle::None ? core::StartupState::Stopped :
-      actions == ArchiveLifecycle::Queue ? core::StartupState::Queued : core::StartupState::Waiting;
+  const auto expectedStartup = queued ? core::StartupState::Queued :
+      starts ? core::StartupState::Waiting : core::StartupState::Stopped;
   require(saved && saved->downloads.size() == 1 && saved->downloads.front().hash == hash
       && saved->downloads.front().startup == expectedStartup
-      && saved->downloads.front().forceStart == (actions == ArchiveLifecycle::ForceLast), "Restore one original row and ordered lifecycle intent");
+      && saved->downloads.front().forceStart == forced, "Restore one original row and ordered lifecycle intent");
+  const auto expectedPauses = static_cast<std::size_t>(mixed) + static_cast<std::size_t>(paused);
+  require(saved->paused.size() == expectedPauses, "Restore precisely the final pause entries");
+  if (mixed) {
+    require(inventory->originalBytes().contains(existingPause), "Preserve the existing unrelated pause bytes");
+  }
+  if (paused) {
+    const auto& pause = saved->paused.back();
+    require(pause.hash == hash && pause.forceStart && pause.owner == 1, "Restore the original force state on subsequent resume");
+  }
   const auto expectedMetainfo = moved == MovedMetainfo::Valid
       ? platform::pathToUtf8(std::filesystem::canonical(movedDirectory) / "original.torrent") : metadata;
   require(saved->downloads.front().torrentFile == expectedMetainfo,
@@ -515,7 +544,9 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
     return;
   }
   if (membershipActions) {
-    require(savedTags && savedTags->tags.size() == 13, "Recover original definitions and cascaded memberships");
+    const std::size_t expectedTags = 13 + static_cast<std::size_t>(mixed)
+        + static_cast<std::size_t>(membership == ArchiveMembership::Resume);
+    require(savedTags && savedTags->tags.size() == expectedTags, "Recover original definitions and cascaded memberships");
     for (const auto& tag : savedTags->tags) {
       const bool member = tag.rawName != "Victim" && tag.rawName != "Disabled target" && tag.rawName != "Auto";
       require(member ? tag.uniqueHashes == std::vector<core::TorrentHash>{hash} : tag.uniqueHashes.empty(),
@@ -821,9 +852,14 @@ int main(int argc, char** argv) try {
   verifyRestore(storage::DownloadArchiveRestoreStage::InventoryPublished, false, false, false,
       MovedMetainfo::None, ArchiveLifecycle::ClearLast);
   verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::Queue);
-  verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::None, true);
+  verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::None, ArchiveMembership::Assign);
   verifyRestore(storage::DownloadArchiveRestoreStage::TagsPublished, false, false, false,
-      MovedMetainfo::None, ArchiveLifecycle::None, true);
+      MovedMetainfo::None, ArchiveLifecycle::None, ArchiveMembership::Assign);
+  verifyRestore(storage::DownloadArchiveRestoreStage::InventoryPublished, false, false, false,
+      MovedMetainfo::None, ArchiveLifecycle::None, ArchiveMembership::Pause);
+  for (const auto membership : {ArchiveMembership::Pause, ArchiveMembership::Resume, ArchiveMembership::Stop, ArchiveMembership::Queue}) {
+    verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::None, membership);
+  }
   verifyRestore({}, true);
   verifyRestore({}, false, false, false, MovedMetainfo::OriginalStillPresent);
   verifyRestore({}, false, false, false, MovedMetainfo::Foreign);

@@ -121,7 +121,8 @@ void checkCache(StateHandle active, const OriginalTorrentIdentity& identity) {
   }
 }
 
-std::string addInventoryRow(core::Document inventory, core::Document row, const OriginalTorrentIdentity& identity) {
+std::string addInventoryRow(core::Document inventory, core::Document row, const OriginalTorrentIdentity& identity,
+    std::optional<bool> pausedForceStart) {
   const auto saved = core::readLibrary(inventory);
   require(saved && saved->downloads.size() < 100000, ErrorCode::InvalidFormat, "Invalid original library inventory");
   for (const auto& issue : saved->issues) {
@@ -153,6 +154,12 @@ std::string addInventoryRow(core::Document inventory, core::Document row, const 
     downloads.insert(downloads.size() - 1, row.serialize());
     require(inventory.replaceValue("downloads", std::move(downloads)).has_value(), ErrorCode::InvalidFormat,
         "Restored library inventory exceeds its limit");
+  }
+  if (pausedForceStart) {
+    require(saved->paused.size() < core::LibraryLimits{}.paused, ErrorCode::InvalidFormat,
+        "The library has no room for the restored pause entry");
+    const auto pause = writeArchiveTagPause(inventory, identity.originalKey, *pausedForceStart);
+    if (!pause) { throw pause.error(); }
   }
   return inventory.serialize();
 }
@@ -357,19 +364,26 @@ std::expected<DownloadArchiveRestoreEdits, Error> prepareDownloadArchiveRestore(
   restoreRelocatedArchiveMetainfo(lease, source);
   std::optional<ArchiveTagRestore> tags;
   std::optional<ArchiveLifecycleStart> start;
+  std::optional<bool> pausedForceStart;
   if (tagMode) {
+    std::optional<ArchiveTagLifecycle> lifecycle;
+    if (replayLifecycle && source.saved.startup == core::StartupState::Stopped) {
+      lifecycle = ArchiveTagLifecycle{source.saved.startup, source.saved.forceStart, std::nullopt};
+    }
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    tags = take(prepareArchiveTagRestore(lease, *tagMode, hash, source.manualTags, seconds, markRestored,
-        replayLifecycle && source.saved.startup == core::StartupState::Stopped, stop));
-    if (tags && !tags->actions.empty()) {
-      const auto saved = take(replayStoppedArchiveLifecycle(source.inventoryRow, source.saved, tags->actions));
-      if (saved.startup != core::StartupState::Stopped) {
-        start = ArchiveLifecycleStart{saved.forceStart, saved.startup == core::StartupState::Queued};
+    tags = take(prepareArchiveTagRestore(lease, *tagMode, hash, source.manualTags, seconds, markRestored, lifecycle, stop));
+    if (tags && tags->lifecycle) {
+      const auto& state = *tags->lifecycle;
+      const auto written = writeArchiveTagLifecycle(source.inventoryRow, source.saved, state);
+      if (!written) { throw written.error(); }
+      pausedForceStart = state.pausedForceStart;
+      if (state.startup != core::StartupState::Stopped && !pausedForceStart) {
+        start = ArchiveLifecycleStart{state.forceStart, state.startup == core::StartupState::Queued};
       }
     }
   }
   const auto empty = core::Document::parse("d9:downloadslee", compatibleConfigLimits()).value();
-  auto inventoryAfter = addInventoryRow(inventory ? inventory->document() : empty, source.inventoryRow, source.identity);
+  auto inventoryAfter = addInventoryRow(inventory ? inventory->document() : empty, source.inventoryRow, source.identity, pausedForceStart);
   auto archiveAfter = removeArchiveRow(source.configuration.document(), source.rowIndex);
   const auto current = take(stateStampAt(root, "active"));
   require(current && sameStateSnapshot(stamp, *current), ErrorCode::Conflict,
