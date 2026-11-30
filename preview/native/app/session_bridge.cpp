@@ -2836,9 +2836,21 @@ bool SessionBridge::openNormal(std::filesystem::path profile) {
       host_->startupTotal=host_->startupQueue.size();host_->startupDone=0;
     }
     host_->bootstrapMagnets(stop);
+    QString trackerFailure;
+    if (!host_->privateOnly() && !host_->coexistence()) {
+      std::error_code error;
+      if (std::filesystem::exists(host_->profile / "tracker.config", error)) {
+        try {
+          take(host_->tracker().resumeSavedLibraryHosts(host_->lease, host_->columnLayoutSession, stop));
+        } catch (const Failure& failure) {
+          if (failure.error.code == storage::ErrorCode::Cancelled) { throw; }
+          trackerFailure = tr("Saved tracker hosts could not resume. %1").arg(text(failure.error.message));
+        }
+      }
+    }
     host_->scheduleCoexistence();tickScheduler();
     const auto current=host_->query(stop,countProgress);host_->constraintNormalReady=true;host_->activateInternalTagNamespace();
-    ready(current,!identityReview.isEmpty()?tr("I2P identity unavailable; review preserved files and reopen: %1").arg(identityReview):
+    ready(current,!identityReview.isEmpty()?tr("I2P identity unavailable; review preserved files and reopen: %1").arg(identityReview):!trackerFailure.isEmpty()?trackerFailure:
         host_->admissionFailures.empty()?
           (!host_->i2pOptions?tr("Public network mode. I2P, Tor and Azureus DHT remain inactive; saved settings are preserved."):QString{}):
           tr("Some torrents require attention; saved data was preserved"));
@@ -4180,7 +4192,8 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
       for (const auto& hash : selected) {
         checkpoint(stop);
         std::optional<storage::ArchiveLifecycleStart> lifecycleStart;
-        std::vector<storage::Error> tagMoveWarnings;
+        std::vector<storage::Error> tagWarnings;
+        std::optional<storage::ArchiveTrackerChange> trackerChange;
         const auto changed = owner.publishTarget(hash, [&] {
           if (removing) {
             const auto confirmedRow = confirmedRows.value(text(hash.hex())).toStdString();
@@ -4193,13 +4206,22 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
           }
           return storage::restoreArchivedDownload(owner.lease, hash, stop, nullptr,
               owner.tagManagerAtOpen ? &*owner.tagManagerAtOpen : nullptr, true, replayLifecycle ? &lifecycleStart : nullptr,
-              &tagMoveWarnings);
+              &tagWarnings, &trackerChange);
         });
         if (changed) {
           if (!removing) { restoredHashes.push_back(text(hash.hex())); }
           if (lifecycleStart) { lifecycleStarts.emplace_back(hash, *lifecycleStart); }
-          for (const auto& warning : tagMoveWarnings) {
-            problems.push_back(tr("Restored %1. A tag could not move its data. %2").arg(text(hash.hex()), text(warning.message)));
+          for (const auto& warning : tagWarnings) {
+            problems.push_back(tr("Restored %1. A tag action reported a problem. %2").arg(text(hash.hex()), text(warning.message)));
+          }
+          if (trackerChange && owner.normalNetwork && !owner.privateOnly() && !owner.coexistence()) {
+            owner.trackerCatalogUi = 0;
+            try {
+              take(owner.tracker().acceptArchiveTrackerChange(owner.lease, session, hash, *trackerChange, stop));
+            } catch (const Failure& failure) {
+              problems.push_back(tr("Restored %1. Its tracker action could not start. %2")
+                  .arg(text(hash.hex()), text(failure.error.message)));
+            }
           }
           continue;
         }

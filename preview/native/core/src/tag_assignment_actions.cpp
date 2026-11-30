@@ -12,7 +12,7 @@ SavedActions readSaved(const Node& record,std::int32_t type)noexcept{
   constexpr std::array<std::pair<std::string_view,std::uint32_t>,17> keys{{
     {"pp.1",1},{"pp.2",2},{"pp.4",4},{"pp.8",8},{"pp.16",16},{"pp.32",32},
     {"pp.64",64},{"pp.128",128},{"pp.256",ApplyOptionsTemplate},{"pp.512",512},{"pp.1024",MoveInitialSaveLocation},
-    {"pp.2048",2048},{"pp.4096",4096},{"pp.8192",8192},{"pp.16384",16384},
+    {"pp.2048",AssignTags},{"pp.4096",Host},{"pp.8192",Publish},{"pp.16384",RemoveTags},
     {"pp.32768",32768},{"pp.65536",65536}
   }};
   for(const auto& [key,action]:keys){

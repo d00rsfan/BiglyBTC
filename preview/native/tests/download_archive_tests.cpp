@@ -6,6 +6,7 @@
 #include "biglybtc/library.hpp"
 #include "original_identity_digest.hpp"
 #include "biglybtc/saved_download_tags.hpp"
+#include "biglybtc/saved_services.hpp"
 #include "tag_manager_startup.hpp"
 #include "utf8_path.hpp"
 
@@ -374,6 +375,90 @@ void verifyDataDiscard(bool recycle,bool interrupt,ArchiveFolderCase folders=Arc
 enum class MovedMetainfo { None, Valid, Foreign, OriginalStillPresent };
 enum class ArchiveLifecycle { None, ForceLast, ClearLast, Queue };
 enum class ArchiveMembership { None, Assign, Pause, Resume, Stop, Queue };
+
+enum class ArchiveTrackerTest { HostFirst, PublishFirst, Cascade, Private, Disabled, Existing, Recovery, Foreign };
+
+void verifyArchiveTrackerActions(ArchiveTrackerTest test) {
+  QTemporaryDir area;
+  require(area.isValid(), "Create the isolated archive tracker profile");
+  const std::filesystem::path root(area.path().toStdU16String());
+  std::filesystem::create_directory(root / "active");
+  std::filesystem::create_directory(root / "dlarchive");
+  const auto torrent = "d10:attributesd8:networksl" + std::string(test == ArchiveTrackerTest::Private ? "3:I2P" : "6:Public")
+      + "ee4:infod6:lengthi7e4:name11:fixture.bin12:piece lengthi16384e6:pieces20:" + std::string(20, 'p') + "ee";
+  const auto document = core::Document::parse(torrent);
+  const auto hash = storage::digestOriginalTorrentIdentity(*document).value().originalKey;
+  const auto key = hash.bytes();
+  const auto identifier = encode({reinterpret_cast<const char*>(key.data()), key.size()});
+  const auto source = root / "dlarchive" / (hash.hex() + ".dat");
+  const auto trackerPath = root / "tracker.config";
+  const auto trackerBefore = test == ArchiveTrackerTest::Existing
+      ? "d8:torrentsld4:hash" + identifier + "6:statusi3e4:note8:retainedeee" : "d7:unknown3:rawe";
+  write(source, torrent);
+  write(root / "downloads.config", "d9:downloadslee");
+  write(trackerPath, trackerBefore);
+  const auto row = "d8:save_dir" + encode(platform::pathToUtf8(root)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
+      + encode(platform::pathToUtf8(root / "fixture.torrent")) + "12:torrent_hash" + identifier + 'e';
+  const auto tags = test == ArchiveTrackerTest::PublishFirst ? "7:Publish4:Both" : test == ArchiveTrackerTest::Cascade ? "7:Cascade"
+      : test == ArchiveTrackerTest::Disabled ? "8:Disabled" : "4:Both7:Publish";
+  write(root / "dlarchive.config", "d5:stubsld2:gm" + row + "4:hash" + identifier + "1:tl" + tags + "eeee");
+  write(root / "tag.config", "d1:3d1:1d1:cd7:pp.4096i1e7:pp.8192i1ee1:n4:Both1:olee"
+      "1:2d1:cd7:pp.8192i1ee1:n7:Publish1:olee1:3d1:cd7:pp.4096i0e7:pp.8192i0ee1:n8:Disabled1:olee"
+      "1:4d1:cd6:eos.atl" + encode(std::to_string((3LL << 32) | 1)) + "e7:pp.2048i1ee1:n7:Cascade1:oleeee");
+  const bool interrupted = test == ArchiveTrackerTest::Recovery || test == ArchiveTrackerTest::Foreign;
+  interruptAfter = test == ArchiveTrackerTest::Recovery ? storage::DownloadArchiveRestoreStage::TrackerPublished
+      : storage::DownloadArchiveRestoreStage::InventoryPublished;
+  {
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value(), "Open the isolated archive tracker profile");
+    const auto mode = storage::TagManagerStartupMode::capture(*lease);
+    require(mode.has_value(), "Capture archive tracker settings");
+    std::optional<storage::ArchiveTrackerChange> change;
+    std::vector<storage::Error> warnings;
+    const auto restored = storage::restoreArchivedDownload(*lease, hash, {}, interrupted ? interruptRestore : nullptr,
+        &*mode, false, nullptr, &warnings, &change);
+    if (!restored && !interrupted) { throw std::runtime_error(restored.error().message); }
+    require(restored.has_value() != interrupted && storage::hasPendingArchiveRestore(*lease) == interrupted,
+        "Tracker action follows archive transaction fate");
+    if (!interrupted) {
+      const auto changes = test != ArchiveTrackerTest::Existing && test != ArchiveTrackerTest::Disabled;
+      require(change.has_value() == changes && (!change || (change->before == trackerBefore && change->after == read(trackerPath))),
+          "Return the exact accepted tracker change");
+      require(warnings.size() == (test == ArchiveTrackerTest::Private ? 1 : 0), "Report private Host refusal while allowing Publish");
+    }
+  }
+  if (interrupted) {
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value(), "Reopen the archive tracker profile");
+    if (test == ArchiveTrackerTest::Foreign) {
+      write(trackerPath, "d7:unknown7:foreigne");
+      require(!storage::recoverArchiveRestore(*lease) && std::filesystem::exists(source)
+          && read(trackerPath) == "d7:unknown7:foreigne", "Refuse a changed tracker image without retiring the archive source");
+      return;
+    }
+    const auto bytes = read(trackerPath);
+    const auto completed = storage::recoverArchiveRestore(*lease);
+    require(completed == true && !storage::hasPendingArchiveRestore(*lease) && read(trackerPath) == bytes,
+        "Recovery keeps the one already published tracker row byte for byte");
+  }
+  require(!std::filesystem::exists(source), "Retire the restored archive after publishing its tracker action");
+  const auto trackerAfter = read(trackerPath);
+  if (test == ArchiveTrackerTest::Disabled || test == ArchiveTrackerTest::Existing) {
+    require(trackerAfter == trackerBefore, "Disabled actions and previously tracked identities leave the saved tracker unchanged");
+    return;
+  }
+  const auto saved = core::readSavedHosting(core::Document::parse(trackerAfter).value());
+  require(saved && saved->records.size() == 1 && saved->source->find("unknown")->bytes == "raw",
+      "Append one record without losing unrelated tracker settings");
+  const auto& tracked = saved->records.front();
+  require(tracked.hash == std::string_view(reinterpret_cast<const char*>(key.data()), key.size()) && tracked.persistent == true
+      && tracked.passive == false && tracked.status == (test == ArchiveTrackerTest::PublishFirst || test == ArchiveTrackerTest::Private ? 3 : 2)
+      && tracked.dateAdded.value_or(0) > 0 && !tracked.torrentFile, "Save the original active Host or Publish fields");
+  const auto memberships = core::readSavedDownloadTags(read(root / "tag.config"));
+  require(memberships && std::ranges::any_of(memberships->tags, [&](const auto& tag) {
+    return tag.id == 1 && std::ranges::find(tag.uniqueHashes, hash) != tag.uniqueHashes.end();
+  }), "Keep the tag membership that requested the tracker action");
+}
 
 enum class TagMoveTest { Complete, CompletedStep, StagedCheckpoint, Relocation, ForeignRelocation };
 
@@ -1136,6 +1221,9 @@ int main(int argc, char** argv) try {
   verifyArchiveOptionTemplates({}, false);
   verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::StatePublished, true);
   verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::InventoryPublished, false);
+  for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,
+      ArchiveTrackerTest::Private, ArchiveTrackerTest::Disabled, ArchiveTrackerTest::Existing,
+      ArchiveTrackerTest::Recovery, ArchiveTrackerTest::Foreign}) { verifyArchiveTrackerActions(test); }
   for (const auto test : {TagMoveTest::Complete, TagMoveTest::CompletedStep, TagMoveTest::StagedCheckpoint,
       TagMoveTest::Relocation, TagMoveTest::ForeignRelocation}) { verifyArchiveTagMoves(test); }
   for (const auto test : {MetainfoMoveTest::Only, MetainfoMoveTest::Both, MetainfoMoveTest::InterruptedFiles,

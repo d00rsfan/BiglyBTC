@@ -20,12 +20,15 @@ struct ArchiveTagMove {
   bool metainfo = false;
 };
 
+enum class ArchiveTrackerAction { Host, Publish };
+
 struct ArchiveTagRestore {
   std::optional<ConfigFile> original;
   std::string after;
   std::optional<ArchiveTagLifecycle> lifecycle;
   ArchiveTagOptions options;
   std::vector<ArchiveTagMove> moves;
+  std::vector<ArchiveTrackerAction> tracker;
 };
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease&,

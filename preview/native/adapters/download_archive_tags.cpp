@@ -192,6 +192,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   std::deque<std::variant<assignment::Effect, ArchiveTagOptions, MembershipAction>> pending;
   ArchiveTagOptions options;
   std::vector<ArchiveTagMove> moves;
+  std::vector<ArchiveTrackerAction> tracker;
   // Cyclic assignment and removal can keep re-adding the same member.
   std::size_t remainingActions = 32768;
   const auto readTags = [&] {
@@ -252,6 +253,12 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
           }
         }
       }
+    }
+    // Host precedes Publish within one assignment. The original tracker keeps
+    // the first host or publish record for the same restored torrent object.
+    for (const auto& [flag, action] : {std::pair{assignment::Host, ArchiveTrackerAction::Host},
+                                    std::pair{assignment::Publish, ArchiveTrackerAction::Publish}}) {
+      if ((enabled & flag) && std::ranges::find(tracker, action) == tracker.end()) { tracker.push_back(action); }
     }
     scheduleMembershipActions(tags, record, enabled);
   };
@@ -320,9 +327,9 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
     }
   }
   if (lifecycle == initialLifecycle) { lifecycle.reset(); }
-  if (current == original && !lifecycle && options.empty() && moves.empty()) { return std::nullopt; }
+  if (current == original && !lifecycle && options.empty() && moves.empty() && tracker.empty()) { return std::nullopt; }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
-      std::move(current), lifecycle, std::move(options), std::move(moves)};
+      std::move(current), lifecycle, std::move(options), std::move(moves), std::move(tracker)};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {

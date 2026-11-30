@@ -22,6 +22,7 @@ inline constexpr char JournalTemp[] = "BiglyBTC.archive-restore.saving";
 inline constexpr char CatalogTemp[] = "BiglyBTC.archive-restore.catalog";
 inline constexpr char InventoryTemp[] = "BiglyBTC.archive-restore.inventory";
 inline constexpr char TagsTemp[] = "BiglyBTC.archive-restore.tags";
+inline constexpr char TrackerTemp[] = "BiglyBTC.archive-restore.tracker";
 inline constexpr char MetainfoJournal[] = "BiglyBTC.archive-restore.metainfo";
 inline constexpr char MetainfoJournalTemp[] = "BiglyBTC.archive-restore.metainfo.saving";
 }

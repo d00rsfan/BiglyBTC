@@ -5,10 +5,12 @@
 #include "tracker_transport.hpp"
 #include "saved_share.hpp"
 #include "persistent_session.hpp"
+#include "download_archive.hpp"
+#include "encoded_document.hpp"
+#include "original_identity_digest.hpp"
 #include "state_file_io.hpp"
 #include "../../platform/utf8_path.hpp"
 #include "saved_service_view.hpp"
-#include "library_view.hpp"
 #include <QCryptographicHash>
 #include <QEventLoop>
 #include <QHostAddress>
@@ -360,14 +362,61 @@ struct Network {
     },Qt::QueuedConnection);
   }
 };
-struct Witness{fs::path file;std::string bytes;std::optional<sharing::SavedShareHandle> share;};
+struct LibraryHostSource { state::StateStamp inventory, stateFile; };
+struct Witness {
+  fs::path file;
+  std::string bytes;
+  std::optional<sharing::SavedShareHandle> share;
+  std::optional<LibraryHostSource> library{};
+};
 std::string metadata(const storage::ProfileLease& lease,const fs::path& profilePath,const fs::path& file,const core::TorrentHash& expected){
   require(file.is_absolute()&&file.lexically_normal()==file&&!platform::pathToUtf8(file.lexically_relative(profilePath)).starts_with("..")&&!file.lexically_relative(profilePath).empty(),Code::UnsafePath,"Tracker metadata must be inside the actual owned profile");const auto directory=take(state::openStatePathDirectory(file.parent_path()));
   auto value=take(state::readStateFile(directory.get(),platform::pathToUtf8(file.filename()),4*1024*1024));require(value.has_value(),Code::Missing,"Tracker metadata cache missing");auto parsed=doc(*value);const auto* info=parsed.find("info");require(info&&info->type==Node::Type::Dictionary&&!info->find("meta version")&&!info->find("file tree")&&info->find("pieces")&&info->find("pieces")->type==Node::Type::Bytes,Code::Unsupported,"Tracker hosts purev1 metainfo only");const auto encoded=raw(parsed,*info);const auto digest=QCryptographicHash::hash(QByteArray::fromStdString(encoded),QCryptographicHash::Sha1);require(std::string_view(digest.constData(),20)==hashBytes(expected),Code::Conflict,"Tracker raw-info hash differs from actual saved identity");const auto checked=take(storage::inspectTorrentIntake(file));require(checked.hash()==expected,Code::Conflict,"Validated tracker layout differs from actual raw-info identity");(void)lease;return *value;
 }
+
+// Nonpassive rows belong to the saved download. The owned active state also
+// supplies the metainfo if a tag moved the independent .torrent file.
+std::optional<Witness> libraryHostWitness(const storage::ProfileLease& lease, const core::TorrentHash& hash,
+    const LibraryHostSource* previous = nullptr) {
+  auto access = take(lease.sourceAccess());
+  noSaving(lease, "downloads.config");
+  const auto inventoryStamp = take(state::stateStampAt(lease.directoryHandle(), "downloads.config"));
+  const auto active = take(state::openDirectoryAt(lease.directoryHandle(), "active"));
+  require(take(state::stateStamp(active.get())).owned, Code::UnsafePath, "Tracker library state directory is not owned");
+  const auto filename = hash.hex() + ".dat";
+  require(!take(state::stateStampAt(active.get(), filename + ".saving")), Code::Conflict, "Resolve tracker library state recovery first");
+  const auto stateStamp = take(state::stateStampAt(active.get(), filename));
+  require(inventoryStamp && stateStamp, Code::Missing, "Saved tracker library state is missing");
+  if (previous && state::sameStateSnapshot(previous->inventory, *inventoryStamp)
+      && state::sameStateSnapshot(previous->stateFile, *stateStamp)) { return std::nullopt; }
+  const auto inventory = take(storage::ConfigFile::load(lease, "downloads.config", storage::compatibleConfigLimits()));
+  require(inventory.recoverySource() == storage::RecoverySource::Primary, Code::Conflict, "Resolve tracker library recovery first");
+  const auto library = core::readLibrary(inventory.document());
+  require(library && std::ranges::count_if(library->downloads, [&](const auto& item) { return item.hash == hash; }) == 1,
+      Code::Conflict, "The host does not identify one saved download");
+  auto bytes = take(state::readStateFile(active.get(), filename, storage::compatibleConfigLimits().inputBytes));
+  require(bytes.has_value(), Code::Missing, "Saved tracker library state is missing");
+  const auto decoded = storage::EncodedDocument::parse(std::move(*bytes), storage::compatibleConfigLimits());
+  require(decoded.has_value(), Code::InvalidFormat, "Cannot read the saved tracker library state");
+  const auto& document = decoded->document();
+  const auto identity = take(storage::digestOriginalTorrentIdentity(document));
+  require(identity.full.v1 && !identity.full.v2, Code::Unsupported, "Tracker hosts pure v1 metainfo only");
+  take(storage::validateOriginalTorrentKey(identity, hash));
+  const auto* attributes = document.find("attributes");
+  const auto* networks = attributes ? attributes->find("networks") : nullptr;
+  require(networks && networks->type == Node::Type::List && networks->children.size() == 1
+      && networks->children.front().type == Node::Type::Bytes && networks->children.front().bytes == "Public",
+      Code::Unsupported, "Hosting requires an explicitly Public saved torrent");
+  return Witness{{}, std::string(take(storage::originalTorrentInfoSubject(document))), {},
+      LibraryHostSource{*inventoryStamp, *stateStamp}};
+}
 std::string rowChange(const core::Document& source,std::size_t selected,std::optional<std::string> replacement){const auto* rows=source.find("torrents");require(!rows||rows->type==Node::Type::List,Code::InvalidFormat,"Malformed saved tracker rows");std::string out="l";if(rows){for(std::size_t i=0;i<rows->children.size();++i){if(i==selected){if(replacement){out+=*replacement;}}else{out+=raw(source,rows->children[i]);}}}if(replacement&&(!rows||selected==rows->children.size())){out+=*replacement;}return out+'e';}
 std::string statsEncoded(const Node* old,const core::Document& source,const TrackerRuntimeStats& s){auto value=doc(old?raw(source,*old):"de");for(const auto& [key,n]:std::initializer_list<std::pair<const char*,std::int64_t>>{{"completed",s.completed},{"announces",s.announces},{"scrapes",s.scrapes},{"uploaded",s.uploaded},{"downloaded",s.downloaded},{"bytesin",s.bytesIn},{"bytesout",s.bytesOut}}){put(value,key,integer(n));}return value.serialize();}
 std::int64_t wall(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();}
+bool startedLibraryHost(const core::SavedHostingRecord& row) {
+  return row.status == 2 && row.passive == false && row.persistent == true && !row.duplicateIdentity
+      && row.hash && row.hash->size() == 20;
+}
 } // namespace
 struct OwnedTrackerEndpoint::Impl {
   std::shared_ptr<const storage::ProfileLease> lease;fs::path profile;std::uint64_t session=0;std::thread::id worker;std::weak_ptr<Box> network;
@@ -417,8 +466,36 @@ struct EmbeddedTrackerService::Impl {
   void retire(){if(endpoint){endpoint->active=false;}if(network){network->close();try{consume(network->box);}catch(const Failure& e){needsReview=true;failure=e.error.message;}retiredConnections+=network->box->connections;network.reset();}if(endpoint){endpoint->lease.reset();}for(auto& [h,t]:torrents){(void)h;t.serving=false;t.peers.clear();t.stats.seeds=t.stats.leechers=0;}accounting.clear();}
   void reload(){auto view=take(storage::readSavedHostingView(*lease));const std::string next=view.snapshot?view.snapshot->source->originalBytes():std::string{};if(next!=trackerBytes){if(network){retire();needsReview=true;failure="Saved tracker records changed; listener withdrawn";}require(generation<std::numeric_limits<std::uint64_t>::max(),Code::Conflict,"Tracker generations exhausted");++generation;trackerBytes=next;}saved=std::move(view.snapshot);sourceKind=view.recoverySource;}
   const core::SavedHostingRecord& selected(TrackerRowKey key){require(key.generation==generation&&saved&&key.sourceIndex<saved->records.size(),Code::Conflict,"Saved tracker selection is stale");const auto& row=saved->records[key.sourceIndex];require(row.sourceIndex==key.sourceIndex&&row.hash&&row.hash->size()==20&&!row.duplicateIdentity&&row.persistent.value_or(false)&&row.status&&*row.status>=0&&*row.status<=3,Code::Unsupported,"Malformed or unsupported tracker record");return row;}
-  Witness authenticate(const core::SavedHostingRecord& row){const auto key=*row.hash;auto existing=witnesses.find(key);if(existing!=witnesses.end()){if(existing->second.share){take(existing->second.share->current(*lease,session));}auto expected=take(core::TorrentHash::parse(key).transform_error([](auto){return Error{Code::InvalidFormat,"Invalid tracker hash"};}));require(metadata(*lease,path,existing->second.file,expected)==existing->second.bytes,Code::Conflict,"Owned tracker metadata changed");return Witness{existing->second.file,existing->second.bytes,std::nullopt};}
-    fs::path file;if(row.passive.value_or(false)&&row.torrentFile){file=platform::pathFromUtf8(QString::fromLatin1(row.torrentFile->bytes.data(),static_cast<qsizetype>(row.torrentFile->bytes.size())).toUtf8().toStdString());}else{const auto library=take(storage::readLibraryView(*lease));const auto expected=core::TorrentHash::parse(key);for(const auto& item:library.items){if(expected&&item.saved.hash==*expected){require(file.empty(),Code::Conflict,"Tracker library identity ambiguous");file=item.saved.torrentFile;}}}require(!file.empty(),Code::Missing,"Actual owned tracker metainfo is unavailable");auto hash=core::TorrentHash::parse(key);require(bool(hash),Code::InvalidFormat,"Invalid tracker hash");return {file,metadata(*lease,path,file,*hash),std::nullopt};}
+  Witness authenticate(const core::SavedHostingRecord& row) {
+    const auto& key = *row.hash;
+    const auto hash = core::TorrentHash::parse(key);
+    require(hash.has_value(), Code::InvalidFormat, "Invalid tracker hash");
+    if (row.passive == false) { return *libraryHostWitness(*lease, *hash); }
+    const auto existing = witnesses.find(key);
+    if (existing != witnesses.end()) {
+      const auto& witness = existing->second;
+      if (witness.share) { take(witness.share->current(*lease, session)); }
+      require(metadata(*lease, path, witness.file, *hash) == witness.bytes, Code::Conflict, "Owned tracker metadata changed");
+      return {witness.file, witness.bytes, std::nullopt};
+    }
+    require(row.passive == true && row.torrentFile.has_value(), Code::Missing, "Actual owned tracker metainfo is unavailable");
+    const auto& name = row.torrentFile->bytes;
+    const auto file = platform::pathFromUtf8(QString::fromLatin1(name.data(), static_cast<qsizetype>(name.size())).toUtf8().toStdString());
+    return {file, metadata(*lease, path, file, *hash), std::nullopt};
+  }
+
+  void activateLibraryHost(const core::SavedHostingRecord& row) {
+    auto witness = authenticate(row);
+    const auto& hash = *row.hash;
+    auto [torrent, inserted] = torrents.try_emplace(hash);
+    if (inserted && row.stats) {
+      const auto& stats = *row.stats;
+      torrent->second.stats = {stats.completed.value_or(0), stats.announces.value_or(0), stats.scrapes.value_or(0),
+          stats.uploaded.value_or(0), stats.downloaded.value_or(0), stats.bytesIn.value_or(0), stats.bytesOut.value_or(0), 0, 0};
+    }
+    witnesses.insert_or_assign(hash, std::move(witness));
+    torrent->second.serving = true;
+  }
   void writeRow(std::size_t index,std::optional<std::string> row,std::stop_token stop={},std::uint64_t epoch=0){auto gate=take(lease->sourceAccess());require(!epoch||gate.revision()==epoch,Code::Conflict,"Tracker source changed before row save");auto before=config(*lease,"tracker.config");auto document=doc(before?before->document().originalBytes():"de");require((before?before->document().originalBytes():std::string{})==trackerBytes,Code::Conflict,"Tracker records changed before save");put(document,"torrents",rowChange(document,index,std::move(row)));stopped(stop);saveFile(*lease,"tracker.config",before,std::move(document));trackerBytes=before->document().originalBytes();saved=take(core::readSavedHosting(before->document()).transform_error([](auto){return Error{Code::InvalidFormat,"Cannot project saved tracker afterimage"};}));sourceKind=storage::RecoverySource::Primary;++generation;}
   void stopRow(const core::SavedHostingRecord& row, std::stop_token stop) {
     const auto runtime = torrents.find(*row.hash);
@@ -441,7 +518,7 @@ EmbeddedTrackerService::~EmbeddedTrackerService(){(void)close();}
 std::expected<std::unique_ptr<EmbeddedTrackerService>,Error> EmbeddedTrackerService::open(const storage::ProfileLease& lease,fs::path path,std::uint64_t session,TrackerServiceMode mode){try{require(session&&profile(lease,path),Code::UnsafePath,"Tracker requires actual canonical held profile/session");auto impl=std::make_unique<Impl>();impl->lease=take(lease.retain());impl->path=std::move(path);impl->session=session;impl->mode=mode;impl->reload();return std::unique_ptr<EmbeddedTrackerService>(new EmbeddedTrackerService(std::move(impl)));}catch(const Failure& e){return std::unexpected(e.error);}catch(...){return std::unexpected(Error{Code::Io,"Cannot open owned tracker source"});}}
 std::expected<TrackerCatalog,Error> EmbeddedTrackerService::catalog(const storage::ProfileLease& lease,std::uint64_t session){try{impl_->guard(lease,session);impl_->reload();return impl_->view();}catch(const Failure& e){return std::unexpected(e.error);}catch(...){return std::unexpected(Error{Code::Io,"Cannot read tracker catalog"});}}
 std::expected<TrackerCatalog,Error> EmbeddedTrackerService::configure(const storage::ProfileLease& lease,std::uint64_t session,TrackerEndpointReview review,std::stop_token stop){try{impl_->guard(lease,session,true);stopped(stop);require(!impl_->network,Code::Busy,"Stop owned tracker before reconfiguration");QHostAddress address(QString::fromStdString(review.numericBind));require(concreteTrackerAddress(address)&&address.toString().toStdString()==review.numericBind&&(review.port||address.isLoopback()),Code::Unsupported,"Review one concrete numeric tracker endpoint");{auto gate=take(lease.sourceAccess());auto before=config(lease,"biglybt.config");auto document=doc(before?before->document().originalBytes():"de");for(const auto& [key,value]:std::initializer_list<std::pair<const char*,std::string>>{{"Bind IP for Tracker",b(review.numericBind)},{"Tracker IP",b(review.numericBind)},{"Tracker Port",integer(review.port)},{"Tracker Port Enable","i0e"},{"Tracker NAT Check Enable","i0e"},{"Sharing Protocol",b("HTTP")}}){put(document,key,value);}stopped(stop);impl_->saveFile(lease,"biglybt.config",before,std::move(document));impl_->needsReview=false;impl_->failure.clear();}impl_->reload();return impl_->view();}catch(const Failure& e){return std::unexpected(impl_->effectFailure(e.error));}catch(...){impl_->needsReview=true;impl_->failure="Tracker configure save may require review";impl_->retire();return std::unexpected(Error{Code::Io,impl_->failure});}}
-std::expected<OwnedTrackerEndpoint,Error> EmbeddedTrackerService::startListener(const storage::ProfileLease& lease,std::uint64_t session,std::stop_token stop){try{impl_->guard(lease,session,true);stopped(stop);require(!impl_->network&&!impl_->needsReview,Code::Busy,"Owned tracker is running or needs review");auto before=config(lease,"biglybt.config");auto document=doc(before?before->document().originalBytes():"de");require(!flag(document.root(),"Tracker NAT Check Enable",true),Code::Unsupported,"Explicitly configure sharing without NAT probing");
+std::expected<OwnedTrackerEndpoint,Error> EmbeddedTrackerService::startListener(const storage::ProfileLease& lease,std::uint64_t session,std::stop_token stop){try{impl_->guard(lease,session,true);stopped(stop);require(!impl_->network&&!impl_->needsReview,Code::Busy,"Owned tracker is running or needs review");impl_->reload();auto before=config(lease,"biglybt.config");auto document=doc(before?before->document().originalBytes():"de");require(!flag(document.root(),"Tracker NAT Check Enable",true),Code::Unsupported,"Explicitly configure sharing without NAT probing");
     const auto oldBytes=before?before->document().originalBytes():std::string{};
     auto requested=policy(lease,false);
     if(requested.primary==Transport::Http){requested.http=true;put(document,"Tracker Port Enable","i1e");}
@@ -481,12 +558,93 @@ std::expected<OwnedTrackerEndpoint,Error> EmbeddedTrackerService::startListener(
       case Transport::Udp:description.announceUrl=description.udpAnnounceUrl;break;
     }
     description.port=*requested.primary==Transport::Https?tlsPort:plainPort;
-    endpoint->active=true;impl_->endpoint=endpoint;return OwnedTrackerEndpoint(std::move(endpoint));
+    endpoint->active=true;impl_->endpoint=endpoint;
+    if (impl_->saved && impl_->sourceKind == storage::RecoverySource::Primary) {
+      for (const auto& row : impl_->saved->records) {
+        if (!startedLibraryHost(row)) { continue; }
+        if (impl_->witnesses.size() >= 128 && !impl_->witnesses.contains(*row.hash)) { continue; }
+        try { impl_->activateLibraryHost(row); } catch (const Failure&) { /* Catalog shows the row's refusal. */ }
+      }
+    }
+    return OwnedTrackerEndpoint(std::move(endpoint));
   }catch(const Failure& e){if(impl_->worker==std::this_thread::get_id()){impl_->retire();}return std::unexpected(impl_->effectFailure(e.error));}catch(...){impl_->retire();impl_->needsReview=true;impl_->failure="Tracker start/settings publication needs review";return std::unexpected(Error{Code::Io,impl_->failure});}}
+
+std::expected<void, Error> EmbeddedTrackerService::resumeSavedLibraryHosts(const storage::ProfileLease& lease,
+    std::uint64_t session, std::stop_token stop) try {
+  impl_->guard(lease, session, true);
+  stopped(stop);
+  impl_->reload();
+  if (impl_->network || !impl_->saved || impl_->sourceKind != storage::RecoverySource::Primary
+      || std::ranges::none_of(impl_->saved->records, startedLibraryHost)) { return {}; }
+  const auto settings = policy(lease, false);
+  if (!settings.supportsPrimary() || settings.nat) { return {}; }
+  for (const auto& row : impl_->saved->records) {
+    if (!startedLibraryHost(row)) { continue; }
+    try { static_cast<void>(impl_->authenticate(row)); } catch (const Failure&) { continue; }
+    take(startListener(lease, session, stop));
+    break;
+  }
+  return {};
+} catch (const Failure& failure) {
+  return std::unexpected(failure.error);
+} catch (...) {
+  return std::unexpected(Error{Code::Io, "Cannot resume saved tracker hosts"});
+}
+
 std::expected<OwnedTrackerEndpoint,Error> EmbeddedTrackerService::endpoint(const storage::ProfileLease& lease,std::uint64_t session){try{impl_->guard(lease,session);require(impl_->network&&impl_->endpoint,Code::Conflict,"No accepted owned tracker endpoint");OwnedTrackerEndpoint value(impl_->endpoint);take(value.current(lease,session));return value;}catch(const Failure& e){return std::unexpected(impl_->effectFailure(e.error));}}
 std::expected<TrackerCatalog,Error> EmbeddedTrackerService::stopListener(const storage::ProfileLease& lease,std::uint64_t session,std::stop_token stop){try{impl_->guard(lease,session,true);stopped(stop);impl_->retire();impl_->checkpoint();{auto gate=take(lease.sourceAccess());auto before=config(lease,"biglybt.config");auto document=doc(before?before->document().originalBytes():"de");if(sharingTrackerTransport(text(document.root(),"Sharing Protocol"))==Transport::Http){
       put(document,"Tracker Port Enable","i0e");impl_->saveFile(lease,"biglybt.config",before,std::move(document));
     }}return impl_->view();}catch(const Failure& e){return std::unexpected(impl_->effectFailure(e.error));}catch(...){impl_->needsReview=true;impl_->failure="Tracker stopped; settings checkpoint needs review";impl_->retire();return std::unexpected(Error{Code::Io,impl_->failure});}}
+
+std::expected<void, Error> EmbeddedTrackerService::acceptArchiveTrackerChange(const storage::ProfileLease& lease,
+    std::uint64_t session, const core::TorrentHash& hash, const storage::ArchiveTrackerChange& change,
+    std::stop_token stop) try {
+  impl_->guard(lease, session, true);
+  stopped(stop);
+  {
+    auto gate = take(lease.sourceAccess());
+    noSaving(lease, "tracker.config");
+    auto current = take(storage::readSavedHostingView(lease));
+    require(current.snapshot && current.recoverySource == storage::RecoverySource::Primary
+        && current.snapshot->source->originalBytes() == change.after && !current.snapshot->records.empty()
+        && (impl_->trackerBytes == change.before || impl_->trackerBytes == change.after),
+        Code::Conflict, "Archive tracker records changed before acceptance");
+    const auto& row = current.snapshot->records.back();
+    require(row.hash == hashBytes(hash) && row.persistent == true && row.passive == false && !row.duplicateIdentity
+        && (row.status == 2 || row.status == 3), Code::Conflict, "The archive did not add this tracker record");
+    auto before = doc(change.before.empty() ? "de" : change.before);
+    const auto* output = current.snapshot->source->find("torrents");
+    require(output && row.sourceIndex + 1 == output->children.size(), Code::Conflict, "The archive tracker row is out of order");
+    put(before, "torrents", rowChange(before, row.sourceIndex, raw(*current.snapshot->source, output->children.back())));
+    require(before.serialize() == change.after, Code::Conflict, "Archive tracker receipt does not preserve the previous records");
+    if (impl_->trackerBytes != change.after) {
+      require(impl_->generation < std::numeric_limits<std::uint64_t>::max(), Code::Conflict, "Tracker generations exhausted");
+      ++impl_->generation;
+      impl_->trackerBytes = change.after;
+      impl_->saved = std::move(current.snapshot);
+      impl_->sourceKind = current.recoverySource;
+    }
+  }
+  const auto& row = impl_->saved->records.back();
+  if (row.status == 3) { return {}; }
+  require(impl_->witnesses.size() < 128 || impl_->witnesses.contains(*row.hash),
+      Code::Unsupported, "Owned tracker registration bound reached");
+  if (impl_->network) {
+    take(endpoint(lease, session));
+    impl_->activateLibraryHost(row);
+  } else {
+    static_cast<void>(impl_->authenticate(row));
+    take(startListener(lease, session, stop));
+    const auto hosted = impl_->torrents.find(hashBytes(hash));
+    require(hosted != impl_->torrents.end() && hosted->second.serving, Code::Conflict, "The restored torrent could not join the tracker");
+  }
+  return {};
+} catch (const Failure& error) {
+  return std::unexpected(error.error);
+} catch (...) {
+  return std::unexpected(Error{Code::Io, "Cannot activate the restored tracker record"});
+}
+
 std::expected<TrackerCatalog,Error> EmbeddedTrackerService::registerShare(const storage::ProfileLease& lease,std::uint64_t session,const sharing::SavedShareHandle& handle,engine::PersistentSession& engine,std::stop_token stop){try{
   impl_->guard(lease,session,true);stopped(stop);auto endpoint=take(this->endpoint(lease,session));take(handle.current(lease,session));const auto& description=handle.description();
   require(description.announceUrl==endpoint.description().announceUrl&&handle.metadata().source()==description.cacheFile&&handle.metadata().hash()==description.hash,Code::Conflict,"Actual share metadata/announce differs from its owned tracker source");
@@ -527,8 +685,34 @@ std::expected<void, Error> EmbeddedTrackerService::removeWebPageGenerator(
 }
 
 std::expected<void,Error> EmbeddedTrackerService::poll(const storage::ProfileLease& lease,std::uint64_t session){try{impl_->guard(lease,session);if(!impl_->network){return {};}OwnedTrackerEndpoint endpoint(impl_->endpoint);take(endpoint.current(lease,session));impl_->reload();if(!impl_->network){return {};}
+  std::deque<Incoming> requests;
+  { std::lock_guard guard(impl_->network->box->mutex); requests.swap(impl_->network->box->incoming); }
+  const auto libraryRevision = lease.sourceRevision();
+  bool checkedLibraryHosts = false;
   for (auto it=impl_->witnesses.begin(); it!=impl_->witnesses.end();) {
-    const auto& [hash,w]=*it;
+    auto& [hash,w]=*it;
+    if (w.library) {
+      if (!requests.empty()) {
+        checkedLibraryHosts = true;
+        try {
+          const auto parsed = core::TorrentHash::parse(hash);
+          require(parsed.has_value(), Code::InvalidFormat, "Invalid owned tracker identity");
+          if (auto fresh = libraryHostWitness(lease, *parsed, &*w.library)) {
+            require(fresh->bytes == w.bytes, Code::Conflict, "Owned tracker library metainfo changed");
+            w = std::move(*fresh);
+          }
+        } catch (const Failure&) {
+          auto& torrent = impl_->torrents.at(hash);
+          torrent.serving = false;
+          torrent.peers.clear();
+          torrent.stats.seeds = torrent.stats.leechers = 0;
+          it = impl_->witnesses.erase(it);
+          continue;
+        }
+      }
+      ++it;
+      continue;
+    }
     if (w.share && !w.share->current(lease,session)) {
       require(impl_->saved.has_value(),Code::Conflict,"The owned tracker share is missing from its catalog");
       const auto row=std::ranges::find_if(impl_->saved->records,[&](const auto& record) {
@@ -544,7 +728,7 @@ std::expected<void,Error> EmbeddedTrackerService::poll(const storage::ProfileLea
     require(metadata(lease,impl_->path,w.file,*parsed)==w.bytes,Code::Conflict,"Owned tracker metadata changed");
     ++it;
   }
-  impl_->consume(impl_->network->box);std::deque<Incoming> requests;{std::lock_guard guard(impl_->network->box->mutex);requests.swap(impl_->network->box->incoming);}
+  impl_->consume(impl_->network->box);
   const auto& expected=impl_->endpoint->expected;
   const auto account=[&](const Incoming& request,const detail::WireResponse& response) {
     if (!response.accountingHash) { return; }
@@ -556,6 +740,7 @@ std::expected<void,Error> EmbeddedTrackerService::poll(const storage::ProfileLea
   };
   for (const auto& request:requests) {
     const auto current=take(endpoint.current(lease,session));
+    if (checkedLibraryHosts && current != libraryRevision) { continue; }
     const auto now=std::chrono::steady_clock::now();
     if (request.udpPort) {
       auto packet=std::string_view(request.raw);

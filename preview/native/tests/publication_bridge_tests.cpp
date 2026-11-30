@@ -22,6 +22,7 @@
 #include <QTableView>
 #include <QTabWidget>
 #include <QTcpServer>
+#include <QTcpSocket>
 #include <QUdpSocket>
 #include <QtTest>
 using namespace biglybtc;
@@ -127,6 +128,7 @@ private slots:
   const auto savedShares = core::Document::parse(test::read(config).toStdString());
   QVERIFY(savedShares && savedShares->find("resources") && savedShares->find("resources")->children.empty());
   qInfo("PASS actual desktop preserves payload when removing the selected non-persistent share");
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(), 10000);
   QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),2,15000);auto lease=storage::ProfileLease::acquire(area.path.toStdString());QVERIFY(lease);auto inventory=storage::ConfigFile::load(*lease,"downloads.config");QVERIFY(inventory);auto library=core::readLibrary(inventory->document());QVERIFY(library);QCOMPARE(library->downloads.size(),std::size_t{1});QCOMPARE(library->downloads[0].startup,core::StartupState::Stopped);
  }
  void ordinaryStoppedDownloadDoesNotGainVerificationAuthority(){
@@ -227,9 +229,19 @@ private slots:
   QVERIFY(bridge.closeSession());
   QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
  }
+ void normalWorkerRestoresAndRunsForceStartTag_data() {
+  QTest::addColumn<bool>("hostTorrent");
+  QTest::addColumn<bool>("listenerRunning");
+  QTest::newRow("force-start") << false << false;
+  QTest::newRow("host-starts-listener") << true << false;
+  QTest::newRow("host-preserves-listener") << true << true;
+ }
  void normalWorkerRestoresAndRunsForceStartTag(){
+  QFETCH(bool, hostTorrent);
+  QFETCH(bool, listenerRunning);
   Profile area;
   std::optional<core::TorrentHash> archivedHash;
+  std::uint16_t trackerPort = 0;
   {
    auto lease=storage::ProfileLease::acquire(area.path.toStdString());
    QVERIFY(lease);
@@ -238,6 +250,7 @@ private slots:
    QVERIFY(tracker&&shares&&(*tracker)->configure(*lease,93,{"127.0.0.1",0},{}));
    auto endpoint=(*tracker)->startListener(*lease,93,{});
    QVERIFY(endpoint);
+   trackerPort = endpoint->description().port;
    auto review=(*shares)->prepareCreatePersistent(*lease,93,area.source.toStdString(),core::SavedShareKind::File,*endpoint);
    QVERIFY(review);
    const auto created=(*shares)->confirmCreate(*lease,93,review->key);
@@ -260,17 +273,36 @@ private slots:
    const std::array<std::string,1> tags{"Force"};
    const auto archived=storage::archiveStoppedDownload(*lease,*hash,1700000000000,tags);
    QVERIFY2(archived,archived ? "" : archived.error().message.c_str());
-   test::write(area.path+"/tag.config","d1:3d1:1d1:cd4:pp.8i1ee1:n5:Force1:oleeee");
+   const QByteArray trackerActions = hostTorrent ? "7:pp.4096i1e7:pp.8192i1e" : "";
+   test::write(area.path+"/tag.config", "d1:3d1:1d1:cd" + trackerActions + "4:pp.8i1ee1:n5:Force1:oleeee");
   }
   app::SessionBridge bridge;
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady);
   QSignalSpy library(&bridge,&app::SessionBridge::snapshotReady);
   QSignalSpy archive(&bridge,&app::SessionBridge::downloadArchiveLoaded);
   QSignalSpy closed(&bridge,&app::SessionBridge::sessionClosed);
+  QSignalSpy catalogs(&bridge,&app::SessionBridge::publicationCatalogReady);
+  QSignalSpy publications(&bridge,&app::SessionBridge::publicationReady);
   QVERIFY(bridge.openNormal(area.path.toStdString()));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
   const auto hash=QString::fromStdString(archivedHash->hex());
-  QVERIFY(bridge.restoreArchivedDownloads(sessions.first().first().toULongLong(),{hash},false));
+  const auto session = sessions.first().first().toULongLong();
+  QTcpSocket retainedConnection;
+  if (listenerRunning) {
+   QVERIFY(bridge.publicationCatalog({session, 1, 1, ui::PublicationKind::Tracker}));
+   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !catalogs.empty(), 10000);
+   const auto catalog = qvariant_cast<ui::PublicationCatalogPresentation>(catalogs.last().first());
+   QVERIFY(catalog && !catalog->listenerRunning);
+   ui::PublicationCommand start;
+   start.key = {session, 1, 2, catalog->generation, ui::PublicationKind::Tracker, ui::PublicationAction::StartListener};
+   start.receiver = std::make_shared<std::stop_source>();
+   QVERIFY(bridge.publicationCommand(start));
+   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && terminal(publications), 10000);
+   QVERIFY2(last(publications)->backgroundAccepted, qPrintable(diagnostic(publications)));
+   retainedConnection.connectToHost(QHostAddress::LocalHost, trackerPort);
+   QTRY_COMPARE(retainedConnection.state(), QAbstractSocket::ConnectedState);
+  }
+  QVERIFY(bridge.restoreArchivedDownloads(session,{hash},false));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!archive.empty(),15000);
   const auto restored=qvariant_cast<ui::DownloadArchivePresentation>(archive.last().first());
   QVERIFY(restored);
@@ -288,8 +320,42 @@ private slots:
   QVERIFY(inventory);
   const auto saved=core::readLibrary(*inventory);
   QVERIFY(saved&&saved->downloads.size()==1&&saved->downloads.front().forceStart);
+  const auto binaryHash = QByteArray::fromHex(hash.toUtf8());
+  const auto scrape = "GET /scrape?info_hash=" + binaryHash.toPercentEncoding() + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  const auto checkScrape = [&](QTcpSocket& socket) {
+   if (socket.state() != QAbstractSocket::ConnectedState) {
+    socket.connectToHost(QHostAddress::LocalHost, trackerPort);
+    QTRY_COMPARE(socket.state(), QAbstractSocket::ConnectedState);
+   }
+   QCOMPARE(socket.write(scrape), scrape.size());
+   QTRY_COMPARE_WITH_TIMEOUT(socket.state(), QAbstractSocket::UnconnectedState, 5000);
+   const auto reply = socket.readAll();
+   const auto header = reply.indexOf("\r\n\r\n");
+   QVERIFY(reply.startsWith("HTTP/1.1 200") && header >= 0);
+   const auto response = core::Document::parse(reply.mid(header + 4).toStdString());
+   const auto* files = response ? response->find("files") : nullptr;
+   QVERIFY(files && files->find({binaryHash.constData(), static_cast<std::size_t>(binaryHash.size())}));
+  };
+  if (hostTorrent) {
+   if (listenerRunning) { QCOMPARE(retainedConnection.state(), QAbstractSocket::ConnectedState); }
+   checkScrape(retainedConnection);
+   const auto tracker = core::readSavedHosting(core::Document::parse(test::read(area.path+"/tracker.config").toStdString()).value());
+   QVERIFY(tracker && tracker->records.size() == 1 && tracker->records.front().status == 2
+       && tracker->records.front().passive == false);
+  }
   QVERIFY(bridge.closeSession());
   QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+  if (hostTorrent) {
+   app::SessionBridge reopened;
+   QSignalSpy ready(&reopened, &app::SessionBridge::columnLayoutSessionReady);
+   QSignalSpy closedAgain(&reopened, &app::SessionBridge::sessionClosed);
+   QVERIFY(reopened.openNormal(area.path.toStdString()));
+   QTRY_VERIFY_WITH_TIMEOUT(!reopened.busy() && ready.size() == 1, 15000);
+   QTcpSocket socket;
+   checkScrape(socket);
+   QVERIFY(reopened.closeSession());
+   QTRY_COMPARE_WITH_TIMEOUT(closedAgain.size(), 1, 15000);
+  }
  }
  void previewAndForgedDomainCannotStartOrCreate_data(){QTest::addColumn<bool>("preview");QTest::newRow("preview-zero-effects")<<true;QTest::newRow("normal-wrong-service-domain")<<false;}
  void previewAndForgedDomainCannotStartOrCreate(){

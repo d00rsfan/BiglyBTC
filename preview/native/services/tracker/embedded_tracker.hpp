@@ -10,6 +10,8 @@
 #include <vector>
 namespace biglybtc::sharing {class SavedShareHandle;}
 namespace biglybtc::engine {class PersistentSession;}
+namespace biglybtc::storage {struct ArchiveTrackerChange;}
+namespace biglybtc::core {class TorrentHash;}
 namespace biglybtc::tracker {
 enum class TrackerServiceMode {Preview,Normal};
 struct TrackerEndpointReview {
@@ -70,7 +72,7 @@ using TrackerWebPageGenerator = std::function<std::optional<TrackerWebResponse>(
 using TrackerWebPageGeneratorId = std::uint64_t;
 
 // Serialized actual profile worker only; socket worker owns no filesystem or
-// source callback authority. open/catalog never bind; no implicit startup.
+// source callback authority. The profile owner starts and resumes listeners.
 class EmbeddedTrackerService final {
 public:
   static std::expected<std::unique_ptr<EmbeddedTrackerService>,storage::Error> open(
@@ -84,6 +86,8 @@ public:
       const storage::ProfileLease&,std::uint64_t,TrackerEndpointReview,std::stop_token);
   std::expected<OwnedTrackerEndpoint,storage::Error> startListener(
       const storage::ProfileLease&,std::uint64_t,std::stop_token);
+  std::expected<void,storage::Error> resumeSavedLibraryHosts(
+      const storage::ProfileLease&, std::uint64_t, std::stop_token);
   std::expected<OwnedTrackerEndpoint,storage::Error> endpoint(
       const storage::ProfileLease&,std::uint64_t);
   std::expected<TrackerCatalog,storage::Error> stopListener(
@@ -93,6 +97,8 @@ public:
   std::expected<TrackerCatalog,storage::Error> registerShare(
       const storage::ProfileLease&,std::uint64_t,const sharing::SavedShareHandle&,
       engine::PersistentSession&,std::stop_token);
+  std::expected<void,storage::Error> acceptArchiveTrackerChange(const storage::ProfileLease&, std::uint64_t,
+      const core::TorrentHash&, const storage::ArchiveTrackerChange&, std::stop_token);
   std::expected<TrackerCatalog,storage::Error> start(
       const storage::ProfileLease&,std::uint64_t,TrackerRowKey,std::stop_token);
   std::expected<TrackerCatalog,storage::Error> stop(

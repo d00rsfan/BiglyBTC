@@ -23,12 +23,17 @@ std::string archiveRowRevision(const ConfigFile&, std::size_t);
 std::string archiveRestoredTagName(const TagManagerStartupMode&);
 
 enum class DownloadArchiveRestoreStage { JournalSynced, StatePublished, InventoryPublished, CatalogPublished, TagsPublished,
-  TagMovesReady, TagMoveCompleted, TagMetainfoPublished, TagMetainfoInventoryPublished };
+  TagMovesReady, TagMoveCompleted, TagMetainfoPublished, TagMetainfoInventoryPublished, TrackerPublished };
 using DownloadArchiveRestoreObserver = void (*)(DownloadArchiveRestoreStage);
 
 struct ArchiveLifecycleStart {
   bool forceStart;
   bool queued;
+};
+
+struct ArchiveTrackerChange {
+  std::string before;
+  std::string after;
 };
 
 // Runs on the serial profile owner. On interruption the exact intent can be
@@ -38,7 +43,7 @@ struct ArchiveLifecycleStart {
 std::expected<void, Error> restoreArchivedDownload(const ProfileLease&, const core::TorrentHash&,
     std::stop_token = {}, DownloadArchiveRestoreObserver = nullptr, const TagManagerStartupMode* = nullptr,
     bool markRestored = false, std::optional<ArchiveLifecycleStart>* = nullptr,
-    std::vector<Error>* tagMoveWarnings = nullptr);
+    std::vector<Error>* tagWarnings = nullptr, std::optional<ArchiveTrackerChange>* = nullptr);
 std::expected<void, Error> archiveStoppedDownload(const ProfileLease&, const core::TorrentHash&,
     std::int64_t archivedMillis, std::span<const std::string> manualTags = {}, std::stop_token = {},
     DownloadArchiveRestoreObserver = nullptr);

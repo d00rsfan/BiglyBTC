@@ -8,6 +8,7 @@
 namespace biglybtc::core::tags::assignment {
 inline constexpr std::uint32_t Start=2,Stop=4,Force=8,NotForce=16,Pause=64,Resume=128,Queue=32768;
 inline constexpr std::uint32_t ApplyOptionsTemplate = 256, MoveInitialSaveLocation = 1024, AssignTags = 2048, RemoveTags = 16384;
+inline constexpr std::uint32_t Host = 4096, Publish = 8192;
 inline constexpr auto LifecycleMask=Start|Stop|Force|NotForce|Pause|Resume|Queue;
 enum class Task { StartOrResume, StopQueueOrPause, ForceStart, CancelForceStart };
 enum class Effect { Queue, Resume, Stop, QueueAfterStop, Pause, ForceStart, CancelForceStart, CheckMaximum };

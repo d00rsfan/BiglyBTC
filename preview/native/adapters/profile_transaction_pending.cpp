@@ -25,7 +25,7 @@ bool hasPendingTorrentIntake(const ProfileLease& lease) noexcept {
 bool hasPendingArchiveRestore(const ProfileLease& lease) noexcept {
   using namespace detail::archiveJournal;
   return !lease.valid() || pending(lease.directoryHandle(),
-      std::array{Journal, JournalTemp, CatalogTemp, InventoryTemp, TagsTemp, MetainfoJournal, MetainfoJournalTemp});
+      std::array{Journal, JournalTemp, CatalogTemp, InventoryTemp, TagsTemp, TrackerTemp, MetainfoJournal, MetainfoJournalTemp});
 }
 
 bool detail::categoryJournalPending(StateHandle root) noexcept {
