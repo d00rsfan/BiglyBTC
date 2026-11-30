@@ -2,14 +2,18 @@
 import com.biglybt.core.Core;
 import com.biglybt.core.download.DownloadManager;
 import com.biglybt.core.tag.Tag;
+import com.biglybt.core.tag.TagFeatureExecOnAssign;
+import com.biglybt.core.tag.TagManager;
 import com.biglybt.core.tag.TagManagerFactory;
 import com.biglybt.core.tag.TagType;
+import com.biglybt.core.util.AsyncDispatcher;
 import com.biglybt.core.util.BEncoder;
 import com.biglybt.core.util.ByteFormatter;
 import com.biglybt.pif.download.Download;
 import com.biglybt.pif.download.DownloadStub;
 import com.biglybt.pifimpl.local.PluginCoreUtils;
 
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,11 +23,15 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /** Lifecycle oracle for original BiglyBT cb8c6cb9bb97916cbc7e80338a017200ffc3e71f, using EngineOracle/ReferenceFence. */
 public final class BiglyBTCArchiveLifecycleOracle {
     private static final byte[] PAYLOAD = "Archived payload\n".getBytes(StandardCharsets.UTF_8);
     private static final byte[] AUXILIARY = {0, 42, -1};
+    private static final String EARLY_ACTION_TAG = "\uD801\uDC00";
+    private static final String LATE_ACTION_TAG = "\uE000";
 
     private static void require(boolean condition, String message) {
         if (!condition) {
@@ -63,10 +71,10 @@ public final class BiglyBTCArchiveLifecycleOracle {
         return TagManagerFactory.getTagManager().getTagType(TagType.TT_DOWNLOAD_MANUAL);
     }
 
-    private static void archive(Core core, Path root, Path profile, boolean tagged) throws Exception {
+    private static void archive(Core core, Path root, Path profile, List<String> tags) throws Exception {
         DownloadManager download = createVerifiedDownload(core, root);
-        if (tagged) {
-            Tag tag = manualTagType().createTag("Kept", true);
+        for (String name : tags) {
+            Tag tag = manualTagType().createTag(name, true);
             tag.addTaggable(download);
             require(tag.hasTaggable(download), "Original tag assignment did not take effect");
         }
@@ -86,13 +94,40 @@ public final class BiglyBTCArchiveLifecycleOracle {
         System.out.println("JAVA_ARCHIVED " + hash);
     }
 
-    private static void restore(Core core, Path profile) throws Exception {
+    private static Download restoreWithTagActions(DownloadStub stub, boolean forceLast) throws Exception {
+        TagFeatureExecOnAssign early = (TagFeatureExecOnAssign) manualTagType().getTag(EARLY_ACTION_TAG, true);
+        TagFeatureExecOnAssign late = (TagFeatureExecOnAssign) manualTagType().getTag(LATE_ACTION_TAG, true);
+        early.setActionEnabled(forceLast ? TagFeatureExecOnAssign.ACTION_NOT_FORCE_START
+                : TagFeatureExecOnAssign.ACTION_FORCE_START, true);
+        late.setActionEnabled(forceLast ? TagFeatureExecOnAssign.ACTION_FORCE_START
+                : TagFeatureExecOnAssign.ACTION_NOT_FORCE_START, true);
+        Field field = Class.forName("com.biglybt.core.tag.impl.TagDownloadWithState").getDeclaredField("rs_async");
+        field.setAccessible(true);
+        AsyncDispatcher dispatcher = (AsyncDispatcher) field.get(null);
+        CountDownLatch barrier = new CountDownLatch(1);
+        TagManager manager = TagManagerFactory.getTagManager();
+        manager.setProcessingEnabled(false);
+        try {
+            Download restored = stub.destubbify();
+            dispatcher.dispatch((Runnable) barrier::countDown);
+            require(barrier.await(10, TimeUnit.SECONDS), "Original tag action queue did not settle");
+            require(restored.isForceStart() == forceLast, "Original force flag differs from saved tag order");
+            System.out.println("JAVA_ARCHIVE_TAG_ACTIONS saved_force=" + restored.isForceStart()
+                    + " constraints_disabled=true");
+            return restored;
+        } finally {
+            manager.setProcessingEnabled(true);
+        }
+    }
+
+    private static void restore(Core core, Path profile, String step) throws Exception {
         DownloadStub[] stubs = core.getPluginManager().getDefaultPluginInterface().getDownloadManager().getDownloadStubs();
         require(stubs.length == 1, "Exactly one persisted original stub is required");
         DownloadStub stub = stubs[0];
         String hash = ByteFormatter.encodeString(stub.getTorrentHash());
         Path expected = Paths.get(stub.getSavePath());
-        Download restored = stub.destubbify();
+        Download restored = step.equals("restore") ? stub.destubbify()
+                : restoreWithTagActions(stub, step.equals("restore-force-last"));
         Path restoredPath = Paths.get(restored.getSavePath());
         require(restoredPath.equals(expected) && Arrays.equals(Files.readAllBytes(restoredPath), PAYLOAD),
                 "Restore changed the save path or payload");
@@ -127,17 +162,23 @@ public final class BiglyBTCArchiveLifecycleOracle {
 
     public static void main(String[] args) throws Exception {
         require(args.length == 2 && System.getSecurityManager() instanceof ReferenceFence,
-                "Usage under ReferenceFence: archive|archive-tagged|restore|observe|observe-tagged PORT");
+                "Usage under ReferenceFence: archive|archive-tagged|archive-actions|restore|restore-force-last|"
+                        + "restore-clear-last|observe|observe-tagged PORT");
         Path root = Paths.get(System.getProperty("biglybtc.test.root")).toRealPath();
         Path profile = root.resolve("profile");
         require(profile.equals(Paths.get(System.getProperty("azureus.config.path"))), "Use the isolated profile");
         Core core = EngineOracle.configuredCore(Integer.parseInt(args[1]));
         core.start();
         try {
-            if (args[0].equals("archive") || args[0].equals("archive-tagged")) {
-                archive(core, root, profile, args[0].equals("archive-tagged"));
-            } else if (args[0].equals("restore")) {
-                restore(core, profile);
+            if (args[0].equals("archive")) {
+                archive(core, root, profile, List.of());
+            } else if (args[0].equals("archive-tagged")) {
+                archive(core, root, profile, List.of("Kept"));
+            } else if (args[0].equals("archive-actions")) {
+                archive(core, root, profile, List.of(LATE_ACTION_TAG, "Kept", EARLY_ACTION_TAG));
+            } else if (args[0].equals("restore") || args[0].equals("restore-force-last")
+                    || args[0].equals("restore-clear-last")) {
+                restore(core, profile, args[0]);
             } else if (args[0].equals("observe") || args[0].equals("observe-tagged")) {
                 observe(core, root, profile, args[0].equals("observe-tagged"));
             } else {
