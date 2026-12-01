@@ -88,6 +88,19 @@ if [[ $variant == bundled-qt || $variant == qt-core ]]; then
   python3 -m venv "$destination/installer"
   "$destination/installer/bin/python" -m pip install "$destination/aqtinstall-3.3.0-py3-none-any.whl"
   "$destination/installer/bin/python" -m pip freeze --all > "$destination/python-packages.txt"
+  # Use two direct HTTPS mirrors for the archives. Keep checksums on the Qt
+  # origin so a mirror cannot supply both an archive and its expected hash.
+  cat > "$destination/aqt.ini" <<'AQT_CONFIG'
+[requests]
+connection_timeout = 8
+max_retries_on_connection_error = 2
+
+[mirrors]
+trusted_mirrors =
+    https://download.qt.io
+fallbacks =
+    https://ftp.fau.de/qtproject/
+AQT_CONFIG
   mkdir "$destination/archives"
   archives=(qtbase icu)
   modules=()
@@ -95,8 +108,8 @@ if [[ $variant == bundled-qt || $variant == qt-core ]]; then
     archives+=(qtsvg qtwayland qttranslations)
     modules=(--modules qtimageformats)
   fi
-  "$destination/installer/bin/python" -m aqt install-qt "$aqt_host" desktop 6.12.0 "$qt_arch" \
-    --base https://download.qt.io --outputdir "$destination/Qt" \
+  AQT_CONFIG="$destination/aqt.ini" "$destination/installer/bin/python" -m aqt install-qt "$aqt_host" desktop 6.12.0 "$qt_arch" \
+    --base https://qt.mirror.constant.com --outputdir "$destination/Qt" \
     --archives "${archives[@]}" "${modules[@]}" --keep --archive-dest "$destination/archives"
   find "$destination/archives" -type f -print0 | sort -z | xargs -0 -r sha256sum > "$destination/qt-archives-SHA256SUMS"
   qt_prefix="$destination/Qt/6.12.0/$qt_directory"
