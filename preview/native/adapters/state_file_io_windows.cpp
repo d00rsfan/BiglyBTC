@@ -177,7 +177,12 @@ std::filesystem::path filesystemRoot(const std::filesystem::path& path) {
 }
 
 int compareFilesystemComponent(const std::filesystem::path& a, const std::filesystem::path& b) noexcept {
-  const auto order = ::CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE);
+  const auto ordinalComponent = [](const std::filesystem::path& part) {
+    const auto& name = part.native();
+    // Path iterators can return either spelling of the root directory.
+    return !name.empty() && name.find_first_not_of(L"\\/") == name.npos ? L"\\" : name.c_str();
+  };
+  const auto order = ::CompareStringOrdinal(ordinalComponent(a), -1, ordinalComponent(b), -1, TRUE);
   return order ? order - CSTR_EQUAL : a.compare(b);
 }
 

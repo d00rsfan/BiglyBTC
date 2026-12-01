@@ -598,7 +598,13 @@ void verifyArchiveTagMoves(TagMoveTest test) {
     auto lease = storage::ProfileLease::acquire(root);
     require(lease.has_value(), "Reopen the archive tag move profile");
     if (nested) {
-      const auto target = test == TagMoveTest::ForeignRelocation ? foreign : first;
+      const auto& destination = test == TagMoveTest::ForeignRelocation ? foreign : first;
+      // Exercise a journal whose path spelling uses forward slashes on Windows.
+      const auto target = std::filesystem::path(destination.generic_u8string());
+      const auto protectedTarget = std::filesystem::path((root / "active").generic_u8string());
+      const auto blockedMove = storage::prepareFileOperation(*lease, {hash, storage::FileOperationKind::Relocate, protectedTarget});
+      require(!blockedMove && blockedMove.error().code == storage::ErrorCode::Conflict,
+          "Reject relocation into the profile with either path separator");
       std::filesystem::create_directories(target);
       auto prepared = storage::prepareFileOperation(*lease, {hash, storage::FileOperationKind::Relocate, target});
       require(prepared.has_value(), prepared ? "Prepared tag relocation" : prepared.error().message.c_str());
