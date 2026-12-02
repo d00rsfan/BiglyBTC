@@ -55,11 +55,11 @@ std::expected<SavedMetasearchSourceSnapshot,E> SavedMetasearchSourceSnapshot::re
     auto entries=readMetasearchCatalog(catalog->originalBytes());if(!entries){return std::unexpected(E::Malformed);}if(selector.sourceIndex>=entries->rows.size()){return std::unexpected(E::Ambiguous);}const auto& selected=entries->rows[selector.sourceIndex];if(selected.selected!=selector){return std::unexpected(E::Ambiguous);}if(selected.issue||!selected.recipe){return std::unexpected(E::Unsupported);}
     if(!validateMetasearchRecipeQuery(*selected.recipe,query)){return std::unexpected(E::Unsupported);}
     auto expanded=expandMetasearchQuery(selected.recipe->configuredUrl,query);if(!expanded){return std::unexpected(E::Unsupported);}auto route=context(*expanded,true,ContextSpelling::JavaFormQuery);if(!route){return std::unexpected(route.error());}
-    const auto configured=QString::fromStdString(selected.recipe->configuredUrl);const auto rootPattern=QRegularExpression(QStringLiteral("((?:tor:)?https?://[^/]+)")).match(configured),basePattern=QRegularExpression(QStringLiteral("((?:tor:)?https?://.*/)")).match(configured);
+    const auto configuredText=webRequestUrl(selected.recipe->configuredUrl);const auto configured=QString::fromUtf8(configuredText.data(),static_cast<qsizetype>(configuredText.size()));const auto rootPattern=QRegularExpression(QStringLiteral("((?:tor:)?https?://[^/]+)")).match(configured),basePattern=QRegularExpression(QStringLiteral("((?:tor:)?https?://.*/)")).match(configured);
     SavedMetasearchDescription value;value.selected=selector;value.query=std::move(query);value.recipe=std::make_shared<const MetasearchRecipe>(*selected.recipe);value.literalGetUrl=std::move(*expanded);value.context={rootPattern.hasMatch()?rootPattern.captured(1):QString{},basePattern.hasMatch()?basePattern.captured(1):QString{}};
     auto config=core::Document::parse(data->files[3].present?data->files[3].bytes:"de",{SettingsBytes,SettingsBytes,65536,64});
-    if(!config){return std::unexpected(E::Malformed);}auto supported=settings(config->root(),selector.id);if(!supported){return std::unexpected(supported.error());}
-    if(value.literalGetUrl.starts_with("https://")){
+    if(!config){return std::unexpected(E::Malformed);}auto supported=settings(config->root(),selector.id,value);if(!supported){return std::unexpected(supported.error());}
+    if(webRequestUrl(value.literalGetUrl).starts_with("https://")){
       auto trust=engine::detail::libraryHttpTrust(lease);if(!trust){return std::unexpected(E::Unsupported);}value.trustAnchors=std::move(trust->anchors);
     }
     data->description=std::move(value);
@@ -79,7 +79,9 @@ std::expected<std::uint64_t,E> SavedMetasearchSourceSnapshot::current(const stor
   }catch(const std::bad_alloc&){return std::unexpected(E::Memory);}
 }
 std::expected<RssGetDescription,E> SavedMetasearchSourceSnapshot::resultDescription(const storage::ProfileLease& caller,std::uint64_t session,std::string_view link)const{
-  auto stable=current(caller,session);if(!stable){return std::unexpected(stable.error());}auto route=context(link,false);if(!route){return std::unexpected(route.error());}RssGetDescription out;out.literalGetUrl=std::string(link);out.context=impl_->description.context;
+  auto stable=current(caller,session);if(!stable){return std::unexpected(stable.error());}
+  if(impl_->description.i2pProxy||link.starts_with("i2p:")){return std::unexpected(E::Unsupported);}
+  auto route=context(link,false);if(!route){return std::unexpected(route.error());}RssGetDescription out;out.literalGetUrl=std::string(link);out.context=impl_->description.context;
   if(link.starts_with("https://")){auto access=caller.sourceAccess();if(!access||!access->observationsAllowed()){return std::unexpected(E::SourceChanged);}auto trust=engine::detail::libraryHttpTrust(caller);if(!trust){return std::unexpected(E::Unsupported);}out.trustAnchors=std::move(trust->anchors);}
   stable=current(caller,session);if(!stable){return std::unexpected(stable.error());}return out;
 }

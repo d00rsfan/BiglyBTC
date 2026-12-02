@@ -17,7 +17,7 @@ namespace biglybtc::app {class SessionBridge;}
 namespace biglybtc::search {
 enum class RssFetchError {Source,WrongWorker,Busy,UnsupportedRoute,Limit,Dns,Tls,Http,
   Encoding,Parse,Cancelled,Deadline,Closed,Memory};
-enum class RssFetchPhase {BeforeDNS,Resolving,BeforeConnect,Connecting,BeforeGET,
+enum class RssFetchPhase {BeforeDNS,Resolving,BeforeConnect,Connecting,BeforeTunnel,OpeningTunnel,BeforeGET,
   Reading,BeforeDelivery,Complete,Failed,Cancelled,Closed};
 struct RssFetchObservation {
   RssFetchPhase phase=RssFetchPhase::BeforeDNS;

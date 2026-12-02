@@ -55,8 +55,8 @@ std::expected<SavedRssSourceSnapshot,E> SavedRssSourceSnapshot::read(const stora
     auto catalog=core::Document::parse(data->files[0].bytes,ConfigLimits);if(!catalog){return std::unexpected(E::Malformed);}
     auto value=describe(*catalog,selector);if(!value){return std::unexpected(value.error());}
     auto config=core::Document::parse(data->files[3].present?data->files[3].bytes:"de",{SettingsBytes,SettingsBytes,65536,64});
-    if(!config){return std::unexpected(E::Malformed);}auto supported=settings(config->root(),selector.id);if(!supported){return std::unexpected(supported.error());}
-    if(value->literalGetUrl.starts_with("https://")){
+    if(!config){return std::unexpected(E::Malformed);}auto supported=settings(config->root(),selector.id,*value);if(!supported){return std::unexpected(supported.error());}
+    if(webRequestUrl(value->literalGetUrl).starts_with("https://")){
       auto trust=engine::detail::libraryHttpTrust(lease);if(!trust){return std::unexpected(E::Unsupported);}value->trustAnchors=std::move(trust->anchors);
     }
     data->description=std::move(*value);

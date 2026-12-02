@@ -39,21 +39,25 @@ bool publicV4(quint32 ip){
       &&!range(0xc0a80000u,0xffff0000u)&&!range(0xc6120000u,0xfffe0000u)&&!range(0xc6336400u,0xffffff00u)
       &&!range(0xcb007100u,0xffffff00u)&&(ip>>24)<224;
 }
-std::expected<RssContext,E> context(std::string_view text){
+std::expected<RssContext,E> context(std::string_view text, bool allowI2p = false){
   if(text.empty()||text.size()>2048||text.find('%')!=text.npos||text.find('\\')!=text.npos
       ||!std::ranges::all_of(text,[](unsigned char c){return c>=33&&c<=126;})){return std::unexpected(E::Unsupported);}
+  if (!allowI2p && text.starts_with("i2p:")) { return std::unexpected(E::Unsupported); }
+  text=webRequestUrl(text);
   const auto raw=QByteArray(text.data(),static_cast<qsizetype>(text.size()));const auto url=QUrl::fromEncoded(raw,QUrl::StrictMode);
   if(!url.isValid()||(url.scheme()!="http"&&url.scheme()!="https")||url.toEncoded(QUrl::FullyEncoded)!=raw
       ||url.hasFragment()||!url.userInfo().isEmpty()||url.authority().contains('@')||!url.path().startsWith('/')
       ||url.port(url.scheme()=="https"?443:80)<=0||url.port(80)>65535){return std::unexpected(E::Unsupported);}
   const auto literal=QString::fromLatin1(raw);
   if(literal.contains("azmethod=",Qt::CaseInsensitive)||literal.contains(":COOKIE:",Qt::CaseInsensitive)){return std::unexpected(E::Unsupported);}
-  const auto host=url.host();QHostAddress numeric(host);
+  const auto host=url.host();
+  if (!allowI2p && isI2pWebHost(host)) { return std::unexpected(E::Unsupported); }
+  QHostAddress numeric(host);
   if(!numeric.isNull()){
     if(numeric.protocol()!=QAbstractSocket::IPv4Protocol||host!=numeric.toString()||!publicV4(numeric.toIPv4Address())){return std::unexpected(E::Unsupported);}
   }else{
     if(host.size()>253||!host.contains('.')||host!=host.toLower()||host.endsWith('.')){return std::unexpected(E::Unsupported);}
-    for(const auto suffix:{".onion",".i2p",".localhost",".local",".lan",".home",".internal",".invalid",".test",".example"}){
+    for(const auto suffix:{".onion",".localhost",".local",".lan",".home",".internal",".invalid",".test",".example"}){
       if(host.endsWith(QLatin1String(suffix))){return std::unexpected(E::Unsupported);}
     }
     for(const auto& label:host.split('.')){
@@ -71,11 +75,14 @@ std::expected<RssContext,E> context(std::string_view text){
   if(!root.hasMatch()||!base.hasMatch()){return std::unexpected(E::Unsupported);}
   return RssContext{root.captured(1),base.captured(1)};
 }
-std::expected<void,E> settings(const core::Node& root,std::int64_t id){
+std::expected<void,E> settings(const core::Node& root,std::int64_t id,RssGetDescription& description){
   if(root.type!=core::Node::Type::Dictionary||!unique(root)){return std::unexpected(E::Malformed);}
-  for(const auto key:{"metasearch.config.proxy.type","metasearch.config.proxy.enable","Enable.Proxy","Enable.SOCKS","Proxy.Data.Enable"}){
+  for(const auto key:{"Enable.Proxy","Enable.SOCKS","Proxy.Data.Enable"}){
     if(!zero(root,key)){return std::unexpected(E::Unsupported);}
   }
+  const auto proxy=savedI2pHttpProxy(root,description.literalGetUrl);
+  if (!proxy) { return std::unexpected(E::Unsupported); }
+  description.i2pProxy=*proxy;
   if(const auto* local=root.find("metasearch.engine."+std::to_string(id)+".local")){
     if(local->type!=core::Node::Type::Dictionary){return std::unexpected(E::Malformed);}
     for(const auto key:{"cookies","etag","last_mod"}){if(!emptyBytes(*local,key)){return std::unexpected(E::Unsupported);}}
@@ -98,7 +105,7 @@ std::expected<RssGetDescription,E> describeRow(const core::Node& row){
     if(const auto* p=row.find(key);p&&!utf8(p,4096)){return std::unexpected(E::Malformed);}
   }
   const auto* url=row.find("web.search_url_format");if(!bytes(url,2048,true)){return std::unexpected(E::Malformed);}
-  auto prefixes=context(url->bytes);if(!prefixes){return std::unexpected(prefixes.error());}
+  auto prefixes=context(url->bytes,true);if(!prefixes){return std::unexpected(prefixes.error());}
   if (const auto* value = row.find("rank_bias"); value && bytes(value, 128, false)) {
     prefixes->rankBias = parseSearchFloat(value->bytes).value_or(1.0f);
   }

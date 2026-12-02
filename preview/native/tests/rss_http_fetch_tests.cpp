@@ -26,7 +26,8 @@ bool advanceTo(Pump& pump,Phase wanted,std::uint64_t wantedHop=1){
     const auto before=pump.owner.observation();
     if(before.phase==wanted&&before.hop>=wantedHop){return true;}
     if(before.failure){pump.step();return false;}
-    if(before.phase==Phase::BeforeDNS||before.phase==Phase::BeforeConnect||before.phase==Phase::BeforeGET){
+    if(before.phase==Phase::BeforeDNS||before.phase==Phase::BeforeConnect||
+        before.phase==Phase::BeforeTunnel||before.phase==Phase::BeforeGET){
       if(!pump.step()||pump.completion){return false;}
       while(elapsed.elapsed()<10000){const auto after=pump.owner.observation();if(after.phase!=before.phase||after.hop!=before.hop||after.failure){break;}QTest::qWait(1);}
     }else{QTest::qWait(1);}
@@ -42,6 +43,86 @@ void assertJoinedAndLockReleased(std::unique_ptr<Fetch>& owner,f::Profile& profi
 class RssHttpFetchTests final:public QObject {
   Q_OBJECT
 private slots:
+  void savedI2pProxyOwnsEachGet_data() {
+    QTest::addColumn<QString>("savedUrl");
+    QTest::addColumn<bool>("defaultForPublic");
+    QTest::newRow("explicit-route") << QStringLiteral("i2p:http://feed.i2p/index.xml") << false;
+    QTest::newRow("i2p-host") << QStringLiteral("http://feed.i2p/index.xml") << false;
+    QTest::newRow("inherited-route") << QStringLiteral("http://feeds.example.org/index.xml") << true;
+  }
+
+  void savedI2pProxyOwnsEachGet() {
+    QFETCH(QString, savedUrl);
+    QFETCH(bool, defaultForPublic);
+    f::Server proxy;
+    proxy.location = "http://mirror.i2p/next.xml";
+    proxy.holdReply = true;
+    f::Profile profile(savedUrl.toStdString());
+    f::configureI2pProxy(profile.path, proxy.serverPort(), defaultForPublic);
+
+    auto made = Fetch::openOneShot(*profile.lease, profile.path.toStdString(), 71, profile.selector());
+    QVERIFY(made);
+    auto owner = std::move(*made);
+    Pump pump{*owner, profile};
+    QTRY_VERIFY_WITH_TIMEOUT(!pump.step() || proxy.requests.size() == 1, 10000);
+    QVERIFY(!pump.failure);
+    const auto target = savedUrl.startsWith("i2p:") ? savedUrl.mid(4) : savedUrl;
+    QVERIFY(proxy.requests.first().startsWith("GET " + target.toUtf8() + " HTTP/1.1\r\n"));
+    proxy.release();
+    proxy.location.clear();
+    QTRY_VERIFY_WITH_TIMEOUT(!pump.step() || pump.completion, 10000);
+    QVERIFY(!pump.failure && pump.completion);
+    QCOMPARE(proxy.requests.size(), qsizetype{2});
+    QVERIFY(proxy.requests.last().startsWith("GET http://mirror.i2p/next.xml HTTP/1.1\r\n"));
+    QCOMPARE(pump.completion->finalUrl, QUrl(QStringLiteral("http://mirror.i2p/next.xml")));
+    QCOMPARE(pump.completion->document.results.size(), std::size_t{1});
+    QCOMPARE(owner->observation().resolverSubmissions, std::size_t{0});
+    QVERIFY(proxy.failure.isEmpty());
+    assertJoinedAndLockReleased(owner, profile);
+  }
+
+  void missingI2pProxyRefusesTheSavedRequest() {
+    f::Profile profile("http://feed.i2p/index.xml");
+    f::HeldResolver resolver;
+    const auto made = open(profile, resolver.endpoint());
+    QVERIFY(!made);
+    QCOMPARE(made.error(), Error::Source);
+    QCOMPARE(resolver.count(), std::size_t{0});
+  }
+
+  void i2pHttpsVerifiesTheOriginAfterConnect_data() {
+    QTest::addColumn<bool>("hostMatches");
+    QTest::newRow("valid-origin") << true;
+    QTest::newRow("wrong-origin") << false;
+  }
+
+  void i2pHttpsVerifiesTheOriginAfterConnect() {
+    QFETCH(bool, hostMatches);
+    f::Certificate certificate(hostMatches ? "feed.i2p" : "other.i2p");
+    f::Server proxy(&certificate);
+    proxy.tunnelAuthority = "feed.i2p:443";
+    f::Profile profile("i2p:https://feed.i2p/index.xml", &certificate.certificate);
+    f::configureI2pProxy(profile.path, proxy.serverPort());
+    auto made = Fetch::openOneShot(*profile.lease, profile.path.toStdString(), 71, profile.selector());
+    QVERIFY(made);
+    auto owner = std::move(*made);
+    Pump pump{*owner, profile};
+    QTRY_VERIFY_WITH_TIMEOUT(!pump.step() || pump.completion, 10000);
+    QCOMPARE(proxy.tunnels.size(), qsizetype{1});
+    QCOMPARE(owner->observation().resolverSubmissions, std::size_t{0});
+    if (hostMatches) {
+      QVERIFY(!pump.failure && pump.completion);
+      QCOMPARE(proxy.requests.size(), qsizetype{1});
+      QVERIFY(proxy.requests.first().startsWith("GET /index.xml HTTP/1.1\r\n"));
+      QVERIFY(proxy.requests.first().contains("\r\nHost: feed.i2p\r\n"));
+    } else {
+      QCOMPARE(pump.failure, std::optional{Error::Tls});
+      QVERIFY(proxy.requests.isEmpty());
+    }
+    QVERIFY(proxy.failure.isEmpty());
+    assertJoinedAndLockReleased(owner, profile);
+  }
+
   void actualSavedGetHasNoTrackerFieldsAndParsesOwningValues_data(){
     QTest::addColumn<int>("mode");QTest::newRow("rss-content-length")<<0;QTest::newRow("rss-chunked")<<1;QTest::newRow("rss-gzip")<<2;QTest::newRow("atom")<<3;
   }

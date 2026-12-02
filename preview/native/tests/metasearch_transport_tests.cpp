@@ -38,6 +38,27 @@ template<class F>void closeAndRelease(std::unique_ptr<F>& owner,f::Profile& prof
 class MetasearchTransportTests final:public QObject {
   Q_OBJECT
 private slots:
+  void i2pSearchKeepsQueryBytesAndOmitsTheReferer() {
+    w::Server proxy;
+    proxy.body = json();
+    f::Profile profile("i2p:http://feed.i2p/%41/search?q=%s&reserved=%2f");
+    w::configureI2pProxy(profile.path, proxy.serverPort());
+    auto opened = Query::openOneShot(*profile.lease, profile.path.toStdString(), Session,
+        f::Profile::selector(), Text);
+    QVERIFY(opened);
+    auto owner = std::move(*opened);
+    QueryPump pump{*owner, profile};
+    QTRY_VERIFY_WITH_TIMEOUT(!pump.step() || pump.completion, 10000);
+    QVERIFY(!pump.failure && pump.completion);
+    QCOMPARE(pump.completion->bytes, proxy.body);
+    QCOMPARE(proxy.requests.size(), qsizetype{1});
+    QVERIFY(proxy.requests.first().startsWith(
+        "GET http://feed.i2p/%41/search?q=needle+%CE%BC+%2B*%2F%7E&reserved=%2f HTTP/1.1\r\n"));
+    QVERIFY(!proxy.requests.first().contains("\r\nReferer:"));
+    QCOMPARE(owner->observation().resolverSubmissions, std::size_t{0});
+    QVERIFY(proxy.failure.isEmpty());
+    closeAndRelease(owner, profile);
+  }
   void actualQueryGetEncodingAndConfiguredContext_data(){QTest::addColumn<int>("mode");QTest::newRow("json-no-path-base")<<0;QTest::newRow("rss-chunked")<<1;QTest::newRow("json-gzip-preserves-existing-escapes")<<2;QTest::newRow("redirect-keeps-configured-context")<<3;}
   void actualQueryGetEncodingAndConfiguredContext(){
     QFETCH(int,mode);w::Server server,final;const auto plain=mode==1?w::rss():json();server.body=plain;if(mode==1){server.chunked=true;}if(mode==2){server.encoding="gzip";server.body=w::gzip(plain);}if(mode==3){server.location=QByteArray::fromStdString(final.url("/delivered/response.json"));final.body=plain;}

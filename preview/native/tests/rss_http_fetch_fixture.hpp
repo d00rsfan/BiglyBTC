@@ -29,6 +29,12 @@ inline void require(bool value,const char* message){if(!value){throw std::runtim
 inline QByteArray b(const QByteArray& value){return QByteArray::number(value.size())+':'+value;}
 inline QByteArray dict(std::initializer_list<std::pair<QByteArray,QByteArray>> fields){QByteArray out="d";for(const auto& [key,value]:fields){out+=b(key)+value;}return out+'e';}
 inline void write(const QString& path,const QByteArray& bytes){QFile file(path);require(file.open(QIODevice::WriteOnly|QIODevice::Truncate)&&file.write(bytes)==bytes.size()&&file.flush(),"Cannot write private RSS fixture");}
+inline void configureI2pProxy(const QString& profile, quint16 port, bool defaultForPublic = false) {
+  write(profile + "/biglybt.config", dict({
+      {"Plugin.azneti2phelper.azi2phelper.httpproxy.enable", "i1e"},
+      {"Plugin.azneti2phelper.azi2phelper.httpproxy.port", "i" + QByteArray::number(port) + "e"},
+      {"metasearch.config.proxy.type", defaultForPublic ? "i2e" : "i0e"}}));
+}
 inline QByteArray gzip(const QByteArray& raw){
   z_stream stream{};require(deflateInit2(&stream,Z_DEFAULT_COMPRESSION,Z_DEFLATED,MAX_WBITS+16,8,Z_DEFAULT_STRATEGY)==Z_OK,"Cannot initialise fixture gzip");
   struct End{z_stream* value;~End(){deflateEnd(value);}} end{&stream};
@@ -65,7 +71,9 @@ inline QByteArray jks(const QSslCertificate& certificate){
 inline QByteArray rss(){return "<rss><channel><item><title>Owned</title><enclosure type=\"application/x-bittorrent\" url=\"relative.torrent\"/></item></channel></rss>";}
 class Server final:public QTcpServer {
 public:
-  QByteArray body=rss(),location,encoding,rawReply;QList<QByteArray> requests;QString failure;
+  QByteArray body=rss(),location,encoding,rawReply,tunnelAuthority;
+  QList<QByteArray> requests,tunnels;
+  QString failure;
   bool chunked=false,holdReply=false,holdBody=false,redirectEachRequest=false;int connections=0,encrypted=0,bodyPrefixBytes=0;
   const Certificate* tls=nullptr;
   QList<QPointer<QTcpSocket>> held;
@@ -79,14 +87,36 @@ protected:
     else{socket=new QTcpSocket(this);}
     if(!socket->setSocketDescriptor(descriptor)){failure="Private socket descriptor failed";socket->deleteLater();return;}
     auto bytes=std::make_shared<QByteArray>();auto done=std::make_shared<bool>(false);
-    QObject::connect(socket,&QTcpSocket::readyRead,this,[this,socket,bytes,done]{
+    const bool useTunnel = tls && !tunnelAuthority.isEmpty();
+    auto awaitingTunnel = std::make_shared<bool>(useTunnel);
+    QObject::connect(socket,&QTcpSocket::readyRead,this,[this,socket,bytes,done,awaitingTunnel]{
       *bytes+=socket->readAll();if(bytes->size()>8192){failure="Unbounded RSS request";socket->abort();return;}
-      if(*done||!bytes->contains("\r\n\r\n")){return;}*done=true;requests.push_back(*bytes);
+      if(*done||!bytes->contains("\r\n\r\n")){return;}
+      if (*awaitingTunnel) {
+        *awaitingTunnel = false;
+        tunnels.push_back(*bytes);
+        if (!bytes->startsWith("CONNECT " + tunnelAuthority + " HTTP/1.1\r\n")) {
+          failure = "Wrong tunnel destination";
+          socket->abort();
+          return;
+        }
+        bytes->clear();
+        const QByteArray established = "HTTP/1.1 200 Connection established\r\n\r\n";
+        if (socket->write(established) != established.size()) {
+          failure = "Cannot acknowledge CONNECT";
+          socket->abort();
+          return;
+        }
+        socket->flush();
+        static_cast<QSslSocket*>(socket)->startServerEncryption();
+        return;
+      }
+      *done=true;requests.push_back(*bytes);
       if(!bytes->startsWith("GET ")||bytes->contains("info_hash=")||bytes->startsWith("HEAD ")){failure="RSS emitted a tracker or non-GET request";socket->abort();return;}
       if(holdReply){held.push_back(socket);}else{reply(socket,true);}
     });
     QObject::connect(socket,&QTcpSocket::disconnected,socket,&QObject::deleteLater);
-    if(tls){static_cast<QSslSocket*>(socket)->startServerEncryption();}
+    if(tls&&!useTunnel){static_cast<QSslSocket*>(socket)->startServerEncryption();}
   }
 private:
   void reply(QTcpSocket* socket,bool initial){

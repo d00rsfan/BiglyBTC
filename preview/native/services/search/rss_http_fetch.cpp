@@ -42,7 +42,7 @@ std::atomic<std::uint64_t> nextNonce{1};
 using Phase=RssFetchPhase;
 using Error=RssFetchError;
 enum class BodyKind {RssDocument,MetasearchDocument,TorrentMetainfo};
-bool pending(Phase phase){return phase==Phase::BeforeDNS||phase==Phase::BeforeConnect||phase==Phase::BeforeGET;}
+bool pending(Phase phase){return phase==Phase::BeforeDNS||phase==Phase::BeforeConnect||phase==Phase::BeforeTunnel||phase==Phase::BeforeGET;}
 bool publicAddress(const QHostAddress& value){
   if(value.isNull()||value.isLoopback()||value.isMulticast()||!value.scopeId().isEmpty()){return false;}
   if(value.protocol()==QAbstractSocket::IPv4Protocol){
@@ -60,18 +60,18 @@ bool publicAddress(const QHostAddress& value){
   return (a[0]&0xe0)==0x20&&!(a[0]==0x20&&a[1]==0x02)
       &&!(a[0]==0x20&&a[1]==0x01&&((a[2]==0&&a[3]==0)||(a[2]==0x0d&&a[3]==0xb8)));
 }
-bool canonicalUrl(const QUrl& url){
+bool canonicalUrl(const QUrl& url,bool viaI2p=false){
   const auto encoded=url.toEncoded(QUrl::FullyEncoded);
   if(!url.isValid()||(url.scheme()!="http"&&url.scheme()!="https")||url.host().isEmpty()
       ||!url.userInfo().isEmpty()||url.authority(QUrl::FullyEncoded).contains('@')||url.hasFragment()
       ||encoded.isEmpty()||encoded.size()>2048||url.port(80)<=0||url.port(80)>65535
       ||!std::ranges::all_of(encoded,[](unsigned char c){return c>=33&&c<=126;})){return false;}
   auto host=url.host().toLower();while(host.endsWith('.')){host.chop(1);}
-  if(host.endsWith(".onion")||host.endsWith(".i2p")||host.contains('%')){return false;}
+  if(host.endsWith(".onion")||(!viaI2p&&isI2pWebHost(host))||host.contains('%')){return false;}
   QHostAddress numeric;
   if(numeric.setAddress(host)){return publicAddress(numeric);}
   if(host.size()>253||!host.contains('.')||host.endsWith('.')){return false;}
-  for(const auto suffix:{".onion",".i2p",".localhost",".local",".lan",".home",".internal",".invalid",".test",".example"}){
+  for(const auto suffix:{".onion",".localhost",".local",".lan",".home",".internal",".invalid",".test",".example"}){
     if(host.endsWith(QLatin1StringView(suffix))){return false;}
   }
   for(const auto& label:host.split('.')){
@@ -80,13 +80,17 @@ bool canonicalUrl(const QUrl& url){
   }
   return std::ranges::any_of(host.section('.',-1),[](QChar c){return c>=u'a'&&c<=u'z';});
 }
+QByteArray encodedWebUrl(std::string_view saved) {
+  const auto target=webRequestUrl(saved);
+  return QByteArray(target.data(),static_cast<qsizetype>(target.size()));
+}
 // Only a genuine saved metasearch query can retain the initial literal
 // origin form. QUrl still owns authority/DNS/TLS and every redirected route.
 struct MetasearchInitialTarget {QByteArray bytes;};
 std::expected<MetasearchInitialTarget,Error> metasearchInitialTarget(const SavedMetasearchSourceSnapshot& source){
-  const auto raw=QByteArray::fromStdString(source.description().literalGetUrl);
+  const auto raw=encodedWebUrl(source.description().literalGetUrl);
   const auto url=QUrl::fromEncoded(raw,QUrl::StrictMode);
-  if(!canonicalUrl(url)||raw.contains('#')||raw.contains('\\')||!std::ranges::all_of(raw,[](unsigned char c){return c>=33&&c<=126;})){return std::unexpected(Error::UnsupportedRoute);}
+  if(!canonicalUrl(url,source.description().i2pProxy.has_value())||raw.contains('#')||raw.contains('\\')||!std::ranges::all_of(raw,[](unsigned char c){return c>=33&&c<=126;})){return std::unexpected(Error::UnsupportedRoute);}
   const auto hex=[](unsigned char c){return (c>='0'&&c<='9')||(c>='A'&&c<='F')||(c>='a'&&c<='f');};
   for(qsizetype at=0;at<raw.size();++at){if(raw[at]=='%'){if(at+2>=raw.size()||!hex(static_cast<unsigned char>(raw[at+1]))||!hex(static_cast<unsigned char>(raw[at+2]))){return std::unexpected(Error::UnsupportedRoute);}at+=2;}}
   const auto scheme=url.scheme().toLatin1()+"://";if(!raw.startsWith(scheme)){return std::unexpected(Error::UnsupportedRoute);}auto end=scheme.size();while(end<raw.size()&&raw[end]!='/'&&raw[end]!='?'){++end;}
@@ -121,6 +125,7 @@ struct Configuration {
   BodyKind bodyKind=BodyKind::RssDocument;
   QByteArray referer; // Only a real saved query/result supplies this owned header.
   std::optional<MetasearchInitialTarget> initialMetasearchTarget;
+  std::optional<I2pHttpProxy> i2pProxy;
   QSslConfiguration tls;
   std::vector<QHostAddress> locals;
   bool ipv6=false;
@@ -130,8 +135,7 @@ struct Configuration {
   std::optional<RssHttpFetch::PrivateEndpointFixture> fixture;
 #endif
 };
-// Direct-only specialization of the existing tracker socket/event-loop logic.
-// No torrent request, auth retry, SOCKS, proxy factory or source IO is copied.
+// The saved route applies to every hop for the life of this request.
 class Operation final:public QObject {
 public:
   Operation(std::shared_ptr<Mailbox> box,Configuration config,QObject* parent)
@@ -153,6 +157,7 @@ public:
     switch(expected){
       case Phase::BeforeDNS:resolve(revision);break;
       case Phase::BeforeConnect:connect(revision);break;
+      case Phase::BeforeTunnel:openTunnel(revision);break;
       case Phase::BeforeGET:send(revision);break;
       default:break;
     }
@@ -193,6 +198,7 @@ private:
   }
   void clearSocket(){if(socket_){auto* old=std::exchange(socket_,nullptr);QObject::disconnect(old,nullptr,this,nullptr);old->abort();old->deleteLater();}}
   bool allowed(const QHostAddress& value)const{
+    if(config_.i2pProxy){return value==config_.i2pProxy->address;}
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
     if(config_.fixture){return value.isLoopback()&&value==config_.fixture->endpoint;}
 #endif
@@ -212,15 +218,17 @@ private:
   void resolve(std::uint64_t revision){
     if(!current(hop_)||config_.epoch->sourceRevision()!=revision){return;}
     QHostAddress numeric;
-    if(numeric.setAddress(url_.host())){
+    if(config_.i2pProxy){numeric=config_.i2pProxy->address;}
+    else{numeric.setAddress(url_.host());}
+    if(!numeric.isNull()){
       QHostInfo info;info.setAddresses({numeric});resolved(info,hop_);return;
     }
     phase(Phase::Resolving);
     {std::lock_guard lock(box_->mutex);if(box_->view.resolverSubmissions>=6){failUnlocked_=true;}else{++box_->view.resolverSubmissions;}}
     if(failUnlocked_){fail(Error::Limit);return;}
     const auto hop=hop_;
-    // Public-only route/source was validated before this private phase. No
-    // system/application proxy lookup, target fallback or credential callback.
+    // Only direct public requests use the resolver. Proxied requests already
+    // selected the saved proxy's numeric endpoint above.
     if(!current(hop_)||config_.epoch->sourceRevision()!=revision){
       {std::lock_guard lock(box_->mutex);--box_->view.resolverSubmissions;}
       if(!box_->cancelled){phase(Phase::BeforeDNS);}return;
@@ -248,7 +256,11 @@ private:
       QObject::connect(ssl,&QSslSocket::sslErrors,this,[this,hop](const QList<QSslError>&){if(current(hop)){fail(Error::Tls);}});
     }else{socket_=new QTcpSocket(this);}
     socket_->setProxy(QNetworkProxy::NoProxy);socket_->setReadBufferSize(static_cast<qint64>(config_.description.responseOctets));
-    QObject::connect(socket_,&QTcpSocket::connected,this,[this,hop,encrypted]{if(current(hop)&&!encrypted){guarded([this]{phase(Phase::BeforeGET);arm();});}});
+    QObject::connect(socket_,&QTcpSocket::connected,this,[this,hop,encrypted] {
+      if(current(hop)&&(!encrypted||config_.i2pProxy)){
+        guarded([&]{phase(encrypted?Phase::BeforeTunnel:Phase::BeforeGET);arm();});
+      }
+    });
     QObject::connect(socket_,&QTcpSocket::readyRead,this,[this,hop]{if(current(hop)){guarded([this]{read(false);});}});
     QObject::connect(socket_,&QTcpSocket::disconnected,this,[this,hop]{if(current(hop)){guarded([this]{read(true);});}});
     QObject::connect(socket_,&QTcpSocket::errorOccurred,this,[this,hop](QAbstractSocket::SocketError error){if(current(hop)){guarded([&]{if(error==QAbstractSocket::RemoteHostClosedError){read(true);}else{fail(error==QAbstractSocket::SslHandshakeFailedError?Error::Tls:Error::Http);}});}});
@@ -256,8 +268,42 @@ private:
     if(!current(hop_)||config_.epoch->sourceRevision()!=revision){clearSocket();return;}
     phase(Phase::Connecting);
     const auto port=static_cast<quint16>(url_.port(encrypted?443:80));
-    if(encrypted){static_cast<QSslSocket*>(socket_)->connectToHostEncrypted(remote_.toString(),port,url_.host());}
+    if(config_.i2pProxy){socket_->connectToHost(remote_,config_.i2pProxy->port);}
+    else if(encrypted){static_cast<QSslSocket*>(socket_)->connectToHostEncrypted(remote_.toString(),port,url_.host());}
     else{socket_->connectToHost(remote_,port);}
+  }
+  QByteArray authority(bool withDefaultPort=false) const {
+    auto host=url_.host().contains(':')?url_.host().toUtf8():QUrl::toAce(url_.host());
+    if(host.contains(':')){host='['+host+']';}
+    const auto port=url_.port(withDefaultPort?443:-1);
+    if(port!=-1){host+=':'+QByteArray::number(port);}
+    return host;
+  }
+  void openTunnel(std::uint64_t revision) {
+    if(!current(hop_)||config_.epoch->sourceRevision()!=revision){return;}
+    const auto host=authority(true);
+    const auto packet="CONNECT "+host+" HTTP/1.1\r\nHost: "+host+"\r\n\r\n";
+    if(!socket_||socket_->write(packet)!=packet.size()){fail(Error::Http);return;}
+    phase(Phase::OpeningTunnel);arm();
+  }
+  void readTunnel(bool eof) {
+    if(eof||!socket_){fail(Error::Http);return;}
+    const auto available=socket_->bytesAvailable();
+    if(available>static_cast<qint64>(config_.description.headerBytes)||
+        available>static_cast<qint64>(config_.description.responseOctets-transferred_)){
+      fail(Error::Limit);return;
+    }
+    const auto header=socket_->peek(available);
+    const auto end=header.indexOf("\r\n\r\n");
+    if(end<0){return;}
+    const auto status=header.first(header.indexOf("\r\n"));
+    const auto success=status=="HTTP/1.1 200"||status=="HTTP/1.0 200"||
+        status.startsWith("HTTP/1.1 200 ")||status.startsWith("HTTP/1.0 200 ");
+    if(!success||end+4!=available){fail(Error::Http);return;}
+    transferred_+=static_cast<std::size_t>(socket_->read(available).size());
+    phase(Phase::Connecting);
+    static_cast<QSslSocket*>(socket_)->startClientEncryption();
+    arm();
   }
   void send(std::uint64_t revision){
     if(!current(hop_)||config_.epoch->sourceRevision()!=revision){return;}
@@ -265,10 +311,10 @@ private:
     auto path=url_.path(QUrl::FullyEncoded).toUtf8();if(path.isEmpty()){path="/";}
     if(url_.hasQuery()){path+='?';path+=url_.query(QUrl::FullyEncoded).toUtf8();}
     if(config_.initialMetasearchTarget){path=config_.initialMetasearchTarget->bytes;}
-    auto host=url_.host().contains(':')?url_.host().toUtf8():QUrl::toAce(url_.host());if(host.contains(':')){host='['+host+']';}
-    if(url_.port()!=-1){host+=':'+QByteArray::number(url_.port());}
+    const auto host=authority();
+    if(config_.i2pProxy&&url_.scheme()=="http"){path="http://"+host+path;}
     auto packet="GET "+path+" HTTP/1.1\r\nHost: "+host+"\r\nUser-Agent: BiglyBTC\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n";
-    if(config_.bodyKind!=BodyKind::RssDocument&&!config_.referer.isEmpty()){
+    if(config_.bodyKind!=BodyKind::RssDocument&&!config_.i2pProxy&&!config_.referer.isEmpty()){
       packet.chop(2);packet+="Referer: "+config_.referer+"\r\n\r\n";
     }
     if(packet.size()>8192||gets_>=config_.description.maximumGets){fail(Error::Limit);return;}
@@ -293,6 +339,7 @@ private:
     }return true;
   }
   void read(bool eof){
+    if(phase_==Phase::OpeningTunnel){readTunnel(eof);return;}
     if(phase_!=Phase::Reading||!socket_){if(eof){fail(Error::Http);}return;}
     if(age_.elapsed()>=config_.description.totalMillis){fail(Error::Deadline);return;}
     const auto available=socket_->bytesAvailable();const auto remaining=config_.description.responseOctets-transferred_;
@@ -310,7 +357,7 @@ private:
     if(!value.location.isEmpty()){
       if(value.location.size()>2048||!std::ranges::all_of(value.location,[](unsigned char c){return c>=33&&c<=126;})){fail(Error::UnsupportedRoute);return;}
       const auto next=url_.resolved(QUrl::fromEncoded(value.location,QUrl::StrictMode));
-      if(!canonicalUrl(next)||next.scheme()!=url_.scheme()){fail(Error::UnsupportedRoute);return;}
+      if(!canonicalUrl(next,config_.i2pProxy.has_value())||next.scheme()!=url_.scheme()){fail(Error::UnsupportedRoute);return;}
       if(static_cast<std::size_t>(visited_.size())>=config_.description.maximumGets||visited_.contains(next.toEncoded())){fail(Error::Limit);return;}
       config_.initialMetasearchTarget.reset();
       cancelLookup();clearSocket();received_.clear();url_=next;visited_.push_back(next.toEncoded());++hop_;
@@ -469,13 +516,14 @@ struct RssHttpFetch::Impl {
           ||description.phaseMillis!=30000||description.totalMillis!=60000)){return std::unexpected(Error::Limit);}
       if(description.responseOctets>8*1024*1024||description.headerBytes>16384||description.maximumGets>6||!description.maximumGets
           ||description.phaseMillis<=0||description.phaseMillis>30000||description.totalMillis<=0||description.totalMillis>60000){return std::unexpected(Error::Limit);}
-      Configuration config;config.initial=QUrl::fromEncoded(QByteArray::fromStdString(description.literalGetUrl),QUrl::StrictMode);
+      Configuration config;config.initial=QUrl::fromEncoded(encodedWebUrl(description.literalGetUrl),QUrl::StrictMode);
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
       if(fixture){if(!fixture->endpoint.isLoopback()||!fixture->resolve||!fixture->cancelResolve){return std::unexpected(Error::UnsupportedRoute);}config.fixture=std::move(fixture);}
 #else
       (void)fixture;
 #endif
-      if(!canonicalUrl(config.initial)){return std::unexpected(Error::UnsupportedRoute);}
+      config.i2pProxy=description.i2pProxy;
+      if(!canonicalUrl(config.initial,config.i2pProxy.has_value())){return std::unexpected(Error::UnsupportedRoute);}
       if(const auto* query=std::get_if<SavedMetasearchSourceSnapshot>(&*result->source)){
         auto target=metasearchInitialTarget(*query);if(!target){return std::unexpected(target.error());}config.initialMetasearchTarget=std::move(*target);
       }
@@ -555,7 +603,7 @@ std::expected<std::optional<RssHttpFetch::Impl::RawCompletion>,Error> RssHttpFet
       QStringDecoder decoder(QStringDecoder::Utf8);const QString text=decoder.decode(body);
       if(decoder.hasError()||text.contains(QChar(0))){return reject(Error::Encoding);}
     }
-    RawCompletion completed;completed.session=session;completed.nonce=nonce;completed.initialUrl=QUrl::fromEncoded(QByteArray::fromStdString(description().literalGetUrl),QUrl::StrictMode);completed.finalUrl=std::move(finalUrl);completed.context=description().context;completed.bytes=std::move(body);completed.gets=view.gets;completed.responseOctets=view.responseOctets;
+    RawCompletion completed;completed.session=session;completed.nonce=nonce;completed.initialUrl=QUrl::fromEncoded(encodedWebUrl(description().literalGetUrl),QUrl::StrictMode);completed.finalUrl=std::move(finalUrl);completed.context=description().context;completed.bytes=std::move(body);completed.gets=view.gets;completed.responseOctets=view.responseOctets;
     const auto after=validate(caller,currentSession);if(box->cancelled){return reject(box->cancelReason.load());}if(!after){return reject(after.error());}if(expired()){return reject(Error::Deadline);}
     std::optional<Error> lateFailure;{std::lock_guard lock(box->mutex);if(box->cancelled||box->view.failure){lateFailure=box->view.failure.value_or(box->cancelReason.load());}else if(!lease||lease->sourceRevision()!=*after){lateFailure=Error::Source;}else{delivered=true;box->view.phase=Phase::Complete;}}
     if(lateFailure){return reject(*lateFailure);}return std::optional<RawCompletion>{std::move(completed)};
@@ -694,7 +742,7 @@ std::expected<std::optional<RssFetchCompletion>,RssFetchError> RssHttpFetch::pol
   if(!document){const auto error=document.error()==RssError::Memory?Error::Memory:document.error()==RssError::Limit?Error::Limit:Error::Parse;
     return reject(error);}
   RssFetchCompletion result;result.session=value.session;result.nonce=value.nonce;
-  result.initialUrl=QUrl::fromEncoded(QByteArray::fromStdString(value.description().literalGetUrl),QUrl::StrictMode);
+  result.initialUrl=QUrl::fromEncoded(encodedWebUrl(value.description().literalGetUrl),QUrl::StrictMode);
   result.finalUrl=std::move(finalUrl);result.context=std::move(context);result.document=std::move(*document);
   result.gets=view.gets;result.responseOctets=view.responseOctets;
   std::optional<Error> lateFailure;
@@ -808,7 +856,7 @@ std::expected<std::optional<SubscriptionMetainfoCompletion>,RssFetchError> Subsc
   // Binary bytes are never decoded as text/XML, written to a profile, treated
   // as an inspected torrent or permitted to mutate read/scan/intake state here.
   SubscriptionMetainfoCompletion result;result.session=value.session;result.nonce=value.nonce;
-  result.initialUrl=QUrl::fromEncoded(QByteArray::fromStdString(value.description().literalGetUrl),QUrl::StrictMode);
+  result.initialUrl=QUrl::fromEncoded(encodedWebUrl(value.description().literalGetUrl),QUrl::StrictMode);
   result.finalUrl=std::move(finalUrl);result.bytes=std::move(body);result.gets=view.gets;result.responseOctets=view.responseOctets;
   const auto after=value.validate(caller,session);
   if(value.box->cancelled){return reject(value.box->cancelReason.load());}
