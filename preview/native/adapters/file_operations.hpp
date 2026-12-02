@@ -79,7 +79,7 @@ struct FileOperationConfirmation {
   bool deleteConfirmed = false;
   bool archiveConfirmed = false;
 };
-enum class FileOperationStage { JournalSynced, DestinationPublished, CachePublished, StatePublished, InventoryPublished, SourceRemoved, StateRemoved, Completed, ArchiveRemoved, ArchiveFileRemoved, TrashInfoPublished, PreimageDirectorySealed, PreimagePreserved, AllocationPrepared, AllocationPublished, CompactRemoved };
+enum class FileOperationStage { JournalSynced, DestinationPublished, CachePublished, StatePublished, InventoryPublished, SourceRemoved, StateRemoved, Completed, ArchiveRemoved, ArchiveFileRemoved, TrashInfoPublished, PreimageDirectorySealed, PreimagePreserved, AllocationPrepared, AllocationPublished, CompactRemoved, CaseRenameStaged };
 struct FileOperationResult {
   FileOperationKind kind;
   core::TorrentHash hash;

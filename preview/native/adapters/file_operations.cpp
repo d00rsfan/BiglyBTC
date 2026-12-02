@@ -78,7 +78,7 @@ struct Control {fs::path path;Raw before;};
 struct Archive {fs::path path;Raw before;bool internalState=false;Raw backup;};
 struct Trash {fs::path root;std::string deletionDate;std::array<std::pair<std::uint64_t,std::uint64_t>,3> directories{};};
 struct Replacement {fs::path root;std::string sha256;std::uint64_t directoryDevice=0,directoryInode=0;};
-struct Payload {FileOperationEntry view;std::optional<FileStamp> source,destination;std::string sha256;std::optional<FileStamp> temporary;std::string allocationToken;bool selectionRemove=false,selectionAllocate=false;fs::path selectionAnchor;std::uint64_t selectionDevice=0,selectionInode=0;};
+struct Payload {FileOperationEntry view;std::optional<FileStamp> source,destination;std::string sha256;std::optional<FileStamp> temporary;std::string allocationToken;bool caseRename=false;bool selectionRemove=false,selectionAllocate=false;fs::path selectionAnchor;std::uint64_t selectionDevice=0,selectionInode=0;};
 struct Plan {
   FileOperationPreview preview;
   fs::path profile,destinationParent;
@@ -141,6 +141,7 @@ std::string canonical(const Plan& p,bool stable){
   std::string rows="l";for(const auto& f:p.files){auto row=parse("de");put(row,"i",number(static_cast<std::int64_t>(f.view.index)));put(row,"s",b(pathToUtf8(f.view.source)));put(row,"d",b(pathToUtf8(f.view.destination)));put(row,"bytes",number(f.view.logicalBytes));
     if(f.source){put(row,"dev",b(std::to_string(f.source->device)));put(row,"ino",b(std::to_string(f.source->inode)));if(!stable){put(row,"stamp",stampText(*f.source));}}
     if(f.destination){put(row,"dd",b(std::to_string(f.destination->device)));put(row,"di",b(std::to_string(f.destination->inode)));if(!stable){put(row,"destination",stampText(*f.destination));}}
+    if (f.caseRename) { put(row,"caseRename",number(1)); }
     if(p.postSkip){put(row,"remove",number(f.selectionRemove));put(row,"allocate",number(f.selectionAllocate));if(f.selectionRemove||f.selectionAllocate){put(row,"anchor",b(pathToUtf8(f.selectionAnchor)));put(row,"anchorDevice",b(std::to_string(f.selectionDevice)));put(row,"anchorInode",b(std::to_string(f.selectionInode)));}}
     rows+=row.serialize();}put(d,"files",rows+'e');
   if(p.replacement){auto r=parse("de");put(r,"root",b(pathToUtf8(p.replacement->root)));put(r,"sha",b(p.replacement->sha256));put(r,"bytes",number(p.files.front().destination->size));if(p.preview.unsealedPreimageDirectory){put(r,"unsealed",b(p.preview.unsealedPreimageDirectory->string()));}put(d,"replacement",r.serialize());}
@@ -702,13 +703,17 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
         const auto hash=p.payloadDigests.digest(f.view.destination,*f.destination,stop);const auto leaf=".BiglyBTC.replaced."+p.preview.hash.hex()+'.'+std::to_string(index)+'.'+digest(pathToUtf8(f.view.destination)+':'+std::to_string(f.destination->device)+':'+std::to_string(f.destination->inode)).substr(0,16);
         const auto replacementRoot=f.view.destination.parent_path()/leaf;require(!directoryExists(replacementRoot),ErrorCode::Conflict,"A prior destination preimage already occupies the reserved path");
         p.replacement=Replacement{replacementRoot,hash};p.preview.replacement=FileOperationPreimage{replacementRoot/"data",static_cast<std::uint64_t>(f.destination->size),hash};
-      }else{require(!inspect(f.view.destination),ErrorCode::Conflict,"File destination exists; moving/reverting never overwrites");}
+      }else{
+        const auto target=inspect(f.view.destination);
+        f.caseRename=request.kind==FileOperationKind::MoveFile&&isOwnedPayloadAlias(f.view.source,f.source,f.view.destination,target);
+        require(!target||f.caseRename,ErrorCode::Conflict,"File destination exists; moving/reverting never overwrites");
+      }
     }else if(recycling(request.kind)){f.view.destination=trashDestination(p,f);}
     else if(moving(request.kind)&&!fileSelection){f.view.destination=relocatedPath(*saved,*layout,index,f.view.source,p.destinationParent,suffix);payloadPath(f.view.destination,p.profile);if(request.kind==FileOperationKind::Relink){f.destination=inspect(f.view.destination);if(f.destination){ownedPayload(*f.destination,physicalMaximum(*layout,attrs.root(),index));require(inodes.emplace(f.destination->device,f.destination->inode).second,ErrorCode::UnsafePath,"Relink target shares a selected inode");}}
       else{require(!inspect(f.view.destination),ErrorCode::Conflict,"A relocation payload destination already exists");}
       if(request.kind==FileOperationKind::Relocate&&f.source&&f.source->device!=p.targetDevice){p.preview.crossDevice=true;}}
     if(relocating(request.kind)&&f.source&&f.source->device!=p.targetDevice){p.preview.crossDevice=true;}
-    if(moving(request.kind)&&f.view.destination!=f.view.source){require(unique.insert(f.view.destination).second,ErrorCode::UnsafePath,"Selected destination shares a path");}
+    if(moving(request.kind)&&f.view.destination!=f.view.source&&!f.caseRename){require(unique.insert(f.view.destination).second,ErrorCode::UnsafePath,"Selected destination shares a path");}
     const auto& visible=retargeting(request.kind)?f.destination:f.source;f.view.present=visible.has_value();if(visible){f.view.device=visible->device;f.view.inode=visible->inode;f.view.actualBytes=visible->size;++p.preview.presentFiles;require(static_cast<std::uint64_t>(visible->size)<=UINT64_MAX-p.preview.presentBytes,ErrorCode::InvalidFormat,"Payload byte sum overflow");p.preview.presentBytes+=static_cast<std::uint64_t>(visible->size);}else{++p.preview.missingFiles;}
     p.files.push_back(std::move(f));
   }
@@ -824,8 +829,47 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
 namespace {
 fs::path temporaryPath(const Plan& p,const Payload& f){return f.view.destination.parent_path()/(".BiglyBTC.fileop."+p.preview.executionCasDigest.substr(0,16)+'.'+std::to_string(f.view.index));}
 void targetIdentity(const Plan& p){if(!moving(p.preview.kind)&&!recycling(p.preview.kind)){return;}auto fd=directory(p.destinationParent);const auto current=heldFileStamp(fd.get());require(current.owned&&current.device==p.targetDevice&&current.inode==p.targetInode,ErrorCode::Conflict,"Destination parent identity changed");}
-void readyDestination(Plan& p,Payload& f){
-  if(!f.source){return;}targetIdentity(p);auto present=inspect(f.view.destination);
+template<class Notify>
+void readyCaseDestination(Plan& p,Payload& f,const Notify& notify) {
+  const auto temporary=temporaryPath(p,f);
+  auto staged=inspect(temporary);
+  const auto source=inspect(f.view.source);
+  const auto target=inspect(f.view.destination);
+  const auto contentCurrent=[&](const fs::path& path,const FileStamp& current) {
+    return identity(current,*f.source)&&current.links==1&&current.size==f.source->size&&
+        p.payloadDigests.digest(path,current)==f.sha256;
+  };
+  auto parent=directory(p.destinationParent);
+  const auto held=heldFileStamp(parent.get());
+  require(held.owned&&held.device==p.targetDevice&&held.inode==p.targetInode,
+      ErrorCode::Conflict,"Case-rename parent changed before staging");
+  if (staged) {
+    require(f.temporary&&identity(*staged,*f.temporary)&&!source&&!target&&contentCurrent(temporary,*staged),
+        ErrorCode::Conflict,"Case-rename staging changed before publication");
+  } else if (!source) {
+    require(target&&contentCurrent(f.view.destination,*target),ErrorCode::Conflict,"The case-rename payload is missing");
+    return;
+  } else {
+    require(contentCurrent(f.view.source,*source)&&(!target||isOwnedPayloadAlias(f.view.source,source,f.view.destination,target)),
+        ErrorCode::Conflict,"Case-rename source or destination changed");
+    if (!f.temporary) {
+      f.temporary=*source;
+      saveJournal(p);
+    }
+    renamePayload(parent.get(),f.view.source.filename(),*source,parent.get(),temporary.filename());
+    notify(FileOperationStage::CaseRenameStaged);
+    staged=inspect(temporary);
+    require(staged&&identity(*staged,*f.temporary)&&contentCurrent(temporary,*staged),
+        ErrorCode::Conflict,"Cannot retain the staged case-rename payload");
+  }
+  renamePayload(parent.get(),temporary.filename(),*staged,parent.get(),f.view.destination.filename());
+}
+
+template<class Notify>
+void readyDestination(Plan& p,Payload& f,const Notify& notify){
+  if(!f.source){return;}targetIdentity(p);
+  if (f.caseRename) { readyCaseDestination(p,f,notify);return; }
+  auto present=inspect(f.view.destination);
   if(present){const bool ours=identity(*present,*f.source)||(f.temporary&&identity(*present,*f.temporary));require(ours&&present->size==f.source->size&&p.payloadDigests.digest(f.view.destination,*present)==f.sha256,ErrorCode::Conflict,"Destination appeared or changed during relocation");return;}
   auto source=inspect(f.view.source);require(source&&identity(*source,*f.source)&&p.payloadDigests.digest(f.view.source,*f.source)==f.sha256,ErrorCode::Conflict,"Relocation source changed");auto from=directory(f.view.source.parent_path());auto to=directory(f.view.destination.parent_path(),true);if(selecting(p.preview.kind)){const auto parent=heldFileStamp(to.get());require(parent.owned,ErrorCode::UnsafePath,"DND destination parent must remain owned");}
   if(tryLinkPayload(from.get(),f.view.source.filename(),*f.source,to.get(),f.view.destination.filename())){return;}
@@ -875,13 +919,47 @@ FileOperationResult execute(const ProfileLease& lease,Plan& p,bool recovered,voi
   if(p.archive&&!p.archive->internalState){checkArchive(*p.archive,recovered);}
   if(recycling(p.preview.kind)){acquisitionAvailable(lease);ensureTrash(p);}
   if(p.replacement){preserveDestination(lease,p,observer);}
-  if(relocating(p.preview.kind)){for(auto& f:p.files){if(p.postSkip&&!effectMoves(f)){continue;}acquisitionAvailable(lease);readyDestination(p,f);if(f.source){notify(FileOperationStage::DestinationPublished);}}}
+  if(relocating(p.preview.kind)){for(auto& f:p.files){if(p.postSkip&&!effectMoves(f)){continue;}acquisitionAvailable(lease);readyDestination(p,f,notify);if(f.source){notify(FileOperationStage::DestinationPublished);}}}
   if(retargeting(p.preview.kind)){for(const auto& f:p.files){const auto now=inspect(f.view.destination);require(bool(now)==bool(f.destination)&&(!now||(identity(*now,*f.destination)&&p.payloadDigests.digest(f.view.destination,*f.destination)==f.sha256)),ErrorCode::Conflict,"Relink target changed after confirmation");}}
   if(recycling(p.preview.kind)){acquisitionAvailable(lease);publishTrashInfo(p);notify(FileOperationStage::TrashInfoPublished);}
   for(const auto& e:p.edits){if(e.after){acquisitionAvailable(lease);if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalGuards(p);publish(e.path,e.before,*e.after,MaximumDocument);auto committed=read(e.path,MaximumDocument);require(committed.bytes==e.after,ErrorCode::Conflict,"Fresh removal publication changed");p.removalPublished.push_back({e.path,std::move(committed)});}else{publishEdit(p,e);}notify(e.stage);}}
   executeSelectionEffects(p,notify);
   FileOperationResult result{p.preview.kind,p.preview.hash,0,0,recovered};
-  if(relocating(p.preview.kind)||p.preview.kind==FileOperationKind::RemoveDeleteData){for(const auto& f:p.files){if(!f.source||(p.postSkip&&!effectMoves(f))){continue;}if(fileMapping(p.preview.kind)){targetIdentity(p);const auto destination=inspect(f.view.destination);require(destination&&(identity(*destination,*f.source)||(f.temporary&&identity(*destination,*f.temporary)))&&p.payloadDigests.digest(f.view.destination,*destination)==f.sha256,ErrorCode::Conflict,"Per-file destination changed before source removal");if(p.replacement){validatePreimage(p);}}if(recycling(p.preview.kind)){ensureTrash(p);const auto destination=inspect(f.view.destination);require(destination&&(identity(*destination,*f.source)||(f.temporary&&identity(*destination,*f.temporary)))&&p.payloadDigests.digest(f.view.destination,*destination)==f.sha256,ErrorCode::Conflict,"Trash data changed before source removal");const auto info=read(p.trash->root/"info"/(pathToUtf8(f.view.destination.filename())+".trashinfo"),16384);require(info.bytes&&*info.bytes==trashInfo(p,f),ErrorCode::Conflict,"Trash information changed before source removal");}const auto now=inspect(f.view.source);if(now){require(identity(*now,*f.source)&&p.payloadDigests.digest(f.view.source,*f.source)==f.sha256,ErrorCode::Conflict,"Source changed before final removal");acquisitionAvailable(lease);erase(f.view.source,*now);}if(recycling(p.preview.kind)){++result.filesRecycled;}else if(relocating(p.preview.kind)){++result.filesMoved;}else{++result.filesDeleted;}notify(FileOperationStage::SourceRemoved);}}
+  if (relocating(p.preview.kind)||p.preview.kind==FileOperationKind::RemoveDeleteData) {
+    for (const auto& f:p.files) {
+      if (!f.source||(p.postSkip&&!effectMoves(f))) { continue; }
+      if (fileMapping(p.preview.kind)) {
+        targetIdentity(p);
+        const auto destination=inspect(f.view.destination);
+        require(destination&&(identity(*destination,*f.source)||(f.temporary&&identity(*destination,*f.temporary)))&&
+            p.payloadDigests.digest(f.view.destination,*destination)==f.sha256,ErrorCode::Conflict,
+            "Per-file destination changed before source removal");
+        if (p.replacement) { validatePreimage(p); }
+      }
+      if (recycling(p.preview.kind)) {
+        ensureTrash(p);
+        const auto destination=inspect(f.view.destination);
+        require(destination&&(identity(*destination,*f.source)||(f.temporary&&identity(*destination,*f.temporary)))&&
+            p.payloadDigests.digest(f.view.destination,*destination)==f.sha256,ErrorCode::Conflict,
+            "Trash data changed before source removal");
+        const auto info=read(p.trash->root/"info"/(pathToUtf8(f.view.destination.filename())+".trashinfo"),16384);
+        require(info.bytes&&*info.bytes==trashInfo(p,f),ErrorCode::Conflict,"Trash information changed before source removal");
+      }
+      if (!f.caseRename) {
+        const auto original=inspect(f.view.source);
+        if (original) {
+          require(identity(*original,*f.source)&&p.payloadDigests.digest(f.view.source,*f.source)==f.sha256,
+              ErrorCode::Conflict,"Source changed before final removal");
+          acquisitionAvailable(lease);
+          erase(f.view.source,*original);
+        }
+      }
+      if (recycling(p.preview.kind)) { ++result.filesRecycled; }
+      else if (relocating(p.preview.kind)) { ++result.filesMoved; }
+      else { ++result.filesDeleted; }
+      notify(FileOperationStage::SourceRemoved);
+    }
+  }
   for(const auto& e:p.edits){if(!e.after){acquisitionAvailable(lease);if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalGuards(p);check(e.path,e.before,MaximumDocument);}const auto current=read(e.path,MaximumDocument);if(current.bytes){require(current.bytes==e.before.bytes&&current.stamp&&e.before.stamp&&unchanged(*current.stamp,*e.before.stamp),ErrorCode::Conflict,"Active cleanup source changed");erase(e.path,*current.stamp);}if(p.preview.kind==FileOperationKind::RemoveKeepData){auto removed=read(e.path,MaximumDocument);require(!removed.bytes,ErrorCode::Conflict,"Fresh removed state reappeared");p.removalPublished.push_back({e.path,std::move(removed)});}notify(FileOperationStage::StateRemoved);}}
   if(!moving(p.preview.kind)){for(const auto& c:p.controls){acquisitionAvailable(lease);if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalGuards(p);check(c.path,c.before,MaximumDocument);}const auto current=read(c.path,MaximumDocument);if(current.bytes){require(current.bytes==c.before.bytes&&current.stamp&&c.before.stamp&&unchanged(*current.stamp,*c.before.stamp),ErrorCode::Conflict,"Original control changed before removal");erase(c.path,*current.stamp);}notify(FileOperationStage::StateRemoved);}}
   if(p.archive){const auto& a=*p.archive;if(!a.internalState){const auto remove=[&](const fs::path& path,const Raw& before){const auto current=read(path,MaximumDocument);if(current.bytes){check(path,before,MaximumDocument);acquisitionAvailable(lease);erase(path,*current.stamp);result.torrentArchiveDeleted=true;notify(FileOperationStage::ArchiveFileRemoved);}};remove(a.path,a.before);remove(pathFromUtf8(pathToUtf8(a.path)+".bak"),a.backup);}notify(FileOperationStage::ArchiveRemoved);}
@@ -935,9 +1013,15 @@ Plan decode(const Raw& journalRaw,const fs::path& profile){
   const auto& files=field(d.root(),"files",Node::Type::List);const auto& runtime=field(d.root(),"runtime",Node::Type::List);require(files.children.size()<=MaximumFiles&&runtime.children.size()==files.children.size(),ErrorCode::InvalidFormat,"Invalid recovery file count");std::set<std::size_t> indices;std::set<fs::path,detail::FilesystemPathLess> paths;
   for(std::size_t i=0;i<files.children.size();++i){const auto& n=files.children[i];Payload f;const auto index=integer(n.find("i"));require(index>=0&&static_cast<std::uint64_t>(index)<MaximumFiles&&indices.insert(static_cast<std::size_t>(index)).second,ErrorCode::InvalidFormat,"Duplicate recovery file index");f.view.index=static_cast<std::size_t>(index);f.view.source=readJournalPath(n.find("s"));pathShape(f.view.source);require(paths.insert(f.view.source).second,ErrorCode::InvalidFormat,"Duplicate recovery source");f.view.destination=readJournalPath(n.find("d"));f.view.logicalBytes=integer(n.find("bytes"));require(f.view.logicalBytes>=0,ErrorCode::InvalidFormat,"Invalid original file length");if(const auto* s=n.find("stamp")){f.source=readStamp(*s);require(f.source->links==1,ErrorCode::InvalidFormat,"Invalid recovery source stamp");}
     if(const auto* s=n.find("destination")){f.destination=readStamp(*s);require(f.destination->links==1,ErrorCode::InvalidFormat,"Invalid relink stamp");}
+    if (const auto* renamed=n.find("caseRename")) {
+      require(integer(renamed)==1&&p.preview.kind==FileOperationKind::MoveFile&&f.source&&!f.destination&&
+          f.view.source!=f.view.destination&&f.view.source.parent_path()==f.view.destination.parent_path()&&
+          f.view.destination.parent_path()==p.destinationParent,ErrorCode::InvalidFormat,"Invalid case-rename recovery scope");
+      f.caseRename=true;
+    }
     if(moving(p.preview.kind)||recycling(p.preview.kind)){pathShape(f.view.destination);require((selecting(p.preview.kind)||within(f.view.destination,p.destinationParent))&&!intersects(f.view.destination,p.profile),ErrorCode::UnsafePath,"Recovery destination escapes selected parent");payloadPath(f.view.destination,p.profile);}
     if(p.postSkip){const auto remove=integer(n.find("remove")),allocate=integer(n.find("allocate"));require((remove==0||remove==1)&&(allocate==0||allocate==1)&&!(remove&&allocate),ErrorCode::InvalidFormat,"Invalid selection effects flags");f.selectionRemove=remove;f.selectionAllocate=allocate;if(remove||allocate){f.selectionAnchor=readJournalPath(n.find("anchor"));pathShape(f.selectionAnchor);require(within(f.view.destination,f.selectionAnchor),ErrorCode::InvalidFormat,"Selection effect ancestor escapes target");f.selectionDevice=unsignedText(n.find("anchorDevice"));f.selectionInode=unsignedText(n.find("anchorInode"));require(f.selectionInode,ErrorCode::InvalidFormat,"Missing selection ancestor identity");}}
-    f.sha256=text(runtime.children[i].find("sha"));if((f.source&&p.preview.kind!=FileOperationKind::RemoveKeepData&&(!p.postSkip||effectMoves(f)||f.selectionRemove))||(f.destination&&retargeting(p.preview.kind))){require(digestShape(f.sha256),ErrorCode::InvalidFormat,"Missing recovery content digest");}if(const auto* t=runtime.children[i].find("temp")){f.temporary=readStamp(*t);require(f.temporary->links==1,ErrorCode::InvalidFormat,"Recovery scratch must have one link");}if(const auto* token=runtime.children[i].find("allocationToken")){f.allocationToken=text(token);require(p.postSkip&&f.selectionAllocate&&f.temporary&&f.allocationToken.size()==64,ErrorCode::InvalidFormat,"Invalid empty-file allocation receipt");}p.files.push_back(std::move(f));
+    f.sha256=text(runtime.children[i].find("sha"));if((f.source&&p.preview.kind!=FileOperationKind::RemoveKeepData&&(!p.postSkip||effectMoves(f)||f.selectionRemove))||(f.destination&&retargeting(p.preview.kind))){require(digestShape(f.sha256),ErrorCode::InvalidFormat,"Missing recovery content digest");}if(const auto* t=runtime.children[i].find("temp")){f.temporary=readStamp(*t);require(f.temporary->links==1&&(!f.caseRename||identity(*f.temporary,*f.source)),ErrorCode::InvalidFormat,"Recovery scratch has invalid identity or link count");}if(const auto* token=runtime.children[i].find("allocationToken")){f.allocationToken=text(token);require(p.postSkip&&f.selectionAllocate&&f.temporary&&f.allocationToken.size()==64,ErrorCode::InvalidFormat,"Invalid empty-file allocation receipt");}p.files.push_back(std::move(f));
   }
   if(p.preview.kind==FileOperationKind::ReplaceFile){
     const auto& replacement=field(d.root(),"replacement",Node::Type::Dictionary);require((replacement.children.size()==6||replacement.children.size()==8)&&p.files.size()==1&&p.files.front().destination&&p.files.front().source,ErrorCode::InvalidFormat,"Invalid replacement scope");

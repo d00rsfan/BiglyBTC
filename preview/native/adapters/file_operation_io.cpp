@@ -345,6 +345,16 @@ void copyPayload(FileHandle directory, const fs::path& source, const FileStamp& 
   take(detail::syncStateFile(output));
 }
 
+bool isOwnedPayloadAlias(const fs::path& source,const std::optional<FileStamp>& original,
+    const fs::path& destination,const std::optional<FileStamp>& target) {
+  return original&&target&&source!=destination&&source.parent_path()==destination.parent_path()&&
+#ifdef _WIN32
+      detail::sameFilesystemComponent(source.filename(),destination.filename())&&
+#endif
+      original->owned&&target->owned&&original->regular&&target->regular&&original->links==1&&target->links==1&&
+      sameStateSnapshot(*original,*target);
+}
+
 void renamePayload(FileHandle from, const fs::path& source, const FileStamp& expected,
     FileHandle to, const fs::path& destination) {
   const auto named = inspectAt(from, source);

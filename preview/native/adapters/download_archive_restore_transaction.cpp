@@ -1273,7 +1273,10 @@ void runArchiveFilePathAction(const ProfileLease& lease, const core::TorrentHash
   const auto root = take(resolveOriginalSaveRoot(saved, layout));
   const auto paths = take(readOriginalFileMapping(root, layout, state.document().find("attributes")));
   if (paths[step.index] == target) { return; }
-  const auto kind = fileop::inspect(target) ? FileOperationKind::RetargetFile : FileOperationKind::MoveFile;
+  const auto existing = fileop::inspect(target);
+  const auto& original = paths[step.index];
+  const auto kind = existing && !fileop::isOwnedPayloadAlias(original,fileop::inspect(original),target,existing)
+      ? FileOperationKind::RetargetFile : FileOperationKind::MoveFile;
   FileOperationRequest request{hash, kind};
   request.fileIndex = step.index;
   request.fileDestination = target;

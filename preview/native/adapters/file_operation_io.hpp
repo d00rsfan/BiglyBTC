@@ -15,6 +15,8 @@ std::string profilePath(const ProfileLease&);
 bool identity(const FileStamp&,const FileStamp&);
 bool unchanged(const FileStamp&,const FileStamp&);
 std::optional<FileStamp> inspect(const std::filesystem::path&);
+bool isOwnedPayloadAlias(const std::filesystem::path&,const std::optional<FileStamp>&,
+    const std::filesystem::path&,const std::optional<FileStamp>&);
 struct Raw {std::optional<std::string> bytes;std::optional<FileStamp> stamp;};
 Raw read(const std::filesystem::path&,std::size_t);
 void check(const std::filesystem::path&,const Raw&,std::size_t);

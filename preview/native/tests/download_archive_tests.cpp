@@ -986,8 +986,12 @@ void interruptRelocation(storage::FileOperationStage stage) {
   if (stage == storage::FileOperationStage::DestinationPublished) { throw std::runtime_error("Interrupted tag relocation"); }
 }
 
+void interruptCaseRename(storage::FileOperationStage stage) {
+  if (stage == storage::FileOperationStage::CaseRenameStaged) { throw std::runtime_error("Interrupted case rename"); }
+}
+
 enum class ArchivePathTest { SingleMove, SingleRetarget, SingleSame, MultiMove, MultiRetarget, Sibling,
-    Oversized, CompletedStep, Nested, Foreign };
+    Oversized, CompletedStep, Nested, Foreign, SingleCase, MultiCase, InterruptedCase };
 
 void verifyArchiveFilePath(ArchivePathTest test) {
   namespace fs = std::filesystem;
@@ -997,17 +1001,20 @@ void verifyArchiveFilePath(ArchivePathTest test) {
   const auto profile = base / "profile";
   const auto payload = base / "payload";
   const bool multi = test == ArchivePathTest::MultiMove || test == ArchivePathTest::MultiRetarget ||
-      test == ArchivePathTest::Sibling;
+      test == ArchivePathTest::Sibling || test == ArchivePathTest::MultiCase;
+  const bool caseRename = test == ArchivePathTest::SingleCase || test == ArchivePathTest::MultiCase ||
+      test == ArchivePathTest::InterruptedCase;
   const auto source = (multi ? payload / "bundle" : payload) / "first.bin";
   const auto sibling = payload / "bundle" / "second.bin";
   const auto target = test == ArchivePathTest::SingleSame ? source : test == ArchivePathTest::Sibling ? sibling :
-      base / "new" / "data" / fs::path(u"renamed-\u0444&.bin");
+      caseRename ? source.parent_path() / "FIRST.BIN" : base / "new" / "data" / fs::path(u"renamed-\u0444&.bin");
   const bool occupied = test == ArchivePathTest::SingleRetarget || test == ArchivePathTest::MultiRetarget ||
       test == ArchivePathTest::Oversized;
   for (const auto& path : {profile / "active", profile / "dlarchive", source.parent_path()}) {
     fs::create_directories(path);
   }
   write(source, "payload");
+  const bool aliased = caseRename && fs::exists(target);
   if (multi) { write(sibling, "second"); }
   const std::string_view occupant = test == ArchivePathTest::Oversized ? "large occupant" : "foreign";
   if (occupied) {
@@ -1037,7 +1044,8 @@ void verifyArchiveFilePath(ArchivePathTest test) {
       + pathArgument.toStdString() + R"(&index=0&name=priority&value=3;method=setdownloadattribute&name=usercomment&value=retained"))";
   write(profile / "tag.config", "d1:3d1:1d1:cd7:eos.scr" + encode(script) + "5:pp.32i1ee1:n6:Script1:oleeee");
   const bool refused = test == ArchivePathTest::Sibling || test == ArchivePathTest::Oversized;
-  const bool nested = test == ArchivePathTest::Nested || test == ArchivePathTest::Foreign;
+  const bool nested = test == ArchivePathTest::Nested || test == ArchivePathTest::Foreign ||
+      test == ArchivePathTest::InterruptedCase;
   const bool interrupted = nested || test == ArchivePathTest::CompletedStep;
   {
     auto lease = storage::ProfileLease::acquire(profile);
@@ -1069,8 +1077,17 @@ void verifyArchiveFilePath(ArchivePathTest test) {
       require(prepared.has_value(), prepared ? "Prepare the archived path recovery fixture" : prepared.error().message.c_str());
       const auto approved = storage::confirmFileOperation(*prepared, prepared->preview().approvalScopeDigest, false);
       require(approved.has_value(), "Confirm the isolated archive path fixture");
-      require(!storage::applyFileOperation(*lease, std::move(*prepared), *approved, interruptRelocation)
-          && storage::hasPendingFileOperation(*lease), "Interrupt the file path after destination publication");
+      const auto stop = aliased ? interruptCaseRename : interruptRelocation;
+      require(!storage::applyFileOperation(*lease, std::move(*prepared), *approved, stop)
+          && storage::hasPendingFileOperation(*lease), "Interrupt the file path operation with a durable journal");
+      if (aliased) {
+        require(!fs::exists(source)&&!fs::exists(target), "Interrupt after moving the file to its staging name");
+        write(target, "foreign");
+        const auto conflict = storage::recoverArchiveRestore(*lease);
+        require(!conflict&&conflict.error().code==storage::ErrorCode::Conflict&&read(target)=="foreign",
+            "Refuse a new file at the case-rename destination during recovery");
+        fs::remove(target);
+      }
       if (foreign) {
         const auto conflict = storage::recoverArchiveRestore(*lease);
         require(!conflict && conflict.error().code == storage::ErrorCode::Conflict && read(source) == "payload",
@@ -1087,6 +1104,13 @@ void verifyArchiveFilePath(ArchivePathTest test) {
   if (occupied) { require(read(target) == occupant, "Preserve pre-existing target data"); }
   if (occupied || refused || test == ArchivePathTest::SingleSame) {
     require(read(source) == "payload", "Preserve the source of a retarget, identity operation or rejected move");
+  } else if (caseRename) {
+    const auto exactName = [&](const fs::path& path) {
+      return std::ranges::any_of(fs::directory_iterator(path.parent_path()), [&](const auto& entry) {
+        return entry.path().filename() == path.filename();
+      });
+    };
+    require(read(target)=="payload"&&exactName(target)&&!exactName(source), "Preserve bytes and apply the requested case on disk");
   } else {
     require(read(target) == "payload" && !fs::exists(source), "Move the original payload intact");
   }
@@ -1645,6 +1669,14 @@ void verifyRestore(std::optional<storage::DownloadArchiveRestoreStage> interrupt
 } // namespace
 
 int main(int argc, char** argv) try {
+  if (argc==2&&std::string_view(argv[1])=="--case-rename") {
+    QCoreApplication application(argc,argv);
+    for (const auto test:{ArchivePathTest::SingleCase,ArchivePathTest::MultiCase,ArchivePathTest::InterruptedCase}) {
+      verifyArchiveFilePath(test);
+    }
+    std::cout << "Archive case-only names and interrupted restoration passed\n";
+    return 0;
+  }
   QApplication application(argc, argv);
   if (argc != 2) { return 2; }
   const auto fixture = read(argv[1]);
@@ -1893,7 +1925,8 @@ int main(int argc, char** argv) try {
       ArchiveFileSelectionTest::Foreign}) { verifyArchiveFileSelection(test); }
   for (const auto test : {ArchivePathTest::SingleMove, ArchivePathTest::SingleRetarget, ArchivePathTest::SingleSame,
       ArchivePathTest::MultiMove, ArchivePathTest::MultiRetarget, ArchivePathTest::Sibling, ArchivePathTest::Oversized,
-      ArchivePathTest::CompletedStep, ArchivePathTest::Nested, ArchivePathTest::Foreign}) { verifyArchiveFilePath(test); }
+      ArchivePathTest::CompletedStep, ArchivePathTest::Nested, ArchivePathTest::Foreign, ArchivePathTest::SingleCase,
+      ArchivePathTest::MultiCase, ArchivePathTest::InterruptedCase}) { verifyArchiveFilePath(test); }
   for (const auto test : {ArchiveCategoryTest::Create, ArchiveCategoryTest::Existing, ArchiveCategoryTest::Clear,
       ArchiveCategoryTest::Recover, ArchiveCategoryTest::Foreign}) { verifyArchiveCategoryScript(test); }
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,
