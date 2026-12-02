@@ -265,11 +265,21 @@ private slots:
   QTest::newRow("start-host-on-live-torrent") << true << true << true << true;
   QTest::newRow("start-host-on-live-torrent-with-announce-disabled") << true << true << false << true;
  }
+ void archivePublishShowsRemoteCountsInMyTracker_data() {
+  QTest::addColumn<bool>("live");
+  QTest::newRow("stopped-primary-scrape") << false;
+  QTest::newRow("live-http-alternate") << true;
+ }
  void archivePublishShowsRemoteCountsInMyTracker() {
+  QFETCH(bool, live);
   Profile area;
   QTcpServer remote;
   QVERIFY(remote.listen(QHostAddress::LocalHost, 0));
   const auto announce = "http://127.0.0.1:" + std::to_string(remote.serverPort()) + "/announce";
+  QTcpServer primary;
+  if (live) { QVERIFY(primary.listen(QHostAddress::LocalHost, 0)); }
+  const auto firstAnnounce = live ? "http://127.0.0.1:" + std::to_string(primary.serverPort()) + "/announce" : announce;
+  const auto tiers = live ? "13:announce-listll" + b(firstAnnounce) + "el" + b(announce) + "ee" : std::string{};
   const auto payload = test::read(area.source);
   const auto torrent = area.root.path() + "/remote.torrent";
   const auto name = QFileInfo(area.source).fileName().toStdString();
@@ -277,7 +287,7 @@ private slots:
   for (qsizetype offset = 0; offset < payload.size(); offset += 16384) {
    pieces += QCryptographicHash::hash(payload.mid(offset, 16384), QCryptographicHash::Sha1).toStdString();
   }
-  test::write(torrent, QByteArray::fromStdString("d8:announce" + b(announce) + "4:infod6:lengthi"
+  test::write(torrent, QByteArray::fromStdString("d8:announce" + b(firstAnnounce) + tiers + "4:infod6:lengthi"
       + std::to_string(payload.size()) + "e4:name" + b(name) + "12:piece lengthi16384e6:pieces" + b(pieces) + "ee"));
   QByteArray hash;
   {
@@ -301,11 +311,29 @@ private slots:
    const std::array<std::string, 1> tags{"Publish"};
    const auto archived = storage::archiveStoppedDownload(*lease, *imported, 1700000000000, tags);
    QVERIFY2(archived, archived ? "" : archived.error().message.c_str());
-   test::write(area.path + "/tag.config", "d1:3d1:1d1:cd7:pp.8192i1ee1:n7:Publish1:oleeee");
+   const QByteArray actions = live ? "4:pp.8i1e7:pp.8192i1e" : "7:pp.8192i1e";
+   test::write(area.path + "/tag.config", "d1:3d1:1d1:cd" + actions + "e1:n7:Publish1:oleeee");
   }
   int scrapes = 0;
+  int primaryAnnounces = 0, selectedAnnounces = 0;
   QString failure;
   const auto key = QByteArray::fromHex(hash);
+  const auto respond = [](QTcpSocket& socket, const QByteArray& body) {
+   socket.write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+   socket.disconnectFromHost();
+  };
+  QObject::connect(&primary, &QTcpServer::newConnection, &primary, [&] {
+   while (auto* socket = primary.nextPendingConnection()) {
+    auto header = std::make_shared<QByteArray>();
+    QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+    QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket, header] {
+     *header += socket->readAll();
+     if (!header->contains("\r\n\r\n")) { return; }
+     if (header->startsWith("GET /announce?")) { ++primaryAnnounces; }
+     respond(*socket, "d14:failure reason19:Primary unavailablee");
+    });
+   }
+  });
   QObject::connect(&remote, &QTcpServer::newConnection, &remote, [&] {
    while (auto* socket = remote.nextPendingConnection()) {
     auto header = std::make_shared<QByteArray>();
@@ -314,6 +342,11 @@ private slots:
      *header += socket->readAll();
      if (!header->contains("\r\n\r\n")) { return; }
      const auto line = header->left(header->indexOf("\r\n"));
+     if (live && line.startsWith("GET /announce?")) {
+      ++selectedAnnounces;
+      respond(*socket, "d8:completei5e10:incompletei6e8:intervali300e5:peers0:e");
+      return;
+     }
      const auto prefix = QByteArray("GET /scrape?info_hash=");
      if (!line.startsWith(prefix) || QByteArray::fromPercentEncoding(line.mid(prefix.size()).split(' ').front()) != key) {
       failure = QString::fromUtf8(line);
@@ -321,9 +354,7 @@ private slots:
       return;
      }
      ++scrapes;
-     const auto body = QByteArray("d5:filesd20:") + key + "d8:completei5e10:downloadedi9e10:incompletei6eeee";
-     socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
-     socket->disconnectFromHost();
+     respond(*socket, QByteArray("d5:filesd20:") + key + "d8:completei5e10:downloadedi9e10:incompletei6eeee");
     });
    }
   });
@@ -343,7 +374,11 @@ private slots:
   QVERIFY(restored && restored->rows.empty() && restored->error.isEmpty());
   navigate(window, ui::PublicationKind::Tracker);
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !catalogs.empty(), 10000);
-  QTRY_COMPARE_WITH_TIMEOUT(scrapes, 1, 25000);
+  if (live) {
+   QTRY_VERIFY_WITH_TIMEOUT(primaryAnnounces > 0 && selectedAnnounces > 0, 25000);
+  } else {
+   QTRY_COMPARE_WITH_TIMEOUT(scrapes, 1, 25000);
+  }
   QVERIFY2(failure.isEmpty(), qPrintable(failure));
   QElapsedTimer timer;
   timer.start();
@@ -367,7 +402,7 @@ private slots:
   QVERIFY2(last(packets)->committed, qPrintable(diagnostic(packets)));
   const auto saved = core::Document::parse(test::read(area.path + "/tracker.config").toStdString());
   QVERIFY(saved && saved->find("torrents") && saved->find("torrents")->children.empty());
-  QCOMPARE(scrapes, 1);
+  QCOMPARE(scrapes, live ? 0 : 1);
   QCOMPARE(test::read(area.source), payload);
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(), 10000);
   QVERIFY(bridge.closeSession());

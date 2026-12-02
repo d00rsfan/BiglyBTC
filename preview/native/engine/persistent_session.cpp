@@ -3890,7 +3890,29 @@ std::optional<LibraryTrackerResponse> PersistentSession::publishedTrackerRespons
   for (auto row : libraryTrackerResponses()) {
     if (row.hash == hash && (!latest || row.observedWallMillis > latest->observedWallMillis)) { latest = std::move(row); }
   }
-  return latest;
+  if (latest || !impl_->sameMainlineProfileLease() || impl_->mainlineScrapes.revoked(hash)) { return latest; }
+
+  // My Tracker follows the active announcer's selected URL. Responses from a
+  // different tier or an earlier admission cannot answer this read.
+  try {
+    const auto found = impl_->managed.find(hash.hex());
+    if (found == impl_->managed.end() || found->second->mixedSource) { return {}; }
+    const auto& value = *found->second;
+    const auto& identity = value.storage.identity();
+    if (!identity.full.v1 || identity.full.v2) { return {}; }
+    const auto responses = managedTrackerUrlResponses(hash, value.status.admission);
+    if (responses.empty()) { return {}; }
+    const auto current = value.handle.status(lt::status_flags_t{}).current_tracker;
+    const auto selected = std::ranges::find(responses, current, &ManagedTrackerUrlResponse::url);
+    if (selected == responses.end() || !selected->response.content || selected->observedWallMillis <= 0
+        || selected->response.type == core::QueueOriginalScrapeType::Unknown) { return {}; }
+    const auto route = detail::libraryHttpRoute(impl_->networkBinding->effective, current);
+    if (!route || !detail::libraryHttpConfiguration(*impl_->mainlineLease, route->scrape.scheme() == "https",
+        nullptr, &impl_->networkBinding->effective)) { return {}; }
+    return LibraryTrackerResponse{hash, selected->response, selected->observedWallMillis, value.status.admission};
+  } catch (...) {
+    return {};
+  }
 }
 
 void PersistentSession::revokeMainlineScrape(const core::TorrentHash& hash) noexcept {
