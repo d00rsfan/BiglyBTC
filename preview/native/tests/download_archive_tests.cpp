@@ -2102,6 +2102,7 @@ int main(int argc, char** argv) try {
   cancelled.request_stop();
   const auto stopped = storage::readDownloadArchive(*lease, cancelled.get_token());
   require(!stopped && stopped.error().code == storage::ErrorCode::Cancelled, "Stop before reading a cancelled request");
+  std::cout << "Archive rows, dialog actions and backup reads passed" << std::endl;
   verifyDataDiscard(false,false);
   verifyDataDiscard(false,true);
   verifyDataDiscard(true,true);
@@ -2121,6 +2122,7 @@ int main(int argc, char** argv) try {
   verifyDataDiscard(false,true,ArchiveFolderCase::IgnoreChanged);
   verifyDataDiscard(false,true,ArchiveFolderCase::IgnoreReplaced);
   verifyDataDiscard(false,false,ArchiveFolderCase::IgnoreTurkish);
+  std::cout << "Archive data removal fixtures passed" << std::endl;
   verifyRestore({});
   verifyArchiveOptionTemplates({}, false);
   verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::StatePublished, true);
@@ -2147,6 +2149,7 @@ int main(int argc, char** argv) try {
       ArchiveSaveNameTest::FolderCollision,ArchiveSaveNameTest::FolderRecovered,ArchiveSaveNameTest::FolderCheckpointed}) {
     verifyArchiveSaveName(test);
   }
+  std::cout << "Archive restore scripts and file path fixtures passed" << std::endl;
   for (const auto test : {ArchiveCategoryTest::Create, ArchiveCategoryTest::Existing, ArchiveCategoryTest::Clear,
       ArchiveCategoryTest::Recover, ArchiveCategoryTest::Foreign}) { verifyArchiveCategoryScript(test); }
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,
@@ -2165,6 +2168,7 @@ int main(int argc, char** argv) try {
     std::cout << "Metainfo move through /dev/shm passed\n";
   }
 #endif
+  std::cout << "Archive tag, tracker and metainfo fixtures passed" << std::endl;
   verifyRestore({}, false, false, false, MovedMetainfo::None, ArchiveLifecycle::ForceLast);
   verifyRestore(storage::DownloadArchiveRestoreStage::InventoryPublished, false, false, false,
       MovedMetainfo::None, ArchiveLifecycle::ClearLast);

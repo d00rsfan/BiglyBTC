@@ -73,7 +73,8 @@ if(BUILD_TESTING)
     target_compile_options(biglybtc-download-archive-tests PRIVATE ${BIGLYBTC_WARNINGS})
     add_test(NAME original-download-archive COMMAND biglybtc-download-archive-tests
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/download-archive-java.dat")
-    set_tests_properties(original-download-archive PROPERTIES TIMEOUT 20 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    # Each archive recovery fixture performs durable writes, which take longer on Windows runners.
+    set_tests_properties(original-download-archive PROPERTIES TIMEOUT 90 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
   endif()
   include(tests/PortableProfileTests.cmake)
   biglybtc_profile_workflow_tests(biglybtc_profile "${BIGLYBTC_LOCAL_ENGINE}")
