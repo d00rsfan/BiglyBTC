@@ -27,16 +27,18 @@ private:
 class ChatNotificationSound final:public QObject {
  Q_OBJECT
 public:
- explicit ChatNotificationSound(QObject* parent=nullptr,QString helper=QStringLiteral("/usr/bin/paplay"));
+ explicit ChatNotificationSound(QObject* parent=nullptr,QString helper={});
  ~ChatNotificationSound()override;
- bool playing()const noexcept{return !processes_.empty();}
+ bool playing()const noexcept;
 public slots:
  bool play(QString file);
+ bool playDownload(QString file);
  void stop();
 signals:
  void failed(QString);
  void completed(bool);
 private:
+ bool playWithStream(QString file,QString streamName);
  QString helper_;std::map<QProcess*,bool> processes_;
 };
 }

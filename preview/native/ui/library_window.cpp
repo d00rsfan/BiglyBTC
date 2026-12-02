@@ -918,10 +918,26 @@ void LibraryWindow::showDownloadArchive(DownloadArchivePresentation packet) {
   downloadArchiveDialog_ = dialog;
   dialog->setAttribute(Qt::WA_DeleteOnClose);
   dialog->open();
-  if (guard&&!closing_&&packet->session==columnSession_) { showArchiveAlerts(packet->alerts); }
+  if (guard&&!closing_&&packet->session==columnSession_) { showArchiveNotifications(packet->notifications); }
 }
 
-void LibraryWindow::showArchiveAlerts(const std::vector<core::ArchiveAlert>& alerts) {
+void LibraryWindow::showArchiveNotifications(const std::vector<core::ArchiveNotification>& notifications) {
+  const QPointer<LibraryWindow> guard(this);
+  std::vector<const core::ArchiveAlert*> alerts;
+  const auto session=columnSession_;
+  for (const auto& notification:notifications) {
+    if (const auto* alert=std::get_if<core::ArchiveAlert>(&notification)) {
+      alerts.push_back(alert);
+      continue;
+    }
+    auto* sound=findChild<ChatNotificationSound*>(QStringLiteral("archive-notification-player"),Qt::FindDirectChildrenOnly);
+    if (!sound) {
+      sound=new ChatNotificationSound(this);
+      sound->setObjectName(QStringLiteral("archive-notification-player"));
+    }
+    sound->playDownload(QString::fromStdString(std::get<core::ArchiveSound>(notification).file));
+    if (!guard||closing_||session!=columnSession_) { return; }
+  }
   if (alerts.empty()) { return; }
   if (QSystemTrayIcon::isSystemTrayAvailable()&&QSystemTrayIcon::supportsMessages()) {
     if (!downloadAlertTray_) {
@@ -934,20 +950,20 @@ void LibraryWindow::showArchiveAlerts(const std::vector<core::ArchiveAlert>& ale
       downloadAlertTray_->setContextMenu(menu);
     }
     downloadAlertTray_->show();
-    for (const auto& alert:alerts) {
-      downloadAlertTray_->showMessage(QString::fromStdString(alert.caption),QString::fromStdString(alert.details),
-          alert.error?QSystemTrayIcon::Critical:QSystemTrayIcon::Information);
+    for (const auto* alert:alerts) {
+      downloadAlertTray_->showMessage(QString::fromStdString(alert->caption),QString::fromStdString(alert->details),
+          alert->error?QSystemTrayIcon::Critical:QSystemTrayIcon::Information);
     }
     return;
   }
 
   QStringList messages;
   bool error=false;
-  for (const auto& alert:alerts) {
-    auto content=QString::fromStdString(alert.details);
-    if (!alert.caption.empty()) { content.prepend(QString::fromStdString(alert.caption)+QStringLiteral("\n\n")); }
+  for (const auto* alert:alerts) {
+    auto content=QString::fromStdString(alert->details);
+    if (!alert->caption.empty()) { content.prepend(QString::fromStdString(alert->caption)+QStringLiteral("\n\n")); }
     messages.push_back(std::move(content));
-    error=error||alert.error;
+    error=error||alert->error;
   }
   auto* alert=new QMessageBox(error?QMessageBox::Critical:QMessageBox::Information,tr("Download alerts"),
       {},QMessageBox::Ok,this);
@@ -1538,6 +1554,9 @@ void LibraryWindow::beginColumnLayoutSession(quint64 session) {
   pendingDownloadHistoryCommand_.reset();if(downloadHistoryPage_){downloadHistoryPage_->beginSession(session);if(!guard){return;}}
   if (downloadArchiveDialog_) { downloadArchiveDialog_->close(); if (!guard) { return; } }
   if (downloadAlertTray_) { downloadAlertTray_->hide(); }
+  if (auto* sound=findChild<ChatNotificationSound*>(QStringLiteral("archive-notification-player"),Qt::FindDirectChildrenOnly)) {
+    sound->stop();
+  }
   for (auto* alert:findChildren<QMessageBox*>(QStringLiteral("archive-tag-alerts"),Qt::FindDirectChildrenOnly)) {
     alert->close();
     if (!guard) { return; }

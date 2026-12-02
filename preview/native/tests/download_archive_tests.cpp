@@ -668,7 +668,7 @@ void verifyArchiveScriptAlerts(bool interrupted) {
   const auto row="d8:save_dir"+encode(platform::pathToUtf8(root))+"9:save_file11:fixture.bin5:statei70e7:torrent"+
       encode(platform::pathToUtf8(root/"fixture.torrent"))+"12:torrent_hash"+id+'e';
   write(root/"dlarchive.config","d5:stubsld2:gm"+row+"4:hash"+id+"1:tl6:Scripteeee");
-  const auto script=R"(plugin("simpleapi,method=alert;method=setdownloadattribute&name=displayname&value=Renamed;method=alert&type=error&caption=Report&details=%3Cdetails%3E;method=alert&type=invalid;method=alert&caption=Skipped"))";
+  const auto script=R"(plugin("simpleapi,method=alert;method=playsound;method=setdownloadattribute&name=displayname&value=Renamed;method=alert&type=error&caption=Report&details=%3Cdetails%3E;method=playsound&file=Custom+sound.wav;method=alert&type=invalid;method=alert&caption=Skipped"))";
   write(root/"tag.config","d1:3d1:1d1:cd7:eos.scr"+encode(script)+"5:pp.32i1ee1:n6:Script1:oleeee");
   auto lease=storage::ProfileLease::acquire(root);
   require(lease.has_value(),"Open the archive alert profile");
@@ -676,20 +676,27 @@ void verifyArchiveScriptAlerts(bool interrupted) {
   require(tags.has_value(),"Load the archive alert assignment script");
   interruptAfter=storage::DownloadArchiveRestoreStage::CatalogPublished;
   std::vector<storage::Error> warnings;
-  std::vector<core::ArchiveAlert> alerts;
+  std::vector<core::ArchiveNotification> notifications;
   const auto restored=storage::restoreArchivedDownload(*lease,hash,{},interrupted?interruptRestore:nullptr,
-      &*tags,false,nullptr,&warnings,nullptr,&alerts);
+      &*tags,false,nullptr,&warnings,nullptr,&notifications);
   require(bool(restored)==!interrupted,restored?"Interrupt after archive publication":restored.error().message.c_str());
   require(warnings.size()==1&&warnings.front().code==storage::ErrorCode::InvalidFormat,"Reject an unknown alert type");
   if (interrupted) {
-    require(alerts.empty(),"Defer alerts until archive restoration has succeeded");
+    require(notifications.empty(),"Defer notifications until archive restoration has succeeded");
     const auto recovered=storage::recoverArchiveRestore(*lease);
     require(recovered&&*recovered,"Finish restoring the interrupted original archive");
   } else {
-    require(alerts.size()==2&&alerts[0].caption.empty()&&alerts[0].details=="fixture.bin"&&!alerts[0].error,
+    require(notifications.size()==4,"Return only the notifications before the script error");
+    const auto* info=std::get_if<core::ArchiveAlert>(&notifications[0]);
+    const auto* defaultSound=std::get_if<core::ArchiveSound>(&notifications[1]);
+    const auto* error=std::get_if<core::ArchiveAlert>(&notifications[2]);
+    const auto* customSound=std::get_if<core::ArchiveSound>(&notifications[3]);
+    require(info&&info->caption.empty()&&info->details=="fixture.bin"&&!info->error,
         "Return the default information alert with the original display name");
-    require(alerts[1].error&&alerts[1].caption=="Report"&&alerts[1].details=="Renamed\n\n<details>",
+    require(error&&error->error&&error->caption=="Report"&&error->details=="Renamed\n\n<details>",
         "Keep the configured caption, severity and details in script order");
+    require(defaultSound&&defaultSound->file.empty()&&customSound&&customSound->file=="Custom sound.wav",
+        "Return both the original default and the selected local sound");
   }
 }
 
@@ -699,7 +706,7 @@ void verifyArchiveAlertDialog() {
   window.beginColumnLayoutSession(1);
   auto packet=std::make_shared<ui::DownloadArchivePacket>();
   packet->session=1;
-  packet->alerts={{"Report","Renamed\n\n<details>",true}};
+  packet->notifications={core::ArchiveAlert{"Report","Renamed\n\n<details>",true}};
   window.showDownloadArchive(packet);
   const QPointer<QMessageBox> alert=window.findChild<QMessageBox*>(QStringLiteral("archive-tag-alerts"));
   require(alert&&alert->icon()==QMessageBox::Critical&&alert->textFormat()==Qt::PlainText&&

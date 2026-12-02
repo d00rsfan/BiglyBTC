@@ -457,7 +457,7 @@ private:
   void updateChatIndicator();void tickChatNotifications();void editChatNotificationSettings();
   std::unique_ptr<LibraryChatNotifications> chatNotifications_;
   QSystemTrayIcon* downloadAlertTray_=nullptr;
-  void showArchiveAlerts(const std::vector<core::ArchiveAlert>&);
+  void showArchiveNotifications(const std::vector<core::ArchiveNotification>&);
   void showDownloadHistory();
   void showSubscriptions();
   std::optional<Target> subscriptionDiscoveryTarget() const;

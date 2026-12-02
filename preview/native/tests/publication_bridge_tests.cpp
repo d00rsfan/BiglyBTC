@@ -483,7 +483,7 @@ private slots:
    }
    const auto actions = hostTorrent ? (startHostAfterAdmission ? "" : "7:pp.4096i1e7:pp.8192i1e")
        : "7:eos.scr" + b("plugin(simpleapi,method=addtag&tag=From+archive;method=setcategory&category=Restored+category;"
-           "method=alert&type=info&caption=Restored&details=Verified)")
+           "method=alert&type=info&caption=Restored&details=Verified;method=playsound&file=%3Cdefault%3E)")
            + "5:pp.32i1e";
    test::write(area.path+"/tag.config", QByteArray::fromStdString("d1:3d1:1d1:cd" + actions + "4:pp.8i1ee1:n5:Force1:oleeee"));
   }
@@ -544,8 +544,11 @@ private slots:
   const auto saved=core::readLibrary(*inventory);
   QVERIFY(saved&&saved->downloads.size()==1&&saved->downloads.front().forceStart);
   if (!hostTorrent) {
-   QVERIFY(restored->alerts.size()==1&&restored->alerts.front().caption=="Restored"&&
-       restored->alerts.front().details.ends_with("\n\nVerified")&&!restored->alerts.front().error);
+   QVERIFY(restored->notifications.size()==2);
+   const auto* alert=std::get_if<core::ArchiveAlert>(&restored->notifications[0]);
+   const auto* sound=std::get_if<core::ArchiveSound>(&restored->notifications[1]);
+   QVERIFY(alert&&alert->caption=="Restored"&&alert->details.ends_with("\n\nVerified")&&!alert->error);
+   QVERIFY(sound&&sound->file=="<default>");
    const auto tags = core::readSavedDownloadTags(test::read(area.path + "/tag.config").toStdString());
    QVERIFY(tags && std::ranges::any_of(tags->tags, [&](const auto& tag) {
     return tag.rawName == "From archive" && tag.uniqueHashes == std::vector{*archivedHash};

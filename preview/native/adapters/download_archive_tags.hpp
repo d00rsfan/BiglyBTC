@@ -78,7 +78,7 @@ struct ArchiveTagRestore {
   std::vector<ArchiveTrackerAction> tracker;
   std::vector<Error> warnings;
   std::optional<ArchiveCategoryEdit> categories;
-  std::vector<core::ArchiveAlert> alerts;
+  std::vector<core::ArchiveNotification> notifications;
 };
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease&,

@@ -46,7 +46,7 @@ std::expected<void, Error> restoreArchivedDownload(const ProfileLease&, const co
     std::stop_token = {}, DownloadArchiveRestoreObserver = nullptr, const TagManagerStartupMode* = nullptr,
     bool markRestored = false, std::optional<ArchiveLifecycleStart>* = nullptr,
     std::vector<Error>* tagWarnings = nullptr, std::optional<ArchiveTrackerChange>* = nullptr,
-    std::vector<core::ArchiveAlert>* = nullptr);
+    std::vector<core::ArchiveNotification>* = nullptr);
 std::expected<void, Error> archiveStoppedDownload(const ProfileLease&, const core::TorrentHash&,
     std::int64_t archivedMillis, std::span<const std::string> manualTags = {}, std::stop_token = {},
     DownloadArchiveRestoreObserver = nullptr);

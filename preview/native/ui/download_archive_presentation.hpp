@@ -20,7 +20,7 @@ struct DownloadArchivePacket {
   bool openContainingFolder = false;
   bool showFullFilePaths = false;
   bool removeMetainfoByDefault = false;
-  std::vector<core::ArchiveAlert> alerts;
+  std::vector<core::ArchiveNotification> notifications;
 };
 using DownloadArchivePresentation = std::shared_ptr<const DownloadArchivePacket>;
 }

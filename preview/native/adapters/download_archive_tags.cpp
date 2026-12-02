@@ -256,7 +256,7 @@ struct ScriptPeerSources {
 };
 
 std::optional<std::variant<ScriptTagChange, ScriptCategoryChange, ScriptNetworkChange, ScriptAttributeChanges,
-    ScriptPeerSources, ScriptFileAttributes, core::ArchiveAlert>>
+    ScriptPeerSources, ScriptFileAttributes, core::ArchiveAlert, core::ArchiveSound>>
 simpleApiArchiveCommand(
     std::string_view command) {
   std::map<std::string, std::vector<std::string>> arguments;
@@ -316,6 +316,10 @@ simpleApiArchiveCommand(
     const auto type=read("type").value_or("info");
     require(type=="info"||type=="error",ErrorCode::InvalidFormat,"Invalid type in archived Simple API alert");
     return core::ArchiveAlert{read("caption").value_or(""),read("details").value_or(""),type=="error"};
+  }
+  if (method=="playsound") {
+    auto file=arguments.find("file");
+    return core::ArchiveSound{file==arguments.end()?std::string{}:std::move(file->second.back())};
   }
   const bool category = method == "addcategory" || method == "setcategory";
   const bool add = method == "addtag";
@@ -697,7 +701,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   std::vector<ArchivePostRestoreAction> actions;
   std::vector<ArchiveTrackerAction> tracker;
   std::vector<Error> warnings;
-  std::vector<core::ArchiveAlert> alerts;
+  std::vector<core::ArchiveNotification> notifications;
   std::optional<std::string> archivedDisplayName;
   std::optional<bool> simpleApiEnabled;
   std::optional<ArchivedPeerSourcePolicy> peerSourcePolicy;
@@ -913,7 +917,11 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
             }
             const auto& display=currentName==options.textAttributes.end()?*archivedDisplayName:currentName->second;
             alert->details=alert->details.empty()?display:display+"\n\n"+alert->details;
-            alerts.push_back(std::move(*alert));
+            notifications.emplace_back(std::move(*alert));
+            continue;
+          }
+          if (auto* sound=std::get_if<core::ArchiveSound>(&*action)) {
+            notifications.emplace_back(std::move(*sound));
             continue;
           }
           if (const auto* choice = std::get_if<ScriptCategoryChange>(&*action)) {
@@ -961,12 +969,12 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
     options.filePolicies = std::move(filePolicies->values);
     for (auto& file : *options.filePolicies) { if (file.skipped) { file.priority = 0; } }
   }
-  if (current == original && !lifecycle && options.empty() && actions.empty() && tracker.empty() && warnings.empty() && alerts.empty()) {
+  if (current == original && !lifecycle && options.empty() && actions.empty() && tracker.empty() && warnings.empty() && notifications.empty()) {
     return std::nullopt;
   }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
       std::move(current), lifecycle, std::move(options), std::move(actions), std::move(tracker), std::move(warnings),
-      std::move(categories),std::move(alerts)};
+      std::move(categories),std::move(notifications)};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {

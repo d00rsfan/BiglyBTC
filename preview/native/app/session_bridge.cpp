@@ -4210,7 +4210,7 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
         std::optional<storage::ArchiveLifecycleStart> lifecycleStart;
         std::vector<storage::Error> tagWarnings;
         std::optional<storage::ArchiveTrackerChange> trackerChange;
-        std::vector<core::ArchiveAlert> alerts;
+        std::vector<core::ArchiveNotification> notifications;
         const auto changed = owner.publishTarget(hash, [&] {
           if (removing) {
             const auto confirmedRow = confirmedRows.value(text(hash.hex())).toStdString();
@@ -4223,12 +4223,12 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
           }
           return storage::restoreArchivedDownload(owner.lease, hash, stop, nullptr,
               owner.tagManagerAtOpen ? &*owner.tagManagerAtOpen : nullptr, true, replayLifecycle ? &lifecycleStart : nullptr,
-              &tagWarnings, &trackerChange,&alerts);
+              &tagWarnings, &trackerChange,&notifications);
         });
         if (changed) {
           if (!removing) { restoredHashes.push_back(text(hash.hex())); }
           if (lifecycleStart) { lifecycleStarts.emplace_back(hash, *lifecycleStart); }
-          for (auto& alert:alerts) { packet->alerts.push_back(std::move(alert)); }
+          for (auto& notification:notifications) { packet->notifications.push_back(std::move(notification)); }
           for (const auto& warning : tagWarnings) {
             problems.push_back(tr("Restored %1. A tag action reported a problem. %2").arg(text(hash.hex()), text(warning.message)));
           }

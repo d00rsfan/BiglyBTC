@@ -2,6 +2,7 @@
 #pragma once
 
 #include "biglybtc/library.hpp"
+#include <variant>
 
 namespace biglybtc::core {
 
@@ -32,5 +33,11 @@ struct ArchiveAlert {
   std::string details;
   bool error=false;
 };
+
+struct ArchiveSound {
+  std::string file;
+};
+
+using ArchiveNotification = std::variant<ArchiveAlert, ArchiveSound>;
 
 } // namespace biglybtc::core
