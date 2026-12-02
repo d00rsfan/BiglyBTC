@@ -32,6 +32,8 @@ struct MetasearchRecipe {
   std::string rankDivisorPath;
   float rankBias=1.0f,rankPreference=0.0f;
   std::vector<MetasearchMapping> mappings; // Original list order is observable.
+  bool requiresAuthentication=false;
+  std::vector<std::string> requiredCookies;
 };
 std::optional<float> parseMetasearchFloat(std::string_view) noexcept;
 std::expected<void,MetasearchValueError> validateMetasearchRecipeQuery(const MetasearchRecipe&,std::string_view);

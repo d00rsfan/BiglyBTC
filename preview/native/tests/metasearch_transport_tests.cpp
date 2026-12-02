@@ -38,6 +38,97 @@ template<class F>void closeAndRelease(std::unique_ptr<F>& owner,f::Profile& prof
 class MetasearchTransportTests final:public QObject {
   Q_OBJECT
 private slots:
+  void savedCookiesAreScopedToTheSelectedOrigin_data() {
+    QTest::addColumn<int>("mode");
+    QTest::newRow("template")<<0;
+    QTest::newRow("local-overrides-template")<<1;
+    QTest::newRow("redirect-to-other-origin")<<2;
+    QTest::newRow("malformed-header")<<3;
+    QTest::newRow("missing-required-cookie")<<4;
+  }
+  void savedCookiesAreScopedToTheSelectedOrigin() {
+    QFETCH(int,mode);
+    w::Server source,target;
+    source.body=target.body=json();
+    if (mode==2) { source.location=QByteArray::fromStdString(target.url("/redirected")); }
+    const auto endpoint=source.url("/search?q=%s");
+    f::Profile profile(endpoint);
+    auto engine=biglybtc::core::Document::parse(f::engine(endpoint).toStdString());
+    QVERIFY(engine);
+    const QByteArray cookie=mode==3?QByteArray("sid=bad\r\nX-Extra: header"):QByteArray("sid=template; scope=normal");
+    QVERIFY(engine->replaceValue("web.full_cookies",w::b(cookie).toStdString()));
+    if (mode==1||mode==4) {
+      QVERIFY(engine->replaceValue("web.needs_auth","i1e")&&
+          engine->replaceValue("web.required_cookies","l3:sid5:scopee"));
+      auto config=biglybtc::storage::ConfigFile::load(*profile.lease,"biglybt.config");
+      QVERIFY(config);
+      const auto local=mode==1?QByteArray("sid=local; scope=normal"):QByteArray("sid=local");
+      QVERIFY(config->document().replaceValue("metasearch.engine.7.local",
+          f::dictionary({{"cookies",w::b(local)}}).toStdString())&&config->save(*profile.lease));
+    }
+    profile.setRows(QByteArray::fromStdString(engine->serialize()));
+    if (mode>=3) {
+      const auto selected=s::SavedMetasearchSourceSnapshot::read(*profile.lease,profile.path.toStdString(),
+          Session,f::Profile::selector(),Text);
+      QVERIFY(!selected);
+      QCOMPARE(selected.error(),mode==3?s::SavedRssSourceError::Malformed:s::SavedRssSourceError::Unsupported);
+      QCOMPARE(source.connections,0);
+      return;
+    }
+    auto opened=query(profile,profile.endpoint());
+    QVERIFY(opened);
+    auto owner=std::move(*opened);
+    QueryPump pump{*owner,profile};
+    QTRY_VERIFY_WITH_TIMEOUT(!pump.step()||pump.completion,10000);
+    QVERIFY(!pump.failure&&pump.completion);
+    QCOMPARE(source.requests.size(),qsizetype{1});
+    const QByteArray expected=mode==1?"sid=local; scope=normal":"sid=template; scope=normal";
+    QVERIFY(source.requests.front().contains("\r\nCookie: "+expected+"\r\n"));
+    if (mode==2) {
+      QCOMPARE(target.requests.size(),qsizetype{1});
+      QVERIFY(!target.requests.front().contains("\r\nCookie:"));
+    }
+    closeAndRelease(owner,profile);
+  }
+
+  void savedCookieForSelectedTorrent_data() {
+    QTest::addColumn<bool>("sameOrigin");
+    QTest::newRow("same-origin")<<true;
+    QTest::newRow("different-origin")<<false;
+  }
+  void savedCookieForSelectedTorrent() {
+    QFETCH(bool,sameOrigin);
+    w::Server source,target;
+    auto& torrentServer=sameOrigin?source:target;
+    const auto endpoint=source.url("/search?q=%s");
+    source.body=json(QString::fromStdString(torrentServer.url("/selected.torrent")));
+    f::Profile profile(endpoint);
+    auto engine=biglybtc::core::Document::parse(f::engine(endpoint).toStdString());
+    QVERIFY(engine&&engine->replaceValue("web.full_cookies","10:sid=cookie"));
+    profile.setRows(QByteArray::fromStdString(engine->serialize()));
+    int made=0;
+    auto opened=s::SavedMetasearchService::open(*profile.lease,profile.path.toStdString(),Session,
+        s::MetasearchServiceMode::Normal,f::factory(profile,made));
+    QVERIFY(opened);
+    auto service=std::move(*opened);
+    std::stop_source receiver;
+    QVERIFY(service->beginSearch(*profile.lease,Session,{f::Profile::selector()},Text,receiver.get_token()));
+    std::vector<s::MetasearchSearchUpdate> updates;
+    QTRY_VERIFY_WITH_TIMEOUT((f::pump(*service,*profile.lease,Session,updates),!updates.empty()&&updates.back().done),10000);
+    QVERIFY(!updates.back().hadFailures&&updates.back().engine.rows.size()==1);
+    const auto result=service->retainResult(*profile.lease,Session,updates.back().engine.rows.front().key);
+    QVERIFY(result);
+    torrentServer.body=metainfo();
+    auto download=Binary::openFixture(*profile.lease,profile.path.toStdString(),Session,*result,profile.endpoint(),
+        receiver.get_token());
+    QVERIFY(download);
+    BinaryPump pump{**download,profile};
+    QTRY_VERIFY_WITH_TIMEOUT(!pump.step()||pump.completion,10000);
+    QVERIFY(!pump.failure&&pump.completion&&pump.completion->bytes==torrentServer.body);
+    QCOMPARE(torrentServer.requests.size(),sameOrigin?qsizetype{2}:qsizetype{1});
+    QCOMPARE(torrentServer.requests.last().contains("\r\nCookie: sid=cookie\r\n"),sameOrigin);
+  }
+
   void originalFormPost_data() {
     QTest::addColumn<int>("redirect");
     QTest::newRow("direct")<<0;

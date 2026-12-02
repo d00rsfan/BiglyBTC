@@ -28,13 +28,25 @@ MetasearchRecipe recipe(const N& n){
   require(n.type==N::Type::Dictionary&&unique(n),E::Malformed);const auto type=integer(n,"type",0);require(type==1||type==2||type==4,E::Unsupported,"This engine type is not supported");
   require(integer(n,"az_version",5)>=1&&integer(n,"az_version",5)<=5&&integer(n,"version",1)>=1,E::Unsupported,"This engine version is not supported");
   const auto selected=integer(n,"selected",0);require(selected==1||selected==2,E::Inactive,"This saved engine is not enabled");require(integer(n,"source",0)>=0&&integer(n,"source",0)<=3,E::Unsupported);
-  require(!integer(n,"web.needs_auth",0)&&emptyText(n,"web.login_page")&&emptyText(n,"web.full_cookies")&&emptyList(n,"web.required_cookies"),E::Unsupported,"Login or cookies are required");
+  const bool needsAuth=integer(n,"web.needs_auth",0)!=0;
   require(emptyText(n,"web.dl_link_css")&&emptyList(n,"l1_map")&&emptyList(n,"l2_map"),E::Unsupported,"This engine requires additional result transformations");
-  auto auth=text(n,"web.auth_method");require(!auth||*auth=="transparent",E::Unsupported);
+  const auto auth=text(n,"web.auth_method");require(!auth||*auth=="transparent"||*auth=="proxy",E::Unsupported);
+  static_cast<void>(text(n,"web.login_page"));
+  static_cast<void>(text(n,"web.full_cookies"));
   constexpr std::string_view allowed[]{"web.search_url_format","web.maps","web.needs_auth","web.auth_method","web.login_page","web.required_cookies","web.full_cookies","web.auto_date","web.time_zone","web.date_format","web.dl_link_css","web.icon_url"};
   for(std::size_t i=0;i<n.children.size();i+=2){const auto key=n.children[i].bytes;require(!(key.starts_with("web.")&&std::ranges::find(allowed,key)==std::end(allowed))&&key!="headers"&&key!="plugin_id"&&key!="plugin"&&key!="provider",E::Unsupported);}
   auto url=text(n,"web.search_url_format",2048);require(url&&!url->empty(),E::Malformed);auto expanded=expandMetasearchQuery(*url,"value");require(bool(expanded),expanded?E::Malformed:expanded.error(),"This query URL or method is not supported");
   MetasearchRecipe out;out.configuredUrl=std::move(*url);out.kind=type==1?MetasearchRecipeKind::Regex:type==2?MetasearchRecipeKind::Json:MetasearchRecipeKind::Rss;
+  out.requiresAuthentication=needsAuth;
+  if (const auto* names=n.find("web.required_cookies")) {
+    require(names->type==N::Type::List&&names->children.size()<=64,E::Malformed,"Invalid saved cookie names");
+    for (const auto& cookie:names->children) {
+      require(cookie.type==N::Type::Bytes&&!cookie.bytes.empty()&&cookie.bytes.size()<=256&&
+          std::ranges::all_of(cookie.bytes,[](unsigned char c){return c>=33&&c<=126&&c!=';'&&c!='=';}),
+          E::Malformed,"Invalid saved cookie name");
+      out.requiredCookies.emplace_back(cookie.bytes);
+    }
+  }
   const auto* maps=n.find("web.maps");require(maps&&maps->type==N::Type::List,E::Malformed);require(maps->children.size()<=64,E::Limit);
   const auto readRankSetting=[&](std::string_view key,float fallback){
     const auto setting=text(n,key,128);

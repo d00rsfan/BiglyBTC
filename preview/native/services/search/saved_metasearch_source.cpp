@@ -61,7 +61,11 @@ std::expected<SavedMetasearchSourceSnapshot,E> SavedMetasearchSourceSnapshot::re
     SavedMetasearchDescription value;value.selected=selector;value.query=std::move(query);value.recipe=std::make_shared<const MetasearchRecipe>(*selected.recipe);value.literalGetUrl=request->url;value.context={rootPattern.hasMatch()?rootPattern.captured(1):QString{},basePattern.hasMatch()?basePattern.captured(1):QString{}};
     if (request->form) { value.form.emplace(*request->form); }
     auto config=core::Document::parse(data->files[3].present?data->files[3].bytes:"de",{SettingsBytes,SettingsBytes,65536,64});
-    if(!config){return std::unexpected(E::Malformed);}auto supported=settings(config->root(),selector.id,value);if(!supported){return std::unexpected(supported.error());}
+    if(!config){return std::unexpected(E::Malformed);}
+    const auto* engines=catalog->find("engines");
+    if (!engines||selector.sourceIndex>=engines->children.size()) { return std::unexpected(E::Malformed); }
+    auto supported=settings(config->root(),selector.id,engines->children[selector.sourceIndex],value);
+    if(!supported){return std::unexpected(supported.error());}
     if(webRequestUrl(value.literalGetUrl).starts_with("https://")){
       auto trust=engine::detail::libraryHttpTrust(lease);if(!trust){return std::unexpected(E::Unsupported);}value.trustAnchors=std::move(trust->anchors);
     }
@@ -97,6 +101,13 @@ std::expected<RssGetDescription,E> SavedMetasearchSourceSnapshot::resultDescript
     const auto proxy=savedI2pHttpProxy(config->root(),link);
     if(!proxy){return std::unexpected(E::Unsupported);}
     out.i2pProxy=*proxy;
+  }
+  if (impl_->description.cookie&&out.i2pProxy.has_value()==impl_->description.i2pProxy.has_value()) {
+    const auto url=[](std::string_view saved) {
+      const auto raw=webRequestUrl(saved);
+      return QUrl::fromEncoded(QByteArray(raw.data(),static_cast<qsizetype>(raw.size())),QUrl::StrictMode);
+    };
+    if (sameWebOrigin(url(impl_->description.literalGetUrl),url(link))) { out.cookie=impl_->description.cookie; }
   }
   if(webRequestUrl(link).starts_with("https://")){
     auto access=caller.sourceAccess();

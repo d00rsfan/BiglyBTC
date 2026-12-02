@@ -88,7 +88,40 @@ std::expected<RssContext,E> context(std::string_view text,bool searchContext,Con
   const auto base=QRegularExpression(QStringLiteral("((?:tor:)?https?://.*/)")).match(literal);
   return RssContext{root.hasMatch()?root.captured(1):QString{},base.hasMatch()?base.captured(1):QString{}};
 }
-std::expected<void,E> settings(const core::Node& root,std::int64_t id,RssGetDescription& description){
+std::expected<std::optional<std::string>,E> savedMetasearchCookie(const core::Node* local,
+    const core::Node& engine,const MetasearchRecipe& recipe) {
+  const auto* cookie=engine.find("web.full_cookies");
+  if (recipe.requiresAuthentication&&local&&local->find("cookies")) { cookie=local->find("cookies"); }
+  if (!cookie) {
+    if (recipe.requiresAuthentication) { return std::unexpected(E::Unsupported); }
+    return std::nullopt;
+  }
+  if (cookie->type!=core::Node::Type::Bytes||cookie->bytes.size()>4096||
+      !std::ranges::all_of(cookie->bytes,[](unsigned char c){return c>=32&&c<=126;})) {
+    return std::unexpected(E::Malformed);
+  }
+  auto remaining=cookie->bytes;
+  std::vector<std::string_view> names;
+  while (!remaining.empty()) {
+    const auto end=remaining.find(';');
+    auto pair=remaining.substr(0,end);
+    remaining.remove_prefix(end==remaining.npos?remaining.size():end+1);
+    const auto first=pair.find_first_not_of(' ');
+    if (first==pair.npos) { continue; }
+    pair.remove_prefix(first);
+    const auto equal=pair.find('=');
+    if (!equal||equal==pair.npos||pair.substr(0,equal).contains(' ')) { return std::unexpected(E::Malformed); }
+    names.push_back(pair.substr(0,equal));
+  }
+  if (recipe.requiresAuthentication&&!std::ranges::all_of(recipe.requiredCookies,[&](const auto& name) {
+      return std::ranges::find(names,name)!=names.end();
+  })) { return std::unexpected(E::Unsupported); }
+  if (cookie->bytes.empty()) { return std::nullopt; }
+  return std::optional{std::string(cookie->bytes)};
+}
+
+std::expected<void,E> settings(const core::Node& root,std::int64_t id,const core::Node& engine,
+    SavedMetasearchDescription& description){
   if(root.type!=core::Node::Type::Dictionary||!unique(root)){return std::unexpected(E::Malformed);}
   for(const auto key:{"Enable.Proxy","Enable.SOCKS","Proxy.Data.Enable"}){
     if(!zero(root,key)){return std::unexpected(E::Unsupported);}
@@ -96,10 +129,11 @@ std::expected<void,E> settings(const core::Node& root,std::int64_t id,RssGetDesc
   const auto proxy=savedI2pHttpProxy(root,description.literalGetUrl);
   if (!proxy) { return std::unexpected(E::Unsupported); }
   description.i2pProxy=*proxy;
-  if(const auto* local=root.find("metasearch.engine."+std::to_string(id)+".local")){
-    if(local->type!=core::Node::Type::Dictionary){return std::unexpected(E::Malformed);}
-    for(const auto key:{"cookies"}){if(!emptyBytes(*local,key)){return std::unexpected(E::Unsupported);}}
-  }
+  const auto* local=root.find("metasearch.engine."+std::to_string(id)+".local");
+  if (local&&(local->type!=core::Node::Type::Dictionary||!unique(*local))) { return std::unexpected(E::Malformed); }
+  auto cookie=savedMetasearchCookie(local,engine,*description.recipe);
+  if (!cookie) { return std::unexpected(cookie.error()); }
+  description.cookie=std::move(*cookie);
   if(!emptyBytes(root,"metasearch.web.last.headers")){return std::unexpected(E::Unsupported);}
   return {};
 }

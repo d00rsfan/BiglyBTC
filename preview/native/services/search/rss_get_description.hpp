@@ -18,5 +18,6 @@ struct RssGetDescription {
   std::int64_t phaseMillis=30000,totalMillis=60000;
   // Absent is system-default trust; present is the complete decoded saved JKS.
   std::optional<QList<QSslCertificate>> trustAnchors;
+  std::optional<std::string> cookie;
 };
 } // namespace biglybtc::search

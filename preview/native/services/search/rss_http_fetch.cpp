@@ -126,6 +126,7 @@ struct Configuration {
   QByteArray referer; // Only a real saved query/result supplies this owned header.
   std::optional<MetasearchInitialTarget> initialMetasearchTarget;
   std::optional<QByteArray> metasearchForm;
+  std::optional<QByteArray> cookie;
   std::optional<I2pHttpProxy> i2pProxy;
   QSslConfiguration tls;
   std::vector<QHostAddress> locals;
@@ -319,6 +320,7 @@ private:
     if(config_.bodyKind!=BodyKind::RssDocument&&!config_.i2pProxy&&!config_.referer.isEmpty()){
       packet+="Referer: "+config_.referer+"\r\n";
     }
+    if (config_.cookie) { packet+="Cookie: "+*config_.cookie+"\r\n"; }
     if (config_.metasearchForm) {
       packet+="Content-Type: application/x-www-form-urlencoded\r\nContent-Length: "+
           QByteArray::number(config_.metasearchForm->size())+"\r\n\r\n"+*config_.metasearchForm;
@@ -369,6 +371,7 @@ private:
       if(static_cast<std::size_t>(visited_.size())>=config_.description.maximumGets||visited_.contains(next.toEncoded())){fail(Error::Limit);return;}
       config_.initialMetasearchTarget.reset();
       if (value.redirectStatus!=307) { config_.metasearchForm.reset(); }
+      if (!sameWebOrigin(url_,next)) { config_.cookie.reset(); }
       cancelLookup();clearSocket();received_.clear();url_=next;visited_.push_back(next.toEncoded());++hop_;
       phase(Phase::BeforeDNS);arm();return;
     }
@@ -526,6 +529,7 @@ struct RssHttpFetch::Impl {
       if(description.responseOctets>8*1024*1024||description.headerBytes>16384||description.maximumGets>6||!description.maximumGets
           ||description.phaseMillis<=0||description.phaseMillis>30000||description.totalMillis<=0||description.totalMillis>60000){return std::unexpected(Error::Limit);}
       Configuration config;config.initial=QUrl::fromEncoded(encodedWebUrl(description.literalGetUrl),QUrl::StrictMode);
+      if (description.cookie) { config.cookie=QByteArray::fromStdString(*description.cookie); }
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
       if(fixture){if(!fixture->endpoint.isLoopback()||!fixture->resolve||!fixture->cancelResolve){return std::unexpected(Error::UnsupportedRoute);}config.fixture=std::move(fixture);}
 #else

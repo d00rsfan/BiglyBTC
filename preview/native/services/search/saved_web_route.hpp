@@ -29,6 +29,11 @@ inline bool requestsI2pHttp(std::string_view savedUrl,const QUrl& url) {
   return savedUrl.starts_with("i2p:")||isI2pWebHost(url.host());
 }
 
+inline bool sameWebOrigin(const QUrl& first,const QUrl& second) {
+  const auto defaultPort=first.scheme()==QStringLiteral("https")?443:80;
+  return first.scheme()==second.scheme()&&first.host()==second.host()&&first.port(defaultPort)==second.port(defaultPort);
+}
+
 // The I2P helper exposes the router's configured HTTP endpoint. These values
 // come from the same held configuration snapshot as the selected engine.
 enum class I2pHttpProxyError { Unavailable };
