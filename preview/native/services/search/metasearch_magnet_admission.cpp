@@ -11,7 +11,7 @@ using Error=storage::Error;using Code=storage::ErrorCode;
 std::unexpected<Error> failure(Code code,const char* text){return std::unexpected(Error{code,text});}
 
 auto policyValues(const engine::NetworkPolicy& p){
-  return std::tie(p.mode,p.incomingTcp,p.outgoingTcp,p.incomingUtp,p.outgoingUtp,p.httpTrackers,p.udpTrackers,p.dht,p.pex,p.lsd,p.webSeeds,
+  return std::tie(p.mode,p.incomingTcp,p.outgoingTcp,p.incomingUtp,p.outgoingUtp,p.httpTrackers,p.udpTrackers,p.trackerPeers,p.dht,p.pex,p.lsd,p.webSeeds,
       p.upnp,p.natpmp,p.ipv6,p.requireEncryption,p.bindAddresses,p.listenPort,p.enforceBind,p.checkBindOnStart,
       p.proxy.kind,p.proxy.host,p.proxy.username,p.proxy.password,p.proxy.port,p.proxy.peers,p.proxy.trackers,p.proxy.remoteDns,
       p.uploadBytesPerSecond,p.downloadBytesPerSecond,p.seedingUploadBytesPerSecond,p.seedingOnlyUpload,p.lanRates,p.lanUploadBytesPerSecond,p.lanDownloadBytesPerSecond,
@@ -25,7 +25,8 @@ std::expected<void,Error> policyCurrent(const storage::ProfileLease& lease,const
   auto file=storage::ConfigFile::load(lease,"biglybt.config");
   if(!file&&file.error().code!=Code::Missing){return std::unexpected(file.error());}
   if(file&&file->recoverySource()!=storage::RecoverySource::Primary){return failure(Code::Conflict,"Resolve saved network settings before magnet review");}
-  auto actual=engine::readNetworkPolicy(file?&file->document():nullptr,{.mode=engine::NetworkMode::Normal,.socks4Capability=supplied.socks4Capability});
+  auto actual=engine::readNetworkPolicy(file?&file->document():nullptr,{.mode=engine::NetworkMode::Normal,
+      .socks4Capability=supplied.socks4Capability,.mldhtDirectory=supplied.mainlineDirectory,.context=supplied.context});
   if(!actual||policyValues(*actual)!=policyValues(supplied)){return failure(Code::Conflict,"Saved network settings differ from the live Public owner");}return {};
 }
 std::string hashText(const engine::PendingMagnet& intent){
