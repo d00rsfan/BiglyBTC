@@ -575,6 +575,45 @@ private slots:
     for(std::uint64_t i=0;i<=Ring::Capacity;++i){value.admission=73;value.sequence=i+1;value.request=i+1;value.tracker=ad;value.observedNanos=static_cast<std::int64_t>(i+1);overflow.observe(value);}QVERIFY(!overflow.drain());QVERIFY(overflow.urlTerminals().empty());
     Ring stale(74,1,bounded);stale.installed=true;value.admission=73;value.sequence=1;stale.observe(value);QVERIFY(!stale.drain());QVERIFY(stale.urlTerminals().empty());
   }
+  void liveHostingKeepsTrackerObservationsSeparated() {
+    using Ring = engine::detail::ManagedTrackerResponse;
+    auto original = std::make_shared<core::QueueOriginalTrackerResponse>();
+    auto hosted = std::make_shared<core::QueueOriginalTrackerResponse>();
+    const auto originalUrl = "http://127.0.0.1:1/announce";
+    const auto hostedUrl = "http://127.0.0.1:2/announce";
+    const auto first = engine::detail::originalTrackerUrlDigest(originalUrl);
+    const auto second = engine::detail::originalTrackerUrlDigest(hostedUrl);
+    QVERIFY(first && second);
+    Ring observer(71, 1, std::vector<Ring::Binding>{{originalUrl, "original", *first, original, {}}});
+    observer.installed = true;
+    Ring::Value received;
+    received.admission = 71;
+    received.protocol = 1;
+    received.requestStartedNanos = 1;
+    received.terminal.kind = core::QueueTrackerTerminalKind::Scrape;
+    received.terminal.comparable = true;
+    received.terminal.present = 3;
+    received.terminal.incomplete = 1;
+    const auto observe = [&](const auto& tracker, std::uint64_t sequence, int seeds) {
+      received.sequence = received.request = sequence;
+      received.tracker = tracker;
+      received.observedNanos = 1000000000LL * static_cast<std::int64_t>(sequence);
+      received.terminal.observedMillis = received.terminal.observedWallMillis = 1000 * static_cast<std::int64_t>(sequence);
+      received.terminal.complete = seeds;
+      observer.observe(received);
+      return observer.drain();
+    };
+    QVERIFY(observe(*first, 1, 5));
+    QVERIFY(observer.sole());
+    QVERIFY(observer.bindRuntimeUrl({hostedUrl, "hosted", *second, hosted, {}}));
+    QVERIFY(observe(*second, 2, 3));
+    QVERIFY(!observer.sole());
+    const auto counts = observer.urlTerminals();
+    QCOMPARE(counts.size(), std::size_t{2});
+    QVERIFY(counts[0].response.content && counts[1].response.content);
+    QCOMPARE(counts[0].response.content->seeds, 5);
+    QCOMPARE(counts[1].response.content->seeds, 3);
+  }
   void actualMultiUrlProviderRoutesEachTerminalWithoutSelectingAnAnnouncer(){
     namespace lt=libtorrent;test::OwnedEngineFixture fixture(false);auto lease=held(fixture);
     RawScrapeTracker first(hashBytes(*fixture.hash)),second(hashBytes(*fixture.hash));first.announceCounts=true;

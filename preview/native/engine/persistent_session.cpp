@@ -2895,7 +2895,7 @@ std::expected<void, storage::Error> PersistentSession::updateLibraryHostAnnounce
       || impl_->network->context != NetworkPolicyContext::ExistingLibraryPublic) { return {}; }
   const auto found = impl_->managed.find(hash.hex());
   if (found == impl_->managed.end()) { return {}; }
-  const auto& value = *found->second;
+  auto& value = *found->second;
   if (!value.handle.is_valid() || value.stop || value.removing || value.status.failure || value.mixedSource
       || value.storage.purpose() != detail::ManagedStoragePurpose::Download || value.storage.identity().full.v2) { return {}; }
   detail::require(impl_->managedLease && impl_->managedLease->sharesOwnership(lease),
@@ -2921,7 +2921,20 @@ std::expected<void, storage::Error> PersistentSession::updateLibraryHostAnnounce
     tracker.tier = static_cast<std::uint8_t>(parameters.tracker_tiers[index]);
     selected.push_back(std::move(tracker));
   }
+  impl_->cancelLibraryHttp(&hash);
+  impl_->cancelLibraryUdp(&hash);
+  value.activeUdpTrackerScope.reset();
+  if (value.trackerResponse) {
+    value.trackerResponse->cancelRequests();
+    value.trackerResponse->loseDispatch();
+    const auto metadata = value.handle.torrent_file();
+    if (!metadata || !detail::bindManagedRuntimeTracker(*value.trackerResponse, lease, value.storage.identity(),
+        *metadata, selected.front().url, impl_->trackerResponses)) {
+      value.trackerResponse->lost.store(true, std::memory_order_release);
+    }
+  }
   value.handle.replace_trackers(selected);
+  value.status.trackerConfigured = true;
   return {};
 } catch (const detail::Failure& failure) {
   return std::unexpected(failure.error);

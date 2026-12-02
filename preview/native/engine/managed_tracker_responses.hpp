@@ -103,6 +103,21 @@ public:
     }
   }
   bool sole()const noexcept{return bindings_.size()<=1;}
+  bool bindRuntimeUrl(Binding binding) {
+    if (std::this_thread::get_id() != worker_ || lost.load(std::memory_order_acquire) || bindings_.empty()) {
+      return false;
+    }
+    const auto existing = std::ranges::find(bindings_, binding.tracker, &Binding::tracker);
+    if (existing != bindings_.end()) {
+      return existing->url == binding.url && existing->responseKey == binding.responseKey;
+    }
+    if (bindings_.size() == 8 || !binding.response || binding.url.empty() || binding.responseKey.empty()
+        || std::ranges::find(bindings_, binding.responseKey, &Binding::responseKey) != bindings_.end()) {
+      return false;
+    }
+    bindings_.push_back(std::move(binding));
+    return true;
+  }
   // Collected BEFORE the sole pop_alerts call. A callback written after this
   // cut cannot be selected until a later collection has delivered its dispatch.
   void beginDispatchCollection()noexcept{
@@ -216,6 +231,29 @@ private:
 #endif
 };
 using LibraryTrackerResponses=std::map<std::string,std::shared_ptr<core::QueueOriginalTrackerResponse>>;
+inline bool bindManagedRuntimeTracker(ManagedTrackerResponse& observer, const storage::ProfileLease& lease,
+    const storage::OriginalTorrentIdentity& identity, const libtorrent::torrent_info& metadata,
+    std::string_view url, LibraryTrackerResponses& library) noexcept try {
+  const auto section = metadata.info_section();
+  const auto key = originalTrackerResponseKey(lease, identity, {section.data(), static_cast<std::size_t>(section.size())}, url);
+  const auto digest = originalTrackerUrlDigest(url);
+  if (!key || !digest) { return false; }
+  const auto existing = library.find(*key);
+  LibraryTrackerResponses addition;
+  std::shared_ptr<core::QueueOriginalTrackerResponse> response;
+  if (existing == library.end()) {
+    if (library.size() >= MaximumSavedTrackerResponses) { return false; }
+    response = std::make_shared<core::QueueOriginalTrackerResponse>();
+    addition.emplace(*key, response);
+  } else {
+    response = existing->second;
+  }
+  if (!observer.bindRuntimeUrl({std::string(url), *key, *digest, std::move(response), {}})) { return false; }
+  library.merge(addition);
+  return true;
+} catch (...) {
+  return false;
+}
 inline std::shared_ptr<ManagedTrackerResponse> attachManagedTrackerResponse(libtorrent::add_torrent_params& params,
     const storage::ProfileLease& lease,const storage::OriginalTorrentIdentity& identity,std::uint64_t admission,LibraryTrackerResponses& library,ManagedTrackerResponse::AnnounceDeadline deadline=nullptr,
     std::shared_ptr<const ManagedTrackerResponseApi> api={})noexcept{
