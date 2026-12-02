@@ -131,6 +131,45 @@ private slots:
    auto after=s::parseSubscriptionIndex(first->configuration);QVERIFY(after);incoming.results[0].title="Renamed";s::RssResult fresh;fresh.title="New";incoming.results.push_back(fresh);auto second=s::reconcileSubscriptionResults(*after,0,*values,incoming,-7,300000);QVERIFY(second);auto merged=s::parseSubscriptionResults(second->results);QVERIFY(merged);QCOMPARE(merged->rows.size(),std::size_t{2});QCOMPARE(merged->rows[0].key,values->rows[0].key);QVERIFY(merged->rows[0].read&&!merged->rows[1].read);
    QCOMPARE(s::subscriptionNextScan(0,0,60,120,123),std::int64_t{123});QCOMPARE(s::subscriptionNextScan(1000,5,60,120,123),std::int64_t{301000});QCOMPARE(s::subscriptionRetryTime(1000,64),std::int64_t{28801000});
  }
+ void rssPublicationDatesKeepItemsAndRetainKnownTimesAcrossScans() {
+   f::Profile area("http://feeds.example.org/feed");
+   const auto index = s::parseSubscriptionIndex(area.configuration.toStdString());
+   const auto empty = s::parseSubscriptionResults("d7:resultslee");
+   const auto incoming = s::parseRssDocument(R"(<rss><channel>
+     <item><title>GMT</title><pubDate>Fri, 06 Nov 2026 09:30:00 GMT</pubDate></item>
+     <item><title>UTC</title><pubDate>06 Nov 2026 09:30:00 UTC</pubDate></item>
+     <item><title>Local</title><pubDate>2026-11-06 09:30:00</pubDate></item>
+     <item><title>Date only</title><pubDate>2026-11-06</pubDate></item>
+     <item><title>Unknown</title><pubDate>Unavailable</pubDate></item>
+   </channel></rss>)");
+   QVERIFY(index && empty && incoming);
+   const auto first = s::reconcileSubscriptionResults(*index, 0, *empty, *incoming, -7, 200000);
+   QVERIFY(first);
+   const auto saved = s::parseSubscriptionResults(first->results);
+   QVERIFY(saved && saved->rows.size() == 5);
+   const auto timestamp = [](const s::SubscriptionResultValue& row) {
+     return QJsonDocument::fromJson(QByteArray::fromStdString(row.json)).object().value("ts").toString();
+   };
+   QCOMPARE(timestamp(saved->rows[0]), QStringLiteral("1793957400000"));
+   QCOMPARE(timestamp(saved->rows[1]), QStringLiteral("1793957400000"));
+   const QDate date(2026, 11, 6);
+   QCOMPARE(timestamp(saved->rows[2]).toLongLong(), QDateTime(date, QTime(9, 30)).toMSecsSinceEpoch());
+   QCOMPARE(timestamp(saved->rows[3]).toLongLong(), date.startOfDay().toMSecsSinceEpoch());
+   QCOMPARE(timestamp(saved->rows[4]), QStringLiteral("0"));
+
+   const auto updatedIndex = s::parseSubscriptionIndex(first->configuration);
+   const auto next = s::parseRssDocument(R"(<rss><channel>
+     <item><title>GMT</title><pubDate>Unavailable</pubDate></item>
+     <item><title>Unknown</title><pubDate>Fri, 06 Nov 2026 10:30:00 +0100</pubDate></item>
+   </channel></rss>)");
+   QVERIFY(updatedIndex && next);
+   const auto second = s::reconcileSubscriptionResults(*updatedIndex, 0, *saved, *next, -7, 300000);
+   QVERIFY(second);
+   const auto updated = s::parseSubscriptionResults(second->results);
+   QVERIFY(updated && updated->rows.size() == 5);
+   QCOMPARE(timestamp(updated->rows[0]), timestamp(saved->rows[0]));
+   QCOMPARE(timestamp(updated->rows[4]), QStringLiteral("1793957400000"));
+ }
  void genuineWrongSourceAndReceiverFactoriesCannotAuthorizeService_data(){QTest::addColumn<int>("kind");QTest::newRow("another-subscription-same-OFD")<<0;QTest::newRow("catalog-domain-same-URL")<<1;QTest::newRow("detached-receiver")<<2;}
  void genuineWrongSourceAndReceiverFactoriesCannotAuthorizeService(){
    QFETCH(int,kind);w::Server server;f::Profile area(server.url()),other(server.url());if(kind==0){w::write(area.path+"/subscriptions.config",f::dictionary({{"subs","l"+area.metadataRow+other.metadataRow+"e"}}));const auto stem=QString::fromLatin1(other.shortId.toHex().toUpper());w::write(area.path+"/subs/"+stem+".biglybt",other.body);w::write(area.path+"/subs/"+stem+".results",read(other.resultsPath));}if(kind==1){area.catalog(server.url());}

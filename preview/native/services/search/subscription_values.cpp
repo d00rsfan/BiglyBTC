@@ -116,12 +116,31 @@ void putResultTags(std::map<std::string, std::string>& fields, const std::vector
   fields["tgs"] = QJsonDocument(tags).toJson(QJsonDocument::Compact).toStdString();
 }
 
-std::expected<std::int64_t,V> publication(const RssDocument& doc,const RssResult& row){
-  if(!row.publicationText||row.publicationText->isEmpty()){return std::int64_t{0};}
-  const auto text=*row.publicationText;QDateTime date;
-  if(doc.atom){if(!QRegularExpression(QStringLiteral("(?:Z|[+-][0-9]{2}:[0-9]{2})$")).match(text).hasMatch()){return std::unexpected(V::Unsupported);}date=QDateTime::fromString(text,Qt::ISODateWithMs);if(!date.isValid()){date=QDateTime::fromString(text,Qt::ISODate);}}
-  else{if(!QRegularExpression(QStringLiteral("[+-][0-9]{4}$")).match(text).hasMatch()){return std::unexpected(V::Unsupported);}date=QDateTime::fromString(text,Qt::RFC2822Date);}
-  if(!date.isValid()){return std::unexpected(V::Unsupported);}return date.toMSecsSinceEpoch();
+std::int64_t publication(const RssDocument& doc, const RssResult& row) {
+  if (!row.publicationText) { return 0; }
+  auto text = row.publicationText->simplified();
+  QDateTime date;
+  if (doc.atom) {
+    static const QRegularExpression zone(QStringLiteral("(?:Z|[+-][0-9]{2}:[0-9]{2})$"));
+    if (zone.match(text).hasMatch()) {
+      date = QDateTime::fromString(text, Qt::ISODateWithMs);
+      if (!date.isValid()) { date = QDateTime::fromString(text, Qt::ISODate); }
+    }
+  } else {
+    if (text.endsWith(QStringLiteral(" GMT"), Qt::CaseInsensitive) ||
+        text.endsWith(QStringLiteral(" UTC"), Qt::CaseInsensitive)) {
+      text.chop(3);
+      text += QStringLiteral("+0000");
+    }
+    static const QRegularExpression offset(QStringLiteral("[+-][0-9]{4}$"));
+    if (offset.match(text).hasMatch()) {
+      date = QDateTime::fromString(text, Qt::RFC2822Date);
+    } else {
+      date = QDateTime::fromString(text, QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+      if (!date.isValid()) { date = QDateTime::fromString(text, QStringLiteral("yyyy-MM-dd")); }
+    }
+  }
+  return date.isValid() ? date.toMSecsSinceEpoch() : 0;
 }
 } // namespace
 
@@ -179,10 +198,13 @@ std::expected<SubscriptionHistoryCommit,V> reconcileSubscriptionResults(const Su
     // Saved-result normalization belongs to the separate acquisition phase.
     if(literalFilter){auto filtered=isSubscriptionLiteralFiltered(*literalFilter,result.title);if(!filtered){return std::unexpected(filtered.error());}if(*filtered){continue;}}
     if(numericFilter&&isSubscriptionNumericFiltered(*numericFilter,{result.title.has_value(),result.size.value_or(-1),result.seeds.value_or(-1),result.peers.value_or(-1)})){continue;}
-    if(index.markLibraryRead&&result.hash&&!result.hash->isEmpty()){return std::unexpected(V::Unsupported);}const auto name=result.title.value_or(QString{});auto published=publication(incoming,result);if(!published){return std::unexpected(published.error());}const auto key=hash10(std::to_string(engineId)+":"+name.toUtf8().toStdString());std::optional<std::string> uid;if(result.uid&&!result.uid->isEmpty()){uid=hash10(std::to_string(engineId)+":"+result.uid->toUtf8().toStdString());}
+    if(index.markLibraryRead&&result.hash&&!result.hash->isEmpty()){return std::unexpected(V::Unsupported);}
+    const auto name=result.title.value_or(QString{});
+    const auto published=publication(incoming,result);
+    const auto key=hash10(std::to_string(engineId)+":"+name.toUtf8().toStdString());std::optional<std::string> uid;if(result.uid&&!result.uid->isEmpty()){uid=hash10(std::to_string(engineId)+":"+result.uid->toUtf8().toStdString());}
     auto found=primary.find(key);std::optional<std::size_t> at;if(found!=primary.end()){at=found->second;}else if(uid){const auto second=secondary.find(*uid);if(second!=secondary.end()){at=second->second;}}
     if(at&&rows[*at].deleted){auto updated=replace(rows[*at].encoded,{{"dls",bi(day)}});if(!updated){return std::unexpected(updated.error());}rows[*at].encoded=std::move(*updated);rows[*at].deletedLastSeenDay=day;continue;}
-    std::map<std::string,std::string> fields{{"n",quote(name)},{"tf",quote(QString::number(static_cast<qlonglong>(now/1000)))},{"ts",quote(QString::number(static_cast<qlonglong>(*published)))},{"d",quote(QStringLiteral("unknown"))},{"s",quote(QString::number(savedSeedTotal(result)))},{"p",quote(QString::number(result.peers.value_or(-1)))},{"lb",quote(QString::number(static_cast<qlonglong>(result.size.value_or(0))))}};
+    std::map<std::string,std::string> fields{{"n",quote(name)},{"tf",quote(QString::number(static_cast<qlonglong>(now/1000)))},{"ts",quote(QString::number(static_cast<qlonglong>(published)))},{"d",quote(QStringLiteral("unknown"))},{"s",quote(QString::number(savedSeedTotal(result)))},{"p",quote(QString::number(result.peers.value_or(-1)))},{"lb",quote(QString::number(static_cast<qlonglong>(result.size.value_or(0))))}};
     if(result.torrentLink){fields["dl"]=quote(*result.torrentLink);}if(result.detailsLink){fields["cdp"]=quote(*result.detailsLink);}if(result.hash){fields["h"]=quote(*result.hash);}if(result.uid){fields["u"]=quote(*result.uid);}
     fields["c"] = quote(result.category.value_or(QString{}));
     fields["ct"] = quote(result.contentType.value_or(QString{}));
@@ -192,7 +214,7 @@ std::expected<SubscriptionHistoryCommit,V> reconcileSubscriptionResults(const Su
     if (result.playLink && !result.playLink->isEmpty()) { fields["pl"] = quote(*result.playLink); }
     if (result.drmKey) { fields["dk"] = quote(*result.drmKey); }
     if(at){auto old=Json::parse(rows[*at].json);if(!old){return std::unexpected(old.error());}
-      putResultTags(fields, result.tags, old->value.value("tgs").toArray());if(old->fields.contains("tf")){fields["tf"]=old->slice("tf");}if(old->fields.contains("ts")){auto oldTs=old->value.value("ts").toString().toLongLong();if(oldTs!=0&&(*published==0||oldTs<*published)){fields["ts"]=old->slice("ts");}}
+      putResultTags(fields, result.tags, old->value.value("tgs").toArray());if(old->fields.contains("tf")){fields["tf"]=old->slice("tf");}if(old->fields.contains("ts")){auto oldTs=old->value.value("ts").toString().toLongLong();if(oldTs!=0&&(published==0||oldTs<published)){fields["ts"]=old->slice("ts");}}
       std::set<std::string> absent;for(const auto* key:{"u","h","dl","cdp","gr","co","pl","dk"}){if(!fields.contains(key)){absent.insert(key);}}auto json=mergeJson(rows[*at].json,fields,absent);if(!json){return std::unexpected(json.error());}std::map<std::string,std::string> change{{"result_json",bs(*json)}};if(uid){change["key2"]=bs(*uid);}auto updated=replace(rows[*at].encoded,change);if(!updated){return std::unexpected(updated.error());}if(!uid){auto stripped=withoutField(std::move(*updated),"key2");if(!stripped){return std::unexpected(stripped.error());}*updated=std::move(*stripped);}rows[*at].encoded=std::move(*updated);rows[*at].json=std::move(*json);rows[*at].secondaryKey=uid;
     }else{if(rows.size()==16384){return std::unexpected(V::Limit);}
       putResultTags(fields, result.tags, {});
