@@ -491,7 +491,7 @@ std::pair<std::string,bool> scriptPluginAnnounce(const ProfileLease& lease, std:
   require(plugin.has_value(), ErrorCode::InvalidFormat, "Archived plugin option has no plugin ID");
   if (*plugin == "dht") { *plugin = "azbpdhdtracker"; }
   if (*plugin == "i2p") { *plugin = "azneti2phelper"; }
-  require(*plugin == "azbpdhdtracker" || *plugin == "azneti2phelper", ErrorCode::Unsupported,
+  require(*plugin == "azbpdhdtracker" || *plugin == "azneti2phelper" || *plugin == "mldht", ErrorCode::Unsupported,
       "Archived plugin option provider is unavailable");
   require(enable.has_value(), ErrorCode::InvalidFormat, "Archived plugin option has no enableannounce value");
 

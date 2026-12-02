@@ -635,8 +635,7 @@ ManagedMainlinePolicy originalMainlinePolicy(const NetworkPolicy& policy, const 
       }
     }
   }
-  // Disabled active announcements map to original QUEUED scrape-only mode.
-  // Until that scrape service is ported, neither lookup nor peer injection is admitted.
+  // The scrape owner handles the original QUEUED scrape-only mode separately.
   result.discover=result.discover && result.announce;
   result.announce=result.announce && result.discover;
   return result;

@@ -523,6 +523,9 @@ void verifyArchiveScriptTrackerOptions() {
     {"id%3DI2P%26enableannounce%3Dfalse", 0, false, false, false, "azneti2phelper"},
     {"id%3DAZNETI2PHELPER%26enableannounce%3D1", 1, false, false, false, "azneti2phelper"},
     {"id%3DI2P%26enableannounce%3D0", 2, true, true, false, "azneti2phelper"},
+    {"id%3Dmldht%26enableannounce%3D0", 0, false, false, false, "mldht"},
+    {"id%3Dmldht%26enableannounce%3Dtrue", 1, false, false, false, "mldht"},
+    {"id%3Dmldht%26enableannounce%3D0", 2, true, true, false, "mldht"},
   };
   for (const auto& scenario : scenarios) {
     QTemporaryDir area;
@@ -531,8 +534,9 @@ void verifyArchiveScriptTrackerOptions() {
     std::filesystem::create_directory(root / "active");
     std::filesystem::create_directory(root / "dlarchive");
     const auto tracker = scenario.malformedOptions ? "7:invalid" : "d14:enableannouncei2e6:opaque4:keepe";
+    const auto independent = scenario.plugin=="mldht"?"azbpdhdtracker":"mldht";
     const auto torrent = "d10:attributesd11:peersourcesl7:Tracker3:DHte13:pluginoptionsd"
-        + encode(scenario.plugin) + tracker + "5:mldhtd14:enableannouncei0eeee4:infod6:lengthi7e4:name11:fixture.bin"
+        + encode(scenario.plugin) + tracker + encode(independent) + "d14:enableannouncei0eeee4:infod6:lengthi7e4:name11:fixture.bin"
         "12:piece lengthi16384e6:pieces20:" + std::string(20, 'p') + "ee";
     const auto state = core::Document::parse(torrent);
     require(state.has_value(), "Build the archived tracker plugin state");
@@ -563,7 +567,7 @@ void verifyArchiveScriptTrackerOptions() {
     const auto* attributes = active ? active->find("attributes") : nullptr;
     const auto* options = attributes ? attributes->find("pluginoptions") : nullptr;
     const auto* dht = options ? options->find(scenario.plugin) : nullptr;
-    const auto* mldht = options ? options->find("mldht") : nullptr;
+    const auto* unrelated = options ? options->find(independent) : nullptr;
     const auto* enabled = dht ? dht->find("enableannounce") : nullptr;
     const auto* opaque = dht ? dht->find("opaque") : nullptr;
     require(scenario.malformedOptions ? dht && dht->bytes == "invalid" :
@@ -572,7 +576,7 @@ void verifyArchiveScriptTrackerOptions() {
     const auto* sources = attributes ? attributes->find("peersources") : nullptr;
     const auto* display = attributes ? attributes->find("displayname") : nullptr;
     const auto* comment = attributes ? attributes->find("comment") : nullptr;
-    require(mldht && core::encodeValue(*mldht) == "d14:enableannouncei0ee" &&
+    require(unrelated && core::encodeValue(*unrelated) == "d14:enableannouncei0ee" &&
         sources && core::encodeValue(*sources) == "l7:Tracker3:DHte", "Separate plugin results from peer source selection");
     require(display && display->bytes == "Kept" && (scenario.warning ? !comment : comment && comment->bytes == "Finished"),
         "Keep earlier changes when a plugin option fails and skip the rest of that script");
