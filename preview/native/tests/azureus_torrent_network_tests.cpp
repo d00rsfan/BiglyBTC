@@ -433,6 +433,60 @@ private slots:
   const auto prior=sharded.storedKeys;publisher.close();const auto rootReads=sharded.baseReads;sharded.storedKeys.clear();publisher.open();QTRY_VERIFY_WITH_TIMEOUT(publisher.ready(),15000);publisher.network(seeds);QTRY_VERIFY_WITH_TIMEOUT((publisher.pump(),sharded.storedKeys==prior),15000);QCOMPARE(sharded.baseReads,rootReads);QCOMPARE(sharded.rootStores,0u);publisher.close();receiver.close();
  }
 
+ void pluginOptionFiltersDeliveryOnly_data() {
+  QTest::addColumn<bool>("enabled");
+  QTest::newRow("Disabled") << false;
+  QTest::newRow("Enabled") << true;
+ }
+ void pluginOptionFiltersDeliveryOnly() {
+  QFETCH(bool, enabled);
+  Seed seed(0, false);
+  Client receiver(false, false, false, {unsigned(seed.endpoint().port % 5)});
+  Client publisher(true, false, false, {unsigned(seed.endpoint().port % 5), unsigned(receiver.port % 5)});
+  auto torrent = core::Document::parse(read(receiver.state));
+  QVERIFY(torrent);
+  const auto* node = torrent->find("attributes");
+  QVERIFY(node);
+  auto attributes = core::Document::parse(core::encodeValue(*node).value_or(""));
+  auto options = lt::entry(lt::entry::dictionary_type{});
+  options["azbpdhdtracker"]["enableannounce"] = enabled ? 1 : 0;
+  options["mldht"]["enableannounce"] = 0;
+  QVERIFY(attributes && attributes->replaceValue("pluginoptions", encoded(options)));
+  QVERIFY(torrent->replaceValue("attributes", attributes->serialize()));
+  write(receiver.state, torrent->serialize());
+  publisher.open();
+  receiver.open();
+  QTRY_VERIFY_WITH_TIMEOUT(publisher.ready() && receiver.ready(), 15000);
+  std::array<Seed*, 1> seeds{&seed};
+  publisher.network(seeds);
+  const auto attach = [&](quint16 port) {
+   return seed.actor->attachKnownPeer({QHostAddress::LocalHost, port}, 55, std::chrono::steady_clock::now() + 15s);
+  };
+  QVERIFY(attach(publisher.port));
+  static_cast<void>(seed.actor->integrateKnownRouting(5s));
+  QTRY_VERIFY_WITH_TIMEOUT((publisher.pump(), seed.has(publisher.key(), publisher.port)), 15000);
+  // Stop pumping the publisher here so it cannot discover and initiate the reverse connection.
+  receiver.network(seeds);
+  QVERIFY(attach(receiver.port));
+  static_cast<void>(seed.actor->integrateKnownRouting(5s));
+  std::vector<engine::AzureusPeerBatch> found;
+  const auto collect = [&] {
+   if (found.empty()) { found = receiver.chats->takeTorrentPeers(); }
+   return !found.empty();
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(collect(), 15000);
+  const auto delivered = receiver.engine->acceptAzureusPeers(found);
+  QVERIFY(delivered);
+  QCOMPARE(*delivered > 0, enabled);
+  QTRY_VERIFY_WITH_TIMEOUT(seed.has(receiver.key(), receiver.port), 15000);
+  if (enabled) {
+   QTRY_VERIFY_WITH_TIMEOUT(receiver.complete(), 20000);
+   QCOMPARE(read(receiver.payload + "/generated.bin"), receiver.body.toStdString());
+  } else {
+   QVERIFY(!receiver.complete());
+  }
+ }
+
  void privateTorrentCannotSendEvenWithAForgedActiveTicket(){
   Seed seed(0,false);Client a(true,false,false,{unsigned(seed.endpoint().port%5)},true);a.open();QTRY_VERIFY_WITH_TIMEOUT(a.ready(),15000);std::array<Seed*,1> seeds{&seed};a.network(seeds);
   QTRY_VERIFY_WITH_TIMEOUT(a.chats->snapshot()->torrentDht.readyNetworks>0,5000);QVERIFY(a.engine->azureusTorrentTargets().empty());const auto before=seed.database->snapshot();QVERIFY(before);

@@ -25,9 +25,10 @@ struct ArchiveTagOptions {
   std::optional<std::int64_t> lastCompleted;
   std::optional<std::vector<compat::FilePolicy>> filePolicies;
   std::optional<std::string> category; // An empty value selects Uncategorized.
+  std::optional<bool> azureusDhtAnnounce;
   bool empty() const {
     return !uploadRate && !downloadRate && parameters.empty() && textAttributes.empty() &&
-        !networks && !peerSources && !lastCompleted && !filePolicies && !category;
+        !networks && !peerSources && !lastCompleted && !filePolicies && !category && !azureusDhtAnnounce;
   }
 };
 

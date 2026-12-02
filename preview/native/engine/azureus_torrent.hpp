@@ -56,8 +56,10 @@ public:
   static std::expected<std::unique_ptr<AzureusTorrentSources>,storage::Error> create(const storage::ProfileLease&);
   ~AzureusTorrentSources();
   std::expected<bool,storage::Error> check(const AzureusTorrentTarget&,bool withdrawing=false);
+  std::expected<bool,storage::Error> checkPeerDelivery(const AzureusTorrentTarget&);
   std::size_t parses()const noexcept;
 private:
+  std::expected<bool,storage::Error> checkCurrent(const AzureusTorrentTarget&, bool withdrawing, bool deliveringPeers);
   struct Impl;explicit AzureusTorrentSources(std::unique_ptr<Impl>);
   std::unique_ptr<Impl> impl_;
 };

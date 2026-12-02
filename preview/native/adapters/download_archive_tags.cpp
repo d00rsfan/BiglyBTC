@@ -468,7 +468,51 @@ Integer scriptInteger(std::string_view value) {
   return result;
 }
 
-void applyScriptAttributes(const ScriptAttributeChanges& changes, ArchiveTagOptions& options) {
+bool scriptBoolean(std::string_view value) {
+  const auto text = lowerAscii(value);
+  if (text == "true" || text == "1" || text == "y") { return true; }
+  require(text == "false" || text == "0" || text == "n", ErrorCode::InvalidFormat,
+      "Invalid boolean in archived Simple API command");
+  return false;
+}
+
+bool scriptAzureusAnnounce(const ProfileLease& lease, std::string_view archivedState, std::string_view value) {
+  std::optional<std::string> plugin;
+  std::optional<bool> enable;
+  while (!value.empty()) {
+    auto field = takeField(value, '&');
+    while (field.ends_with('=')) { field.remove_suffix(1); }
+    const auto name = lowerAscii(takeField(field, '='));
+    const auto setting = field.contains('=') ? std::string{} : decodeSimpleApiArgument(field);
+    if (name == "id") { plugin = lowerAscii(setting); }
+    if (name == "enableannounce") { enable = scriptBoolean(setting); }
+  }
+  require(plugin.has_value(), ErrorCode::InvalidFormat, "Archived plugin option has no plugin ID");
+  require(*plugin == "dht" || *plugin == "azbpdhdtracker", ErrorCode::Unsupported,
+      "Archived plugin option provider is unavailable");
+  require(enable.has_value(), ErrorCode::InvalidFormat, "Archived plugin option has no enableannounce value");
+
+  const auto settings = ConfigFile::load(lease, "biglybt.config", compatibleConfigLimits());
+  if (!settings && settings.error().code != ErrorCode::Missing) { throw settings.error(); }
+  require(!settings || settings->recoverySource() == RecoverySource::Primary, ErrorCode::Conflict,
+      "Resolve saved DHT Tracker plugin settings first");
+  const auto* enabled = settings ? settings->document().find("PluginInfo.azbpdhdtracker.enabled") : nullptr;
+  require(!enabled || (enabled->type == core::Node::Type::Integer && static_cast<std::uint32_t>(enabled->integer) != 0),
+      ErrorCode::Unsupported, "The saved DHT Tracker plugin is disabled");
+
+  const auto saved = EncodedDocument::parse(std::string(archivedState), compatibleConfigLimits());
+  require(saved.has_value(), ErrorCode::InvalidFormat, "Cannot read the archived DHT Tracker option");
+  const auto* attributes = saved->document().find("attributes");
+  const auto* options = attributes ? attributes->find("pluginoptions") : nullptr;
+  const auto* tracker = options ? options->find("azbpdhdtracker") : nullptr;
+  require((!options || options->type == core::Node::Type::Dictionary) &&
+      (!tracker || tracker->type == core::Node::Type::Dictionary), ErrorCode::InvalidFormat,
+      "Invalid archived DHT Tracker options dictionary");
+  return *enable;
+}
+
+void applyScriptAttributes(const ProfileLease& lease, std::string_view archivedState,
+    const ScriptAttributeChanges& changes, ArchiveTagOptions& options) {
   for (std::size_t index = 0; index < changes.names.size(); ++index) {
     const auto name = lowerAscii(changes.names[index]);
     const auto& value = changes.values[index];
@@ -483,6 +527,8 @@ void applyScriptAttributes(const ScriptAttributeChanges& changes, ArchiveTagOpti
       const auto millis = std::bit_cast<std::int64_t>(static_cast<std::uint64_t>(seconds) * 1000u);
       options.parameters.insert_or_assign("stats.download.completed.time", millis);
       options.lastCompleted = millis;
+    } else if (name == "pluginoption") {
+      options.azureusDhtAnnounce = scriptAzureusAnnounce(lease, archivedState, value);
     } else {
       throw Error{ErrorCode::Unsupported, "Archived Simple API download attribute is unavailable"};
     }
@@ -770,7 +816,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
             continue;
           }
           if (const auto* attributes = std::get_if<ScriptAttributeChanges>(&*action)) {
-            applyScriptAttributes(*attributes, options);
+            applyScriptAttributes(lease, archivedState, *attributes, options);
             continue;
           }
           if (const auto* peerSources = std::get_if<ScriptPeerSources>(&*action)) {

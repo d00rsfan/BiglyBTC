@@ -4346,7 +4346,7 @@ std::expected<std::size_t,storage::Error> PersistentSession::acceptAzureusPeers(
  auto access=impl_->managedLease?impl_->managedLease->sourceAccess():std::expected<storage::ProfileSourceAccess,storage::Error>{std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Azureus admission has no held source"})};if(!access){return std::unexpected(access.error());}
  for(const auto& batch:batches){const auto at=std::ranges::find_if(targets,[&](const auto& target){return !target.subscriptionSeed&&target.hash==batch.hash&&target.admission==batch.admission&&target.live==batch.live&&target.live&&target.live->load();});if(at==targets.end()||batch.peers.size()>MaximumAzureusPeerHints){continue;}
   const auto entry=impl_->managed.find(batch.hash.hex());if(entry==impl_->managed.end()){continue;}
-  if(!impl_->azureusSources){continue;}const auto permitted=impl_->azureusSources->check(*at);if(!permitted||!*permitted){continue;}
+  if(!impl_->azureusSources){continue;}const auto permitted=impl_->azureusSources->checkPeerDelivery(*at);if(!permitted||!*permitted){continue;}
   for(const auto& peer:batch.peers){if(!peer.tcp.port||(peer.tcp.length!=4&&peer.tcp.length!=16)||(peer.tcp.length==16&&!impl_->network->ipv6)){continue;}
    libtorrent::address address;
    if(peer.tcp.length==4){libtorrent::address_v4::bytes_type bytes{};std::copy_n(peer.tcp.address.begin(),4,bytes.begin());address=libtorrent::address_v4(bytes);}else{libtorrent::address_v6::bytes_type bytes{};std::copy_n(peer.tcp.address.begin(),16,bytes.begin());address=libtorrent::address_v6(bytes);}

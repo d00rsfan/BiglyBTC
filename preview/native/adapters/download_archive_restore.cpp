@@ -62,7 +62,7 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
         ErrorCode::InvalidFormat, "Cannot apply archived file priorities");
   }
   if (options.parameters.empty() && options.textAttributes.empty() && !options.networks &&
-      !options.peerSources && !options.lastCompleted && !options.category) {
+      !options.peerSources && !options.lastCompleted && !options.category && !options.azureusDhtAnnounce) {
     return std::nullopt;
   }
 
@@ -108,6 +108,14 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
     const auto edited = name.empty() ? attributes.eraseValue("category").has_value()
         : attributes.replaceValue("category", std::to_string(name.size()) + ':' + name).has_value();
     require(edited, ErrorCode::InvalidFormat, "Cannot save the archived download category");
+  }
+  if (options.azureusDhtAnnounce) {
+    auto plugins = archiveOptionsDictionary(attributes, "pluginoptions");
+    auto tracker = archiveOptionsDictionary(plugins, "azbpdhdtracker");
+    require(tracker.replaceValue("enableannounce", *options.azureusDhtAnnounce ? "i1e" : "i0e").has_value()
+        && plugins.replaceValue("azbpdhdtracker", tracker.serialize()).has_value()
+        && attributes.replaceValue("pluginoptions", plugins.serialize()).has_value(), ErrorCode::InvalidFormat,
+        "Cannot save the archived DHT Tracker option");
   }
   require(state->replaceValue("attributes", attributes.serialize()).has_value(), ErrorCode::InvalidFormat,
       "Cannot save archived torrent options");

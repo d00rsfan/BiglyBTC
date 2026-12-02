@@ -57,6 +57,22 @@ void codec(){core::SharedUdpEndpoint origin{{8,8,8,8},6881,4};const auto encoded
 }
 void policy(){Fixture f;auto made=engine::AzureusTorrentSources::create(*f.lease);require(bool(made),"Source owner");auto& source=**made;auto allowed=[&]{auto value=source.check(*f.target);require(bool(value),"Source check");return *value;};
  require(allowed(),"Public DHT independent of mlDHT disable");const auto parses=source.parses();for(int i=0;i<100;++i){require(allowed(),"Stable source reused");}require(source.parses()==parses,"No repeated unchanged document parsing");
+ require(source.checkPeerDelivery(*f.target) == true, "DHT peer results are accepted by default");
+ auto& trackerOptions = f.state["attributes"]["pluginoptions"]["azbpdhdtracker"];
+ trackerOptions["enableannounce"] = 0;
+ f.save();
+ require(allowed() && source.checkPeerDelivery(*f.target) == false,
+     "Disabled plugin results leave Azureus lookup and publication enabled");
+ trackerOptions["enableannounce"] = 1;
+ f.save();
+ require(allowed() && source.checkPeerDelivery(*f.target) == true,
+     "Re-enabled plugin results are delivered without changing source permission");
+ trackerOptions["enableannounce"] = "invalid";
+ f.save();
+ require(allowed() && source.checkPeerDelivery(*f.target) == false,
+     "Malformed saved plugin options block peer delivery without disabling lookup");
+ f.state["attributes"]["pluginoptions"].dict().erase("azbpdhdtracker");
+ f.save();
  auto wrong=*f.target;wrong.full.v1->front()^=std::byte{1};require(source.check(wrong)==false,"Memo remains bound to complete identity");
  f.state["attributes"]["peersources"]=lt::entry::list_type{lt::entry("Tracker")};f.save();require(!allowed(),"Disabled DHT source");
  f.state["attributes"]["peersources"]=lt::entry::list_type{lt::entry("DHT")};f.state["attributes"]["peersourcesdenied"]=lt::entry::list_type{lt::entry("DHT")};f.save();require(!allowed(),"Denied DHT source");f.state["attributes"].dict().erase("peersourcesdenied");

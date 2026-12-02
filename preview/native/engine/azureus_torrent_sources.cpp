@@ -33,6 +33,13 @@ std::string stamp(storage::detail::StateHandle directory, const std::string& nam
 }
 bool unique(const Node& value){if(value.type!=Node::Type::Dictionary||value.children.size()%2){return false;}std::set<std::string_view> keys;for(std::size_t i=0;i<value.children.size();i+=2){if(value.children[i].type!=Node::Type::Bytes||!keys.insert(value.children[i].bytes).second){return false;}}return true;}
 std::optional<bool> boolean(const Node* node,bool fallback){if(!node){return fallback;}if(node->type!=Node::Type::Integer){return {};}return static_cast<std::uint32_t>(node->integer)!=0;}
+bool acceptsAnnouncedPeers(const Node* attributes) {
+  const auto* options = attributes ? attributes->find("pluginoptions") : nullptr;
+  if (!options) { return true; }
+  if (!unique(*options)) { return false; }
+  const auto* tracker = options->find("azbpdhdtracker");
+  return !tracker || (unique(*tracker) && boolean(tracker->find("enableannounce"), true).value_or(false));
+}
 std::optional<bool> listHas(const Node* node,std::string_view key,bool fallback){if(!node){return fallback;}if(node->type!=Node::Type::List||node->children.size()>16){return {};}
  bool found=false;for(const auto& item:node->children){if(item.type!=Node::Type::Bytes){return {};}found|=item.bytes==key;}return found;}
 }
@@ -41,7 +48,7 @@ struct AzureusTorrentSources::Impl {
  std::shared_ptr<const storage::ConfigFile> config;std::optional<storage::LibrarySourceSnapshot> library;
  std::map<std::string,const storage::LibraryItem*> rows;std::set<std::string> duplicates,paused;
  std::map<std::string,const Node*> cache;
- struct Metadata {std::string stamp;bool ready=false,allowed=false,decentralised=false,requested=false;storage::OriginalFullInfoHashes full;};std::map<std::string,Metadata> metadata;
+ struct Metadata {std::string stamp;bool ready=false,allowed=false,decentralised=false,requested=false,acceptsPeers=false;storage::OriginalFullInfoHashes full;};std::map<std::string,Metadata> metadata;
  std::expected<void,Error> refresh(){
    const auto root=lease->directoryHandle();const auto configStamp=stamp(root,"biglybt.config"),inventoryStamp=stamp(root,"downloads.config");
    if(configStamp.empty()||inventoryStamp.empty()){return error("Current primary DHT tracker settings/inventory required");}
@@ -65,6 +72,13 @@ AzureusTorrentSources::~AzureusTorrentSources()=default;
 std::expected<std::unique_ptr<AzureusTorrentSources>,Error> AzureusTorrentSources::create(const storage::ProfileLease& lease){auto held=lease.retain();if(!held){return std::unexpected(held.error());}auto out=std::make_unique<Impl>();out->lease=std::move(*held);return std::unique_ptr<AzureusTorrentSources>(new AzureusTorrentSources(std::move(out)));}
 std::size_t AzureusTorrentSources::parses()const noexcept{return impl_->parses;}
 std::expected<bool,Error> AzureusTorrentSources::check(const AzureusTorrentTarget& target,bool withdrawing){
+ return checkCurrent(target, withdrawing, false);
+}
+std::expected<bool,Error> AzureusTorrentSources::checkPeerDelivery(const AzureusTorrentTarget& target) {
+ return checkCurrent(target, false, true);
+}
+std::expected<bool,Error> AzureusTorrentSources::checkCurrent(
+    const AzureusTorrentTarget& target, bool withdrawing, bool deliveringPeers) {
  if(!target.live||(!withdrawing&&!target.live->load())||!target.admission||!target.tcpPort||!target.udpPort){return false;}
  auto access=impl_->lease->sourceAccess();if(!access){return std::unexpected(access.error());}auto fresh=impl_->refresh();if(!fresh){return std::unexpected(fresh.error());}
  const auto& config=impl_->config->document();const auto enabled=boolean(config.find("Plugin.DHT.dht.enabled"),true),defaultDht=boolean(config.find("Peer Source Selection Default.DHT"),true);
@@ -91,9 +105,10 @@ std::expected<bool,Error> AzureusTorrentSources::check(const AzureusTorrentTarge
    const auto backup=boolean(properties?properties->find("dht_backup_enable"):nullptr,true),requested=boolean(properties?properties->find("dht_backup_requested"):nullptr,false);
    memo.allowed=publicNetwork&&*publicNetwork&&dht&&denied&&backup&&requested
        &&(decentralised||(*backup&&*dht&&!*denied));
+   memo.acceptsPeers = acceptsAnnouncedPeers(attributes);
    memo.decentralised=decentralised;memo.requested=requested&&*requested;memo.full=identity->full;memo.ready=true;memo.stamp=fileStamp;++impl_->parses;
  }
- if(memo.full!=target.full||!memo.allowed){return false;}
+ if (memo.full != target.full || !memo.allowed || (deliveringPeers && !memo.acceptsPeers)) { return false; }
  if(withdrawing||memo.decentralised||memo.requested){return true;}
  const auto offline=boolean(config.find("Plugin.DHT Tracker.dhttracker.tracknormalwhenoffline"),true),limited=boolean(config.find("Plugin.DHT Tracker.dhttracker.tracklimitedwhenonline"),true);
  if(!offline||!limited){return false;}if(!*offline||!target.trackerHealthy){return true;}
