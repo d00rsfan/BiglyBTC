@@ -48,3 +48,7 @@
         &&metasearchResultHandle&&metasearchDownloadCommand->receiver&&!metasearchDownloadCommand->receiver->stop_requested()
         &&rssFetchAllowed()&&!privateOnly()&&!coexistence()&&metasearchResultHandle->current(lease,columnLayoutSession).has_value();
   }
+  ui::TorrentIntakeNetwork metasearchReviewNetwork() const {
+    return metasearchResultHandle&&metasearchResultHandle->description().i2pProxy
+        ?ui::TorrentIntakeNetwork::I2p:ui::TorrentIntakeNetwork::Public;
+  }

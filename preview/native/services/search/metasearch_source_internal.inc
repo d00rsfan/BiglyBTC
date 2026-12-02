@@ -52,10 +52,9 @@ bool equivalentQuerySpelling(const QByteArray& raw,const QByteArray& canonical){
   };
   const auto left=normalized(actual.substr(actualTail)),right=normalized(parsed.substr(parsedTail));return left&&right&&*left==*right;
 }
-std::expected<RssContext,E> context(std::string_view text,bool searchContext=true,ContextSpelling spelling=ContextSpelling::Canonical){
+std::expected<RssContext,E> context(std::string_view text,bool searchContext,ContextSpelling spelling=ContextSpelling::Canonical){
   if(text.empty()||text.size()>4096||text.find('\\')!=text.npos
       ||!std::ranges::all_of(text,[](unsigned char c){return c>=33&&c<=126;})){return std::unexpected(E::Unsupported);}
-  if (!searchContext && text.starts_with("i2p:")) { return std::unexpected(E::Unsupported); }
   text=webRequestUrl(text);
   const auto raw=QByteArray(text.data(),static_cast<qsizetype>(text.size()));const auto url=QUrl::fromEncoded(raw,QUrl::StrictMode);
   if(!url.isValid()||(url.scheme()!="http"&&url.scheme()!="https")||!(spelling==ContextSpelling::Canonical?url.toEncoded(QUrl::FullyEncoded)==raw:equivalentQuerySpelling(raw,url.toEncoded(QUrl::FullyEncoded)))
@@ -64,7 +63,6 @@ std::expected<RssContext,E> context(std::string_view text,bool searchContext=tru
   const auto literal=QString::fromLatin1(raw);
   if(literal.contains("azmethod=",Qt::CaseInsensitive)||literal.contains(":COOKIE:",Qt::CaseInsensitive)){return std::unexpected(E::Unsupported);}
   const auto host=url.host();
-  if (!searchContext && isI2pWebHost(host)) { return std::unexpected(E::Unsupported); }
   if(searchContext){for(const auto piece:{"biglybt","vuze","azureus","aelitis","plusone.google.com"}){if(host.contains(QLatin1String(piece))){return std::unexpected(E::Unsupported);}}
   if(QRegularExpression(QStringLiteral("^clients[0-9]\\.google\\.com$ ").trimmed()).match(host).hasMatch()){return std::unexpected(E::Unsupported);}
   }

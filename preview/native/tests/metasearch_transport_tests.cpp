@@ -59,6 +59,58 @@ private slots:
     QVERIFY(proxy.failure.isEmpty());
     closeAndRelease(owner, profile);
   }
+  void selectedI2pResultUsesTheBoundProxy_data() {
+    QTest::addColumn<int>("route");
+    QTest::newRow("inherited-proxy") << 0;
+    QTest::newRow("explicit-result-proxy") << 1;
+    QTest::newRow("missing-result-proxy") << 2;
+  }
+  void selectedI2pResultUsesTheBoundProxy() {
+    QFETCH(int, route);
+    w::Server source, proxy;
+    const auto link=route==0 ? QStringLiteral("http://results.example.org/file.torrent")
+        : QStringLiteral("i2p:http://results.i2p/file.torrent");
+    source.body=json(link);
+    proxy.body=route==0 ? source.body : metainfo();
+    f::Profile profile(route==0 ? "i2p:http://engine.i2p/search?q=%s" : source.url("/search?q=%s"));
+    if(route!=2){w::configureI2pProxy(profile.path,proxy.serverPort());}
+    int made=0;
+    auto opened=s::SavedMetasearchService::open(*profile.lease,profile.path.toStdString(),Session,
+        s::MetasearchServiceMode::Normal,f::factory(profile,made));
+    QVERIFY(opened);
+    auto service=std::move(*opened);
+    std::stop_source receiver;
+    QVERIFY(service->beginSearch(*profile.lease,Session,{f::Profile::selector()},Text,receiver.get_token()));
+    std::vector<s::MetasearchSearchUpdate> updates;
+    QTRY_VERIFY_WITH_TIMEOUT((f::pump(*service,*profile.lease,Session,updates),!updates.empty()&&updates.back().done),10000);
+    QVERIFY(!updates.back().hadFailures);
+    QCOMPARE(updates.back().engine.rows.size(),std::size_t{1});
+    auto result=service->retainResult(*profile.lease,Session,updates.back().engine.rows.front().key);
+    if(route==2){
+      QVERIFY(!result);
+      QCOMPARE(proxy.connections,0);
+      QCOMPARE(source.requests.size(),qsizetype{1});
+      return;
+    }
+    QVERIFY(result&&result->description().i2pProxy);
+    QCOMPARE(result->description().i2pProxy->port,proxy.serverPort());
+    QVERIFY(!result->description().referer);
+    proxy.body=metainfo();
+    auto download=Binary::openOneShot(*profile.lease,profile.path.toStdString(),Session,*result,receiver.get_token());
+    QVERIFY(download);
+    BinaryPump pump{**download,profile};
+    QTRY_VERIFY_WITH_TIMEOUT(!pump.step()||pump.completion,10000);
+    QVERIFY(!pump.failure&&pump.completion);
+    QCOMPARE(pump.completion->bytes,proxy.body);
+    QCOMPARE(proxy.requests.size(),route==0 ? qsizetype{2} : qsizetype{1});
+    const auto expected=route==0 ? "GET http://results.example.org/file.torrent HTTP/1.1\r\n"
+        : "GET http://results.i2p/file.torrent HTTP/1.1\r\n";
+    QVERIFY(proxy.requests.last().startsWith(expected));
+    QVERIFY(!proxy.requests.last().contains("\r\nReferer:"));
+    QCOMPARE((*download)->observation().resolverSubmissions,std::size_t{0});
+    QCOMPARE(source.requests.size(),route==0 ? qsizetype{0} : qsizetype{1});
+    QVERIFY(proxy.failure.isEmpty());
+  }
   void actualQueryGetEncodingAndConfiguredContext_data(){QTest::addColumn<int>("mode");QTest::newRow("json-no-path-base")<<0;QTest::newRow("rss-chunked")<<1;QTest::newRow("json-gzip-preserves-existing-escapes")<<2;QTest::newRow("redirect-keeps-configured-context")<<3;}
   void actualQueryGetEncodingAndConfiguredContext(){
     QFETCH(int,mode);w::Server server,final;const auto plain=mode==1?w::rss():json();server.body=plain;if(mode==1){server.chunked=true;}if(mode==2){server.encoding="gzip";server.body=w::gzip(plain);}if(mode==3){server.location=QByteArray::fromStdString(final.url("/delivered/response.json"));final.body=plain;}

@@ -127,8 +127,20 @@ void SessionBridge::pollMetasearch(){
         if(v.privateTorrent){row.rankDetails.push_back(tr("Private torrent"));}
         if(v.category){row.category=text(*v.category);}
         for(const auto& tag:v.categoryTags){row.categoryTags.push_back(text(tag));}
-        const auto url=QUrl::fromEncoded(row.link.toUtf8(),QUrl::StrictMode);const bool actualRawLink=v.rawTorrentLink&&!v.rawTorrentLink->empty();row.downloadable=actualRawLink&&!v.incomplete&&url.isValid()&&(((url.scheme()==QStringLiteral("http")||url.scheme()==QStringLiteral("https"))&&!url.host().isEmpty())||url.scheme()==QStringLiteral("magnet"));
-        row.downloadReason=url.scheme()==QStringLiteral("magnet")?tr("Review this magnet identity, destination and Public network before saving or resolving metadata."):!actualRawLink?tr("This result has no actual mapped download link; the reconstructed page URL cannot authorize intake."):v.incomplete?tr("This engine result has an uncertain projection and cannot authorize a download."):row.downloadable?QString{}:tr("This result has no supported direct HTTP(S) torrent link. Copy Link remains available.");p.rows.push_back(std::move(row));}
+        const auto encoded=row.link.toUtf8();
+        const auto target=search::webRequestUrl(std::string_view(encoded.constData(),static_cast<std::size_t>(encoded.size())));
+        const auto url=QUrl::fromEncoded(QByteArray::fromRawData(target.data(),static_cast<qsizetype>(target.size())),QUrl::StrictMode);
+        const bool magnet=url.scheme()==QStringLiteral("magnet");
+        const bool actualRawLink=v.rawTorrentLink&&!v.rawTorrentLink->empty();
+        row.downloadable=actualRawLink&&!v.incomplete&&url.isValid()
+            &&(((url.scheme()==QStringLiteral("http")||url.scheme()==QStringLiteral("https"))&&!url.host().isEmpty())
+                ||(magnet&&!u.engine.i2p));
+        row.downloadReason=magnet&&u.engine.i2p?tr("Magnet review over I2P is unavailable. Copy Link remains available.")
+            :magnet?tr("Review this magnet identity, destination and Public network before saving or resolving metadata.")
+            :!actualRawLink?tr("This result has no actual mapped download link; the reconstructed page URL cannot authorize intake.")
+            :v.incomplete?tr("This engine result has an uncertain projection and cannot authorize a download.")
+            :row.downloadable?QString{}:tr("This result has no supported HTTP(S) torrent link. Copy Link remains available.");
+        p.rows.push_back(std::move(row));}
       if(!u.done&&!u.cancelled){for(auto& engine:p.engines){if(engine.state==ui::MetasearchEngineState::Queued){engine.state=ui::MetasearchEngineState::Searching;break;}}}
       p.state=u.cancelled?ui::MetasearchState::Cancelled:u.done?ui::MetasearchState::Ready:ui::MetasearchState::Results;p.message=u.cancelled?tr("Search cancelled."):u.done?(u.hadFailures?tr("Search finished with engine failures. Successful source rows are shown above."):tr("Search complete. Select a direct result to review its torrent files.")):tr("%1 of %2 engines finished.").arg(static_cast<qulonglong>(u.completed)).arg(static_cast<qulonglong>(u.total));
     }
@@ -157,7 +169,8 @@ bool SessionBridge::metasearchDownload(ui::MetasearchDownloadCommand command){
         host_->metasearchMagnetHandle.emplace(std::move(*handle));host_->metasearchMagnetAdmission=std::move(*prepared);host_->metasearchDownloadCommand=command;
         p->state=ui::MetasearchDownloadState::MagnetReviewReady;p->message=tr("Review this Public magnet before any intent is saved or metadata request starts.");
       }else{
-      auto handle=ensureMetasearch().retainResult(host_->lease,host_->columnLayoutSession,{command.key.result.queryNonce,command.key.result.rowId});if(!handle){throw Failure{{storage::ErrorCode::Conflict,"The selected result or saved source changed; search again"}};}
+      auto handle=ensureMetasearch().retainResult(host_->lease,host_->columnLayoutSession,{command.key.result.queryNonce,command.key.result.rowId});
+      if(!handle){throw Failure{{storage::ErrorCode::Conflict,"The selected result or saved source changed, or its download route is unavailable"}};}
       const auto profile=std::filesystem::canonical(host_->profile);std::unique_ptr<search::MetasearchMetainfoFetch> fetch;
       if(metasearchMetainfoFactory_){fetch=metasearchMetainfoFactory_(host_->lease,profile,host_->columnLayoutSession,*handle,command.receiver->get_token());}
       else{auto opened=search::MetasearchMetainfoFetch::openOneShot(host_->lease,profile,host_->columnLayoutSession,*handle,command.receiver->get_token());if(opened){fetch=std::move(*opened);}}
@@ -188,12 +201,13 @@ void SessionBridge::pollMetasearchDownload(){
     host_->metasearchTemporaryFile=std::make_unique<QTemporaryFile>(host_->metasearchTemporary->filePath(QStringLiteral("result-XXXXXX.torrent")));
     auto& file=*host_->metasearchTemporaryFile;if(!file.open()||!file.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner)||file.write(value.bytes)!=value.bytes.size()||!file.flush()){throw Failure{{storage::ErrorCode::Io,"Owned torrent metadata could not be written"}};}file.close();
     const auto filename=take(storage::readOriginalFilenameContext(host_->lease));
-    auto metadata=take(storage::inspectTorrentIntake(std::filesystem::path(file.fileName().toUtf8().toStdString()),host_->metasearchDownloadCommand->receiver->get_token(),filename.conversions,filename.decoderShowAll));
+    auto metadata=take(storage::inspectTorrentIntake(platform::pathFromUtf8(file.fileName().toUtf8().toStdString()),host_->metasearchDownloadCommand->receiver->get_token(),filename.conversions,filename.decoderShowAll));
     if(take(storage::readOriginalFilenameContext(host_->lease))!=filename||!host_->metasearchResultHandle->current(host_->lease,host_->columnLayoutSession)||host_->metasearchDownloadCommand->receiver->stop_requested()){throw Failure{{storage::ErrorCode::Conflict,"The search source or filename context changed during metadata inspection"}};}
     const auto& expected=host_->metasearchResultHandle->description().expectedV1Hash;
     if(expected&&!std::ranges::equal(metadata.hash().bytes(),*expected)){throw Failure{{storage::ErrorCode::Conflict,"Fetched torrent identity differs from the actual search result"}};}
     if(metadata.layout().files.size()>ui::MaximumIntakePreviewFiles||host_->intakePreviewRevision==std::numeric_limits<quint64>::max()){throw Failure{{storage::ErrorCode::Unsupported,"The metadata exceeds the bounded file-choice review"}};}
     auto review=std::make_shared<ui::TorrentIntakePacket>();review->source={host_->columnLayoutSession,p->key.request,file.fileName()};review->revision=++host_->intakePreviewRevision;review->hash=text(metadata.hash().hex());review->name=text(metadata.layout().name);review->trackers=metadata.trackers();review->initialDestinations=metadata.initialDestinations();review->multifile=metadata.layout().multifile;review->decoderShowAll=metadata.decoderShowAll();
+    review->i2pOnly=host_->metasearchReviewNetwork()==ui::TorrentIntakeNetwork::I2p;
     for(std::size_t n=0;n<metadata.layout().files.size();++n){const auto& f=metadata.layout().files[n];review->files.push_back({static_cast<int>(n),text(f.path),f.bytes,f.padding});}
     if(!ui::validTorrentIntake(review)){throw Failure{{storage::ErrorCode::Unsupported,"The torrent cannot be represented in the file-choice editor"}};}
     host_->intakeRequest=review->source;host_->intakeMetadata.emplace(std::move(metadata));host_->metasearchReviewRequest=review->source.request;p->state=ui::MetasearchDownloadState::ReviewReady;p->message=tr("Review the destination and files. This action adds the torrent stopped.");p->review=review;postMetasearchDownload(p);

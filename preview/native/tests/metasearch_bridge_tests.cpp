@@ -15,6 +15,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSignalSpy>
+#include <QTableView>
 #include <QTableWidget>
 #include <QUdpSocket>
 #include <QtTest>
@@ -50,6 +51,79 @@ int directRow(QTableWidget& table){for(int row=0;row<table.rowCount();++row){if(
 class MetasearchBridgeTests final:public QObject {
  Q_OBJECT
 private slots:
+ void i2pResultIsReviewedAndSavedStoppedOnI2p() {
+  w::Server proxy;
+  proxy.body=response("i2p:http://results.i2p/owned.torrent");
+  f::Profile area("i2p:http://search.i2p/search?q=%s");
+  w::configureI2pProxy(area.path,proxy.serverPort());
+  prepare(area);
+  const auto before=f::bytes(area.path+"/downloads.config");
+  app::SessionBridge bridge;
+  ui::LibraryWindow window;
+  wire(bridge,window);
+  window.show();
+  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady);
+  QSignalSpy catalogs(&bridge,&app::SessionBridge::metasearchCatalogReady);
+  QSignalSpy packets(&bridge,&app::SessionBridge::metasearchReady);
+  QSignalSpy downloads(&bridge,&app::SessionBridge::metasearchDownloadReady);
+  QSignalSpy imports(&bridge,&app::SessionBridge::torrentIntakeFinished);
+  QSignalSpy closed(&bridge,&app::SessionBridge::sessionClosed);
+
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+  window.findChild<QAction*>("classic-search")->trigger();
+  QTRY_VERIFY(!bridge.busy()&&catalogs.size()==1);
+  submit(window);
+  QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),15000);
+  QCOMPARE(last(packets)->state,ui::MetasearchState::Ready);
+  QCOMPARE(proxy.requests.size(),qsizetype{1});
+  const auto& rows=last(packets)->rows;
+  const auto magnet=std::ranges::find(rows,QStringLiteral("Visible magnet"),&ui::MetasearchResultRow::title);
+  QVERIFY(magnet!=rows.end()&&!magnet->downloadable);
+  auto* page=window.metasearchPage();
+  auto* table=page->findChild<QTableWidget*>("metasearch-results");
+  const auto row=directRow(*table);
+  QVERIFY(row>=0);
+  table->selectRow(row);
+  proxy.body=metadata();
+  auto* reviewButton=page->findChild<QPushButton*>("metasearch-download");
+  QVERIFY(reviewButton->isEnabled());
+  reviewButton->click();
+  QTRY_VERIFY_WITH_TIMEOUT(downloadTerminal(downloads),15000);
+  const auto review=download(downloads);
+  QVERIFY2(review->state==ui::MetasearchDownloadState::ReviewReady,qPrintable(review->message));
+  QVERIFY(review->review&&review->review->i2pOnly);
+  QCOMPARE(proxy.requests.size(),qsizetype{2});
+  QVERIFY(proxy.requests.last().startsWith("GET http://results.i2p/owned.torrent HTTP/1.1\r\n"));
+  QCOMPARE(f::bytes(area.path+"/downloads.config"),before);
+
+  auto* dialog=window.findChild<ui::TorrentIntakeDialog*>();
+  QVERIFY(dialog&&dialog->isVisible());
+  auto* files=dialog->findChild<QTableView*>("import-file-table");
+  auto* mode=dialog->findChild<QComboBox*>("import-start-mode");
+  QVERIFY(files&&mode);
+  QTRY_COMPARE(files->model()->rowCount(),1);
+  QTRY_VERIFY(!mode->isEnabled());
+  QCOMPARE(mode->currentData().toInt(),static_cast<int>(ui::TorrentIntakeStartMode::Stopped));
+  dialog->findChild<QLineEdit*>("import-destination")->setText(area.root.filePath("payload"));
+  auto* confirm=dialog->findChild<QPushButton*>("import-confirm");
+  QVERIFY(confirm);
+  QTRY_VERIFY(confirm->isEnabled());
+  confirm->click();
+  QTRY_COMPARE_WITH_TIMEOUT(imports.size(),1,15000);
+  const auto imported=qvariant_cast<ui::TorrentIntakeResultPresentation>(imports.last()[0]);
+  QVERIFY2(imported&&imported->imported,qPrintable(imported ? imported->failure : QString{}));
+  QVERIFY(!imported->started);
+  const auto savedBytes=f::bytes(area.path+"/active/"+imported->hash+".dat");
+  const auto saved=core::Document::parse(savedBytes.toStdString());
+  QVERIFY(saved);
+  const auto* attributes=saved->find("attributes");
+  QVERIFY(attributes);
+  const auto* networks=attributes->find("networks");
+  QVERIFY(networks&&networks->children.size()==1&&networks->children.front().bytes=="I2P");
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+ }
  void actualFederationKeepsSourceFailuresAndStoppedReviewHasNoEarlyEffects(){
   w::Server query,failed,meta;meta.body=metadata();query.body=response(meta.url("/owned.torrent"));failed.rawReply="HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
   f::Profile area(query.url("/search?q=%s"));area.setRows(f::engine(query.url("/search?q=%s"))+f::engine(failed.url("/rss?q=%s"),8,"other-rss",4)+f::engine(query.url(),9,"unsupported",1));prepare(area);const auto before=f::bytes(area.path+"/downloads.config");std::atomic<int> queries{0},metas{0};app::SessionBridge bridge(nullptr,{},{},{},{},{},{},{},{},{},factory(area,queries),metaFactory(area,metas));ui::LibraryWindow window;wire(bridge,window);window.resize(1200,800);window.show();

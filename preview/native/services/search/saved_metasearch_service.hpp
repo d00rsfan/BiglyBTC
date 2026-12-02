@@ -13,6 +13,7 @@ struct MetasearchEngineOutcome {
   std::optional<MetasearchServiceError> failure;
   std::string diagnostic;
   bool partial=false;
+  bool i2p=false;
 };
 struct MetasearchSearchUpdate {
   std::uint64_t queryNonce=0;

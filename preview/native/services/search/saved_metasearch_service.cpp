@@ -89,6 +89,7 @@ std::expected<std::optional<MetasearchSearchUpdate>,E> SavedMetasearchService::p
   if(!fetched){outcome.failure=fetched.error()==RssFetchError::Cancelled?E::Cancelled:E::Fetch;outcome.diagnostic="This search engine did not return a document";return std::optional{impl_->finish(std::move(outcome))};}
   const auto observed=impl_->fetch->observation();if(!observed.joined||(**fetched).session!=session||(**fetched).nonce!=observed.nonce||impl_->lifetime->stop_requested()||!impl_->source->current(caller,session)){outcome.failure=E::Source;outcome.diagnostic="Search results became stale before delivery";return std::optional{impl_->finish(std::move(outcome))};}
   const auto& description=impl_->source->description();
+  outcome.i2p=description.i2pProxy.has_value();
   const auto& recipe=*description.recipe;
   const auto rankEngine=std::pair{description.selected.id,description.selected.uid};
   auto savedDivisor=impl_->lastRankDivisors.find(rankEngine);

@@ -80,9 +80,28 @@ std::expected<std::uint64_t,E> SavedMetasearchSourceSnapshot::current(const stor
 }
 std::expected<RssGetDescription,E> SavedMetasearchSourceSnapshot::resultDescription(const storage::ProfileLease& caller,std::uint64_t session,std::string_view link)const{
   auto stable=current(caller,session);if(!stable){return std::unexpected(stable.error());}
-  if(impl_->description.i2pProxy||link.starts_with("i2p:")){return std::unexpected(E::Unsupported);}
-  auto route=context(link,false);if(!route){return std::unexpected(route.error());}RssGetDescription out;out.literalGetUrl=std::string(link);out.context=impl_->description.context;
-  if(link.starts_with("https://")){auto access=caller.sourceAccess();if(!access||!access->observationsAllowed()){return std::unexpected(E::SourceChanged);}auto trust=engine::detail::libraryHttpTrust(caller);if(!trust){return std::unexpected(E::Unsupported);}out.trustAnchors=std::move(trust->anchors);}
+  auto route=context(link,false);
+  if(!route){return std::unexpected(route.error());}
+  RssGetDescription out;
+  out.literalGetUrl=std::string(link);
+  out.context=impl_->description.context;
+  out.i2pProxy=impl_->description.i2pProxy;
+  if(!out.i2pProxy){
+    const auto& saved=impl_->files[3];
+    const auto config=core::Document::parse(saved.present?saved.bytes:"de",
+        {SettingsBytes,SettingsBytes,65536,64});
+    if(!config){return std::unexpected(E::Malformed);}
+    const auto proxy=savedI2pHttpProxy(config->root(),link);
+    if(!proxy){return std::unexpected(E::Unsupported);}
+    out.i2pProxy=*proxy;
+  }
+  if(webRequestUrl(link).starts_with("https://")){
+    auto access=caller.sourceAccess();
+    if(!access||!access->observationsAllowed()){return std::unexpected(E::SourceChanged);}
+    auto trust=engine::detail::libraryHttpTrust(caller);
+    if(!trust){return std::unexpected(E::Unsupported);}
+    out.trustAnchors=std::move(trust->anchors);
+  }
   stable=current(caller,session);if(!stable){return std::unexpected(stable.error());}return out;
 }
 } // namespace biglybtc::search

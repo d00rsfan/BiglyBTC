@@ -3089,7 +3089,7 @@ bool SessionBridge::importTorrentFiles(ui::TorrentIntakeSubmission submission) {
       }
       if(host_->metasearchDownloadCommand){
         if(!host_->metasearchReviewCurrent(submission.request)||submission.start||submission.forceStart||submission.paused||submission.verifyExisting
-            ||submission.allocation!=core::TorrentAllocationMode::None||submission.network!=ui::TorrentIntakeNetwork::Public){
+            ||submission.allocation!=core::TorrentAllocationMode::None||submission.network!=host_->metasearchReviewNetwork()){
           throw Failure{{storage::ErrorCode::Conflict,"This search review expired or requests an unsupported start/network mode; search again"}};
         }
       }
@@ -3118,7 +3118,9 @@ bool SessionBridge::importTorrentFiles(ui::TorrentIntakeSubmission submission) {
       if(paused&&(submission.start||submission.forceStart)){throw Failure{{storage::ErrorCode::InvalidFormat,"Paused import conflicts with start/force intent"}};}
       const bool start=submission.start&&selected&&!paused;
       if(submission.network!=ui::TorrentIntakeNetwork::Public&&submission.network!=ui::TorrentIntakeNetwork::I2p&&submission.network!=ui::TorrentIntakeNetwork::Mixed){throw Failure{{storage::ErrorCode::InvalidFormat,"Invalid requested torrent network"}};}
-      if(submission.network==ui::TorrentIntakeNetwork::I2p&&!host_->i2pOptions){throw Failure{{storage::ErrorCode::Unsupported,"The I2P provider is unavailable"}};}
+      if(submission.network==ui::TorrentIntakeNetwork::I2p&&!host_->i2pOptions&&!host_->metasearchDownloadCommand){
+        throw Failure{{storage::ErrorCode::Unsupported,"The I2P provider is unavailable"}};
+      }
       const bool mixedNetwork=submission.network==ui::TorrentIntakeNetwork::Mixed;
       if(mixedNetwork&&!host_->mixedCapable()){throw Failure{{storage::ErrorCode::Unsupported,"The mixed I2P provider is unavailable"}};}
       const bool privateI2p=host_->privateOnly()||submission.network==ui::TorrentIntakeNetwork::I2p;

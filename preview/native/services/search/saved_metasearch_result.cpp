@@ -22,7 +22,10 @@ std::expected<SavedMetasearchResultHandle,SavedRssSourceError> SavedMetasearchRe
   using E=SavedRssSourceError;if(!source||!lifetime||lifetime->stop_requested()||!key.queryNonce||!key.rowId||row.incomplete||!row.rawTorrentLink||row.rawTorrentLink->empty()||!row.torrentLink||row.torrentLink->empty()){return std::unexpected(E::Unsupported);}
   auto observed=source->current(lease,session);if(!observed){return std::unexpected(observed.error());}auto request=source->resultDescription(lease,session,*row.torrentLink);if(!request){return std::unexpected(request.error());}
   auto out=std::make_shared<Impl>();out->source=std::move(source);out->lifetime=std::move(lifetime);static_cast<RssGetDescription&>(out->description)=std::move(*request);out->description.key=key;out->description.engine=out->source->description().selected;out->description.query=out->source->description().query;
-  const auto referer=out->source->description().context.rootPage.toUtf8().toStdString();if(!referer.empty()){if(referer.size()>2048){return std::unexpected(E::Limit);}out->description.referer=referer;}
+  if(!out->description.i2pProxy){
+    const auto referer=out->source->description().context.rootPage.toUtf8().toStdString();
+    if(!referer.empty()){if(referer.size()>2048){return std::unexpected(E::Limit);}out->description.referer=referer;}
+  }
   if(row.hash&&!row.hash->empty()){
     if(row.hash->size()!=32){return std::unexpected(E::Unsupported);}std::array<std::byte,20> decoded{};std::uint32_t pending=0;unsigned bits=0;std::size_t at=0;
     for(unsigned char c:*row.hash){if(c>='a'&&c<='z'){c=static_cast<unsigned char>(c-'a'+'A');}const int digit=c>='A'&&c<='Z'?c-'A':c>='2'&&c<='7'?c-'2'+26:-1;if(digit<0){return std::unexpected(E::Unsupported);}pending=(pending<<5)|static_cast<unsigned>(digit);bits+=5;if(bits>=8){bits-=8;decoded[at++]=std::byte((pending>>bits)&255);}}
@@ -60,7 +63,7 @@ std::expected<SavedMetasearchMagnetHandle,SavedRssSourceError> SavedMetasearchMa
     const storage::ProfileLease& lease,std::uint64_t session,std::shared_ptr<const SavedMetasearchSourceSnapshot> source,
     const MetasearchRowValues& row,MetasearchResultKey key,std::shared_ptr<std::stop_source> lifetime,std::stop_token receiver){try{
   using E=SavedRssSourceError;
-  if(!source||!lifetime||lifetime->stop_requested()||!receiver.stop_possible()||receiver.stop_requested()||!key.queryNonce||!key.rowId||row.incomplete
+  if(!source||source->description().i2pProxy||!lifetime||lifetime->stop_requested()||!receiver.stop_possible()||receiver.stop_requested()||!key.queryNonce||!key.rowId||row.incomplete
       ||!row.rawTorrentLink||!row.torrentLink||*row.rawTorrentLink!=*row.torrentLink||!row.torrentLink->starts_with("magnet:?")||row.torrentLink->size()>65536){return std::unexpected(E::Unsupported);}
   auto observed=source->current(lease,session);if(!observed){return std::unexpected(observed.error());}
   auto value=std::make_shared<Impl>();value->source=std::move(source);value->lifetime=std::move(lifetime);value->receiver=receiver;value->uri=*row.torrentLink;

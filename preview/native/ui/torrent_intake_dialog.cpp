@@ -463,7 +463,7 @@ void TorrentIntakeDialog::accept() {
       ||model_->source!=preview_||preview_->source.metadata!=source_->text()||!path(destination_->text())||!saveName(saveName_->text())){return;}
   bool validMode=false;const auto mode=startMode_->currentData().toInt(&validMode);
   const auto selectedNetwork=requestedNetwork();if(!selectedNetwork){return;}
-  if(ownedReview_&&(mode!=static_cast<int>(TorrentIntakeStartMode::Stopped)||*selectedNetwork!=TorrentIntakeNetwork::Public)){return;}
+  if(ownedReview_&&mode!=static_cast<int>(TorrentIntakeStartMode::Stopped)){return;}
   if(!validMode||mode<static_cast<int>(TorrentIntakeStartMode::Queued)||mode>static_cast<int>(TorrentIntakeStartMode::AllocatePaused)){return;}
   if(*selectedNetwork==TorrentIntakeNetwork::I2p&&mode!=static_cast<int>(TorrentIntakeStartMode::Queued)
       &&mode!=static_cast<int>(TorrentIntakeStartMode::Stopped)&&mode!=static_cast<int>(TorrentIntakeStartMode::Paused)){return;}
