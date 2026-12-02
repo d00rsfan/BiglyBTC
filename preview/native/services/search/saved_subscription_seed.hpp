@@ -51,7 +51,10 @@ std::expected<std::vector<SavedSubscriptionSeedCandidate>,SavedRssSourceError> s
     const storage::ProfileLease&,SubscriptionSeedNetwork,bool includeSingletonPublications=false);
 struct SavedSingletonSubscriptionPresence {
   std::array<char,20> dhtKey;
-  std::string wire;
+  std::string applicationKey,wire;
+  std::filesystem::path directory;
+  std::shared_ptr<const storage::detail::StateDescriptor> directoryHandle;
+  std::vector<SavedSubscriptionAssociationPublication> associations;
 };
 
 std::expected<std::optional<SavedSingletonSubscriptionPresence>,SavedRssSourceError> readSavedSingletonSubscriptionPresence(

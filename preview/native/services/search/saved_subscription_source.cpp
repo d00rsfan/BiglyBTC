@@ -128,7 +128,7 @@ struct VersionedSeedAccess {
 };
 
 std::expected<std::vector<SavedSubscriptionAssociationPublication>,E> associationPublications(
-    const core::Node& row,const SignedSubscriptionPresence& presence,const QByteArray& shortId) {
+    const core::Node& row,std::uint32_t version,const QByteArray& shortId) {
   std::vector<SavedSubscriptionAssociationPublication> result;
   const auto* associations=row.find("assoc");
   if (!associations||!integer(row,"is_public",1,1,0)) { return result; }
@@ -140,7 +140,7 @@ std::expected<std::vector<SavedSubscriptionAssociationPublication>,E> associatio
   SubscriptionAssociationHint hint;
   if (shortId.size()!=static_cast<qsizetype>(hint.shortId.size())) { return std::unexpected(E::Malformed); }
   std::ranges::copy(shortId,hint.shortId.begin());
-  hint.version=presence.version;
+  hint.version=version;
   hint.fixedRandom=static_cast<std::uint8_t>(fixedRandom->integer);
   const auto wire=encodeSubscriptionAssociationHint(hint);
   if (!wire) { return std::unexpected(E::Unsupported); }
@@ -246,7 +246,7 @@ std::expected<std::optional<SavedSubscriptionSeed>,E> subscriptionSeedFromProfil
     versioned->directory=std::move(*path);
     versioned->ddbTransferAllowed=transferEnabled;
     if (network==SubscriptionSeedNetwork::I2P&&seed->presence) {
-      auto records=associationPublications(*selected,*seed->presence,shortId);
+      auto records=associationPublications(*selected,seed->presence->version,shortId);
       if (records) { versioned->associations=std::move(*records); }
       const auto& held=versioned->associations;
       if (!held.empty()&&!selected->find("private_key")&&integer(*selected,"hupv",0,0x00ffffff,0)) {
@@ -264,7 +264,7 @@ std::expected<std::optional<SavedSubscriptionSeed>,E> subscriptionSeedFromProfil
     }
   }
   if (associations&&seed->presence) {
-    auto published=associationPublications(*selected,*seed->presence,shortId);
+    auto published=associationPublications(*selected,seed->presence->version,shortId);
     if (!published) { return std::unexpected(published.error()); }
     *associations=std::move(*published);
   }
@@ -666,7 +666,13 @@ std::expected<std::optional<SavedSingletonSubscriptionPresence>,E> readSavedSing
     return std::unexpected(E::SourceChanged);
   }
   if (!publication||!dhtKey) { return std::unexpected(E::Unsupported); }
-  return std::optional{SavedSingletonSubscriptionPresence{*dhtKey,std::move(*publication)}};
+  auto directory=state::stateDirectoryPath(subs->get());
+  if (!directory) { return std::unexpected(E::SourceChanged); }
+  auto associations=associationPublications(*selected,hint.version,sid);
+  if (!associations) { return std::unexpected(associations.error()); }
+  auto applicationKey="subscription:publish:"+sid.toHex().toUpper().toStdString()+":1";
+  return std::optional{SavedSingletonSubscriptionPresence{*dhtKey,std::move(applicationKey),std::move(*publication),
+      std::move(*directory),std::make_shared<const StateDescriptor>(std::move(*subs)),std::move(*associations)}};
 } catch (const std::bad_alloc&) { return std::unexpected(E::Memory); }
 
 std::expected<std::vector<SavedSubscriptionAssociationPublication>,E> savedSubscriptionAssociationPublications(
@@ -676,6 +682,11 @@ std::expected<std::vector<SavedSubscriptionAssociationPublication>,E> savedSubsc
   auto current=subscriptionSeedFromProfile(lease,access,key,SubscriptionSeedKey::Publication,network,
       creationSeconds,std::nullopt,&result);
   if (!current) { return std::unexpected(current.error()); }
+  if (!*current) {
+    auto singleton=readSavedSingletonSubscriptionPresence(lease,access,key,network,0);
+    if (!singleton) { return std::unexpected(singleton.error()); }
+    if (*singleton) { return std::move((**singleton).associations); }
+  }
   return result;
 }
 

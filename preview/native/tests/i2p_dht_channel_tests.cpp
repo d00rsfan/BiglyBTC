@@ -7,6 +7,7 @@
 #include "profile_owner.hpp"
 #include "profile_backup.hpp"
 #include "saved_subscription_seed.hpp"
+#include "subscription_values.hpp"
 #include "subscription_i2p_peer_fixture.hpp"
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -75,7 +76,23 @@ class DhtChannelTests final:public QObject {
         ->std::optional<engine::SubscriptionSeedSource> {
       const auto mode=read==engine::SubscriptionSeedRead::Prepare?search::SubscriptionSeedFile::Prepare:search::SubscriptionSeedFile::Verify;
       auto staged=search::resolveVersionedSubscriptionSeed(*profile.lease,access,id,search::SubscriptionSeedNetwork::I2P,1000,mode);
-      if (!staged || !*staged) { return {}; }
+      if (!staged) { return {}; }
+      if (!*staged) {
+        auto singleton=search::readSavedSingletonSubscriptionPresence(*profile.lease,access,id,
+            search::SubscriptionSeedNetwork::I2P,-315);
+        if (!singleton||!*singleton) { return {}; }
+        auto& row=**singleton;
+        engine::SubscriptionSeedSource result;
+        result.servePayload=false;
+        result.directory=std::move(row.directory);
+        result.directoryHandle=std::move(row.directoryHandle);
+        result.presence=engine::SubscriptionSeedPublication{row.dhtKey,std::move(row.wire),1,std::move(row.applicationKey)};
+        for (auto& association:row.associations) {
+          result.associations.push_back({association.dhtKey,{association.value.begin(),association.value.end()},
+              1,std::move(association.applicationKey)});
+        }
+        return result;
+      }
       auto& checked=**staged;
       engine::SubscriptionSeedSource result;
       result.servePayload=servePayload;
@@ -656,33 +673,50 @@ private slots:
     QTest::newRow("relay-subscription-association") << false << false << false << 5;
     QTest::newRow("suppress-repeated-association") << false << false << false << 6;
     QTest::newRow("publish-without-lightweight-seeding") << false << false << false << 7;
+    QTest::newRow("publish-singleton-and-relay") << false << false << false << 8;
   }
   void actualSignedPrivateSeed() {
     QFETCH(bool,withdraw);
     QFETCH(bool,transfer);
     QFETCH(bool,idle);
     QFETCH(int,publication);
-    const bool publicationOnly=publication==7;
+    const bool publicationOnly=publication>=7;
     if (idle && !qEnvironmentVariableIsSet("BIGLYBTC_I2P_IDLE_SOAK")) {
       QSKIP("The real-clock idle test needs BIGLYBTC_I2P_IDLE_SOAK=1 and QTEST_FUNCTION_TIMEOUT=480000");
     }
     namespace original=owned_i2p_test;
     namespace provider=i2p::provider;
+    namespace search=biglybtc::search;
     original::Fixture profile;
     if (!provider::privateOwnerRuntimePin()) { QSKIP("Approved private I2P SDK required"); }
     const auto fixture=original::core::Document::parse(original::read(BIGLYBTC_I2P_TEST_SUBSCRIPTION_FIXTURE));
     QVERIFY(fixture);
     const auto* source=fixture->find("i2p");
     QVERIFY(source && source->find("hash") && source->find("file") && source->find("payload") && source->find("config"));
-    const auto key=source->find("hash")->bytes;
-    const auto hash=original::core::TorrentHash::parse(key);
-    QVERIFY(hash);
-    const auto file=source->find("file")->bytes;
-    const auto body=source->find("payload")->bytes;
-    original::fs::create_directory(profile.path/"subs");
-    original::write(profile.path/"subs"/file.substr(0,file.rfind('.')),body);
+    std::string key(source->find("hash")->bytes),file(source->find("file")->bytes),body(source->find("payload")->bytes);
     auto registry=original::core::Document::parse(std::string(source->find("config")->bytes));
-    QVERIFY(registry);
+    std::optional<search::SingletonSubscriptionPublication> singleton;
+    if (publication==8) {
+      singleton=search::SingletonSubscriptionPublication{"http://fixture.b32.i2p/releases.rss","I2P releases",17,true,{}};
+      const auto digest=QCryptographicHash::hash(QByteArray::fromStdString(singleton->url),QCryptographicHash::Sha1).first(10);
+      QCOMPARE(digest.size(),static_cast<qsizetype>(singleton->shortId.size()));
+      std::ranges::copy(digest,singleton->shortId.begin());
+      QVERIFY(search::installSingletonSubscription(*profile.lease,*singleton));
+      const auto selected=search::parseSubscriptionIndex(original::read(profile.path/"subscriptions.config"));
+      QVERIFY(selected&&selected->rows.size()==1);
+      QVERIFY(search::subscribeDiscoveredSubscription(*profile.lease,selected->rows.front().selected,true));
+      registry=original::core::Document::parse(original::read(profile.path/"subscriptions.config"));
+      const auto* rows=registry?registry->find("subs"):nullptr;
+      QVERIFY(rows&&rows->children.size()==1&&rows->children.front().find("hash"));
+      key=rows->children.front().find("hash")->bytes;
+      file=digest.toHex().toUpper().toStdString()+".biglybt";
+      body=original::read(profile.path/"subs"/file);
+    } else {
+      original::fs::create_directory(profile.path/"subs");
+      original::write(profile.path/"subs"/file.substr(0,file.rfind('.')),body);
+    }
+    const auto hash=original::core::TorrentHash::parse(key);
+    QVERIFY(hash&&registry);
     if (publication>=5) {
       const auto* rows=registry->find("subs");
       QVERIFY(rows&&rows->children.size()==1);
@@ -825,7 +859,7 @@ private slots:
           const auto decoded=d::decode(signedData->payload);
           return decoded?std::optional(*decoded):std::nullopt;
         };
-        if (publication>=5) {
+        if (publication>=5&&!singleton) {
           // Leave the primary session's association upgrade lookup pending
           // while the transient session publishes both of its own records.
           QTRY_VERIFY_WITH_TIMEOUT(router.next(),5000);
@@ -867,10 +901,28 @@ private slots:
           QVERIFY(saved&&saved->find("subs")&&saved->find("subs")->children.size()==1);
           const auto* publicKey=saved->find("subs")->children.front().find("public_key");
           QVERIFY(publicKey);
-          const auto signedVersion=biglybtc::search::verifySubscriptionPresence(
-              {reinterpret_cast<const char*>(value.bytes.data()),value.bytes.size()},publicKey->bytes,4);
-          QVERIFY(signedVersion&&std::string_view(signedVersion->publicationHash.data(),20)==key);
-          QVERIFY(std::ranges::equal(entry.key,signedVersion->dhtKey,
+          const std::string_view wire(reinterpret_cast<const char*>(value.bytes.data()),value.bytes.size());
+          search::SubscriptionAssociationHint hint{{},4,0xe5};
+          std::string applicationKey;
+          if (singleton) {
+            hint.shortId=singleton->shortId;
+            hint.version=1;
+            const auto sid=QByteArray(hint.shortId.data(),hint.shortId.size()).toHex().toUpper();
+            applicationKey="subscription:publish:"+sid.toStdString()+":1";
+            const auto read=search::readSingletonSubscriptionPublication(hint,wire);
+            QVERIFY(read&&*read==*singleton);
+          } else {
+            const auto signedVersion=search::verifySubscriptionPresence(wire,publicKey->bytes,4);
+            QVERIFY(signedVersion&&std::string_view(signedVersion->publicationHash.data(),20)==key);
+            const auto sid=QCryptographicHash::hash(
+                QByteArrayView(publicKey->bytes.data(),static_cast<qsizetype>(publicKey->bytes.size())),
+                QCryptographicHash::Sha1).first(10);
+            QCOMPARE(sid.size(),static_cast<qsizetype>(hint.shortId.size()));
+            std::ranges::copy(sid,hint.shortId.begin());
+            applicationKey=signedVersion->applicationKey;
+          }
+          const auto versionKey=search::subscriptionPublicationDhtKey(hint);
+          QVERIFY(versionKey&&std::ranges::equal(entry.key,*versionKey,
               [](i2p::Byte left,char right){return left==static_cast<i2p::Byte>(right);}));
           ack.transaction=store->transaction;
           ack.method=d::Method::AzureusStore;
@@ -935,7 +987,7 @@ private slots:
             }
           };
           if (publication>=3) {
-            relayToMixed(entry.key,value.bytes,signedVersion->applicationKey,publication==4,25);
+            relayToMixed(entry.key,value.bytes,applicationKey,publication==4,25);
             if (QTest::currentTestFailed()) { return; }
           }
           if (publication>=5) {
@@ -943,12 +995,7 @@ private slots:
             QVERIFY(expectedKey);
             d::Id associationKey;
             std::ranges::copy(expectedKey->dht,associationKey.begin());
-            const auto sid=QCryptographicHash::hash(
-                QByteArrayView(publicKey->bytes.data(),static_cast<qsizetype>(publicKey->bytes.size())),
-                QCryptographicHash::Sha1).first(10);
-            biglybtc::search::SubscriptionAssociationHint hint{{},signedVersion->version,0xe5};
-            std::ranges::copy(sid,hint.shortId.begin());
-            const auto encoded=biglybtc::search::encodeSubscriptionAssociationHint(hint);
+            const auto encoded=search::encodeSubscriptionAssociationHint(hint);
             QVERIFY(encoded);
             const i2p::Bytes expected(encoded->begin(),encoded->end());
 
@@ -1013,6 +1060,7 @@ private slots:
     (*owner)->join();
     QCOMPARE(original::read(profile.path/"downloads.config"),inventory);
     QCOMPARE(original::read(profile.path/"subs"/file),body);
+    if (singleton) { QVERIFY(!original::fs::exists(profile.path/"subs"/(file+".1"))); }
   }
   void savedManualTagOverridesPrivateSeedRatio_data() {
     QTest::addColumn<bool>("tagged");

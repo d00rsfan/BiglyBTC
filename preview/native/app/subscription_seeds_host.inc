@@ -40,7 +40,7 @@
     if (now<nextI2pSubscriptionSeedScan) { return; }
     nextI2pSubscriptionSeedScan=now+std::chrono::seconds(5);
     constexpr auto network=search::SubscriptionSeedNetwork::I2P;
-    const auto saved=search::savedSubscriptionSeedCandidates(lease,network);
+    const auto saved=search::savedSubscriptionSeedCandidates(lease,network,true);
     std::vector<core::TorrentHash> candidates;
     auto serving=std::make_shared<std::set<std::string,std::less<>>>();
     if (saved) {
@@ -48,7 +48,7 @@
         const auto hash=core::TorrentHash::parse({candidate.hash.data(),candidate.hash.size()});
         if (!hash) { continue; }
         candidates.push_back(*hash);
-        if (selectSubscriptionSeed(candidate)) { serving->emplace(candidate.hash.data(),candidate.hash.size()); }
+        if (!candidate.singleton&&selectSubscriptionSeed(candidate)) { serving->emplace(candidate.hash.data(),candidate.hash.size()); }
       }
     }
     if (candidates.empty()) {
@@ -65,7 +65,23 @@
       const auto operation=read==engine::SubscriptionSeedRead::Prepare
           ?search::SubscriptionSeedFile::Prepare:search::SubscriptionSeedFile::Verify;
       auto seed=search::resolveVersionedSubscriptionSeed(*profile,access,key,network,creation,operation);
-      if (!seed || !*seed) { return {}; }
+      if (!seed) { return {}; }
+      if (!*seed) {
+        auto singleton=search::readSavedSingletonSubscriptionPresence(*profile,access,key,network,nonce);
+        if (!singleton||!*singleton) { return {}; }
+        auto& publication=**singleton;
+        engine::SubscriptionSeedSource source;
+        source.servePayload=false;
+        source.presence=engine::SubscriptionSeedPublication{publication.dhtKey,std::move(publication.wire),1,
+            std::move(publication.applicationKey)};
+        source.directory=std::move(publication.directory);
+        source.directoryHandle=std::move(publication.directoryHandle);
+        for (auto& record:publication.associations) {
+          source.associations.push_back({record.dhtKey,{record.value.begin(),record.value.end()},1,
+              std::move(record.applicationKey)});
+        }
+        return source;
+      }
       auto& checked=**seed;
       engine::SubscriptionSeedSource source;
       source.servePayload=serving->contains(key);

@@ -275,7 +275,9 @@ struct OwnedProfile::Impl {
     if (!(discoveryFirst&&phase==Phase::Starting)&&!hasDownload&&
         std::ranges::none_of(members,[](const auto& entry){return !entry.second->retired.requested;})&&
         std::ranges::none_of(magnets,[](const auto& entry){return !entry.second->cancel&&!entry.second->released.load();})&&
-        std::ranges::none_of(subscriptions,[](const auto& entry){return !entry.second.data().source->revoked();})) { return; }
+        std::ranges::none_of(subscriptions,[](const auto& entry){
+          return !entry.second.data().source->revoked()&&!entry.second.data().source->initial_.metainfo.empty();
+        })) { return; }
     installQueued=true;if(!bridge->installProvider([this](void* policy){installQueued=false;return installSession(policy);})){installQueued=false;close();}
   }
   void close(const char* reason=nullptr){
@@ -721,8 +723,8 @@ struct OwnedProfile::Impl {
     // Keep the shared endpoint unconfigured until another live member exists.
     auto firstMagnet=std::ranges::find_if(magnets,[](const auto& entry){return !entry.second->cancel&&!entry.second->released.load();});
     const auto revision = source->lease()->sourceRevision();
-    const auto firstSeed = std::ranges::find_if(subscriptions, [&](const auto& entry) {
-      return subscriptionCurrent(entry.second, revision);
+    const auto firstSeed=std::ranges::find_if(subscriptions,[&](const auto& entry) {
+      return subscriptionCurrent(entry.second,revision)&&!entry.second.data().source->initial_.metainfo.empty();
     });
     auto& policy=*static_cast<lt::BiglybtcPrivateI2pOwnerPolicyV1*>(opaque);
     const bool firstDownload=firstLive==members.end()&&firstMagnet==magnets.end()&&firstSeed==subscriptions.end();
@@ -730,7 +732,12 @@ struct OwnedProfile::Impl {
         !subscriptionDownloadCurrent(*subscriptionDownload,revision))) {
       if (!discoveryFirst) { return true; }
       generation=policy.generation;
-      return activateDiscovery();
+      if (!activateDiscovery()) { return false; }
+      for (auto& [key,seed]:subscriptions) {
+        (void)key;
+        if (subscriptionCurrent(seed,revision)&&!seed.discovering) { seed.discovering=startDiscovery(seed); }
+      }
+      return true;
     }
     generation=policy.generation;
     const auto tuple=firstLive!=members.end()?registration(*firstLive->second)
@@ -934,7 +941,16 @@ struct OwnedProfile::Impl {
     }
     if(!source->revisionCurrent(*revision)||!channel->resumeAuthorizedEffects()){close("I2P owner effect authority refused");return;}
     if(startRequested){startRequested=false;const auto wall=QDateTime::currentMSecsSinceEpoch();if(!identity||wall<=0||!channel->createLeaseSession(std::move(*identity),options.session,static_cast<std::uint64_t>(wall))){close();return;}identity.reset();}
-    if (phase==Phase::Active&&!runtimeConfigured&&memberInstallRequested) { requestInstall(); }
+    if (phase==Phase::Active&&!runtimeConfigured&&memberInstallRequested) {
+      requestInstall();
+      for (auto& [key,seed]:subscriptions) {
+        (void)key;
+        if (seed.data().source->initial_.metainfo.empty()&&!seed.discovering&&subscriptionCurrent(seed,*revision)) {
+          seed.discovering=startDiscovery(seed);
+        }
+      }
+      memberInstallRequested=false;
+    }
     if (phase==Phase::Active&&runtimeConfigured&&memberInstallRequested) {
       memberInstallRequested=false;
       const bool waitForCapacity = !subscriptions.empty() && privateAdmissionCount()>Bridge::MaximumDiscoveryJobs;
@@ -1091,6 +1107,7 @@ std::expected<std::unique_ptr<OwnedProfile>,Error> OwnedProfile::prepareSubscrip
     auto first = (*owner)->prepareSubscriptionSeed(hash, std::move(resolve));
     if (!first) { return std::unexpected(first.error()); }
     (*owner)->impl_->admission = (*first)->impl_->admission;
+    (*owner)->impl_->discoveryFirst=(*first)->impl_->source->initial_.metainfo.empty();
     const auto added = (*owner)->addSubscriptionSeed(std::move(*first));
     if (!added) { return std::unexpected(added.error()); }
     return std::move(*owner);

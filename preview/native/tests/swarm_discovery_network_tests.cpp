@@ -302,6 +302,14 @@ private slots:
   const auto saved=search::parseSubscriptionIndex(read(client.root.path()+"/subscriptions.config"));
   QVERIFY(saved&&saved->rows.size()==1&&!saved->rows.front().subscribed);
   QVERIFY(search::subscribeDiscoveredSubscription(*client.lease,saved->rows.front().selected,false));
+  {
+   auto config=storage::ConfigFile::load(*client.lease,"subscriptions.config");
+   const auto* rows=config?config->document().find("subs"):nullptr;
+   QVERIFY(rows&&rows->children.size()==1&&client.common.size()==20);
+   auto row=core::Document::parse(core::encodeValue(rows->children.front()).value());
+   QVERIFY(row&&row->replaceValue("assoc","ld1:h20:"+client.common+"1:wi1eee")&&row->replaceValue("rand","i21e"));
+   QVERIFY(config->document().replaceValue("subs","l"+row->serialize()+"e")&&config->save(*client.lease));
+  }
   const auto candidates=search::savedSubscriptionSeedCandidates(*client.lease,search::SubscriptionSeedNetwork::Public,true);
   QVERIFY(candidates&&candidates->size()==1&&candidates->front().singleton);
   QTRY_VERIFY_WITH_TIMEOUT(client.ready(),10000);
@@ -318,6 +326,19 @@ private slots:
    });
   };
   QTRY_VERIFY_WITH_TIMEOUT(stored(),10000);
+  const auto target=core::TorrentHash::parse(client.common);
+  QVERIFY(target);
+  const auto association=search::subscriptionAssociationDhtKey(*target);
+  QVERIFY(association);
+  const auto storedAssociation=[&] {
+   client.service->updateSubscriptionCatalog(std::span{&candidates->front().hash,1},{},1000);
+   Wall clock;
+   const auto reply=peer.database->read({association->data(),association->size()},contact(peer.endpoint()),24,0,clock);
+   return reply&&*reply&&std::ranges::any_of((**reply).values,[&](const auto& value) {
+    return search::decodeSubscriptionAssociationHint(value.bytes)==search::SubscriptionAssociationHint{singleton.shortId,1,21};
+   });
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(storedAssociation(),10000);
   client.close();
  }
  void subscriptionsRelayMixedI2pMappings_data() {
