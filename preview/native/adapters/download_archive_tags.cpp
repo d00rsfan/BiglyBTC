@@ -235,23 +235,28 @@ struct ScriptNetworkChange {
   std::vector<std::string> networks;
 };
 
-std::optional<std::variant<ScriptTagChange, ScriptNetworkChange>> simpleApiArchiveCommand(
+struct ScriptAttributeChanges {
+  std::vector<std::string> names, values;
+};
+
+std::optional<std::variant<ScriptTagChange, ScriptNetworkChange, ScriptAttributeChanges>> simpleApiArchiveCommand(
     std::string_view command) {
-  std::map<std::string, std::string> arguments;
+  std::map<std::string, std::vector<std::string>> arguments;
   while (!command.empty()) {
     auto entry = takeField(command, '&');
     // Java's split drops trailing empty fields and looks for exactly one value.
     while (entry.ends_with('=')) { entry.remove_suffix(1); }
     const auto name = lowerAscii(takeField(entry, '='));
-    arguments.insert_or_assign(name, entry.contains('=') ? std::string{} : decodeSimpleApiArgument(entry));
+    arguments[name].push_back(entry.contains('=') ? std::string{} : decodeSimpleApiArgument(entry));
   }
-  const auto method = lowerAscii(arguments["method"]);
+  const auto methodArg = arguments.find("method");
+  const auto method = methodArg == arguments.end() ? std::string{} : lowerAscii(methodArg->second.back());
   if (method == "test") { return std::nullopt; }
   if (method == "setnetworks") {
     const auto found = arguments.find("networks");
     require(found != arguments.end(), ErrorCode::InvalidFormat,
         "Archived Simple API network command has no network list");
-    auto names = javaTrim(found->second);
+    auto names = javaTrim(found->second.back());
     while (names.ends_with(',')) { names.remove_suffix(1); }
     ScriptNetworkChange change;
     while (!names.empty()) {
@@ -263,12 +268,56 @@ std::optional<std::variant<ScriptTagChange, ScriptNetworkChange>> simpleApiArchi
     }
     return change;
   }
+  if (method == "setdownloadattribute") {
+    auto names = arguments.find("name");
+    auto values = arguments.find("value");
+    require(names != arguments.end() && values != arguments.end() && names->second.size() == values->second.size(),
+        ErrorCode::InvalidFormat, "Archived Simple API attribute command requires a value for each name");
+    return ScriptAttributeChanges{std::move(names->second), std::move(values->second)};
+  }
   const bool add = method == "addtag";
   require(add || method == "removetag", ErrorCode::Unsupported, "Archived Simple API method is unavailable");
   auto name = arguments.find("tag");
   if (add && name == arguments.end()) { name = arguments.find("category"); }
   require(name != arguments.end(), ErrorCode::InvalidFormat, "Archived Simple API tag command has no tag name");
-  return ScriptTagChange{std::move(name->second), add};
+  return ScriptTagChange{std::move(name->second.back()), add};
+}
+
+template<class Integer>
+Integer scriptInteger(std::string_view value) {
+  if (value.starts_with('+')) {
+    value.remove_prefix(1);
+    require(!value.empty() && value.front() >= '0' && value.front() <= '9', ErrorCode::InvalidFormat,
+        "Invalid number in archived Simple API command");
+  }
+  require(!value.empty(), ErrorCode::InvalidFormat, "Invalid number in archived Simple API command");
+  Integer result = 0;
+  const auto* end = value.data() + value.size();
+  const auto parsed = std::from_chars(value.data(), end, result);
+  require(parsed.ec == std::errc{} && parsed.ptr == end, ErrorCode::InvalidFormat,
+      "Invalid number in archived Simple API command");
+  return result;
+}
+
+void applyScriptAttributes(const ScriptAttributeChanges& changes, ArchiveTagOptions& options) {
+  for (std::size_t index = 0; index < changes.names.size(); ++index) {
+    const auto name = lowerAscii(changes.names[index]);
+    const auto& value = changes.values[index];
+    if (name == "displayname" || name == "usercomment") {
+      options.textAttributes.insert_or_assign(name == "displayname" ? "displayname" : "comment", value);
+    } else if (name == "uploadspeedlimit") {
+      options.uploadRate = scriptInteger<std::int32_t>(value);
+    } else if (name == "downloadspeedlimit") {
+      options.downloadRate = scriptInteger<std::int32_t>(value);
+    } else if (name == "completedon") {
+      const auto seconds = scriptInteger<std::int64_t>(value);
+      const auto millis = std::bit_cast<std::int64_t>(static_cast<std::uint64_t>(seconds) * 1000u);
+      options.parameters.insert_or_assign("stats.download.completed.time", millis);
+      options.lastCompleted = millis;
+    } else {
+      throw Error{ErrorCode::Unsupported, "Archived Simple API download attribute is unavailable"};
+    }
+  }
 }
 
 ArchiveTagOptions readOptionsTemplate(const core::Node& record) {
@@ -512,6 +561,10 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
           if (!action) { continue; }
           if (auto* networks = std::get_if<ScriptNetworkChange>(&*action)) {
             options.networks = std::move(networks->networks);
+            continue;
+          }
+          if (const auto* attributes = std::get_if<ScriptAttributeChanges>(&*action)) {
+            applyScriptAttributes(*attributes, options);
             continue;
           }
           const auto& change = std::get<ScriptTagChange>(*action);

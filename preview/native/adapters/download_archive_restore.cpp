@@ -49,14 +49,16 @@ core::Document archiveOptionsDictionary(const core::Document& parent, std::strin
 }
 
 std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& source, const ArchiveTagOptions& options) {
-  const auto integer = [](std::int32_t value) { return 'i' + std::to_string(value) + 'e'; };
+  const auto integer = [](std::int64_t value) { return 'i' + std::to_string(value) + 'e'; };
   for (const auto& [key, rate] : {std::pair{"maxul", options.uploadRate}, std::pair{"maxdl", options.downloadRate}}) {
     if (rate) {
       require(source.inventoryRow.replaceValue(key, integer(*rate)).has_value(), ErrorCode::InvalidFormat,
           "Cannot apply the archived tag rate limit");
     }
   }
-  if (options.parameters.empty() && !options.networks) { return std::nullopt; }
+  if (options.parameters.empty() && options.textAttributes.empty() && !options.networks && !options.lastCompleted) {
+    return std::nullopt;
+  }
 
   auto state = EncodedDocument::parse(*source.state.bytes, compatibleConfigLimits());
   require(state.has_value(), ErrorCode::InvalidFormat, "Cannot read archived state for tag options");
@@ -78,6 +80,14 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
     encoded += 'e';
     require(attributes.replaceValue("networks", encoded).has_value(),
         ErrorCode::InvalidFormat, "Cannot save archived torrent networks");
+  }
+  for (const auto& [key, value] : options.textAttributes) {
+    require(attributes.replaceValue(key, std::to_string(value.size()) + ':' + value).has_value(),
+        ErrorCode::InvalidFormat, "Cannot save archived torrent text");
+  }
+  if (options.lastCompleted) {
+    require(attributes.replaceValue("complt", integer(*options.lastCompleted)).has_value(),
+        ErrorCode::InvalidFormat, "Cannot save archived torrent completion time");
   }
   require(state->replaceValue("attributes", attributes.serialize()).has_value(), ErrorCode::InvalidFormat,
       "Cannot save archived torrent options");

@@ -6,14 +6,20 @@
 #include "profile.hpp"
 #include "tag_manager_startup.hpp"
 #include <map>
+#include <vector>
 
 namespace biglybtc::storage::detail {
 
 struct ArchiveTagOptions {
   std::optional<std::int32_t> uploadRate, downloadRate;
-  std::map<std::string, std::int32_t> parameters;
+  std::map<std::string, std::int64_t> parameters;
+  std::map<std::string, std::string> textAttributes;
   std::optional<std::vector<std::string>> networks;
-  bool empty() const { return !uploadRate && !downloadRate && parameters.empty() && !networks; }
+  std::optional<std::int64_t> lastCompleted;
+  bool empty() const {
+    return !uploadRate && !downloadRate && parameters.empty() && textAttributes.empty() &&
+        !networks && !lastCompleted;
+  }
 };
 
 struct ArchiveTagMove {

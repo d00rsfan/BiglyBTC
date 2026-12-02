@@ -377,7 +377,8 @@ enum class ArchiveLifecycle { None, ForceLast, ClearLast, Queue };
 enum class ArchiveMembership { None, Assign, Pause, Resume, Stop, Queue };
 
 enum class ArchiveScriptTest {
-  Enabled, Disabled, FailedCommand, MissingProvider, DisabledPlugin, Recovery, ClearNetworks, InvalidNetwork
+  Enabled, Disabled, FailedCommand, MissingProvider, DisabledPlugin, Recovery, ClearNetworks, InvalidNetwork,
+  InvalidAttribute
 };
 
 void verifyArchiveScriptActions(ArchiveScriptTest test) {
@@ -406,9 +407,14 @@ void verifyArchiveScriptActions(ArchiveScriptTest test) {
   const auto network = test == ArchiveScriptTest::InvalidNetwork
       ? "method=setnetworks&networks=I2P%2Cwrong;"
       : "method=setnetworks&networks=I2P%2C+public%2CTOR%2C%2C;";
+  const auto scriptAttributes = test == ArchiveScriptTest::InvalidAttribute
+      ? "method=setdownloadattribute&name=displayName&value=Archive+label&name=completedOn&value=%2B-1;"
+      : "method=setdownloadattribute&name=displayName&value=Archive+label&name=userComment&value=Note+%23+1"
+        "&name=completedOn&value=%2B1790000123&name=uploadSpeedLimit&value=-1"
+        "&name=downloadSpeedLimit&value=250000;";
   const auto clear = test == ArchiveScriptTest::ClearNetworks ? ";method=setnetworks&networks=" : "";
   const std::string script = test == ArchiveScriptTest::MissingProvider ? R"(javascript("true"))"
-      : std::string(R"(PlUgIn("simpleapi+,)") + network
+      : std::string(R"(PlUgIn("simpleapi+,)") + network + scriptAttributes
           + "method=ADDTAG&tag=Cascade&hash=ignore;method=removetag&tag=Cascade+done;"
           + "method=addtag&tag=From+script%20%26%20x%3By%3Dz;" + tail + clear + R"("))";
   const auto settings = "d7:eos.scr" + encode(script) + "5:pp.32i"
@@ -430,7 +436,8 @@ void verifyArchiveScriptActions(ArchiveScriptTest test) {
     require(restored.has_value() != recovery && storage::hasPendingArchiveRestore(*lease) == recovery,
         "Archive script effects follow the restore transaction");
     const auto failed = test == ArchiveScriptTest::FailedCommand || test == ArchiveScriptTest::MissingProvider
-        || test == ArchiveScriptTest::DisabledPlugin || test == ArchiveScriptTest::InvalidNetwork;
+        || test == ArchiveScriptTest::DisabledPlugin || test == ArchiveScriptTest::InvalidNetwork
+        || test == ArchiveScriptTest::InvalidAttribute;
     require(warnings.size() == (failed ? 1 : 0)
         && (!failed || warnings.front().message.starts_with("Script on tag Script failed.")),
         "Report the affected tag once for a failed script");
@@ -444,7 +451,7 @@ void verifyArchiveScriptActions(ArchiveScriptTest test) {
   const auto tags = core::readSavedDownloadTags(finalTags);
   require(tags && tags->issues.empty(), "Read the tag configuration after script replay");
   const auto find = [&](std::string_view name) {
-    return std::ranges::find_if(tags->tags, [&](const auto& row) { return row.rawName == name; });
+    return std::ranges::find_if(tags->tags, [&](const auto& tag) { return tag.rawName == name; });
   };
   const auto member = [&](std::string_view name) {
     const auto found = find(name);
@@ -452,6 +459,7 @@ void verifyArchiveScriptActions(ArchiveScriptTest test) {
   };
   const bool completed = test == ArchiveScriptTest::Enabled || recovery || test == ArchiveScriptTest::ClearNetworks;
   const bool ran = completed || test == ArchiveScriptTest::FailedCommand;
+  const bool changedFirstAttribute = ran || test == ArchiveScriptTest::InvalidAttribute;
   require(member("Script") && member("Cascade") == ran && member("Cascade done") == ran
       && member("From script & x;y=z") == ran, "Apply script membership and its FIFO cascade");
   require(member("Victim") != completed
@@ -462,9 +470,31 @@ void verifyArchiveScriptActions(ArchiveScriptTest test) {
   require(networks && networks->type == core::Node::Type::List, "Read the restored network list");
   const auto encodedNetworks = core::encodeValue(*networks);
   const auto expectedNetworks = test == ArchiveScriptTest::ClearNetworks ? "le" :
-      ran ? "l3:I2P6:Public3:Tore" : "l6:Publice";
+      changedFirstAttribute ? "l3:I2P6:Public3:Tore" : "l6:Publice";
   require(encodedNetworks && *encodedNetworks == expectedNetworks,
       "Retain valid script network changes and leave the network list intact on invalid input");
+  const auto* display = attributes ? attributes->find("displayname") : nullptr;
+  require(changedFirstAttribute ? display && display->bytes == "Archive label" : !display,
+      "Retain display names applied before a script error");
+  const auto* comment = attributes ? attributes->find("comment") : nullptr;
+  const auto* completion = attributes ? attributes->find("complt") : nullptr;
+  if (ran) {
+    constexpr std::int64_t CompletedMillis = 1790000123000;
+    const auto* parameters = attributes->find("parameters");
+    const auto* parameter = parameters ? parameters->find("stats.download.completed.time") : nullptr;
+    require(comment && comment->bytes == "Note # 1" && completion && completion->integer == CompletedMillis
+        && parameter && parameter->integer == CompletedMillis, "Save the user comment and both completion fields");
+    const auto inventory = core::Document::parse(read(root / "downloads.config"));
+    const auto* downloads = inventory ? inventory->find("downloads") : nullptr;
+    require(downloads && downloads->children.size() == 1, "Read the restored inventory after attribute edits");
+    const auto& restored = downloads->children.front();
+    const auto* upload = restored.find("maxul");
+    const auto* download = restored.find("maxdl");
+    require(upload && upload->integer == -1 && download && download->integer == 250000,
+        "Save the script rate limits in the restored inventory");
+  } else {
+    require(!comment && !completion, "Keep subsequent attributes untouched after a failed script command");
+  }
   require(finalTags.contains(encode(script)) && !std::filesystem::exists(source),
       "Retain the script definition and retire the restored archive");
 }
@@ -1328,7 +1358,7 @@ int main(int argc, char** argv) try {
   verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::InventoryPublished, false);
   for (const auto test : {ArchiveScriptTest::Enabled, ArchiveScriptTest::Disabled, ArchiveScriptTest::FailedCommand,
       ArchiveScriptTest::MissingProvider, ArchiveScriptTest::DisabledPlugin, ArchiveScriptTest::Recovery,
-      ArchiveScriptTest::ClearNetworks, ArchiveScriptTest::InvalidNetwork}) {
+      ArchiveScriptTest::ClearNetworks, ArchiveScriptTest::InvalidNetwork, ArchiveScriptTest::InvalidAttribute}) {
     verifyArchiveScriptActions(test);
   }
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,
