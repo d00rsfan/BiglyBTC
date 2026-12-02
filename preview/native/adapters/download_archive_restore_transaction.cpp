@@ -1259,19 +1259,26 @@ std::expected<void, Error> restoreArchivedDownload(const ProfileLease& lease, co
     plan.tags = Image{tagEdit->original ? fileop::digest(tagEdit->original->document().originalBytes()) : std::string{},
         std::move(tagEdit->after)};
     plan.tagMoves = std::move(tagEdit->moves);
+    const bool hostRequested = std::ranges::find(tagEdit->tracker, ArchiveTrackerAction::Host) != tagEdit->tracker.end();
+    const auto canHost = [&] {
+      if (!hostRequested) { return false; }
+      const auto state = EncodedDocument::parse(*plan.state.data, compatibleConfigLimits());
+      const auto* attributes = state ? state->document().find("attributes") : nullptr;
+      const auto* networks = attributes ? attributes->find("networks") : nullptr;
+      return networks && networks->type == Node::Type::List && networks->children.size() == 1
+          && networks->children.front().type == Node::Type::Bytes && networks->children.front().bytes == "Public";
+    }();
+    if (hostRequested && !canHost && tagWarnings) {
+      tagWarnings->push_back({ErrorCode::Unsupported, "Hosting requires an explicitly Public saved torrent"});
+    }
     for (const auto action : tagEdit->tracker) {
-      if (action == ArchiveTrackerAction::Host) {
-        const auto state = EncodedDocument::parse(*plan.state.data, compatibleConfigLimits());
-        const auto* attributes = state ? state->document().find("attributes") : nullptr;
-        const auto* networks = attributes ? attributes->find("networks") : nullptr;
-        if (!networks || networks->type != Node::Type::List || networks->children.size() != 1
-            || networks->children.front().type != Node::Type::Bytes || networks->children.front().bytes != "Public") {
-          if (tagWarnings) { tagWarnings->push_back({ErrorCode::Unsupported, "Hosting requires an explicitly Public saved torrent"}); }
-          continue;
-        }
-      }
+      if (action == ArchiveTrackerAction::Host && !canHost) { continue; }
       try {
         plan.tracker = prepareTrackerImage(lease, hash, action, tracker);
+        if (tracker && action == ArchiveTrackerAction::Publish) {
+          // Java inserts the tracker tier during Host even if Publish already owns the row.
+          tracker->addAnnounceAfterPublish = canHost;
+        }
       } catch (const Error& error) {
         if (tagWarnings) { tagWarnings->push_back(error); }
       }

@@ -34,6 +34,7 @@ struct ArchiveLifecycleStart {
 struct ArchiveTrackerChange {
   std::string before;
   std::string after;
+  bool addAnnounceAfterPublish = false;
 };
 
 // Runs on the serial profile owner. On interruption the exact intent can be

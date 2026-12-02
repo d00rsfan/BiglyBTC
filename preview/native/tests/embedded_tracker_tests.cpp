@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "embedded_tracker.hpp"
+#include "download_archive.hpp"
 #include "saved_sharing_service.hpp"
+#include "tag_manager_startup.hpp"
 #include "tracker_protocol.hpp"
 #include "biglybtc/bencode.hpp"
 #include <QCryptographicHash>
@@ -106,6 +108,60 @@ extern "C" int __wrap_fsync(int fd){if(failSync&&++syncCalls==failSync){errno=EI
 class EmbeddedTrackerTests final:public QObject {
  Q_OBJECT
 private slots:
+ void archivePublishThenHostKeepsPublishAndOffersTheOwnedAnnounce_data() {
+  QTest::addColumn<bool>("addAnnounce");
+  QTest::newRow("owned-announce") << true;
+  QTest::newRow("saved-setting-disabled") << false;
+ }
+ void archivePublishThenHostKeepsPublishAndOffersTheOwnedAnnounce() {
+  QFETCH(bool,addAnnounce);
+  Profile area(false);
+  auto owner=service(area);
+  QVERIFY(owner->configure(*area.lease,501,{"127.0.0.1",0},{}));
+  auto settings=storage::ConfigFile::load(*area.lease,"biglybt.config");
+  QVERIFY(settings&&settings->document().replaceValue("Tracker Host Add Our Announce URLs",addAnnounce?"i1e":"i0e"));
+  QVERIFY(settings->save(*area.lease));
+
+  const auto hash=core::TorrentHash::parse(area.hash);
+  QVERIFY(hash);
+  const auto hashValue=b(QByteArray::fromStdString(area.hash));
+  QVERIFY(QDir().mkpath(area.path+"/active")&&QDir().mkpath(area.path+"/dlarchive"));
+  auto state=document(bytes(area.metadataFile));
+  QVERIFY(state.replaceValue("attributes","d8:networksl6:Publicee"));
+  QVERIFY(state.replaceValue("announce",b("http://127.0.0.1:1/announce").toStdString()));
+  write(area.path+"/dlarchive/"+QString::fromStdString(hash->hex())+".dat",QByteArray::fromStdString(state.serialize()));
+  write(area.path+"/downloads.config","d9:downloadslee");
+  const auto row=dict({{"save_dir",b(area.root.path().toUtf8())},{"save_file",b("owned.bin")},{"state","i70e"},
+      {"torrent",b(area.metadataFile.toUtf8())},{"torrent_hash",hashValue}});
+  const auto stub=dict({{"gm",row},{"hash",hashValue},{"t","l7:Publish4:Hoste"}});
+  write(area.path+"/dlarchive.config",dict({{"stubs","l"+stub+"e"}}));
+  write(area.path+"/tag.config","d1:3d1:1d1:cd7:pp.8192i1ee1:n7:Publish1:olee"
+      "1:2d1:cd7:pp.4096i1ee1:n4:Host1:oleeee");
+
+  const auto mode=storage::TagManagerStartupMode::capture(*area.lease);
+  QVERIFY(mode);
+  std::optional<storage::ArchiveTrackerChange> receipt;
+  const auto restored=storage::restoreArchivedDownload(*area.lease,*hash,{},nullptr,&*mode,false,nullptr,nullptr,&receipt);
+  QVERIFY2(restored,restored ? "" : restored.error().message.c_str());
+  QVERIFY(receipt&&receipt->addAnnounceAfterPublish);
+  const auto accepted=owner->acceptArchiveTrackerChange(*area.lease,501,*hash,*receipt,{});
+  QVERIFY2(accepted,accepted ? "" : accepted.error().message.c_str());
+  const auto catalog=owner->catalog(*area.lease,501);
+  QVERIFY(catalog&&catalog->rows.size()==1&&catalog->rows.front().published&&!catalog->rows.front().serving);
+  QCOMPARE(catalog->listener.running,addAnnounce);
+  const auto url=owner->libraryHostAnnounce(*area.lease,501,*hash);
+  QVERIFY(url&&url->has_value()==addAnnounce);
+  if(addAnnounce){
+    QVERIFY(catalog->listener.endpoint);
+    QCOMPARE(**url,catalog->listener.endpoint->httpAnnounceUrl);
+    const auto reply=exchange(area,*owner,catalog->listener.endpoint->port,
+        announce(area.hash,std::string(20,'a'),31331));
+    QVERIFY(body(reply).find("failure reason"));
+  }
+  QVERIFY(owner->remove(*area.lease,501,catalog->rows.front().key,{}));
+  const auto withdrawn=owner->libraryHostAnnounce(*area.lease,501,*hash);
+  QVERIFY(withdrawn&&!*withdrawn);
+ }
  void rawBinaryCodecAndMalformedRequests_data(){
   QTest::addColumn<QByteArray>("request");QTest::addColumn<bool>("valid");const std::string hash("\0+%\xff" "abcdefghijklmnop",20),peer("\0+%\xfe" "0123456789abcdef",20);const auto good=announce(hash,peer,1234);
   QTest::newRow("raw-binary-and-percent-plus")<<good<<true;QTest::newRow("dictionary-no-peer-id")<<announce(hash,peer,1234,"started",1,0,0,"&compact=0&no_peer_id=1")<<true;QTest::newRow("multi-scrape")<<http("/scrape?info_hash="+encoded(hash)+"&info_hash="+encoded(std::string(20,'z'))) <<true;

@@ -671,6 +671,10 @@ void verifyArchiveTrackerActions(ArchiveTrackerTest test) {
       const auto changes = test != ArchiveTrackerTest::Existing && test != ArchiveTrackerTest::Disabled;
       require(change.has_value() == changes && (!change || (change->before == trackerBefore && change->after == read(trackerPath))),
           "Return the exact accepted tracker change");
+      if (change) {
+        require(change->addAnnounceAfterPublish == (test == ArchiveTrackerTest::PublishFirst),
+            "Preserve the Host announce action when a preceding Publish owns the tracker row");
+      }
       require(warnings.size() == (test == ArchiveTrackerTest::Private ? 1 : 0), "Report private Host refusal while allowing Publish");
     }
   }
