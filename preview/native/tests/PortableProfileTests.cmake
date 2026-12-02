@@ -73,6 +73,17 @@ function(biglybtc_profile_workflow_tests profile_target with_torrent_intake)
   endforeach()
 endfunction()
 
+function(biglybtc_add_torrent_intake_dialog_test)
+  add_executable(biglybtc-torrent-intake-dialog-tests
+    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/torrent_intake_dialog_tests.cpp")
+  set_target_properties(biglybtc-torrent-intake-dialog-tests PROPERTIES AUTOMOC ON)
+  target_link_libraries(biglybtc-torrent-intake-dialog-tests PRIVATE biglybtc_ui Qt6::Test)
+  target_compile_options(biglybtc-torrent-intake-dialog-tests PRIVATE ${BIGLYBTC_WARNINGS})
+  add_test(NAME torrent-intake-file-options-ui COMMAND biglybtc-torrent-intake-dialog-tests ${ARGN})
+  set_tests_properties(torrent-intake-file-options-ui PROPERTIES TIMEOUT 120
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS "unit;ui;intake")
+endfunction()
+
 function(biglybtc_add_portable_torrent_creator_test engine_target)
   add_executable(biglybtc-portable-torrent-creator-tests
     "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/portable_torrent_creator_tests.cpp")
