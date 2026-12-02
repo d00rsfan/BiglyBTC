@@ -534,19 +534,20 @@ void applyScriptAttributes(const ProfileLease& lease, std::string_view archivedS
     } else if (name == "pluginoption") {
       auto [plugin,enable]=scriptPluginAnnounce(lease,archivedState,value);
       options.pluginAnnounces.insert_or_assign(std::move(plugin),enable);
-    } else if (name == "torrentname") {
+    } else if (name == "torrentname" || name == "savepath") {
 #ifdef _WIN32
       constexpr char pathListSeparator=';';
 #else
       constexpr char pathListSeparator=':';
 #endif
-      require(!value.contains(pathListSeparator),ErrorCode::UnsafePath,"The archived torrent name contains a path separator");
+      require(!value.contains(pathListSeparator),ErrorCode::UnsafePath,"The archived name contains a path separator");
       const auto conversion=readOriginalFilenameConversions(lease);
       if (!conversion) { throw conversion.error(); }
       auto stem=compat::originalFilenameComponent(value,*conversion);
-      require(stem.has_value(),ErrorCode::UnsafePath,"The original torrent name is unsafe");
+      require(stem.has_value(),ErrorCode::UnsafePath,"The original download name is unsafe");
       require(actions.size()<MaximumArchivePostRestoreActions,ErrorCode::InvalidFormat,"Too many archive tag actions");
-      actions.emplace_back(ArchiveMetainfoRename{std::move(*stem)});
+      if (name=="torrentname") { actions.emplace_back(ArchiveMetainfoRename{std::move(*stem)}); }
+      else { actions.emplace_back(ArchiveDataRename{std::move(*stem)}); }
     } else {
       throw Error{ErrorCode::Unsupported, "Archived Simple API download attribute is unavailable"};
     }

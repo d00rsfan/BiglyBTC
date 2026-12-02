@@ -40,6 +40,8 @@ struct FileOperationRequest {
   std::optional<std::string> postSkipIntentEncoding{};
   // The original file link command updates the save root for a single-file torrent.
   bool updateSingleFileSaveRoot = false;
+  // Requested original save name, before applying the incomplete-file suffix.
+  std::optional<std::filesystem::path> saveRootName{};
 };
 struct FileOperationEntry {
   std::size_t index = 0;
@@ -153,5 +155,8 @@ std::expected<void,Error> recoverArchiveTagRelocation(const ProfileLease&,const 
     const std::filesystem::path& destinationParent);
 std::expected<void,Error> recoverArchiveFileMapping(const ProfileLease&,const core::TorrentHash&,
     std::size_t index,const std::filesystem::path& destination,bool updateSingleFileSaveRoot);
+std::expected<void,Error> recoverArchiveDataRename(const ProfileLease&,const core::TorrentHash&,const std::filesystem::path& name);
+std::filesystem::path originalRenamedFile(const std::filesystem::path& source,const std::filesystem::path& name,
+    const core::Node* attributes);
 }
 }

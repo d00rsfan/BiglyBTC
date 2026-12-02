@@ -156,6 +156,10 @@ bool hasMetainfoRenames(const std::vector<ArchivePostRestoreAction>& moves) {
   return std::ranges::any_of(moves, [](const auto& step) { return std::holds_alternative<ArchiveMetainfoRename>(step); });
 }
 
+bool hasDataRenames(const std::vector<ArchivePostRestoreAction>& moves) {
+  return std::ranges::any_of(moves, [](const auto& step) { return std::holds_alternative<ArchiveDataRename>(step); });
+}
+
 std::string encodeTagMoves(const std::vector<ArchivePostRestoreAction>& moves) {
   std::string out = "l";
   for (const auto& step : moves) {
@@ -169,6 +173,10 @@ std::string encodeTagMoves(const std::vector<ArchivePostRestoreAction>& moves) {
     }
     if (const auto* rename=std::get_if<ArchiveMetainfoRename>(&step)) {
       out+="d12:metainfoName"+bytes(rename->stem)+'e';
+      continue;
+    }
+    if (const auto* rename=std::get_if<ArchiveDataRename>(&step)) {
+      out+="d8:dataName"+bytes(rename->name)+'e';
       continue;
     }
     const auto& file = std::get<ArchiveFileAction>(step);
@@ -186,6 +194,12 @@ std::vector<ArchivePostRestoreAction> decodeTagMoves(const Node& root) {
   std::vector<ArchivePostRestoreAction> steps;
   steps.reserve(moves->children.size());
   for (const auto& move : moves->children) {
+    if (const auto* name=move.find("dataName")) {
+      require(move.children.size()==2&&name->type==Node::Type::Bytes&&!name->bytes.empty()&&name->bytes.size()<=255,
+          ErrorCode::InvalidFormat,"Invalid archive save name");
+      steps.emplace_back(ArchiveDataRename{std::string(name->bytes)});
+      continue;
+    }
     if (const auto* name=move.find("metainfoName")) {
       require(move.children.size()==2&&name->type==Node::Type::Bytes&&!name->bytes.empty()&&name->bytes.size()<=255,
           ErrorCode::InvalidFormat,"Invalid archive metainfo name");
@@ -328,6 +342,7 @@ std::string encode(const Plan& plan) {
   }
   if (plan.metainfo) { return out+(plan.metainfo->configuredDirectory?"7:versioni6ee":"7:versioni5ee"); }
   if (plan.operation == Operation::Discard) { return out + "7:versioni4ee"; }
+  if (hasDataRenames(plan.tagMoves)) { return out + "7:versioni18ee"; }
   if (hasMetainfoRenames(plan.tagMoves)) { return out + "7:versioni17ee"; }
   if (hasFilePathActions(plan.tagMoves)) { return out + "7:versioni16ee"; }
   if (hasFileActions(plan.tagMoves)) { return out + "7:versioni15ee"; }
@@ -378,7 +393,7 @@ Plan decode(const std::string& encoded) {
   require(document.has_value(), ErrorCode::InvalidFormat, "Archive restore journal is incomplete or unreadable");
   const auto& root = document->root();
   const auto* version = root.find("version");
-  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 17, ErrorCode::Unsupported,
+  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 18, ErrorCode::Unsupported,
       "Unknown archive restore journal version");
   const auto hash = core::TorrentHash::parse(value(root, "hash"));
   require(hash && hash->bytes().size() == 20, ErrorCode::InvalidFormat, "Invalid restore journal torrent identity");
@@ -1270,6 +1285,22 @@ void runArchiveFileAction(const ProfileLease& lease, const core::TorrentHash& ha
 
 #include "download_archive_metainfo_move.inc"
 
+void applyArchiveFileMapping(const ProfileLease& lease,const core::TorrentHash& hash,std::size_t index,
+    const fs::path& source,const fs::path& target,bool singleFile,const std::optional<fs::path>& saveRootName={}) {
+  if (source==target) { return; }
+  const auto existing=fileop::inspect(target);
+  const auto kind=existing&&!fileop::isOwnedPayloadAlias(source,fileop::inspect(source),target,existing)
+      ? FileOperationKind::RetargetFile : FileOperationKind::MoveFile;
+  FileOperationRequest request{hash,kind};
+  request.fileIndex=index;
+  request.fileDestination=target;
+  request.updateSingleFileSaveRoot=singleFile;
+  request.saveRootName=saveRootName;
+  auto prepared=take(prepareFileOperation(lease,request));
+  const auto approval=take(confirmFileOperation(prepared,prepared.preview().approvalScopeDigest,false));
+  static_cast<void>(take(applyFileOperation(lease,std::move(prepared),approval)));
+}
+
 void runArchiveFilePathAction(const ProfileLease& lease, const core::TorrentHash& hash, const ArchiveFilePathAction& step) {
   require(!hasPendingMetainfoMove(lease.directoryHandle()) && !hasPendingOriginalCompaction(lease), ErrorCode::Conflict,
       "Another storage transaction conflicts with the archive file path");
@@ -1289,18 +1320,40 @@ void runArchiveFilePathAction(const ProfileLease& lease, const core::TorrentHash
   const auto saved = restoredDownloadRow(restoredInventory(lease).document(), hash).saved;
   const auto root = take(resolveOriginalSaveRoot(saved, layout));
   const auto paths = take(readOriginalFileMapping(root, layout, state.document().find("attributes")));
-  if (paths[step.index] == target) { return; }
-  const auto existing = fileop::inspect(target);
-  const auto& original = paths[step.index];
-  const auto kind = existing && !fileop::isOwnedPayloadAlias(original,fileop::inspect(original),target,existing)
-      ? FileOperationKind::RetargetFile : FileOperationKind::MoveFile;
-  FileOperationRequest request{hash, kind};
-  request.fileIndex = step.index;
-  request.fileDestination = target;
-  request.updateSingleFileSaveRoot = !layout.multifile;
-  auto prepared = take(prepareFileOperation(lease, request));
-  const auto approval = take(confirmFileOperation(prepared, prepared.preview().approvalScopeDigest, false));
-  static_cast<void>(take(applyFileOperation(lease, std::move(prepared), approval)));
+  applyArchiveFileMapping(lease,hash,step.index,paths[step.index],target,!layout.multifile);
+}
+
+void runArchiveDataRename(const ProfileLease& lease,const core::TorrentHash& hash,const ArchiveDataRename& step) {
+  require(!hasPendingMetainfoMove(lease.directoryHandle())&&!hasPendingOriginalCompaction(lease),ErrorCode::Conflict,
+      "Another storage transaction conflicts with the archive save name");
+  const auto leaf=platform::pathFromUtf8(step.name);
+  require(!leaf.empty()&&leaf==leaf.filename()&&leaf!="."&&leaf!="..",ErrorCode::UnsafePath,"Invalid archive save name");
+  if (hasPendingFileOperation(lease)) {
+    take(recoverArchiveDataRename(lease,hash,leaf));
+    return;
+  }
+  const auto store=take(TorrentStateStore::open(lease));
+  const auto state=take(store.load(lease,hash));
+  require(!state.recoveredBackup(),ErrorCode::Conflict,"Restored save name requires the primary torrent state");
+  const auto layout=take(readOriginalLayout(lease,state.document()));
+  const auto saved=restoredDownloadRow(restoredInventory(lease).document(),hash).saved;
+  const auto root=take(resolveOriginalSaveRoot(saved,layout));
+  const auto parent=platform::pathFromUtf8(root.saveDirectory);
+  if (!layout.multifile) {
+    const auto* attributes=state.document().find("attributes");
+    const auto paths=take(readOriginalFileMapping(root,layout,attributes));
+    const auto& source=paths.front();
+    const auto target=originalRenamedFile(source,leaf,attributes);
+    fileop::pathShape(target);
+    applyArchiveFileMapping(lease,hash,0,source,target,true,leaf);
+    return;
+  }
+  if (step.name==*root.saveFile) { return; }
+  FileOperationRequest request{hash,FileOperationKind::Relocate,parent};
+  request.saveRootName=leaf;
+  auto prepared=take(prepareFileOperation(lease,request));
+  const auto approval=take(confirmFileOperation(prepared,prepared.preview().approvalScopeDigest,false));
+  static_cast<void>(take(applyFileOperation(lease,std::move(prepared),approval)));
 }
 
 std::optional<Error> runArchiveTagMove(const ProfileLease& lease, const TagMoveJournal& moves,
@@ -1321,6 +1374,10 @@ std::optional<Error> runArchiveTagMove(const ProfileLease& lease, const TagMoveJ
       require(!hasPendingFileOperation(lease)&&!hasPendingOriginalCompaction(lease),ErrorCode::Conflict,
           "An unrelated payload operation conflicts with the archive metainfo rename");
       return runMetainfoMove(lease,moves.hash,{},observer,MetainfoRenameIntent{rename->stem,moves.next});
+    }
+    if (const auto* rename=std::get_if<ArchiveDataRename>(&action)) {
+      runArchiveDataRename(lease,moves.hash,*rename);
+      return std::nullopt;
     }
     const auto& step = std::get<ArchiveTagMove>(action);
     require(!hasPendingOriginalCompaction(lease), ErrorCode::Conflict, "A storage conversion conflicts with the archive tag move");

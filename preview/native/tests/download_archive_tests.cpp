@@ -1141,6 +1141,113 @@ void verifyArchiveFilePath(ArchivePathTest test) {
   require(policy && policy->front() == compat::FilePolicy{false, 3}, "Apply the following original priority action");
 }
 
+enum class ArchiveSaveNameTest { SingleSuffix, SingleOccupied, SingleRecovered, Folder, FolderCollision, FolderRecovered, FolderCheckpointed };
+
+void interruptArchiveRenameAtInventory(storage::FileOperationStage stage) {
+  if (stage==storage::FileOperationStage::InventoryPublished) { throw std::runtime_error("Interrupted save rename"); }
+}
+
+void verifyArchiveSaveName(ArchiveSaveNameTest test) {
+  QTemporaryDir work;
+  require(work.isValid(),"Create the isolated archive save name fixture");
+  const std::filesystem::path base(work.path().toStdU16String());
+  const auto profile=base/"profile";
+  const auto data=base/"data";
+  const bool multi=test!=ArchiveSaveNameTest::SingleSuffix&&test!=ArchiveSaveNameTest::SingleRecovered&&test!=ArchiveSaveNameTest::SingleOccupied;
+  const bool collision=test==ArchiveSaveNameTest::FolderCollision;
+  const bool retarget=test==ArchiveSaveNameTest::SingleOccupied;
+  const bool nested=test==ArchiveSaveNameTest::SingleRecovered||test==ArchiveSaveNameTest::FolderRecovered;
+  const bool checkpointed=test==ArchiveSaveNameTest::FolderCheckpointed;
+  const auto oldRoot=data/(multi?"bundle":"first.bin");
+  const auto newName=multi?"renamed":"renamed.bin";
+  const auto newRoot=data/(multi?"renamed":"renamed.bin.part");
+  const auto source=multi?oldRoot/"first.bin":data/"first.bin.part";
+  const auto target=multi?newRoot/"first.bin":newRoot;
+  const auto linked=multi?data/"independent.bin":source;
+  for (const auto& directory:{profile/"active",profile/"dlarchive",source.parent_path()}) {
+    std::filesystem::create_directories(directory);
+  }
+  write(source,"payload");
+  if (retarget) { write(target,"foreign"); }
+  if (multi) {
+    std::filesystem::create_directories(newRoot);
+    write(linked,"second");
+    write(oldRoot/"untracked.txt","old extras");
+    write(newRoot/"untracked.txt","new extras");
+    if (collision) { write(target,"occupier"); }
+  }
+  const auto relative=multi?oldRoot/"second.bin":oldRoot;
+  const auto link=std::string(multi?"1\n":"0\n")+platform::pathToUtf8(relative)+'\n'+platform::pathToUtf8(linked);
+  const auto geometry=multi?
+      "5:filesld6:lengthi7e4:pathl9:first.bineed6:lengthi6e4:pathl10:second.bineee4:name6:bundle":
+      "6:lengthi7e4:name9:first.bin";
+  const auto info='d'+std::string(geometry)+"12:piece lengthi16384e6:pieces20:"+std::string(20,'p')+'e';
+  const auto state="d10:attributesd10:filelinks2l"+encode(link)+"e5:flagsi0e"+
+      (multi?"":"16:incompfilesuffix5:.part")+"10:parametersd8:dndflagsi0ee10:storetypesl1:L"+(multi?"1:L":"")+"ee4:info"+info+'e';
+  const auto document=core::Document::parse(state);
+  require(document.has_value(),"Read archive save name fixture identity");
+  const auto hash=storage::digestOriginalTorrentIdentity(*document).value().originalKey;
+  auto bytes=hash.bytes();
+  const auto id=encode({reinterpret_cast<const char*>(bytes.data()),bytes.size()});
+  const auto metadata=base/"fixture.torrent";
+  write(metadata,"d4:info"+info+'e');
+  write(profile/"dlarchive"/(hash.hex()+".dat"),state);
+  write(profile/"downloads.config","d9:downloadslee");
+  const auto row=std::string(multi?"d14:completedbytesi13e":"d14:completedbytesi7e")+"8:save_dir"+encode(platform::pathToUtf8(data))+"9:save_file"+encode(multi?"bundle":"first.bin")+
+      "5:statei70e7:torrent"+encode(platform::pathToUtf8(metadata))+"12:torrent_hash"+id+'e';
+  write(profile/"dlarchive.config","d5:stubsld2:gm"+row+"4:hash"+id+"1:tl6:Scripteeee");
+  const auto script=std::string(R"(plugin("simpleapi,method=setdownloadattribute&name=savepath&value=)")+
+      newName+R"(;method=setdownloadattribute&name=usercomment&value=updated"))";
+  write(profile/"tag.config","d1:3d1:1d1:cd7:eos.scr"+encode(script)+"5:pp.32i1ee1:n6:Script1:oleeee");
+  auto lease=storage::ProfileLease::acquire(profile);
+  require(lease.has_value(),"Open the archive save name profile");
+  const auto tags=storage::TagManagerStartupMode::capture(*lease);
+  require(tags.has_value(),"Load the save name assignment script");
+  interruptAfter=nested?storage::DownloadArchiveRestoreStage::TagMovesReady:storage::DownloadArchiveRestoreStage::TagMoveCompleted;
+  std::vector<storage::Error> warnings;
+  const auto restored=storage::restoreArchivedDownload(*lease,hash,{},nested||checkpointed?interruptRestore:nullptr,
+      &*tags,false,nullptr,&warnings);
+  require(bool(restored)==!(nested||checkpointed),restored?"Restore once before the simulated interruption":restored.error().message.c_str());
+  require(warnings.size()==std::size_t(collision),warnings.empty()?"Expected a destination collision":warnings.front().message.c_str());
+  if (nested) {
+    storage::FileOperationRequest request{hash,multi?storage::FileOperationKind::Relocate:storage::FileOperationKind::MoveFile};
+    request.saveRootName=newName;
+    if (multi) { request.destinationParent=data; }
+    else { request.fileIndex=0;request.fileDestination=target;request.updateSingleFileSaveRoot=true; }
+    auto prepared=storage::prepareFileOperation(*lease,request);
+    require(prepared.has_value(),prepared?"Prepare the saved rename":prepared.error().message.c_str());
+    auto confirmed=storage::confirmFileOperation(*prepared,prepared->preview().approvalScopeDigest,false);
+    require(confirmed.has_value(),"Confirm the scoped save rename fixture");
+    require(!storage::applyFileOperation(*lease,std::move(*prepared),*confirmed,interruptArchiveRenameAtInventory)&&
+        storage::hasPendingFileOperation(*lease)&&read(target)=="payload","Interrupt after publishing the new inventory");
+  }
+  if (nested||checkpointed) {
+    const auto recovered=storage::recoverArchiveRestore(*lease);
+    require(recovered&&*recovered,recovered?"Recover the archive save name":recovered.error().message.c_str());
+  }
+  require(!storage::hasPendingArchiveRestore(*lease)&&!storage::hasPendingFileOperation(*lease),"Retire both save rename journals");
+  require(collision||retarget?read(source)=="payload"&&read(target)==(retarget?"foreign":"occupier"):
+      read(target)=="payload"&&!std::filesystem::exists(source),
+      "Rename only the owned payload and preserve any conflicting file");
+  if (multi) {
+    require(read(linked)=="second"&&read(oldRoot/"untracked.txt")=="old extras"&&read(newRoot/"untracked.txt")=="new extras",
+        "Keep external links and unrelated contents of both folders");
+  }
+  const auto inventory=core::Document::parse(read(profile/"downloads.config"));
+  require(inventory&&inventory->find("downloads")&&inventory->find("downloads")->children.size()==1,"Read the renamed original row");
+  const auto& download=inventory->find("downloads")->children.front();
+  require(download.find("save_file")->bytes==platform::pathToUtf8((collision?oldRoot:newRoot).filename()),"Persist the renamed save root");
+  const auto published=core::Document::parse(read(profile/"active"/(hash.hex()+".dat")));
+  const auto* attributes=published?published->find("attributes"):nullptr;
+  require(attributes&&attributes->find("comment")&&attributes->find("comment")->bytes=="updated","Preserve the subsequent script action");
+  require(attributes->find("flags")->integer==(collision?0:8),"Suppress a subsequent automatic move of completed renamed data");
+  if (multi&&!collision) {
+    const auto* links=attributes->find("filelinks2");
+    const auto expected="1\n"+platform::pathToUtf8(newRoot/"second.bin")+'\n'+platform::pathToUtf8(linked);
+    require(links&&links->children.size()==1&&links->children.front().bytes==expected,"Rebase the original external file link");
+  }
+}
+
 void verifyArchiveTagMoves(TagMoveTest test) {
   QTemporaryDir work;
   require(work.isValid(), "Create the isolated archive tag move fixture");
@@ -1961,6 +2068,10 @@ int main(int argc, char** argv) try {
       ArchivePathTest::MultiMove, ArchivePathTest::MultiRetarget, ArchivePathTest::Sibling, ArchivePathTest::Oversized,
       ArchivePathTest::CompletedStep, ArchivePathTest::Nested, ArchivePathTest::Foreign, ArchivePathTest::SingleCase,
       ArchivePathTest::MultiCase, ArchivePathTest::InterruptedCase}) { verifyArchiveFilePath(test); }
+  for (const auto test:{ArchiveSaveNameTest::SingleSuffix,ArchiveSaveNameTest::SingleOccupied,ArchiveSaveNameTest::SingleRecovered,ArchiveSaveNameTest::Folder,
+      ArchiveSaveNameTest::FolderCollision,ArchiveSaveNameTest::FolderRecovered,ArchiveSaveNameTest::FolderCheckpointed}) {
+    verifyArchiveSaveName(test);
+  }
   for (const auto test : {ArchiveCategoryTest::Create, ArchiveCategoryTest::Existing, ArchiveCategoryTest::Clear,
       ArchiveCategoryTest::Recover, ArchiveCategoryTest::Foreign}) { verifyArchiveCategoryScript(test); }
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,
