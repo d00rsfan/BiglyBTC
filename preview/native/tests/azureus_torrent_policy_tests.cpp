@@ -17,7 +17,18 @@ using namespace biglybtc;namespace lt=libtorrent;namespace fs=std::filesystem;
 std::size_t assertions=0;
 void require(bool okay,const char* message){++assertions;if(!okay){throw std::runtime_error(message);}}
 std::string encode(const lt::entry& value){std::string out;lt::bencode(std::back_inserter(out),value);return out;}
-void write(const fs::path& path,const lt::entry& value){fs::create_directories(path.parent_path());std::ofstream stream(path,std::ios::binary|std::ios::trunc);stream<<encode(value);stream.flush();require(bool(stream),"Generated document write");}
+void write(const fs::path& path,const lt::entry& value){
+ fs::create_directories(path.parent_path());
+ auto staged=path;
+ staged+=".fixture-next";
+ std::ofstream stream(staged,std::ios::binary|std::ios::trunc);
+ stream<<encode(value);
+ stream.close();
+ require(bool(stream),"Generated document write");
+ // Saved state is replaced by name in the app, even for same-size changes.
+ // Publishing a new identity also works when two saves share a clock tick.
+ fs::rename(staged,path);
+}
 struct Fixture {
  fs::path root;lt::entry state{lt::entry::dictionary_type{}},config{lt::entry::dictionary_type{}},inventory{lt::entry::dictionary_type{}};
  std::optional<engine::AzureusTorrentTarget> target;std::optional<storage::ProfileLease> lease;
@@ -40,11 +51,12 @@ struct Fixture {
   save(true);auto held=storage::ProfileLease::acquire(root);require(bool(held),"Generated lease");lease=std::move(*held);
  }
  ~Fixture(){lease.reset();std::error_code ec;fs::remove_all(root,ec);}
+ void saveState(){write(root/"active"/(target->hash.hex()+".dat"),state);}
  void save(bool newIdentity=false){
   if(newIdentity||!target){lt::error_code ec;const auto bytes=encode(state);lt::torrent_info info(lt::span<const char>(bytes.data(),bytes.size()),ec,lt::from_span);require(!ec,"Generated metadata");auto doc=core::Document::parse(bytes);require(bool(doc),"Generated source");auto identity=storage::originalTorrentIdentityFromLibtorrent(*doc,info);require(bool(identity),"Generated full identity");target.emplace(engine::AzureusTorrentTarget{identity->originalKey,identity->full,17,44444,44444,false,false,false,{},31,std::make_shared<std::atomic<bool>>(true)});
    lt::entry row(lt::entry::dictionary_type{});row["torrent_hash"]=std::string(reinterpret_cast<const char*>(target->hash.bytes().data()),target->hash.bytes().size());row["torrent"]=platform::pathToUtf8(root/"active"/(target->hash.hex()+".dat"));row["save_dir"]=platform::pathToUtf8(root/"payload");row["save_file"]="generated.bin";row["state"]=0;row["persistent"]=1;inventory["downloads"]=lt::entry::list_type{row};
   }
-  write(root/"biglybt.config",config);write(root/"downloads.config",inventory);write(root/"active"/(target->hash.hex()+".dat"),state);
+  write(root/"biglybt.config",config);write(root/"downloads.config",inventory);saveState();
  }
 };
 void codec(){core::SharedUdpEndpoint origin{{8,8,8,8},6881,4};const auto encoded=engine::encodeAzureusPeer(51413,51414,6881,true);require(encoded=="51413;C;51414","Original tracker encoding");auto peer=engine::decodeAzureusPeer(encoded,1,origin);require(peer&&peer->tcp.port==51413&&peer->udpPort==51414&&peer->crypto&&!peer->seeding,"Original downloading value");
@@ -60,19 +72,19 @@ void policy(){Fixture f;auto made=engine::AzureusTorrentSources::create(*f.lease
  require(source.checkPeerDelivery(*f.target) == true, "DHT peer results are accepted by default");
  auto& trackerOptions = f.state["attributes"]["pluginoptions"]["azbpdhdtracker"];
  trackerOptions["enableannounce"] = 0;
- f.save();
+ f.saveState();
  require(allowed() && source.checkPeerDelivery(*f.target) == false,
      "Disabled plugin results leave Azureus lookup and publication enabled");
  trackerOptions["enableannounce"] = 1;
- f.save();
+ f.saveState();
  require(allowed() && source.checkPeerDelivery(*f.target) == true,
      "Re-enabled plugin results are delivered without changing source permission");
  trackerOptions["enableannounce"] = "invalid";
- f.save();
+ f.saveState();
  require(allowed() && source.checkPeerDelivery(*f.target) == false,
      "Malformed saved plugin options block peer delivery without disabling lookup");
  f.state["attributes"]["pluginoptions"].dict().erase("azbpdhdtracker");
- f.save();
+ f.saveState();
  auto wrong=*f.target;wrong.full.v1->front()^=std::byte{1};require(source.check(wrong)==false,"Memo remains bound to complete identity");
  f.state["attributes"]["peersources"]=lt::entry::list_type{lt::entry("Tracker")};f.save();require(!allowed(),"Disabled DHT source");
  f.state["attributes"]["peersources"]=lt::entry::list_type{lt::entry("DHT")};f.state["attributes"]["peersourcesdenied"]=lt::entry::list_type{lt::entry("DHT")};f.save();require(!allowed(),"Denied DHT source");f.state["attributes"].dict().erase("peersourcesdenied");

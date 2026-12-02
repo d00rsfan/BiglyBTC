@@ -1073,7 +1073,7 @@ void verifyArchiveFilePath(ArchivePathTest test) {
   namespace fs = std::filesystem;
   QTemporaryDir area;
   require(area.isValid(), "Create an isolated archive data path profile");
-  const fs::path base(area.path().toStdU16String());
+  const auto base = platform::pathFromUtf8(area.path().toUtf8().toStdString());
   const auto profile = base / "profile";
   const auto payload = base / "payload";
   const bool multi = test == ArchivePathTest::MultiMove || test == ArchivePathTest::MultiRetarget ||
@@ -1222,7 +1222,7 @@ void interruptArchiveRenameAtInventory(storage::FileOperationStage stage) {
 void verifyArchiveSaveName(ArchiveSaveNameTest test) {
   QTemporaryDir work;
   require(work.isValid(),"Create the isolated archive save name fixture");
-  const std::filesystem::path base(work.path().toStdU16String());
+  const auto base=platform::pathFromUtf8(work.path().toUtf8().toStdString());
   const auto profile=base/"profile";
   const auto data=base/"data";
   const bool multi=test!=ArchiveSaveNameTest::SingleSuffix&&test!=ArchiveSaveNameTest::SingleRecovered&&test!=ArchiveSaveNameTest::SingleOccupied;

@@ -655,10 +655,10 @@ std::expected<std::unique_ptr<OwnedI2pService>,storage::Error> OwnedI2pService::
 }
 std::expected<std::unique_ptr<OwnedI2pService>,storage::Error> OwnedI2pService::startStoppedSubscriptionDiscovery(
     const storage::ProfileLease&,const core::TorrentHash&,I2pServiceOptions,const storage::TagManagerStartupMode*) {
-  return std::unexpected(Error{Code::Unsupported,"The original I2P session is unavailable"});
+  return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"The original I2P session is unavailable"});
 }
 std::expected<std::uint64_t,storage::Error> OwnedI2pService::findStoppedSubscriptionAssociations(const core::TorrentHash&) {
-  return std::unexpected(Error{Code::Unsupported,"The original I2P session is unavailable"});
+  return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"The original I2P session is unavailable"});
 }
 void OwnedI2pService::updateSubscriptionSeeds(std::span<const core::TorrentHash>,const engine::HeldSubscriptionSeedResolver&) {}
 std::expected<void,storage::Error> OwnedI2pService::addMagnet(const engine::PendingMagnet&){return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"I2P metadata provider unavailable"});}
