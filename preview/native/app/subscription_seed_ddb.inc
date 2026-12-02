@@ -56,6 +56,11 @@ bool Owner::subscriptionPresenceReadPermit(std::size_t lane,std::string_view key
   const auto seed=search::readSavedSubscriptionSeed(*lease,access,{hash.data(),hash.size()},
       search::SubscriptionSeedKey::Publication,search::SubscriptionSeedNetwork::Public,creation);
   *accepted=seed&&bool(*seed)&&(**seed).metainfo.presence.has_value();
+  if (!*accepted) {
+   const auto singleton=search::readSavedSingletonSubscriptionPresence(*lease,access,{hash.data(),hash.size()},
+       search::SubscriptionSeedNetwork::Public,0);
+   *accepted=singleton&&bool(*singleton);
+  }
   return Broker::Data{};
  },[callback]{(*callback)(false);});
 }
@@ -522,14 +527,23 @@ void Owner::subscriptionPresenceTick() {
     if (!permitted) { return std::unexpected(permitted.error()); }
     const auto seed=search::readSavedSubscriptionSeed(*lease,access,{hash.data(),hash.size()},
         search::SubscriptionSeedKey::Publication,search::SubscriptionSeedNetwork::Public,creation);
-    if (!seed||!*seed||!(**seed).metainfo.presence) { return Broker::Data{}; }
-    const auto& presence=*(**seed).metainfo.presence;
-    auto value=search::encodeSubscriptionPresence(presence,nonce);
-    if (!value) { return Broker::Data{}; }
+    std::string key,value;
+    if (seed&&*seed&&(**seed).metainfo.presence) {
+     const auto& presence=*(**seed).metainfo.presence;
+     auto wire=search::encodeSubscriptionPresence(presence,nonce);
+     if (!wire) { return Broker::Data{}; }
+     key.assign(presence.dhtKey.data(),presence.dhtKey.size());
+     value=std::move(*wire);
+    } else {
+     auto singleton=search::readSavedSingletonSubscriptionPresence(*lease,access,{hash.data(),hash.size()},
+         search::SubscriptionSeedNetwork::Public,nonce);
+     if (!singleton||!*singleton) { return Broker::Data{}; }
+     key.assign((**singleton).dhtKey.data(),(**singleton).dhtKey.size());
+     value=std::move((**singleton).wire);
+    }
     auto version=versions->next(QDateTime::currentMSecsSinceEpoch());
     if (!version) { return std::unexpected(version.error()); }
-    const std::string key(presence.dhtKey.data(),presence.dhtKey.size());
-    prepared->emplace(PreparedPresence{key,std::move(*value),*version});
+    prepared->emplace(PreparedPresence{std::move(key),std::move(value),*version});
     return Broker::Data{};
    },[this]{subscriptionPresencePending_=false;});
    if (accepted) {

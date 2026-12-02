@@ -167,6 +167,24 @@ void checkSingletonSubscriptionPublications() {
         "Subscribe through the shared catalogue");
     const auto subscribed=search::parseSubscriptionIndex(read(root/"subscriptions.config"));
     require(subscribed&&subscribed->rows.front().subscribed,"Keep the explicit subscription choice");
+    using Network=search::SubscriptionSeedNetwork;
+    const auto route=fixture.anonymous?Network::I2P:Network::Public;
+    const auto other=fixture.anonymous?Network::Public:Network::I2P;
+    const auto candidates=search::savedSubscriptionSeedCandidates(*lease,route,true);
+    const auto payloadCandidates=search::savedSubscriptionSeedCandidates(*lease,route);
+    require(candidates&&candidates->size()==1&&candidates->front().singleton&&payloadCandidates&&payloadCandidates->empty(),
+        "Advertise the subscribed singleton without registering a torrent payload");
+    const auto hash=std::string_view(candidates->front().hash.data(),candidates->front().hash.size());
+    const auto access=lease->sourceAccess();
+    require(bool(access),"Hold the original subscription source for publication");
+    const auto present=search::readSavedSingletonSubscriptionPresence(*lease,*access,hash,route,42);
+    const auto excluded=search::readSavedSingletonSubscriptionPresence(*lease,*access,hash,other,42);
+    const auto decoded=present&&*present?search::readSingletonSubscriptionPublication(hint,(**present).wire):
+        std::unexpected(search::SubscriptionSeedError::Malformed);
+    require(decoded&&*decoded==*publication&&expectedKey&&(**present).dhtKey==*expectedKey&&excluded&&!*excluded,
+        "Publish the original signed descriptor on its selected DHT route");
+    require(present&&*present&&(**present).wire[0]==(fixture.anonymous?'\1':'\0'),
+        "Encode both original plain and compressed publication formats");
     require(!search::DiscoveredSubscriptionPublication::parse(hint,wire),"Singleton descriptors cannot authorize a signed torrent body");
     ++hint.version;
     require(!search::readSingletonSubscriptionPublication(hint,wire),"Bind the singleton to the version requested");

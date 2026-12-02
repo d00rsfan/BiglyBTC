@@ -112,6 +112,12 @@ bool eligibleSubscriptionSeed(const core::Node& row,SubscriptionSeedNetwork netw
       &&integer(row,"is_anonymous",anonymous,anonymous,0);
 }
 
+bool eligibleSingletonPublication(const core::Node& row,SubscriptionSeedNetwork network) {
+  const int anonymous=network==SubscriptionSeedNetwork::I2P?1:0;
+  return row.find("sin_details")&&integer(row,"version",1,1,0)&&integer(row,"subscribed",1,1,0)
+      &&integer(row,"is_public",1,1,0)&&integer(row,"is_anonymous",anonymous,anonymous,0);
+}
+
 struct VersionedSeedAccess {
   std::filesystem::path& directory;
   std::shared_ptr<const StateDescriptor>& directoryHandle;
@@ -544,7 +550,7 @@ bool hasPendingI2pSubscriptionUpgrade(const storage::ProfileLease& lease) {
 }
 
 std::expected<std::vector<SavedSubscriptionSeedCandidate>,E> savedSubscriptionSeedCandidates(
-    const storage::ProfileLease& lease,SubscriptionSeedNetwork network) try {
+    const storage::ProfileLease& lease,SubscriptionSeedNetwork network,bool includeSingletonPublications) try {
   const auto access=lease.sourceAccess();
   const auto root=lease.directoryHandle();
   if(!access||!access->observationsAllowed()||subscriptionSeedWritePending(root)) {
@@ -565,12 +571,14 @@ std::expected<std::vector<SavedSubscriptionSeedCandidate>,E> savedSubscriptionSe
     const auto* hash=row.find("hash");
     if(!bytes(hash,20)||hash->bytes.size()!=20) { continue; }
     if(!seen.emplace(hash->bytes).second) { duplicates.emplace(hash->bytes); }
-    if(!eligibleSubscriptionSeed(row,network)) { continue; }
+    const bool singleton=includeSingletonPublications&&eligibleSingletonPublication(row,network);
+    if(!singleton&&!eligibleSubscriptionSeed(row,network)) { continue; }
     const auto* publicKey=row.find("public_key");
     if(!bytes(publicKey,49)||publicKey->bytes.size()<25) { continue; }
     SavedSubscriptionSeedCandidate seed{};
     std::ranges::copy(hash->bytes,seed.hash.begin());
     seed.publicKey=publicKey->bytes;
+    seed.singleton=singleton;
     const auto* popularity=row.find("pop");
     seed.popularity=popularity&&popularity->type==core::Node::Type::Integer?popularity->integer:-1;
     result.push_back(std::move(seed));
@@ -579,6 +587,87 @@ std::expected<std::vector<SavedSubscriptionSeedCandidate>,E> savedSubscriptionSe
   if(!stillNamed(root,*config)||subscriptionSeedWritePending(root)) { return std::unexpected(E::SourceChanged); }
   return result;
 } catch(const std::bad_alloc&) { return std::unexpected(E::Memory); }
+
+std::expected<std::optional<SavedSingletonSubscriptionPresence>,E> readSavedSingletonSubscriptionPresence(
+    const storage::ProfileLease& lease,const storage::ProfileSourceAccess& access,std::string_view publicationHash,
+    SubscriptionSeedNetwork network,std::int64_t publicationNonce) try {
+  using Missing=std::optional<SavedSingletonSubscriptionPresence>;
+  if (publicationHash.size()!=20) { return std::unexpected(E::Malformed); }
+  const auto root=lease.directoryHandle();
+  if (!lease.authorizesObservation(access)||subscriptionSeedWritePending(root)) { return std::unexpected(E::SourceChanged); }
+  const auto config=named(root,"subscriptions.config",MetaBytes);
+  if (!config) { return std::unexpected(config.error()); }
+  if (!config->present) { return Missing{}; }
+  const auto catalog=core::Document::parse(config->bytes,ConfigLimits);
+  const auto* rows=catalog?catalog->find("subs"):nullptr;
+  if (!rows||rows->type!=core::Node::Type::List||!unique(catalog->root())) { return std::unexpected(E::Malformed); }
+  if (rows->children.size()>4096) { return std::unexpected(E::Limit); }
+  const core::Node* selected=nullptr;
+  for (const auto& row:rows->children) {
+    const auto* hash=row.find("hash");
+    if (!bytes(hash,20)||hash->bytes!=publicationHash) { continue; }
+    if (selected) { return std::unexpected(E::Ambiguous); }
+    selected=&row;
+  }
+  if (!selected||!eligibleSingletonPublication(*selected,network)) { return Missing{}; }
+  const auto* singleton=selected->find("sin_details");
+  const auto* key=singleton->find("key");
+  const auto* publicKey=selected->find("public_key");
+  const auto* privateKey=selected->find("private_key");
+  if (!unique(*selected)||singleton->type!=core::Node::Type::Dictionary||!unique(*singleton)||
+      !bytes(key,4096,true)||!bytes(publicKey,49,true)||!bytes(privateKey,25,true)) { return std::unexpected(E::Malformed); }
+  if (std::ranges::any_of(rows->children,[&](const auto& candidate) {
+        if (&candidate==selected) { return false; }
+        const auto* other=candidate.find("sin_details");
+        const auto* otherKey=other?other->find("key"):nullptr;
+        return otherKey&&otherKey->type==core::Node::Type::Bytes&&otherKey->bytes==key->bytes;
+      })) { return std::unexpected(E::Ambiguous); }
+  const auto sid=QCryptographicHash::hash(QByteArrayView(key->bytes.data(),key->bytes.size()),QCryptographicHash::Sha1).first(10);
+  SubscriptionAssociationHint hint;
+  hint.version=1;
+  std::ranges::copy(sid,hint.shortId.begin());
+  const bool anonymous=network==SubscriptionSeedNetwork::I2P;
+  StateStamp directoryIdentity;
+  auto subs=subscriptionDirectory(lease,directoryIdentity);
+  if (!subs) { return std::unexpected(subs.error()); }
+  const auto body=named(subs->get(),sid.toHex().toUpper().toStdString()+".biglybt",MetaBytes);
+  if (!body) { return std::unexpected(body.error()); }
+  if (!body->present) { return Missing{}; }
+  const auto verified=verifySingletonSubscription(hint.shortId,body->bytes,privateKey->bytes,anonymous);
+  if (!verified||*verified!=publicKey->bytes) { return std::unexpected(E::Malformed); }
+
+  const auto stored=core::Document::parse(body->bytes,ConfigLimits);
+  const auto* vuze=stored?stored->find("vuze"):nullptr;
+  const auto* components=vuze?vuze->find("components"):nullptr;
+  const auto* content=components&&components->children.size()==1?components->children.front().find("content"):nullptr;
+  const auto* signedDetails=content?content->find("details"):nullptr;
+  const auto* details=signedDetails?signedDetails->find("sin_details"):nullptr;
+  const auto* hash=content?content->find("hash"):nullptr;
+  const auto* sig=content?content->find("sig"):nullptr;
+  const auto* size=content?content->find("size"):nullptr;
+  const auto* selectedSig=selected->find("sig");
+  const auto* selectedSize=selected->find("sig_data_size");
+  const auto* name=details?details->find("name"):nullptr;
+  const auto* interval=details?details->find("ci"):nullptr;
+  const auto* signedKey=details?details->find("key"):nullptr;
+  if (!bytes(hash,20)||hash->bytes!=publicationHash||!details||!unique(*details)||
+      !bytes(signedKey,4096,true)||signedKey->bytes!=key->bytes||!bytes(sig,64,true)||!bytes(selectedSig,64,true)||
+      sig->bytes!=selectedSig->bytes||!size||!selectedSize||selectedSize->type!=core::Node::Type::Integer||
+      size->integer!=selectedSize->integer||(name&&!bytes(name,256))||(interval&&interval->type!=core::Node::Type::Integer)) {
+    return std::unexpected(E::Malformed);
+  }
+  const auto rawInterval=interval?static_cast<std::int32_t>(static_cast<std::uint32_t>(interval->integer)):-1;
+  auto publication=encodeSingletonSubscriptionPublication({std::string(key->bytes),
+      name?std::string(name->bytes):"(Anonymous)",rawInterval,anonymous,hint.shortId},publicationNonce);
+  const auto dhtKey=subscriptionPublicationDhtKey(hint);
+  const auto currentDirectory=state::stateStampAt(root,"subs");
+  if (!currentDirectory||!*currentDirectory||!sameDirectory(**currentDirectory,directoryIdentity)||
+      !stillNamed(root,*config)||!stillNamed(subs->get(),*body)||subscriptionSeedWritePending(root)) {
+    return std::unexpected(E::SourceChanged);
+  }
+  if (!publication||!dhtKey) { return std::unexpected(E::Unsupported); }
+  return std::optional{SavedSingletonSubscriptionPresence{*dhtKey,std::move(*publication)}};
+} catch (const std::bad_alloc&) { return std::unexpected(E::Memory); }
 
 std::expected<std::vector<SavedSubscriptionAssociationPublication>,E> savedSubscriptionAssociationPublications(
     const storage::ProfileLease& lease,const storage::ProfileSourceAccess& access,

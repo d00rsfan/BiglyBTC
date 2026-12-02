@@ -43,11 +43,21 @@ struct SavedSubscriptionSeedCandidate {
   std::array<char,20> hash;
   std::string publicKey;
   std::int64_t popularity;
+  bool singleton=false;
 };
 
 // Lightweight catalog observation. The signed body is checked on demand.
 std::expected<std::vector<SavedSubscriptionSeedCandidate>,SavedRssSourceError> savedSubscriptionSeedCandidates(
-    const storage::ProfileLease&,SubscriptionSeedNetwork);
+    const storage::ProfileLease&,SubscriptionSeedNetwork,bool includeSingletonPublications=false);
+struct SavedSingletonSubscriptionPresence {
+  std::array<char,20> dhtKey;
+  std::string wire;
+};
+
+std::expected<std::optional<SavedSingletonSubscriptionPresence>,SavedRssSourceError> readSavedSingletonSubscriptionPresence(
+    const storage::ProfileLease&,const storage::ProfileSourceAccess&,std::string_view publicationHash,
+    SubscriptionSeedNetwork,std::int64_t publicationNonce);
+
 // Observes a signed, subscribed row with is_public set and its current saved
 // associations under the same profile lease and read hold as the seed.
 std::expected<std::vector<SavedSubscriptionAssociationPublication>,SavedRssSourceError> savedSubscriptionAssociationPublications(

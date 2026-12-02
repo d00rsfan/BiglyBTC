@@ -53,6 +53,8 @@ struct SingletonSubscriptionPublication {
 };
 std::expected<SingletonSubscriptionPublication,SubscriptionSeedError> readSingletonSubscriptionPublication(
     const SubscriptionAssociationHint&,std::string_view wire);
+std::expected<std::string,SubscriptionSeedError> encodeSingletonSubscriptionPublication(
+    const SingletonSubscriptionPublication&,std::int64_t publicationNonce);
 struct SignedSingletonSubscription {
   std::array<char,10> shortId;
   std::string definition;

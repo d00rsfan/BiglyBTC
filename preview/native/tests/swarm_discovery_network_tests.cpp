@@ -9,6 +9,7 @@
 #include "torrent_state.hpp"
 #ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
 #include "saved_subscription_seed.hpp"
+#include "subscription_values.hpp"
 #endif
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -281,6 +282,42 @@ private slots:
   const auto anonymousAssociation=peer.database->read({anonymousAssociationKey->data(),anonymousAssociationKey->size()},
       contact(peer.endpoint()),24,0,clock);
   QVERIFY(anonymousAssociation&&(!*anonymousAssociation||(**anonymousAssociation).values.empty()));
+  client.close();
+ }
+ void subscriptionsPublishSavedSingletons_data() {
+  QTest::addColumn<int>("network");
+  QTest::newRow("IPv4")<<0;
+  QTest::newRow("IPv6")<<3;
+ }
+ void subscriptionsPublishSavedSingletons() {
+  QFETCH(int,network);
+  Seed peer(network);
+  Client client(1,peer);
+  const std::string feed="https://singleton.example.invalid/releases.rss";
+  const auto digest=QCryptographicHash::hash(QByteArray::fromStdString(feed),QCryptographicHash::Sha1).first(10);
+  search::SingletonSubscriptionPublication singleton{feed,"Release feed",17,false,{}};
+  QCOMPARE(digest.size(),static_cast<qsizetype>(singleton.shortId.size()));
+  std::ranges::copy(digest,singleton.shortId.begin());
+  QVERIFY(search::installSingletonSubscription(*client.lease,singleton));
+  const auto saved=search::parseSubscriptionIndex(read(client.root.path()+"/subscriptions.config"));
+  QVERIFY(saved&&saved->rows.size()==1&&!saved->rows.front().subscribed);
+  QVERIFY(search::subscribeDiscoveredSubscription(*client.lease,saved->rows.front().selected,false));
+  const auto candidates=search::savedSubscriptionSeedCandidates(*client.lease,search::SubscriptionSeedNetwork::Public,true);
+  QVERIFY(candidates&&candidates->size()==1&&candidates->front().singleton);
+  QTRY_VERIFY_WITH_TIMEOUT(client.ready(),10000);
+  const search::SubscriptionAssociationHint hint{singleton.shortId,1,0};
+  const auto key=search::subscriptionPublicationDhtKey(hint);
+  QVERIFY(key);
+  const auto stored=[&] {
+   client.service->updateSubscriptionCatalog(std::span{&candidates->front().hash,1},{},1000);
+   Wall clock;
+   const auto reply=peer.database->read({key->data(),key->size()},contact(peer.endpoint()),24,0,clock);
+   return reply&&*reply&&std::ranges::any_of((**reply).values,[&](const auto& value) {
+    const auto publication=search::readSingletonSubscriptionPublication(hint,value.bytes);
+    return publication&&*publication==singleton;
+   });
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(stored(),10000);
   client.close();
  }
  void subscriptionsRelayMixedI2pMappings_data() {

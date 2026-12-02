@@ -260,6 +260,45 @@ std::expected<SingletonSubscriptionPublication,SubscriptionSeedError> readSingle
   return readSingletonSubscriptionFields(association,record->root());
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
 
+namespace {
+std::string singletonDetails(const SingletonSubscriptionPublication& source) {
+  auto details=std::string("d");
+  if (source.anonymous) { details+="1:ai1e"; }
+  if (source.checkIntervalMinutes!=-1) { details+="2:ci"+intValue(source.checkIntervalMinutes); }
+  return details+"3:key"+byteString(source.url)+"4:name"+byteString(source.name)+'e';
+}
+} // namespace
+
+std::expected<std::string,SubscriptionSeedError> encodeSingletonSubscriptionPublication(
+    const SingletonSubscriptionPublication& source,std::int64_t publicationNonce) try {
+  if (source.url.size()>MaxPresenceBody||source.name.size()>256) { return std::unexpected(Error::Limit); }
+  auto body="d1:!"+intValue(publicationNonce)+"1:vi1e1:x"+singletonDetails(source)+'e';
+  if (body.size()>MaxPresenceBody) { return std::unexpected(Error::Limit); }
+  const auto record=core::Document::parse(body,{MaxPresenceBody,MaxPresenceBody,32,4});
+  if (!record||!readSingletonSubscriptionFields({source.shortId,1,0},record->root())) {
+    return std::unexpected(Error::Malformed);
+  }
+  z_stream stream{};
+  if (deflateInit2(&stream,Z_DEFAULT_COMPRESSION,Z_DEFLATED,MAX_WBITS+16,8,Z_DEFAULT_STRATEGY)!=Z_OK) {
+    return std::unexpected(Error::Limit);
+  }
+  struct EndDeflate {
+    z_stream& stream;
+    ~EndDeflate() { deflateEnd(&stream); }
+  } end{stream};
+  std::array<unsigned char,MaxPresenceWire-1> output{};
+  stream.next_in=reinterpret_cast<unsigned char*>(body.data());
+  stream.avail_in=static_cast<uInt>(body.size());
+  stream.next_out=output.data();
+  stream.avail_out=output.size();
+  if (deflate(&stream,Z_FINISH)==Z_STREAM_END&&stream.total_out<body.size()&&stream.total_out+1<MaxPresenceWire) {
+    return std::string(1,'\1')+std::string(reinterpret_cast<const char*>(output.data()),stream.total_out);
+  }
+  if (body.size()+1>=MaxPresenceWire) { return std::unexpected(Error::Limit); }
+  body.insert(body.begin(),'\0');
+  return body;
+} catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
+
 std::expected<SignedSingletonSubscription,SubscriptionSeedError> signSingletonSubscription(
     const SingletonSubscriptionPublication& source,std::string_view engineJson) try {
   if (source.url.empty()||source.name.size()>256||engineJson.empty()||engineJson.size()>MaxBytes/2) {
@@ -286,13 +325,9 @@ std::expected<SignedSingletonSubscription,SubscriptionSeedError> signSingletonSu
   }
   // Java stores the private scalar as a positive BigInteger.toByteArray().
   if (!(static_cast<unsigned char>(privateKey[1])&0x80)) { privateKey.erase(0,1); }
-  auto singleton=std::string("d");
-  if (source.anonymous) { singleton+="1:ai1e"; }
-  if (source.checkIntervalMinutes!=-1) { singleton+="2:ci"+intValue(source.checkIntervalMinutes); }
-  singleton+="3:key"+byteString(source.url)+"4:name"+byteString(source.name)+'e';
   const auto details="d10:az_versioni1e12:is_anonymous"+intValue(source.anonymous?1:0)+"9:is_publici1e4:json"+byteString(engineJson)
       +"4:name"+byteString(source.name)+"10:public_key"+byteString({publicKey.data(),publicKey.size()})
-      +"11:sin_details"+singleton+"7:versioni1ee";
+      +"11:sin_details"+singletonDetails(source)+"7:versioni1ee";
   const auto hash=sha1(details);
   Owned<EVP_MD_CTX,EVP_MD_CTX_free> digest(EVP_MD_CTX_new(),EVP_MD_CTX_free);
   if (!hash||!digest||EVP_DigestSignInit(digest.get(),nullptr,EVP_sha1(),nullptr,key.get())!=1) {

@@ -147,11 +147,11 @@
       nextSubscriptionSeedScan=now+std::chrono::seconds(5);
       subscriptionSeedHashes.clear();
       subscriptionPublicationHashes.clear();
-      const auto saved=search::savedSubscriptionSeedCandidates(lease,search::SubscriptionSeedNetwork::Public);
+      const auto saved=search::savedSubscriptionSeedCandidates(lease,search::SubscriptionSeedNetwork::Public,true);
       if(saved) {
         for(const auto& candidate:*saved) {
           subscriptionPublicationHashes.push_back(candidate.hash);
-          if (selectSubscriptionSeed(candidate)) { subscriptionSeedHashes.push_back(candidate.hash); }
+          if (!candidate.singleton&&selectSubscriptionSeed(candidate)) { subscriptionSeedHashes.push_back(candidate.hash); }
         }
       }
     }
