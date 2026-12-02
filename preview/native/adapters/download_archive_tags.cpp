@@ -556,11 +556,20 @@ ArchiveScriptFileState archiveFilePolicies(const ProfileLease& lease, std::strin
   return result;
 }
 
+void deferArchiveFileActions(ArchiveScriptFileState& files, std::optional<std::vector<compat::FilePolicy>>& staged) {
+  if (!files.deferred && files.changed) {
+    // Priorities set while a file is skipped only survive within this dispatcher run.
+    staged = files.values;
+    for (auto& file : *staged) { if (file.skipped) { file.priority = 0; } }
+  }
+  files.deferred = true;
+}
+
 void applyScriptFileAttributes(const ScriptFileAttributes& changes, ArchiveScriptFileState& files,
     std::optional<std::vector<compat::FilePolicy>>& staged, std::vector<ArchivePostRestoreAction>& actions) {
-  const auto enqueue = [&](ArchiveFileAction action) {
+  const auto enqueue = [&](ArchivePostRestoreAction action) {
     require(actions.size() < MaximumArchivePostRestoreActions, ErrorCode::Unsupported, "Too many archived file actions");
-    actions.push_back(action);
+    actions.push_back(std::move(action));
   };
   for (std::size_t i = 0; i < changes.indexes.size(); ++i) {
     const auto number = scriptInteger<std::int32_t>(changes.indexes[i]);
@@ -572,18 +581,17 @@ void applyScriptFileAttributes(const ScriptFileAttributes& changes, ArchiveScrip
     if (name == "skipped") {
       const auto skipped = scriptBoolean(changes.values[i]);
       require(!files.padding[index], ErrorCode::Unsupported, "Archived script cannot select a padding file");
-      if (!files.deferred && files.changed) {
-        // Priorities set while a file is skipped only survive within this dispatcher run.
-        staged = files.values;
-        for (auto& file : *staged) { if (file.skipped) { file.priority = 0; } }
-      }
-      enqueue({index, skipped ? 0 : current.priority, skipped});
+      deferArchiveFileActions(files, staged);
+      enqueue(ArchiveFileAction{index, skipped ? 0 : current.priority, skipped});
       current.skipped = skipped;
-      files.deferred = true;
       continue;
     }
     if (name == "datapath") {
-      throw Error{ErrorCode::Unsupported, "Archived script changes to file location are unavailable"};
+      require(!files.padding[index], ErrorCode::Unsupported, "Archived script cannot move a padding file");
+      require(changes.values[i].size() <= 32768, ErrorCode::Unsupported, "Archived data path exceeds its bound");
+      deferArchiveFileActions(files, staged);
+      enqueue(ArchiveFilePathAction{index, changes.values[i]});
+      continue;
     }
     if (name != "priority") { continue; }
     auto priority = scriptInteger<std::int32_t>(changes.values[i]);
@@ -591,7 +599,7 @@ void applyScriptFileAttributes(const ScriptFileAttributes& changes, ArchiveScrip
     if (priority == std::numeric_limits<std::int32_t>::min()) { ++priority; }
     if (current.priority == priority) { continue; }
     if (!current.skipped) {
-      if (files.deferred) { enqueue({index, priority, std::nullopt}); }
+      if (files.deferred) { enqueue(ArchiveFileAction{index, priority, std::nullopt}); }
       else { files.changed = true; }
     }
     current.priority = priority;

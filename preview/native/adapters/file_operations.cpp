@@ -108,6 +108,7 @@ struct Plan {
   std::string scopeSelection;
   std::optional<Raw> reviewedJournal; // Memory-only exact old journal CAS; never serialized as authority.
   bool attempted=false,journalCreated=false,postSkip=false;
+  bool updateSingleFileSaveRoot=false;
   PayloadDigestCache payloadDigests; // Empty on decode; at most eight pinned fds.
 };
 bool selectionRetiresControl(const Plan&,const fs::path&);
@@ -136,6 +137,7 @@ std::string canonical(const Plan& p,bool stable){
   auto d=parse("de",MaximumJournal);put(d,"kind",number(static_cast<int>(p.preview.kind)));put(d,"hash",b(p.preview.hash.hex()));put(d,"profile",b(pathToUtf8(p.profile)));put(d,"source",b(pathToUtf8(p.preview.sourceRoot)));put(d,"target",b(pathToUtf8(p.preview.targetRoot)));put(d,"parent",b(pathToUtf8(p.destinationParent)));put(d,"td",b(std::to_string(p.targetDevice)));put(d,"ti",b(std::to_string(p.targetInode)));put(d,"selection",b(p.scopeSelection));
   if(!p.removalInfoSha256.empty()){put(d,"fullInfoSha256",b(p.removalInfoSha256));}
   if(p.postSkip){put(d,"postSkip",number(1));}
+  if(p.updateSingleFileSaveRoot){put(d,"updateSingleFileSaveRoot",number(1));}
   std::string rows="l";for(const auto& f:p.files){auto row=parse("de");put(row,"i",number(static_cast<std::int64_t>(f.view.index)));put(row,"s",b(pathToUtf8(f.view.source)));put(row,"d",b(pathToUtf8(f.view.destination)));put(row,"bytes",number(f.view.logicalBytes));
     if(f.source){put(row,"dev",b(std::to_string(f.source->device)));put(row,"ino",b(std::to_string(f.source->inode)));if(!stable){put(row,"stamp",stampText(*f.source));}}
     if(f.destination){put(row,"dd",b(std::to_string(f.destination->device)));put(row,"di",b(std::to_string(f.destination->inode)));if(!stable){put(row,"destination",stampText(*f.destination));}}
@@ -284,21 +286,39 @@ fs::path relocatedPath(const core::SavedDownload& saved,const compat::OriginalLa
   // destination. Never reproduce an absolute external path using '..'.
   auto result=parent/(layout.multifile?pathFromUtf8(*saved.saveFile)/pathFromUtf8(layout.files[index].path):pathFromUtf8(*saved.saveFile));if(!suffix.empty()&&pathToUtf8(source.filename()).ends_with(suffix)){result+=pathFromUtf8(suffix);}return result;
 }
-std::vector<fs::path> mapping(const core::SavedDownload& saved,const compat::OriginalLayout& layout,const Node& attrs){
+std::vector<fs::path> resolveFileMapping(const core::SavedDownload& saved,const compat::OriginalLayout& layout,
+    const Node* linksNode) {
   require(!saved.legacySavePath&&saved.saveFile&&pathFromUtf8(*saved.saveFile).filename()==pathFromUtf8(*saved.saveFile)&&!saved.saveFile->empty(),ErrorCode::Unsupported,"Legacy save-root mapping needs its qualified adapter");
-  // Deprecated filelinks is opaque: the pinned original reads filelinks2 only.
-  for(const auto* key:{"dnd_pfx","dnd_sf","dnd_al"}){if(const auto* n=attrs.find(key)){require(n->type==Node::Type::Bytes&&n->bytes.size()<=4096,ErrorCode::InvalidFormat,"Invalid original DND policy field");}}
-  const auto& stores=field(attrs,"storetypes",Node::Type::List);require(stores.children.size()==layout.files.size(),ErrorCode::InvalidFormat,"Storage types do not match metadata");std::vector<fs::path> out;out.reserve(layout.files.size());
-  for(std::size_t i=0;i<layout.files.size();++i){static_cast<void>(storageKind(attrs,i,layout.files.size()));out.push_back(pathFromUtf8(saved.saveDirectory)/(layout.multifile?pathFromUtf8(*saved.saveFile)/pathFromUtf8(layout.files[i].path):pathFromUtf8(*saved.saveFile)));pathShape(out.back());}
+  const auto root=pathFromUtf8(saved.saveDirectory)/pathFromUtf8(*saved.saveFile);
+  std::vector<fs::path> out;
+  out.reserve(layout.files.size());
+  for (const auto& file : layout.files) {
+    out.push_back(layout.multifile ? root/pathFromUtf8(file.path) : root);
+    pathShape(out.back());
+  }
   std::vector<std::string> originalLinkBases; originalLinkBases.reserve(out.size());
   for (const auto& path:out) { originalLinkBases.push_back(pathToUtf8(path)); }
-  const auto links=compat::resolveOriginalFileLinks(attrs.find("filelinks2"),originalLinkBases);
+  const auto links=compat::resolveOriginalFileLinks(linksNode,originalLinkBases);
   if(!links){fail(links.error().code==compat::OriginalFileLinksErrorCode::Memory?ErrorCode::Io:
       links.error().code==compat::OriginalFileLinksErrorCode::AmbiguousBase?ErrorCode::UnsafePath:ErrorCode::InvalidFormat,
       links.error().message.data());}
   for(std::size_t i=0;i<out.size();++i){if(links->byIndex[i]){const fs::path target=pathFromUtf8(links->byIndex[i]->target);pathShape(target);out[i]=target;}}
   return out;
 }
+std::vector<fs::path> mapping(const core::SavedDownload& saved,const compat::OriginalLayout& layout,const Node& attrs){
+  for(const auto* key:{"dnd_pfx","dnd_sf","dnd_al"}){if(const auto* n=attrs.find(key)){require(n->type==Node::Type::Bytes&&n->bytes.size()<=4096,ErrorCode::InvalidFormat,"Invalid original DND policy field");}}
+  const auto& stores=field(attrs,"storetypes",Node::Type::List);
+  require(stores.children.size()==layout.files.size(),ErrorCode::InvalidFormat,"Storage types do not match metadata");
+  for(std::size_t i=0;i<layout.files.size();++i){static_cast<void>(storageKind(attrs,i,layout.files.size()));}
+  // Deprecated filelinks is opaque: the pinned original reads filelinks2 only.
+  return resolveFileMapping(saved,layout,attrs.find("filelinks2"));
+}
+}
+std::expected<std::vector<fs::path>,Error> detail::readOriginalFileMapping(const core::SavedDownload& saved,
+    const compat::OriginalLayout& layout,const core::Node* attributes) {
+  return guarded([&]()->std::expected<std::vector<fs::path>,Error> {
+    return resolveFileMapping(saved,layout,attributes ? attributes->find("filelinks2") : nullptr);
+  });
 }
 namespace {
 bool selecting(FileOperationKind kind){return kind==FileOperationKind::SetFilePolicies;}
@@ -595,6 +615,12 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
 }
   if(deleting(request.kind)){if(const auto* flags=attrs.find("flags")){require(flags->type==Node::Type::Integer,ErrorCode::InvalidFormat,"Malformed original deletion-protection flags");require((flags->integer&0x40)==0,ErrorCode::Unsupported,"Original torrent flags prohibit deleting payload on removal");}}
   const bool oneFile=fileMapping(request.kind);
+  if (request.updateSingleFileSaveRoot) {
+    require(!layout->multifile &&
+        (request.kind == FileOperationKind::MoveFile || request.kind == FileOperationKind::RetargetFile),
+        ErrorCode::InvalidFormat, "A single-file save root requires an original file move or retarget");
+    p.updateSingleFileSaveRoot = true;
+  }
   require(oneFile==request.fileIndex.has_value(),ErrorCode::InvalidFormat,"Exactly one original file index is required for a file mapping");
   require((request.kind==FileOperationKind::MoveFile||request.kind==FileOperationKind::RetargetFile||request.kind==FileOperationKind::ReplaceFile)==request.fileDestination.has_value(),ErrorCode::InvalidFormat,"Invalid per-file destination");
   require(recycling(request.kind)==request.trashRoot.has_value(),ErrorCode::InvalidFormat,"Recycle requests require an explicit owned trash root");
@@ -626,7 +652,7 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
     require(target!=paths[index],ErrorCode::Conflict,"File is already at that mapping");
     for(std::size_t n=0;n<paths.size();++n){if(n!=index&&!layout->files[n].padding){require(!intersects(target,paths[n]),ErrorCode::Conflict,"File destination overlaps another original file");}}
     p.destinationParent=target.parent_path();auto parent=directory(p.destinationParent,false,true);while(parent.get()==detail::InvalidStateHandle){const auto ancestor=p.destinationParent.parent_path();require(ancestor!=p.destinationParent&&!ancestor.empty(),ErrorCode::UnsafePath,"Per-file destination has no existing ancestor");p.destinationParent=ancestor;parent=directory(p.destinationParent,false,true);}const auto id=heldFileStamp(parent.get());require(id.owned,ErrorCode::UnsafePath,"Per-file destination parent must be owned");
-    p.targetDevice=id.device;p.targetInode=id.inode;p.preview.targetRoot=p.preview.sourceRoot;p.preview.requiresRecheck=true;
+    p.targetDevice=id.device;p.targetInode=id.inode;p.preview.targetRoot=p.updateSingleFileSaveRoot?target:p.preview.sourceRoot;p.preview.requiresRecheck=true;
   }else if(recycling(request.kind)){
     require(!request.destinationParent,ErrorCode::InvalidFormat,"Recycle request cannot move the save root");prepareTrash(p,*request.trashRoot);
   }else if(moving(request.kind)){
@@ -755,14 +781,22 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
   }else if(oneFile){
     const auto& changed=p.files.front();std::string links="l";
     for(std::size_t n=0;n<layout->files.size();++n){if(layout->files[n].padding){continue;}
-      const auto base=saveParent/(layout->multifile?pathFromUtf8(*saved->saveFile)/pathFromUtf8(layout->files[n].path):pathFromUtf8(*saved->saveFile));
+      const auto base=p.updateSingleFileSaveRoot ? changed.view.destination :
+          saveParent/(layout->multifile?pathFromUtf8(*saved->saveFile)/pathFromUtf8(layout->files[n].path):pathFromUtf8(*saved->saveFile));
       const auto target=n==changed.view.index?changed.view.destination:paths[n];
       if(target!=base){links+=b(std::to_string(n)+'\n'+pathToUtf8(base)+'\n'+pathToUtf8(target));}
     }
     put(attrs,"storetypes",encoded(*wanted.find("storetypes")));if(defaults->reorderMinimumMiB){put(attrs,"reordermb",number(*defaults->reorderMinimumMiB));}
+    if (p.updateSingleFileSaveRoot) {
+      const auto& target = changed.view.destination;
+      put(updatedRow, "save_dir", b(pathToUtf8(target.parent_path())));
+      put(updatedRow, "save_file", b(pathToUtf8(target.filename())));
+      const auto canonical = pathToUtf8(target);
+      put(attrs,"canosavedir",b(canonical+'\n'+canonical));
+    }
     put(attrs,"filelinks2",links+'e');markRecheck(state,std::move(attrs));const auto newState=serialize(state);
     const auto backup=pathFromUtf8(pathToUtf8(statePath)+".bak");p.edits.push_back({backup,read(backup,MaximumDocument),newState,FileOperationStage::StatePublished});p.edits.push_back({statePath,stateRaw,newState,FileOperationStage::StatePublished});
-    // Save root, original row, pause/force/queue and all unrelated fields stay exact.
+    // Preserve pause/force/queue and the other fields of the original row.
     editInventory(inventory,request.hash,updatedRow.serialize());
   }else if(moving(request.kind)){
     put(updatedRow,"save_dir",b(pathToUtf8(p.destinationParent)));put(updatedRow,"save_file",b(*saved->saveFile));std::string links="l";
@@ -882,7 +916,13 @@ Plan decode(const Raw& journalRaw,const fs::path& profile){
   }
   auto outer=parse(*journalRaw.bytes,MaximumJournal);require(integer(outer.find("version"))==1,ErrorCode::Unsupported,"Unsupported file-operation journal version");const auto bytes=text(outer.find("payload"));require(digest(bytes)==text(outer.find("sha256")),ErrorCode::InvalidFormat,"Recovery journal checksum mismatch");auto d=parse(bytes,MaximumJournal);Plan p;
   const auto kind=integer(d.find("kind"));require(kind>=0&&kind<=9,ErrorCode::InvalidFormat,"Invalid journal operation");p.preview.kind=static_cast<FileOperationKind>(kind);p.preview.hash=decodeHash(text(d.find("hash")));p.profile=readJournalPath(d.find("profile"));pathShape(p.profile);p.preview.sourceRoot=readJournalPath(d.find("source"));pathShape(p.preview.sourceRoot);p.preview.targetRoot=readJournalPath(d.find("target"));p.destinationParent=readJournalPath(d.find("parent"));p.targetDevice=unsignedText(d.find("td"));p.targetInode=unsignedText(d.find("ti"));p.scopeSelection=text(d.find("selection"));p.profileDevice=unsignedText(d.find("pd"));p.profileInode=unsignedText(d.find("pi"));p.preview.approvalScopeDigest=text(d.find("scope"));p.preview.executionCasDigest=text(d.find("cas"));require(digestShape(p.preview.approvalScopeDigest)&&digestShape(p.preview.executionCasDigest),ErrorCode::InvalidFormat,"Invalid journal digests");
-  require(!intersects(p.profile,p.preview.sourceRoot),ErrorCode::UnsafePath,"Recovery payload overlaps profile");if(moving(p.preview.kind)){pathShape(p.preview.targetRoot);pathShape(p.destinationParent);require((selecting(p.preview.kind)?p.preview.targetRoot==p.preview.sourceRoot&&p.destinationParent==p.preview.sourceRoot.parent_path():fileMapping(p.preview.kind)?p.preview.targetRoot==p.preview.sourceRoot:p.preview.targetRoot.parent_path()==p.destinationParent&&!intersects(p.preview.sourceRoot,p.preview.targetRoot))&&!intersects(p.profile,p.preview.targetRoot),ErrorCode::UnsafePath,"Recovery destination overlaps protected paths");}
+  if (const auto* update = d.find("updateSingleFileSaveRoot")) {
+    require(integer(update) == 1 &&
+        (p.preview.kind == FileOperationKind::MoveFile || p.preview.kind == FileOperationKind::RetargetFile),
+        ErrorCode::InvalidFormat, "Invalid single-file save root request");
+    p.updateSingleFileSaveRoot = true;
+  }
+  require(!intersects(p.profile,p.preview.sourceRoot),ErrorCode::UnsafePath,"Recovery payload overlaps profile");if(moving(p.preview.kind)){pathShape(p.preview.targetRoot);pathShape(p.destinationParent);require((selecting(p.preview.kind)?p.preview.targetRoot==p.preview.sourceRoot&&p.destinationParent==p.preview.sourceRoot.parent_path():fileMapping(p.preview.kind)?p.updateSingleFileSaveRoot||p.preview.targetRoot==p.preview.sourceRoot:p.preview.targetRoot.parent_path()==p.destinationParent&&!intersects(p.preview.sourceRoot,p.preview.targetRoot))&&!intersects(p.profile,p.preview.targetRoot),ErrorCode::UnsafePath,"Recovery destination overlaps protected paths");}
   if(const auto* flag=d.find("postSkip")){require(selecting(p.preview.kind)&&integer(flag)==1,ErrorCode::InvalidFormat,"Invalid post-skip owner version");p.postSkip=true;}
   if(const auto* policy=d.find("filenameConversions")){require(policy->type==Node::Type::Bytes&&policy->bytes.size()<=16384,ErrorCode::InvalidFormat,"Invalid captured filename conversions");p.filenameConversions=std::string(policy->bytes);}
   std::size_t decoderFields=0;for(std::size_t n=0;n<d.root().children.size();n+=2){decoderFields+=d.root().children[n].bytes=="decoderShowAll";}require(decoderFields<=1,ErrorCode::InvalidFormat,"Duplicate decoder journal context");
@@ -916,7 +956,32 @@ Plan decode(const Raw& journalRaw,const fs::path& profile){
   require(names.contains(active)&&names.contains(p.profile/"downloads.config"),ErrorCode::InvalidFormat,"Recovery lacks target state/inventory");require(digest(canonical(p,false))==p.preview.executionCasDigest&&digest(canonical(p,true))==p.preview.approvalScopeDigest,ErrorCode::InvalidFormat,"Recovery scope/execution binding mismatch");
   const auto stateEdit=std::ranges::find(p.edits,active,&Edit::path);auto state=envelope(stateEdit->before);const auto cache=std::ranges::find(p.edits,p.profile/"active/cache.dat",&Edit::path);auto cacheDoc=cache==p.edits.end()?std::optional<EncodedDocument>{}:cacheDocument(cache->before);hydrate(state,cacheEntry(cacheDoc?&*cacheDoc:nullptr,p.preview.hash));hashMatches(state,p.preview.hash);
   const auto inventory=std::ranges::find(p.edits,p.profile/"downloads.config",&Edit::path);require(inventory->before.bytes.has_value(),ErrorCode::InvalidFormat,"Recovery original inventory missing");auto inv=parse(*inventory->before.bytes);auto library=parsedInventory(inv);std::optional<core::SavedDownload> selected;for(const auto& row:library.downloads){if(row.hash&&*row.hash==p.preview.hash){require(!selected,ErrorCode::InvalidFormat,"Duplicate recovery target");selected=row;}}
-  require(selected.has_value(),ErrorCode::InvalidFormat,"Recovery original target is missing");if(p.archive){require(p.archive->path==pathFromUtf8(selected->torrentFile),ErrorCode::UnsafePath,"Recovery archive differs from the selected original record");}auto layout=p.filenameConversions?compat::originalLayout(state.document(),MaximumFiles,*p.filenameConversions,p.decoderShowAll.value_or(false)):compat::originalLayout(state.document(),MaximumFiles);require(layout.has_value(),ErrorCode::Unsupported,"Unsupported recovery original layout");auto restored=restoreOriginalSaveRoot(*selected,*layout,p.preview.sourceRoot);require(restored.has_value(),ErrorCode::InvalidFormat,"Recovery root differs from original path choices");selected=std::move(*restored);require(!moving(p.preview.kind)||(fileMapping(p.preview.kind)?p.preview.targetRoot==p.preview.sourceRoot:p.preview.targetRoot==p.destinationParent/ *selected->saveFile),ErrorCode::InvalidFormat,"Recovery destination root changed");auto attrs=section(state.document().find("attributes"));restoreStorageProjection(attrs,p,*layout);const auto map=mapping(*selected,*layout,attrs.root());const auto suffix=attrs.find("incompfilesuffix")?text(attrs.find("incompfilesuffix")):std::string{};
+  require(selected.has_value(),ErrorCode::InvalidFormat,"Recovery original target is missing");if(p.archive){require(p.archive->path==pathFromUtf8(selected->torrentFile),ErrorCode::UnsafePath,"Recovery archive differs from the selected original record");}auto layout=p.filenameConversions?compat::originalLayout(state.document(),MaximumFiles,*p.filenameConversions,p.decoderShowAll.value_or(false)):compat::originalLayout(state.document(),MaximumFiles);require(layout.has_value(),ErrorCode::Unsupported,"Unsupported recovery original layout");auto restored=restoreOriginalSaveRoot(*selected,*layout,p.preview.sourceRoot);require(restored.has_value(),ErrorCode::InvalidFormat,"Recovery root differs from original path choices");selected=std::move(*restored);
+  if (p.updateSingleFileSaveRoot) {
+    require(!layout->multifile && p.files.size() == 1 && p.preview.targetRoot == p.files.front().view.destination,
+        ErrorCode::InvalidFormat, "Recovery single-file save root differs from the selected destination");
+    const auto& target = p.preview.targetRoot;
+    auto expected = parse(encoded(inventoryRow(inv,*selected)));
+    put(expected,"save_dir",b(pathToUtf8(target.parent_path())));
+    put(expected,"save_file",b(pathToUtf8(target.filename())));
+    auto expectedInventory = inv;
+    editInventory(expectedInventory,p.preview.hash,expected.serialize());
+    require(inventory->after == expectedInventory.serialize(),
+        ErrorCode::InvalidFormat,"Recovery single-file inventory differs from the approved destination");
+    require(stateEdit->after.has_value(),ErrorCode::InvalidFormat,"Recovery single-file state is missing");
+    const auto published = envelope(Raw{stateEdit->after,{}});
+    hashMatches(published,p.preview.hash);
+    const auto post = section(published.document().find("attributes"));
+    const auto& links = field(post.root(),"filelinks2",Node::Type::List);
+    const auto path = pathToUtf8(target);
+    const auto backup = std::ranges::find(p.edits,pathFromUtf8(pathToUtf8(active)+".bak"),&Edit::path);
+    require(links.children.empty() && text(post.find("canosavedir")) == path+'\n'+path &&
+        backup != p.edits.end() && backup->after == stateEdit->after,
+        ErrorCode::InvalidFormat,"Recovery single-file state differs from the approved destination");
+  } else {
+    require(!moving(p.preview.kind)||(fileMapping(p.preview.kind)?p.preview.targetRoot==p.preview.sourceRoot:p.preview.targetRoot==p.destinationParent/ *selected->saveFile),ErrorCode::InvalidFormat,"Recovery destination root changed");
+  }
+  auto attrs=section(state.document().find("attributes"));restoreStorageProjection(attrs,p,*layout);const auto map=mapping(*selected,*layout,attrs.root());const auto suffix=attrs.find("incompfilesuffix")?text(attrs.find("incompfilesuffix")):std::string{};
   std::vector<compat::FilePolicy> previousPolicy,nextPolicy,movementBefore;
   std::optional<SelectionStorageIntent> explicitIntent;
   const auto selectionScope=parse('d'+p.scopeSelection+'e',MaximumJournal);
@@ -1093,9 +1158,15 @@ bool keepDataRemovalNeedsReview(const ProfileLease& lease) noexcept {
   }catch(...){return true;}
 }
 namespace {
+struct ArchiveFileMapping {
+  std::size_t index;
+  const fs::path& destination;
+  bool updateSingleFileSaveRoot;
+};
 std::expected<std::optional<FileOperationResult>,Error> recoverFileOperationImpl(const ProfileLease& lease,
     void(*observer)(FileOperationStage),const core::TorrentHash* archiveHash=nullptr,
-    const fs::path* archiveDestination=nullptr, const detail::ArchiveFileSelection* archiveSelection=nullptr){
+    const fs::path* archiveDestination=nullptr, const detail::ArchiveFileSelection* archiveSelection=nullptr,
+    const ArchiveFileMapping* archiveMapping=nullptr){
   return guarded([&]()->std::expected<std::optional<FileOperationResult>,Error>{acquisitionAvailable(lease);require(!hasPendingOriginalCompaction(lease),ErrorCode::Conflict,"Recover pending explicit compaction before file-operation recovery");const auto profile=pathFromUtf8(profilePath(lease));auto raw=read(profile/JournalName,MaximumJournal);if(!raw.bytes){require(!hasPendingFileOperation(lease),ErrorCode::Conflict,"Unpublished file-operation journal requires explicit review");return std::nullopt;}require(!journalIsKeepData(raw),ErrorCode::Conflict,"Interrupted Keep Data removal requires explicit review; no files were replayed");auto p=decode(raw,profile);profileIdentity(lease,p);validateLegacyNaming(lease,p);validateCurrentIndependence(lease,p);
     if (archiveSelection) {
       require(p.postSkip && p.preview.kind == FileOperationKind::SetFilePolicies && p.preview.hash == *archiveHash,
@@ -1105,6 +1176,12 @@ std::expected<std::optional<FileOperationResult>,Error> recoverFileOperationImpl
       require(mask && detail::matchesArchiveFileSelection(scope.root(), *mask,
           text(scope.find("BiglyBTC.selection.policy")), *archiveSelection), ErrorCode::Conflict,
           "File operation differs from the archived selection request");
+    } else if (archiveMapping) {
+      require((p.preview.kind == FileOperationKind::MoveFile || p.preview.kind == FileOperationKind::RetargetFile) &&
+          p.preview.hash == *archiveHash && p.updateSingleFileSaveRoot == archiveMapping->updateSingleFileSaveRoot &&
+          p.files.size() == 1 && p.files.front().view.index == archiveMapping->index &&
+          p.files.front().view.destination == archiveMapping->destination, ErrorCode::Conflict,
+          "File operation differs from the archived data path request");
     } else if(archiveHash){require(p.preview.kind==FileOperationKind::Relocate&&p.preview.hash==*archiveHash&&
         p.destinationParent==*archiveDestination,ErrorCode::Conflict,"File operation does not belong to the pending archive tag move");}
     // Check every affected document before any further data mutation. Sparse
@@ -1129,6 +1206,14 @@ std::expected<void,Error> detail::recoverArchiveFileSelection(const ProfileLease
   const auto recovered = recoverFileOperationImpl(lease, nullptr, &hash, nullptr, &action);
   if (!recovered) { return std::unexpected(recovered.error()); }
   if (!*recovered) { return std::unexpected(Error{ErrorCode::Conflict, "The archive file selection journal disappeared"}); }
+  return {};
+}
+std::expected<void,Error> detail::recoverArchiveFileMapping(const ProfileLease& lease, const core::TorrentHash& hash,
+    std::size_t index,const fs::path& destination,bool updateSingleFileSaveRoot) {
+  const ArchiveFileMapping mapping{index,destination,updateSingleFileSaveRoot};
+  const auto recovered = recoverFileOperationImpl(lease,nullptr,&hash,nullptr,nullptr,&mapping);
+  if (!recovered) { return std::unexpected(recovered.error()); }
+  if (!*recovered) { return std::unexpected(Error{ErrorCode::Conflict,"The archive data path journal disappeared"}); }
   return {};
 }
 #include "selection_group_handoff.inc"

@@ -44,7 +44,12 @@ struct ArchiveFileAction {
   std::optional<bool> selection; // Empty for a priority-only change.
 };
 
-using ArchivePostRestoreAction = std::variant<ArchiveTagMove, ArchiveFileAction>;
+struct ArchiveFilePathAction {
+  std::size_t index;
+  std::string destination;
+};
+
+using ArchivePostRestoreAction = std::variant<ArchiveTagMove, ArchiveFileAction, ArchiveFilePathAction>;
 inline constexpr std::size_t MaximumArchivePostRestoreActions = 4096;
 
 enum class ArchiveTrackerAction { Host, Publish };

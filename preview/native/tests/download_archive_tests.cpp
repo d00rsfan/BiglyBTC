@@ -24,6 +24,7 @@
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QUrl>
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -985,6 +986,133 @@ void interruptRelocation(storage::FileOperationStage stage) {
   if (stage == storage::FileOperationStage::DestinationPublished) { throw std::runtime_error("Interrupted tag relocation"); }
 }
 
+enum class ArchivePathTest { SingleMove, SingleRetarget, SingleSame, MultiMove, MultiRetarget, Sibling,
+    Oversized, CompletedStep, Nested, Foreign };
+
+void verifyArchiveFilePath(ArchivePathTest test) {
+  namespace fs = std::filesystem;
+  QTemporaryDir area;
+  require(area.isValid(), "Create an isolated archive data path profile");
+  const fs::path base(area.path().toStdU16String());
+  const auto profile = base / "profile";
+  const auto payload = base / "payload";
+  const bool multi = test == ArchivePathTest::MultiMove || test == ArchivePathTest::MultiRetarget ||
+      test == ArchivePathTest::Sibling;
+  const auto source = (multi ? payload / "bundle" : payload) / "first.bin";
+  const auto sibling = payload / "bundle" / "second.bin";
+  const auto target = test == ArchivePathTest::SingleSame ? source : test == ArchivePathTest::Sibling ? sibling :
+      base / "new" / "data" / fs::path(u"renamed-\u0444&.bin");
+  const bool occupied = test == ArchivePathTest::SingleRetarget || test == ArchivePathTest::MultiRetarget ||
+      test == ArchivePathTest::Oversized;
+  for (const auto& path : {profile / "active", profile / "dlarchive", source.parent_path()}) {
+    fs::create_directories(path);
+  }
+  write(source, "payload");
+  if (multi) { write(sibling, "second"); }
+  const std::string_view occupant = test == ArchivePathTest::Oversized ? "large occupant" : "foreign";
+  if (occupied) {
+    fs::create_directories(target.parent_path());
+    write(target, occupant);
+  }
+  const std::string geometry = multi ?
+      "5:filesld6:lengthi7e4:pathl9:first.bineed6:lengthi6e4:pathl10:second.bineee4:name6:bundle" :
+      "6:lengthi7e4:name9:first.bin";
+  const auto info = 'd' + geometry + "12:piece lengthi16384e6:pieces20:" + std::string(20, 'p') + 'e';
+  const auto torrent = "d10:attributesd5:flagsi0e10:storetypesl1:L" + std::string(multi ? "1:L" : "") + "ee4:info" + info + 'e';
+  const auto document = core::Document::parse(torrent);
+  require(document.has_value(), "Read the archive data path identity");
+  const auto hash = storage::digestOriginalTorrentIdentity(*document).value().originalKey;
+  const auto digest = hash.bytes();
+  const auto id = encode({reinterpret_cast<const char*>(digest.data()), digest.size()});
+  const auto metadata = base / "fixture.torrent";
+  write(metadata, "d4:info" + info + 'e');
+  write(profile / "dlarchive" / (hash.hex() + ".dat"), torrent);
+  write(profile / "downloads.config", "d9:downloadslee");
+  const auto row = "d8:save_dir" + encode(platform::pathToUtf8(payload))
+      + "9:save_file" + encode(multi ? "bundle" : "first.bin") + "5:statei70e7:torrent"
+      + encode(platform::pathToUtf8(metadata)) + "12:torrent_hash" + id + 'e';
+  write(profile / "dlarchive.config", "d5:stubsld2:gm" + row + "4:hash" + id + "1:tl6:Scripteeee");
+  const auto pathArgument = QUrl::toPercentEncoding(QString::fromUtf8(platform::pathToUtf8(target)));
+  const auto script = std::string(R"(plugin("simpleapi,method=setdownloadfileattribute&index=0&name=DaTaPaTh&value=)")
+      + pathArgument.toStdString() + R"(&index=0&name=priority&value=3;method=setdownloadattribute&name=usercomment&value=retained"))";
+  write(profile / "tag.config", "d1:3d1:1d1:cd7:eos.scr" + encode(script) + "5:pp.32i1ee1:n6:Script1:oleeee");
+  const bool refused = test == ArchivePathTest::Sibling || test == ArchivePathTest::Oversized;
+  const bool nested = test == ArchivePathTest::Nested || test == ArchivePathTest::Foreign;
+  const bool interrupted = nested || test == ArchivePathTest::CompletedStep;
+  {
+    auto lease = storage::ProfileLease::acquire(profile);
+    require(lease.has_value(), "Open the archive data path profile");
+    const auto mode = storage::TagManagerStartupMode::capture(*lease);
+    require(mode.has_value(), "Read the archived file path script");
+    interruptAfter = nested ? storage::DownloadArchiveRestoreStage::TagMovesReady :
+        storage::DownloadArchiveRestoreStage::TagMoveCompleted;
+    std::vector<storage::Error> warnings;
+    const auto result = storage::restoreArchivedDownload(*lease, hash, {}, interrupted ? interruptRestore : nullptr,
+        &*mode, false, nullptr, &warnings);
+    require(result.has_value() != interrupted, result ? "Interrupt the archived file path" : result.error().message.c_str());
+    require(storage::hasPendingArchiveRestore(*lease) == interrupted, "Keep unfinished archive file path actions");
+    if (!interrupted) {
+      require(warnings.size() == (refused ? 1u : 0u),
+          warnings.empty() ? "Expected a path collision warning" : warnings.front().message.c_str());
+    }
+  }
+  if (interrupted) {
+    auto lease = storage::ProfileLease::acquire(profile);
+    require(lease.has_value(), "Reopen the archive data path profile");
+    if (nested) {
+      const bool foreign = test == ArchivePathTest::Foreign;
+      storage::FileOperationRequest request{hash, storage::FileOperationKind::MoveFile};
+      request.fileIndex = 0;
+      request.fileDestination = foreign ? base / "foreign.bin" : target;
+      request.updateSingleFileSaveRoot = true;
+      auto prepared = storage::prepareFileOperation(*lease, request);
+      require(prepared.has_value(), prepared ? "Prepare the archived path recovery fixture" : prepared.error().message.c_str());
+      const auto approved = storage::confirmFileOperation(*prepared, prepared->preview().approvalScopeDigest, false);
+      require(approved.has_value(), "Confirm the isolated archive path fixture");
+      require(!storage::applyFileOperation(*lease, std::move(*prepared), *approved, interruptRelocation)
+          && storage::hasPendingFileOperation(*lease), "Interrupt the file path after destination publication");
+      if (foreign) {
+        const auto conflict = storage::recoverArchiveRestore(*lease);
+        require(!conflict && conflict.error().code == storage::ErrorCode::Conflict && read(source) == "payload",
+            "Refuse a different path operation for the same torrent and file");
+        require(storage::recoverFileOperation(*lease).has_value(), "Finish the separately confirmed path transaction");
+      }
+    } else {
+      require(read(target) == "payload" && !fs::exists(source), "Commit the new path before the archive checkpoint");
+    }
+    const auto recovered = storage::recoverArchiveRestore(*lease);
+    require(recovered && *recovered && !storage::hasPendingArchiveRestore(*lease) && !storage::hasPendingFileOperation(*lease),
+        recovered ? "Complete the archived data path transaction" : recovered.error().message.c_str());
+  }
+  if (occupied) { require(read(target) == occupant, "Preserve pre-existing target data"); }
+  if (occupied || refused || test == ArchivePathTest::SingleSame) {
+    require(read(source) == "payload", "Preserve the source of a retarget, identity operation or rejected move");
+  } else {
+    require(read(target) == "payload" && !fs::exists(source), "Move the original payload intact");
+  }
+  if (multi) { require(read(sibling) == "second", "Preserve the unselected file"); }
+  const auto inventory = core::Document::parse(read(profile / "downloads.config"));
+  const auto saved = inventory ? core::readLibrary(*inventory) : std::unexpected(core::LibraryError::Root);
+  require(saved && saved->downloads.size() == 1, "Read the restored data path inventory");
+  const auto& selected = saved->downloads.front();
+  const auto expected = multi ? payload / "bundle" : refused ? source : target;
+  require(selected.saveFile && platform::pathFromUtf8(selected.saveDirectory) / platform::pathFromUtf8(*selected.saveFile) == expected,
+      "Update the save root only for a successful single-file move or retarget");
+  const auto active = core::Document::parse(read(profile / "active" / (hash.hex() + ".dat")));
+  const auto* attributes = active ? active->find("attributes") : nullptr;
+  const auto* links = attributes ? attributes->find("filelinks2") : nullptr;
+  const auto* comment = attributes ? attributes->find("comment") : nullptr;
+  require(comment && comment->bytes == "retained", "Keep the later action when a path cannot be selected");
+  if (multi && !refused) {
+    require(links && links->children.size() == 1 && links->children.front().bytes ==
+        "0\n" + platform::pathToUtf8(source) + '\n' + platform::pathToUtf8(target), "Save only the selected multi-file link");
+  } else {
+    require(!links || links->children.empty(), "Keep the ordinary single-file mapping and rejected paths");
+  }
+  const auto policy = compat::originalFilePolicy(inventory->find("downloads")->children.front(), multi ? 2 : 1);
+  require(policy && policy->front() == compat::FilePolicy{false, 3}, "Apply the following original priority action");
+}
+
 void verifyArchiveTagMoves(TagMoveTest test) {
   QTemporaryDir work;
   require(work.isValid(), "Create the isolated archive tag move fixture");
@@ -1763,6 +1891,9 @@ int main(int argc, char** argv) try {
   for (const auto test : {ArchiveFileSelectionTest::Skip, ArchiveFileSelectionTest::RoundTrip, ArchiveFileSelectionTest::Partial,
       ArchiveFileSelectionTest::Invalid, ArchiveFileSelectionTest::CompletedStep, ArchiveFileSelectionTest::Nested,
       ArchiveFileSelectionTest::Foreign}) { verifyArchiveFileSelection(test); }
+  for (const auto test : {ArchivePathTest::SingleMove, ArchivePathTest::SingleRetarget, ArchivePathTest::SingleSame,
+      ArchivePathTest::MultiMove, ArchivePathTest::MultiRetarget, ArchivePathTest::Sibling, ArchivePathTest::Oversized,
+      ArchivePathTest::CompletedStep, ArchivePathTest::Nested, ArchivePathTest::Foreign}) { verifyArchiveFilePath(test); }
   for (const auto test : {ArchiveCategoryTest::Create, ArchiveCategoryTest::Existing, ArchiveCategoryTest::Clear,
       ArchiveCategoryTest::Recover, ArchiveCategoryTest::Foreign}) { verifyArchiveCategoryScript(test); }
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,

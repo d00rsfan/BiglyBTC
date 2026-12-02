@@ -11,6 +11,8 @@
 #include <stop_token>
 #include <vector>
 
+namespace biglybtc::compat { struct OriginalLayout; }
+
 namespace biglybtc::storage {
 enum class FileOperationKind { RemoveKeepData, RemoveDeleteData, Relocate, Relink, SetFilePolicies, MoveFile, RetargetFile, RevertFile, RemoveRecycleData, ReplaceFile };
 struct FileOperationRequest {
@@ -36,6 +38,8 @@ struct FileOperationRequest {
   // identity layout/no controls:v1 unchanged policy,v2 changes selected fields.
   std::optional<std::string> selectionIntentEncoding{};
   std::optional<std::string> postSkipIntentEncoding{};
+  // The original file link command updates the save root for a single-file torrent.
+  bool updateSingleFileSaveRoot = false;
 };
 struct FileOperationEntry {
   std::size_t index = 0;
@@ -143,7 +147,11 @@ bool keepDataRemovalNeedsReview(const ProfileLease&) noexcept;
 std::expected<std::optional<FileOperationResult>,Error> recoverFileOperation(
     const ProfileLease&,void(*observer)(FileOperationStage) = nullptr);
 namespace detail {
+std::expected<std::vector<std::filesystem::path>,Error> readOriginalFileMapping(
+    const core::SavedDownload&,const compat::OriginalLayout&,const core::Node* attributes);
 std::expected<void,Error> recoverArchiveTagRelocation(const ProfileLease&,const core::TorrentHash&,
     const std::filesystem::path& destinationParent);
+std::expected<void,Error> recoverArchiveFileMapping(const ProfileLease&,const core::TorrentHash&,
+    std::size_t index,const std::filesystem::path& destination,bool updateSingleFileSaveRoot);
 }
 }
