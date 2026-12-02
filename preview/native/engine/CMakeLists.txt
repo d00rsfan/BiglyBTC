@@ -71,6 +71,17 @@ target_sources(biglybtc_profile PRIVATE ../adapters/queue_positions.cpp)
 find_package(ZLIB REQUIRED)
 target_link_libraries(biglybtc_local_engine PRIVATE ZLIB::ZLIB)
 
+add_library(biglybtc_subscription_seed_values STATIC
+  ../services/search/subscription_seed_values.cpp ../services/search/subscription_upgrade_values.cpp)
+target_include_directories(biglybtc_subscription_seed_values PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../services/search")
+target_link_libraries(biglybtc_subscription_seed_values PUBLIC BiglyBTC::Core PRIVATE OpenSSL::Crypto ZLIB::ZLIB)
+if(WIN32)
+  target_link_libraries(biglybtc_subscription_seed_values PRIVATE ws2_32 crypt32)
+endif()
+target_compile_features(biglybtc_subscription_seed_values PUBLIC cxx_std_23)
+target_compile_options(biglybtc_subscription_seed_values PRIVATE ${BIGLYBTC_WARNINGS})
+target_link_libraries(biglybtc_local_engine PRIVATE "$<LINK_ONLY:biglybtc_subscription_seed_values>")
+
 target_link_libraries(biglybtc_local_engine PRIVATE biglybtc_mainline_checkpoint)
 
 # Queued BEP33 uses the same frozen codec in desktop and headless owners.
