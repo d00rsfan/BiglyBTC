@@ -612,16 +612,19 @@ TorrentNetworkSelection networks(const Document& state, const Node& attributes) 
   }
   return result;
 }
-ManagedMainlinePolicy originalMainlinePolicy(const NetworkPolicy& policy, const Node& attributes, bool privateTorrent) {
-  ManagedMainlinePolicy result{policy.dht && !privateTorrent, true};
+bool originalPeerSourceEnabled(const Node& attributes, std::string_view name, bool enabled = true) {
   if (const auto* sources=attributes.find("peersources")) {
     require(sources->type==Node::Type::List && sources->children.size()<=16,"Invalid original peer sources",ErrorCode::InvalidFormat);
-    result.discover=result.discover && std::ranges::any_of(sources->children,[](const Node& source){return text(&source)=="DHT";});
+    enabled = enabled && std::ranges::any_of(sources->children, [name](const Node& source) { return text(&source) == name; });
   }
   if (const auto* denied=attributes.find("peersourcesdenied")) {
     require(denied->type==Node::Type::List && denied->children.size()<=16,"Invalid original denied peer sources",ErrorCode::InvalidFormat);
-    if (std::ranges::any_of(denied->children,[](const Node& source){return text(&source)=="DHT";})) { result.discover=false; }
+    if (std::ranges::any_of(denied->children, [name](const Node& source) { return text(&source) == name; })) { enabled = false; }
   }
+  return enabled;
+}
+ManagedMainlinePolicy originalMainlinePolicy(const NetworkPolicy& policy, const Node& attributes, bool privateTorrent) {
+  ManagedMainlinePolicy result{originalPeerSourceEnabled(attributes, "DHT", policy.dht && !privateTorrent), true};
   if (const auto* options=attributes.find("pluginoptions")) {
     require(options->type==Node::Type::Dictionary,"Invalid original plugin options",ErrorCode::InvalidFormat);
     if (const auto* plugin=options->find("mldht")) {
@@ -1313,10 +1316,18 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
           &&selectedNetworks.publicNetwork&&selectedNetworks.i2p&&!selectedNetworks.tor,
           "Mixed storage needs exactly saved Public and I2P networks",ErrorCode::Unsupported);
     }
+    const auto peerExchangeEnabled = [&](const Node& savedAttributes) {
+      if (owned || policy.mode != NetworkMode::Normal || info->priv()) { return false; }
+      const bool explicitSelection = policy.context == NetworkPolicyContext::ExistingLibraryPublic
+          && savedAttributes.find("peersources");
+      return (policy.pex || explicitSelection) && originalPeerSourceEnabled(savedAttributes, "PeerExchange");
+    };
+    auto effectivePolicy = policy;
+    effectivePolicy.pex = peerExchangeEnabled(attributes.root());
     auto mainline=originalMainlinePolicy(policy,attributes.root(),info->priv());
     mainline.discover=mainline.discover && selectedNetworks.publicNetwork && selectedNetworks.dhtBackup && (!selectedNetworks.tor||policy.context==NetworkPolicyContext::ExistingLibraryPublic) && (!selectedNetworks.i2p||mixed||policy.context==NetworkPolicyContext::ExistingLibraryPublic);
     mainline.announce=mainline.announce && mainline.discover;
-    auto filtered=owned?owned->apply(selectedNetworks,params):mixed?mixed->apply(policy,selectedNetworks,params):applyExistingTorrentNetworkPolicy(policy,selectedNetworks,params);
+    auto filtered=owned?owned->apply(selectedNetworks,params):mixed?mixed->apply(effectivePolicy,selectedNetworks,params):applyExistingTorrentNetworkPolicy(effectivePolicy,selectedNetworks,params);
     if(!filtered){throw Failure{Error{ErrorCode::Unsupported,"Managed torrent selection is unsupported by the owner policy: "+filtered.error().field}};}
     auto claimPlan=payloadClaimPlan(slots,save,attributes.root(),pending);
     ManagedClaimIndex localClaims;
@@ -1357,7 +1368,9 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
       }
     }
     // Cache values are copied before their backing state is relinquished.
-    auto rechecked=owned?owned->apply(networks(state.document(),actual.root()),params):mixed?mixed->apply(policy,networks(state.document(),actual.root()),params):applyExistingTorrentNetworkPolicy(policy,networks(state.document(),actual.root()),params);
+    require(effectivePolicy.pex == peerExchangeEnabled(actual.root()),
+        "Original peer exchange selection changed during preparation", ErrorCode::Conflict);
+    auto rechecked=owned?owned->apply(networks(state.document(),actual.root()),params):mixed?mixed->apply(effectivePolicy,networks(state.document(),actual.root()),params):applyExistingTorrentNetworkPolicy(effectivePolicy,networks(state.document(),actual.root()),params);
     require(rechecked.has_value(),"Authoritative torrent network policy changed",ErrorCode::Conflict);
     // Original RDResumeHandler restores DONE pieces from a valid saved map.
     // Read the actual primary map before native invalidation; presentation

@@ -1192,6 +1192,41 @@ int main() {
     require(!fs::exists(c.save)&&read(statePath)==before,"aggregate bound fails before payload or state effects");
   });
 
+  runCase("existing Public torrent applies its saved PeerExchange selection", [] {
+    struct Setting {
+      std::string_view selected;
+      bool denied;
+      bool profileEnabled;
+      bool enabled;
+    };
+    constexpr std::array cases{
+        Setting{"", false, true, true},
+        Setting{"le", false, true, false},
+        Setting{"l7:Trackere", false, true, false},
+        Setting{"l12:PeerExchangee", false, true, true},
+        Setting{"l12:PeerExchangee", true, true, false},
+        Setting{"", false, false, false},
+        Setting{"l12:PeerExchangee", false, false, true},
+    };
+    for (const auto& setting : cases) {
+      Fixture fixture;
+      if (!setting.selected.empty()) { existingAttribute(fixture, "peersources", std::string(setting.selected)); }
+      if (setting.denied) { existingAttribute(fixture, "peersourcesdenied", "l12:PeerExchangee"); }
+      fixture.fullPayload();
+      auto state = fixture.state();
+      require(state.replaceValue("resume", "d4:datad6:blocksde11:resume data2:" + std::string(2, '\2') + "5:validi0eee").has_value(),
+          "The peer-source fixture starts with unchecked payload pieces");
+      write(fixture.profile / "active" / (fixture.hash.hex() + ".dat"), state.serialize());
+      auto policy = engine::readNetworkPolicy(nullptr, {.mode=engine::NetworkMode::Normal,
+          .context=engine::NetworkPolicyContext::ExistingLibraryPublic});
+      require(policy.has_value(), "Existing Public profile supports ordinary PeerExchange");
+      policy->pex = setting.profileEnabled;
+      const auto admitted = fixture.prepare(*policy);
+      const auto flags = admitted.parameters().flags;
+      require(bool(flags & libtorrent::torrent_flags::disable_pex) == !setting.enabled,
+          "Use only the torrent's permitted PeerExchange source");
+    }
+  });
   runCase("existing saved Public leg preserves all enabled overlay attributes",[] {
     for(const auto& selected: {std::string("l6:Publice"),std::string("l6:Public3:I2Pe"),std::string("l6:Public3:I2P3:Tore")}) {
       Fixture f;auto state=f.state();auto attrs=core::Document::parse(f.attrs);require(attrs&&attrs->replaceValue("networks",selected).has_value(),"Actual saved networks");
