@@ -2095,6 +2095,9 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       }
       if(i2pRow&&i2pFacts.contains(hash)){result->items.back().providerAdmission=i2pFacts.at(hash).admission;result->items.back().providerGeneration=i2pFacts.at(hash).generation;}
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
+      result->items.back().canFindSubscriptions=normalNetwork&&chats&&!privateOnly()&&!guardedFileReview&&
+          unique&&saved.persistent&&!pendingTargets.contains(hash)&&
+          (selectedRoute==Route::Public||selectedRoute==Route::Mixed);
       if (i2pRow&&i2pFacts.contains(hash)) {
         const auto& current=i2pFacts.at(hash);
         result->items.back().canFindSubscriptions=normalNetwork&&!guardedFileReview&&current.current&&

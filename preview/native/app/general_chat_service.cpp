@@ -99,9 +99,10 @@ struct LocalDiversificationInputs final:services::azureus_storage_stats::Diversi
 struct RoomToken {std::uint64_t epoch=0;std::string key,configKey;storage::ChatIdentityStamp stamp{};std::optional<storage::DownloadChatSnapshot> download;std::atomic<bool> active{true};};
 struct SwarmCommand {enum class Kind {Refresh,Lookup,Attributes,ScanTags,CancelTagScan,DismissTag,Change,Cycle,Search,CancelSearch,MergeSearch};Kind kind=Kind::Refresh;std::string hash;std::int64_t fileSize=0;SwarmDiscoveryChanges changes;std::optional<rcm::SearchRequest> search={};rcm::TagScanSelections tagSelections={};std::optional<engine::SwarmMergeSearchTarget> mergeSearch={};};
 #ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
+using SubscriptionAssociations=std::vector<search::SubscriptionAssociationHint>;
 using DiscoveredPublications=std::vector<search::DiscoveredSubscriptionPublication>;
-using SubscriptionLookupTarget=std::variant<search::SubscriptionAssociationHint,search::DiscoveredSubscriptionPublication>;
-using SubscriptionLookupResult=std::variant<DiscoveredPublications,SubscriptionMetainfo>;
+using SubscriptionLookupTarget=std::variant<core::TorrentHash,search::SubscriptionAssociationHint,search::DiscoveredSubscriptionPublication>;
+using SubscriptionLookupResult=std::variant<SubscriptionAssociations,DiscoveredPublications,SubscriptionMetainfo>;
 struct SubscriptionLookupRequest {
  SubscriptionLookupRequest(SubscriptionLookupTarget selected,nodes::NodeId key,Clock::time_point finish)
      :input(std::move(selected)),target(key),end(finish) {}
@@ -562,6 +563,7 @@ class Owner final:public QObject {
  bool subscriptionLookupCurrent(const SubscriptionLookup&)const;
  void pumpSubscriptionLookup(const std::shared_ptr<SubscriptionLookup>&);
  void receiveSubscriptionLookup(const std::shared_ptr<SubscriptionLookup>&,std::uint64_t,udp::FindValueOutcome);
+ SubscriptionAssociations collectSubscriptionAssociations(const SubscriptionLookup&)const;
  DiscoveredPublications collectSubscriptionPublications(const SubscriptionLookup&)const;
  void collectSubscriptionContributors(SubscriptionLookup&)const;
  void readSubscriptionMetainfo(const std::shared_ptr<SubscriptionLookup>&);
@@ -1473,6 +1475,34 @@ std::expected<std::optional<Result>,storage::Error> takeSubscriptionLookup(Share
 }
 }
 #endif
+
+std::expected<std::uint64_t,storage::Error> GeneralChats::findSubscriptionAssociations(
+    const storage::ProfileLease& lease,const core::TorrentHash& hash) {
+#ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
+ if (!impl_||!impl_->shared->lease->sharesOwnership(lease)) {
+  return std::unexpected(failure(storage::ErrorCode::Conflict,"The Public DHT profile changed"));
+ }
+ const auto key=search::subscriptionAssociationDhtKey(hash);
+ if (!key) { return std::unexpected(failure(storage::ErrorCode::InvalidFormat,"Invalid subscription association identity")); }
+ return queueSubscriptionLookup(*impl_->shared,hash,*key,std::chrono::seconds(60));
+#else
+ (void)lease;(void)hash;
+ return std::unexpected(failure(storage::ErrorCode::Unsupported,"Public subscription lookup is unavailable"));
+#endif
+}
+
+std::expected<std::optional<std::vector<search::SubscriptionAssociationHint>>,storage::Error>
+GeneralChats::takeSubscriptionAssociations(const storage::ProfileLease& lease,std::uint64_t request) {
+#ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
+ if (!impl_||!impl_->shared->lease->sharesOwnership(lease)) {
+  return std::unexpected(failure(storage::ErrorCode::Conflict,"The Public DHT profile changed"));
+ }
+ return takeSubscriptionLookup<SubscriptionAssociations,core::TorrentHash>(*impl_->shared,request);
+#else
+ (void)lease;(void)request;
+ return std::unexpected(failure(storage::ErrorCode::Unsupported,"Public subscription lookup is unavailable"));
+#endif
+}
 
 std::expected<std::uint64_t,storage::Error> GeneralChats::findSubscriptionPublication(
     const storage::ProfileLease& lease,const search::SubscriptionAssociationHint& hint) {

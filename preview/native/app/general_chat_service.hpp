@@ -155,6 +155,9 @@ public:
  void updateSubscriptionCatalog(std::span<const engine::SubscriptionSeedHash> publications,
      std::span<const engine::SubscriptionSeedHash> serving, std::int64_t creationSeconds=0);
  std::function<bool(std::string_view,std::string_view)> subscriptionRelay(const storage::ProfileLease&)const;
+ std::expected<std::uint64_t,storage::Error> findSubscriptionAssociations(const storage::ProfileLease&,const core::TorrentHash&);
+ std::expected<std::optional<std::vector<search::SubscriptionAssociationHint>>,storage::Error>
+     takeSubscriptionAssociations(const storage::ProfileLease&,std::uint64_t request);
  std::expected<std::uint64_t,storage::Error> findSubscriptionPublication(const storage::ProfileLease&,
      const search::SubscriptionAssociationHint&);
  std::expected<std::optional<std::vector<search::DiscoveredSubscriptionPublication>>,storage::Error>

@@ -49,7 +49,7 @@ private slots:
     QVERIFY(table);
     table->setCurrentIndex(table->model()->index(0,0));
     table->selectRow(0);
-    auto* action=window.findChild<QAction*>("classic-find-i2p-subscriptions");
+    auto* action=window.findChild<QAction*>("classic-find-subscriptions");
     QVERIFY(action);
     QTRY_VERIFY(action->isEnabled());
     QSignalSpy requests(&window,&ui::LibraryWindow::subscriptionDiscoveryRequested);
@@ -60,10 +60,10 @@ private slots:
     QCOMPARE(command.hash,hash);
     QCOMPARE(command.key.session,quint64{811});
     QVERIFY(command.receiver&&!command.receiver->stop_requested());
-    auto* dialog=window.findChild<QDialog*>("i2p-subscription-discovery");
+    auto* dialog=window.findChild<QDialog*>("subscription-discovery");
     QVERIFY(dialog);
-    auto* list=dialog->findChild<QListWidget*>("i2p-subscription-matches");
-    auto* subscribe=dialog->findChild<QPushButton*>("i2p-subscribe-discovered");
+    auto* list=dialog->findChild<QListWidget*>("subscription-matches");
+    auto* subscribe=dialog->findChild<QPushButton*>("subscribe-discovered");
     QVERIFY(list&&subscribe&&!subscribe->isEnabled());
     auto packet=std::make_shared<ui::SubscriptionDiscoveryPacket>();
     packet->key=command.key;

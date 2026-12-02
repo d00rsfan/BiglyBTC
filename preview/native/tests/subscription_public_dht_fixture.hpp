@@ -13,7 +13,8 @@ namespace biglybtc::search::test {
 
 class SubscriptionPublicDht final : public QObject {
 public:
-  void serve(const storage::ProfileLease& lease,const SubscriptionSeed& seed) {
+  void serve(const storage::ProfileLease& lease,const SubscriptionSeed& seed,
+      std::optional<std::pair<core::TorrentHash,SubscriptionAssociationHint>> association={}) {
     using update::test::require;
     require(seed.presence.has_value(),"Provide a signed subscription publication");
     namespace udp=services::azureus_udp;
@@ -56,6 +57,12 @@ public:
     } wall;
     require(publication&&database->putLocal(publicationKey,*publication,1,wall)&&
         database->putLocal(metainfoKey,"subscription seed contact",0,wall),"Publish only the fixture definition");
+    if (association) {
+      const auto key=subscriptionAssociationDhtKey(association->first);
+      const auto hint=encodeSubscriptionAssociationHint(association->second);
+      require(key&&hint&&database->putLocal({key->data(),key->size()},{hint->data(),hint->size()},1,wall),
+          "Publish the selected torrent's association");
+    }
     const auto response=subscriptionSeedDdbResponse(seed);
     require(response.has_value(),"Encode the DDB metainfo response");
     const auto handler=QCryptographicHash::hash(QByteArray::fromStdString(std::string(engine::SubscriptionSeedTransferType)),

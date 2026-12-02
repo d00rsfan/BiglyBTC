@@ -16,6 +16,10 @@
     enum class Stage { Associations,Platform,Publication,Metainfo,Body,Finished };
     ui::SubscriptionDiscoveryCommand command;
     std::chrono::steady_clock::time_point deadline;
+#ifdef BIGLYBTC_HOST_GENERAL_CHATS
+    GeneralChats* publicOwner=nullptr;
+#endif
+    std::optional<core::TorrentHash> publicTorrent;
     OwnedI2pService* privateOwner=nullptr;
     std::uint64_t providerGeneration=0,torrentAdmission=0,associationRequest=0,publicRequest=0;
     Stage stage=Stage::Associations;
@@ -27,3 +31,18 @@
     std::vector<search::SubscriptionSavedRow> rows;
   };
   std::optional<SubscriptionDiscovery> subscriptionDiscovery;
+#ifdef BIGLYBTC_HOST_GENERAL_CHATS
+  bool publicSubscriptionTarget(const core::TorrentHash& hash) const {
+    if (privateOnly()||!chats||!currentHashes.contains(hash.hex())||pendingTargets.contains(hash.hex())) { return false; }
+    const auto saved=storage::ConfigFile::load(lease,"downloads.config");
+    if (!saved||saved->recoverySource()!=storage::RecoverySource::Primary) { return false; }
+    const auto original=core::readLibrary(saved->document());
+    if (!original||!original->issues.empty()) { return false; }
+    const auto matching=[&](const auto& row) { return row.hash==hash; };
+    const auto selected=std::ranges::find_if(original->downloads,matching);
+    if (selected==original->downloads.end()||!selected->persistent||
+        std::find_if(std::next(selected),original->downloads.end(),matching)!=original->downloads.end()) { return false; }
+    const auto current=route(hash);
+    return current==Route::Public||current==Route::Mixed;
+  }
+#endif

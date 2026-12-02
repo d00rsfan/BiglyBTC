@@ -326,11 +326,11 @@ int main(int argc, char** argv) {
     QObject::connect(&window,&Window::subscriptionDiscoveryRequested,&bridge,
         [owner=QPointer<Bridge>(&bridge),view=QPointer<Window>(&window)](biglybtc::ui::SubscriptionDiscoveryCommand command) {
           const auto key=command.key;
-          if (owner&&view&&!owner->findI2pSubscriptions(std::move(command))&&view) { view->refuseSubscriptionDiscovery(key); }
+          if (owner&&view&&!owner->findSubscriptions(std::move(command))&&view) { view->refuseSubscriptionDiscovery(key); }
         });
     QObject::connect(&window,&Window::subscribeToDiscoveryRequested,&bridge,
         [owner=QPointer<Bridge>(&bridge),view=QPointer<Window>(&window)](biglybtc::ui::SubscriptionDiscoveryKey key,QByteArray sid) {
-          if (owner&&view&&!owner->subscribeToI2pDiscovery(key,std::move(sid))&&view) { view->refuseSubscriptionDiscovery(key); }
+          if (owner&&view&&!owner->subscribeToDiscovery(key,std::move(sid))&&view) { view->refuseSubscriptionDiscovery(key); }
         });
     QObject::connect(&bridge,&Bridge::subscriptionCatalogReady,&window,&Window::setSubscriptionCatalog);
     QObject::connect(&bridge,&Bridge::subscriptionReady,&window,&Window::setSubscriptionResult);

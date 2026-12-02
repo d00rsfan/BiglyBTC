@@ -90,6 +90,19 @@ bool Owner::subscriptionLookupCurrent(const SubscriptionLookup& job)const {
      &&lanes_[job.lane]->actor;
 }
 
+SubscriptionAssociations Owner::collectSubscriptionAssociations(const SubscriptionLookup& job)const {
+ SubscriptionAssociations associations;
+ const auto snapshot=job.control.snapshot();
+ if (!snapshot) { return associations; }
+ for (const auto& result:snapshot->results) {
+  const auto hint=search::decodeSubscriptionAssociationHint(result.value.bytes);
+  if (hint&&std::ranges::none_of(associations,[&](const auto& known) { return known.shortId==hint->shortId; })) {
+   associations.push_back(*hint);
+  }
+ }
+ return associations;
+}
+
 DiscoveredPublications Owner::collectSubscriptionPublications(const SubscriptionLookup& job)const {
  DiscoveredPublications values;
  const auto snapshot=job.control.snapshot();
@@ -127,7 +140,11 @@ void Owner::subscriptionLookupTick() {
   }
   const bool metainfo=std::holds_alternative<search::DiscoveredSubscriptionPublication>(job->request->input);
   if (!metainfo&&(now>=job->request->end||control::lookupTerminal(job->control.state()))) {
-   finishSubscriptionLookup(job,collectSubscriptionPublications(*job));
+   if (std::holds_alternative<core::TorrentHash>(job->request->input)) {
+    finishSubscriptionLookup(job,collectSubscriptionAssociations(*job));
+   } else {
+    finishSubscriptionLookup(job,collectSubscriptionPublications(*job));
+   }
    return;
   }
   if (metainfo&&!job->readingMetainfo&&control::lookupTerminal(job->control.state())) {
@@ -169,6 +186,9 @@ void Owner::subscriptionLookupTick() {
   options.localId=lane->local.id;
   if (std::holds_alternative<search::DiscoveredSubscriptionPublication>(request->input)) {
    options.maximumValues=control::LookupController::MaximumDdbValues;
+   options.valueBudget=control::LookupValueBudget::DistributedDatabase;
+  } else if (std::holds_alternative<core::TorrentHash>(request->input)) {
+   options.maximumValues=30;
    options.valueBudget=control::LookupValueBudget::DistributedDatabase;
   } else { options.maximumValues=12; }
   options.timeoutMillis=std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::milliseconds>(request->end-now).count());

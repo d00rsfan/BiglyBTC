@@ -490,13 +490,13 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
       const auto selected=catalog->rows.front().selected;
       auto stale=selected;
       ++stale.version;
-      require(!search::subscribeDiscoveredI2pSubscription(*lease,stale)&&read(primary)==configuration,
+      require(!search::subscribeDiscoveredSubscription(*lease,stale,true)&&read(primary)==configuration,
           "A stale version cannot subscribe");
       write(root/"subs"/leaf,wrong);
-      require(!search::subscribeDiscoveredI2pSubscription(*lease,selected)&&read(primary)==configuration,
+      require(!search::subscribeDiscoveredSubscription(*lease,selected,true)&&read(primary)==configuration,
           "A changed definition cannot be enabled");
       write(root/"subs"/leaf,body);
-      require(search::subscribeDiscoveredI2pSubscription(*lease,selected).has_value(),"Explicitly subscribe");
+      require(search::subscribeDiscoveredSubscription(*lease,selected,true).has_value(),"Explicitly subscribe");
       const auto activated=search::parseSubscriptionIndex(read(primary));
       require(activated&&activated->rows.front().subscribed&&read(root/"subs"/leaf)==body,
           "Save the subscribed bit and preserve the signed body");

@@ -48,6 +48,116 @@ using namespace biglybtc;
 class I2pClassicHostTests final:public QObject {
   Q_OBJECT
 private slots:
+#ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
+  void findsPublicSubscriptionForStoppedTorrent_data() {
+    QTest::addColumn<QByteArray>("networks");
+    QTest::newRow("Public")<<QByteArray("l6:Publice");
+    QTest::newRow("Public-and-I2P")<<QByteArray("l3:I2P6:Publice");
+  }
+  void findsPublicSubscriptionForStoppedTorrent() {
+    namespace test=search::test;
+    namespace profile=owned_i2p_test;
+    QFETCH(QByteArray,networks);
+    profile::Fixture area(true);
+    const auto reference=core::Document::parse(profile::read(
+        std::filesystem::path(BIGLYBTC_I2P_TEST_KEYS_DIR).parent_path()/"subscription-seed-reference.dat"));
+    const auto* generated=reference?reference->find("new"):nullptr;
+    QVERIFY(generated&&generated->find("config")&&generated->find("payload"));
+    const auto config=core::Document::parse(std::string(generated->find("config")->bytes));
+    QVERIFY(config&&config->find("subs")&&config->find("subs")->children.size()==1);
+    const auto& original=config->find("subs")->children.front();
+    const auto body=generated->find("payload")->bytes;
+    const auto seed=search::makeSubscriptionSeed(original,std::string(body),1000);
+    QVERIFY(seed&&!seed->anonymous&&seed->presence);
+    const auto id=QByteArray::fromHex(QByteArray::fromStdString(seed->fileName).left(20));
+    search::SubscriptionAssociationHint association;
+    QCOMPARE(id.size(),static_cast<qsizetype>(association.shortId.size()));
+    std::ranges::copy(id,association.shortId.begin());
+    association.version=seed->presence->version;
+    auto row=core::Document::parse(*core::encodeValue(original));
+    QVERIFY(row&&row->replaceValue("subscribed","i0e"));
+    std::filesystem::create_directory(area.path/"subs");
+    profile::write(area.path/"subs"/(id.toHex().toUpper().toStdString()+".biglybt"),body);
+    profile::write(area.path/"subscriptions.config","d4:subsl"+row->serialize()+"ee");
+
+    QTcpServer tcp;
+    QUdpSocket udp;
+    QVERIFY(tcp.listen(QHostAddress::LocalHost,0));
+    QVERIFY(udp.bind(QHostAddress::LocalHost,tcp.serverPort()));
+    const auto port="i"+std::to_string(tcp.serverPort())+"e";
+    auto settings=storage::ConfigFile::load(*area.lease,"biglybt.config");
+    QVERIFY(settings);
+    auto& document=settings->document();
+    for (const auto* key:{"TCP.Listen.Port","UDP.Listen.Port","UDP.NonData.Listen.Port"}) {
+      QVERIFY(document.replaceValue(key,port));
+    }
+    for (const auto* key:{"IPV6 Enable Support","Ip Filter Enabled","PluginInfo.mldht.enabled","Plugin.mldht.enable",
+        "Plugin.UPnP.upnp.enable","Plugin.UPnP.natpmp.enable","Plugin.DHT Tracker.dhttracker.tracknormalwhenoffline"}) {
+      QVERIFY(document.replaceValue(key,"i0e"));
+    }
+    QVERIFY(document.replaceValue("Plugin.DHT.dht.enabled","i1e"));
+    QVERIFY(document.replaceValue("Bind IP","9:127.0.0.1"));
+    QVERIFY(document.replaceValue("Enforce Bind IP","i1e"));
+    QVERIFY(document.replaceValue("UDP.NonData.Listen.Port.Same","i1e"));
+    QVERIFY(settings->save(*area.lease));
+    auto state=core::Document::parse(profile::read(area.state()));
+    QVERIFY(state&&state->replaceValue("attributes",profile::dict({{"networks",networks.toStdString()}})));
+    profile::write(area.state(),state->serialize());
+    test::SubscriptionPublicDht publicDht;
+    publicDht.serve(*area.lease,*seed,std::pair{area.hash,association});
+    area.lease.reset();
+    tcp.close();
+    udp.close();
+
+    using Bridge=app::SessionBridge;
+    using Window=ui::LibraryWindow;
+    Bridge bridge;
+    QVERIFY(bridge.configureOwnedLoopbackChatTransport());
+    Window window;
+    window.setOfflinePreview(false);
+    QObject::connect(&bridge,&Bridge::columnLayoutSessionReady,&window,&Window::beginColumnLayoutSession);
+    QObject::connect(&bridge,&Bridge::busyChanged,&window,&Window::setBusy);
+    QObject::connect(&bridge,&Bridge::snapshotReady,&window,&Window::setPresentation);
+    QObject::connect(&bridge,&Bridge::subscriptionDiscoveryReady,&window,&Window::setSubscriptionDiscovery);
+    QObject::connect(&window,&Window::subscriptionDiscoveryRequested,&bridge,[&](ui::SubscriptionDiscoveryCommand command) {
+      const auto key=command.key;
+      if (!bridge.findSubscriptions(std::move(command))) { window.refuseSubscriptionDiscovery(key); }
+    });
+    QObject::connect(&window,&Window::subscribeToDiscoveryRequested,&bridge,[&](ui::SubscriptionDiscoveryKey key,QByteArray sid) {
+      if (!bridge.subscribeToDiscovery(key,std::move(sid))) { window.refuseSubscriptionDiscovery(key); }
+    });
+    QSignalSpy closed(&bridge,&Bridge::sessionClosed);
+    QVERIFY(bridge.openNormal(area.path));
+    auto* table=window.findChild<QTableView*>("incomplete-torrents");
+    auto* action=window.findChild<QAction*>("classic-find-subscriptions");
+    QVERIFY(table&&action);
+    window.show();
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&table->model()->rowCount()==1,15000);
+    table->selectRow(0);
+    table->setCurrentIndex(table->model()->index(0,0));
+    QTRY_VERIFY(action->isEnabled());
+    action->trigger();
+    auto* dialog=window.findChild<QDialog*>("subscription-discovery");
+    QVERIFY(dialog);
+    auto* matches=dialog->findChild<QListWidget*>("subscription-matches");
+    auto* subscribe=dialog->findChild<QPushButton*>("subscribe-discovered");
+    auto* status=dialog->findChild<QLabel*>("subscription-search-status");
+    QVERIFY(matches&&subscribe&&status);
+    QTRY_VERIFY2_WITH_TIMEOUT(subscribe->isEnabled(),qPrintable(status->text()),20000);
+    QCOMPARE(matches->count(),1);
+    QCOMPARE(matches->item(0)->data(Qt::UserRole).toByteArray(),id);
+    const auto associationKey=search::subscriptionAssociationDhtKey(area.hash);
+    QVERIFY(associationKey&&std::ranges::contains(publicDht.lookups,std::string(associationKey->data(),associationKey->size())));
+    QCOMPARE(publicDht.reads,0U);
+    subscribe->click();
+    QTRY_VERIFY_WITH_TIMEOUT(matches->count()==1&&matches->item(0)->data(Qt::UserRole+1).toBool(),5000);
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+    const auto saved=core::Document::parse(profile::read(area.path/"subscriptions.config"));
+    QVERIFY(saved&&saved->find("subs")->children.front().find("subscribed")->integer==1);
+    QVERIFY(!std::filesystem::exists(std::filesystem::path(area.payloadDirectory.path().toStdString())/"owned.bin"));
+  }
+#endif
   void findsAndSubscribesToAnI2pFeed_data() {
     QTest::addColumn<bool>("publicFallback");
     QTest::addColumn<bool>("failedFirstPlatformRequest");
@@ -162,10 +272,10 @@ private slots:
     QObject::connect(&bridge,&Bridge::subscriptionDiscoveryReady,&window,&Window::setSubscriptionDiscovery);
     QObject::connect(&window,&Window::subscriptionDiscoveryRequested,&bridge,[&](ui::SubscriptionDiscoveryCommand command) {
       const auto key=command.key;
-      if (!bridge.findI2pSubscriptions(std::move(command))) { window.refuseSubscriptionDiscovery(key); }
+      if (!bridge.findSubscriptions(std::move(command))) { window.refuseSubscriptionDiscovery(key); }
     });
     QObject::connect(&window,&Window::subscribeToDiscoveryRequested,&bridge,[&](ui::SubscriptionDiscoveryKey key,QByteArray sid) {
-      if (!bridge.subscribeToI2pDiscovery(key,std::move(sid))) { window.refuseSubscriptionDiscovery(key); }
+      if (!bridge.subscribeToDiscovery(key,std::move(sid))) { window.refuseSubscriptionDiscovery(key); }
     });
     QSignalSpy messages(&bridge,&Bridge::messageReady);
     QSignalSpy packets(&bridge,&Bridge::subscriptionDiscoveryReady);
@@ -188,7 +298,7 @@ private slots:
     };
     QVERIFY(bridge.openNormal(area.path));
     auto* table=window.findChild<QTableView*>("incomplete-torrents");
-    auto* action=window.findChild<QAction*>("classic-find-i2p-subscriptions");
+    auto* action=window.findChild<QAction*>("classic-find-subscriptions");
     QVERIFY(table&&action);
     window.show();
     QTRY_VERIFY2_WITH_TIMEOUT(!bridge.busy()&&table->model()->rowCount()==1,qPrintable(context()),15000);
@@ -196,10 +306,10 @@ private slots:
     table->selectRow(0);
     QTRY_VERIFY2_WITH_TIMEOUT(action->isEnabled(),qPrintable(context()),15000);
     action->trigger();
-    auto* dialog=window.findChild<QDialog*>("i2p-subscription-discovery");
+    auto* dialog=window.findChild<QDialog*>("subscription-discovery");
     QVERIFY(dialog);
-    auto* list=dialog->findChild<QListWidget*>("i2p-subscription-matches");
-    auto* subscribe=dialog->findChild<QPushButton*>("i2p-subscribe-discovered");
+    auto* list=dialog->findChild<QListWidget*>("subscription-matches");
+    auto* subscribe=dialog->findChild<QPushButton*>("subscribe-discovered");
     QVERIFY(list&&subscribe&&!subscribe->isEnabled());
     QTRY_VERIFY2_WITH_TIMEOUT(subscribe->isEnabled(),qPrintable(context()),25000);
     QCOMPARE(router.lookups,1U);

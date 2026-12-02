@@ -380,8 +380,8 @@ std::expected<void,E> installPlatformI2pSubscription(const storage::ProfileLease
   return writeDiscoveredI2pSubscription(lease,entry->publication,std::move(entry->definition),entry->popularity);
 }
 
-std::expected<void,E> subscribeDiscoveredI2pSubscription(const storage::ProfileLease& lease,
-    const SavedSubscriptionSelector& selected) try {
+std::expected<void,E> subscribeDiscoveredSubscription(const storage::ProfileLease& lease,
+    const SavedSubscriptionSelector& selected,bool anonymous) try {
   const auto access=lease.sourceAccess(true);
   if (!access||!lease.authorizesMutation(*access)) { return std::unexpected(E::Lease); }
   const auto root=lease.directoryHandle();
@@ -395,7 +395,7 @@ std::expected<void,E> subscribeDiscoveredI2pSubscription(const storage::ProfileL
   const auto index=parseSubscriptionIndex(configuration->document().originalBytes());
   if (!index||selected.sourceIndex>=index->rows.size()) { return std::unexpected(E::Ambiguous); }
   const auto& row=index->rows[selected.sourceIndex];
-  if (row.selected!=selected||!row.anonymous||selected.singletonKey||
+  if (row.selected!=selected||row.anonymous!=anonymous||selected.singletonKey||
       (row.issue&&*row.issue!=SubscriptionValueError::Unsupported)) { return std::unexpected(E::Ambiguous); }
   if (row.subscribed) { return {}; }
 
@@ -413,7 +413,7 @@ std::expected<void,E> subscribeDiscoveredI2pSubscription(const storage::ProfileL
   if (!body||!body->present) { return std::unexpected(E::SourceChanged); }
   const auto seed=makeSubscriptionSeed(changed->root(),body->bytes,0);
   const auto observed=state::stateStampAt(root,"subs");
-  if (!seed||!seed->anonymous||!seed->presence||!observed||!*observed||!sameDirectory(**observed,stamp)
+  if (!seed||seed->anonymous!=anonymous||!seed->presence||!observed||!*observed||!sameDirectory(**observed,stamp)
       ||!stillNamed(subs->get(),*body)) { return std::unexpected(E::SourceChanged); }
   auto replacement=std::string(original.substr(list.begin,entry.begin-list.begin));
   replacement+=changed->serialize();

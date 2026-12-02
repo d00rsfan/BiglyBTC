@@ -638,8 +638,8 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
   reviewReplacement_=torrent->addAction(tr("Review interrupted file replacement…"));
   reviewReplacement_->setObjectName(QStringLiteral("classic-review-replacement"));reviewReplacement_->setEnabled(false);
   connect(reviewReplacement_,&QAction::triggered,this,[this]{openFileOperation(FileOperation::ReviewReplacement);});
-  findSubscriptions_=torrent->addAction(tr("Find I2P Subscriptions…"));
-  findSubscriptions_->setObjectName(QStringLiteral("classic-find-i2p-subscriptions"));
+  findSubscriptions_=torrent->addAction(tr("Find Subscriptions…"));
+  findSubscriptions_->setObjectName(QStringLiteral("classic-find-subscriptions"));
   findSubscriptions_->setEnabled(false);
   connect(findSubscriptions_,&QAction::triggered,this,&LibraryWindow::showSubscriptionDiscovery);
   localRatingAction_=torrent->addAction(tr("My rating…"));

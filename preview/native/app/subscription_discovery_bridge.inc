@@ -23,7 +23,7 @@ void SessionBridge::postSubscriptionDiscovery(ui::SubscriptionDiscoveryPresentat
   },Qt::QueuedConnection);
 }
 
-bool SessionBridge::findI2pSubscriptions(ui::SubscriptionDiscoveryCommand command) {
+bool SessionBridge::findSubscriptions(ui::SubscriptionDiscoveryCommand command) {
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
   const auto requestKey=command.key;
   const auto hex=command.hash.toLatin1();
@@ -44,9 +44,31 @@ bool SessionBridge::findI2pSubscriptions(ui::SubscriptionDiscoveryCommand comman
         }
         pollSubscriptionDiscovery(true);
       }
-      if (!host.rssFetchAllowed()||!host.i2p||guardedLibraryRecovery(host.lease)
+      if (!host.rssFetchAllowed()||guardedLibraryRecovery(host.lease)
           ||!storage::requireNoPendingSubscriptionAcquisition(host.lease)) {
-        refused(tr("Subscription discovery requires an active private I2P torrent."));
+        refused(tr("Subscription discovery is unavailable for this profile."));
+        return {};
+      }
+      const auto route=host.route(hash);
+      if (route==Host::Route::Public||route==Host::Route::Mixed) {
+        if (!host.publicSubscriptionTarget(hash)) {
+          refused(tr("The selected torrent has no available Public subscription discovery source."));
+          return {};
+        }
+        const auto request=host.chats->findSubscriptionAssociations(host.lease,hash);
+        if (!request) { refused(text(request.error().message));return {}; }
+        Host::SubscriptionDiscovery job;
+        job.command=std::move(command);
+        job.publicTorrent=hash;
+        job.publicOwner=host.chats.get();
+        job.publicRequest=*request;
+        job.deadline=std::chrono::steady_clock::now()+std::chrono::minutes(1);
+        host.subscriptionDiscovery=std::move(job);
+        postSubscriptionDiscovery(discoveryPresentation(key,false,tr("Looking up subscriptions on the Public network…")));
+        return {};
+      }
+      if (route!=Host::Route::I2p||!host.i2p) {
+        refused(tr("The selected torrent has no available subscription discovery source."));
         return {};
       }
       const auto rows=host.i2p->observations();
@@ -82,7 +104,9 @@ void SessionBridge::finishSubscriptionDiscovery(QString status) {
   auto& host=*host_;
   auto& job=*host.subscriptionDiscovery;
   job.platformRequest.reset();
-  if (host.chats&&job.publicRequest) { host.chats->cancelSubscriptionLookup(host.lease,job.publicRequest); }
+  if (host.chats&&job.publicRequest&&(!job.publicTorrent||host.chats.get()==job.publicOwner)) {
+    host.chats->cancelSubscriptionLookup(host.lease,job.publicRequest);
+  }
   if (host.i2p&&host.i2p.get()==job.privateOwner&&job.associationRequest) {
     const auto generation=host.i2p->observation().generation;
     if (!generation||generation==job.providerGeneration) {
@@ -113,15 +137,17 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
   try {
     if (job.command.receiver->stop_requested()) { finishSubscriptionDiscovery(tr("Cancelled"));return; }
     if (job.stage==Stage::Finished) { return; }
-    if (!profileReady||!host.rssFetchAllowed()||!host.i2p||host.i2p.get()!=job.privateOwner) {
+    if (!profileReady||!host.rssFetchAllowed()) {
       finishSubscriptionDiscovery(tr("The torrent's subscription discovery source changed."));
       return;
     }
-    const auto owners=host.i2p->observations();
-    if (std::ranges::none_of(owners,[&](const auto& row) {
-      return row.value.current&&row.value.phase==OwnedI2pService::Phase::Active&&
-          row.value.admission==job.torrentAdmission&&row.value.generation==job.providerGeneration;
-    })) {
+    const bool anonymous=!job.publicTorrent;
+    const bool current=anonymous ? host.i2p&&host.i2p.get()==job.privateOwner&&
+        std::ranges::any_of(host.i2p->observations(),[&](const auto& row) {
+          return row.value.current&&row.value.phase==OwnedI2pService::Phase::Active&&
+              row.value.admission==job.torrentAdmission&&row.value.generation==job.providerGeneration;
+        }) : host.chats.get()==job.publicOwner&&host.publicSubscriptionTarget(*job.publicTorrent);
+    if (!current) {
       finishSubscriptionDiscovery(tr("The torrent's subscription discovery source changed."));
       return;
     }
@@ -137,27 +163,34 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
       }
       const std::string_view sid(shortId.data(),shortId.size());
       const auto row=std::ranges::find_if(*catalog,[&](const auto& current) {
-        return current.anonymous&&current.selected.shortId==sid;
+        return current.anonymous==anonymous&&current.selected.shortId==sid;
       });
       if (row!=catalog->end()) { job.rows.push_back(*row); }
       postSubscriptionDiscovery(discoveryPresentation(job.command.key,false,tr("Retrieving subscription definitions…"),job.rows));
       return true;
     };
     if (job.stage==Stage::Associations) {
-      auto found=host.i2p->takeSubscriptionAssociations(job.associationRequest);
+      auto found=anonymous ? host.i2p->takeSubscriptionAssociations(job.associationRequest) :
+          host.chats->takeSubscriptionAssociations(host.lease,job.publicRequest);
       if (!found) { finishSubscriptionDiscovery(text(found.error().message));return; }
       if (!*found) { return; }
+      if (!anonymous) { job.publicRequest=0; }
       const auto saved=ensureSubscriptions().catalog(host.lease,job.command.key.session);
       if (!saved) { finishSubscriptionDiscovery(subscription_bridge_detail::failure(saved.error()));return; }
       for (const auto& hint:**found) {
         const std::string sid(hint.shortId.data(),hint.shortId.size());
         const auto known=std::ranges::find_if(*saved,[&](const auto& row) {
-          return row.anonymous&&row.selected.shortId==sid&&(!row.issue||*row.issue==search::SubscriptionValueError::Unsupported);
+          return row.anonymous==anonymous&&row.selected.shortId==sid&&(!row.issue||*row.issue==search::SubscriptionValueError::Unsupported);
         });
         if (known==saved->end()) { job.hints.push_back(hint); }
         else { job.rows.push_back(*known); }
       }
-      job.stage=Stage::Platform;
+      if (anonymous) { job.stage=Stage::Platform; }
+      else {
+        job.unresolved=!job.hints.empty();
+        job.hints.clear();
+        job.stage=Stage::Publication;
+      }
       if (!job.hints.empty()) {
         postSubscriptionDiscovery(discoveryPresentation(job.command.key,false,tr("Retrieving subscription definitions…"),job.rows));
       }
@@ -290,7 +323,7 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
 #endif
 }
 
-bool SessionBridge::subscribeToI2pDiscovery(ui::SubscriptionDiscoveryKey key,QByteArray sid) {
+bool SessionBridge::subscribeToDiscovery(ui::SubscriptionDiscoveryKey key,QByteArray sid) {
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
   if (profileClosed_||closingSession_||busy_||key.session!=publishedColumnLayoutSession_||!key.request||sid.size()!=10) { return false; }
   return worker_.submit([this,key,sid=std::move(sid)](std::stop_token stop)->core::WorkResult {
@@ -301,7 +334,8 @@ bool SessionBridge::subscribeToI2pDiscovery(ui::SubscriptionDiscoveryKey key,QBy
     const auto selected=std::ranges::find_if(job.rows,[&](const auto& row){return row.selected.shortId==sid.toStdString();});
     QString status=tr("The subscription changed before it could be saved.");
     if (selected!=job.rows.end()&&host.rssFetchAllowed()&&!guardedLibraryRecovery(host.lease)
-        &&search::subscribeDiscoveredI2pSubscription(host.lease,selected->selected)) {
+        &&(!job.publicTorrent||host.publicSubscriptionTarget(*job.publicTorrent))
+        &&search::subscribeDiscoveredSubscription(host.lease,selected->selected,!job.publicTorrent)) {
       selected->subscribed=true;
       host.nextI2pSubscriptionSeedScan={};
       status=tr("Subscribed.");

@@ -158,8 +158,8 @@ public:
   bool stageProfileRestore(quint64 session, QString backup);
   bool subscriptionCatalog(ui::SubscriptionCatalogKey);
   bool subscriptionCommand(ui::SubscriptionCommand);
-  bool findI2pSubscriptions(ui::SubscriptionDiscoveryCommand);
-  bool subscribeToI2pDiscovery(ui::SubscriptionDiscoveryKey,QByteArray sid);
+  bool findSubscriptions(ui::SubscriptionDiscoveryCommand);
+  bool subscribeToDiscovery(ui::SubscriptionDiscoveryKey,QByteArray sid);
   bool answerSubscriptionUpgrade(quint64 session,quint64 request,bool accepted);
   void cancelSubscription(ui::SubscriptionCommandKey);
   bool metasearchCatalog(ui::MetasearchCatalogKey);

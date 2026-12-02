@@ -191,6 +191,62 @@ private slots:
   client.close();
  }
 #endif
+ void readsAssociationWithoutStartingTorrent_data() {
+  QTest::addColumn<bool>("v6");
+  QTest::newRow("IPv4")<<false;
+  QTest::newRow("IPv6")<<true;
+ }
+ void readsAssociationWithoutStartingTorrent() {
+  QFETCH(bool,v6);
+  Seed seed(v6?3:0,v6);
+  Client client(false,v6,false,{unsigned(seed.endpoint().port%(v6?8:5))});
+  const auto inventory=read(client.profile+"/downloads.config");
+  client.open(false);
+  std::array<Seed*,1> bootstrap{&seed};
+  client.network(bootstrap);
+  QTRY_VERIFY_WITH_TIMEOUT(client.chats->snapshot()&&client.chats->snapshot()->routers[v6?1:0],10000);
+
+  const auto key=QCryptographicHash::hash(QByteArray::fromStdString("subscription:assoc:"+client.hash->hex()),
+      QCryptographicHash::Sha1).toStdString();
+  const std::string wire("\0\0\x24\xA1" "0123456789",14);
+  Wall wall;
+  QVERIFY(seed.database->putLocal(key,"invalid association length",1,wall));
+  const auto cancelled=client.chats->findSubscriptionAssociations(*client.lease,*client.hash);
+  QVERIFY(cancelled);
+  const auto concurrent=client.chats->findSubscriptionAssociations(*client.lease,*client.hash);
+  QVERIFY(!concurrent&&concurrent.error().code==storage::ErrorCode::Busy);
+  client.chats->cancelSubscriptionLookup(*client.lease,*cancelled);
+  QVERIFY(!client.chats->takeSubscriptionAssociations(*client.lease,*cancelled));
+
+  for (bool valid:{false,true}) {
+   if (valid) { QVERIFY(seed.database->putLocal(key,wire,2,wall)); }
+   const auto request=client.chats->findSubscriptionAssociations(*client.lease,*client.hash);
+   QVERIFY(request);
+   QVERIFY(!client.chats->takeSubscriptionPublications(*client.lease,*request));
+   using Hints=std::vector<search::SubscriptionAssociationHint>;
+   std::expected<std::optional<Hints>,storage::Error> result;
+   const auto complete=[&] {
+    if (!result||result->has_value()) { return true; }
+    client.pump();
+    result=client.chats->takeSubscriptionAssociations(*client.lease,*request);
+    return !result||result->has_value();
+   };
+   QTRY_VERIFY_WITH_TIMEOUT(complete(),12000);
+   QVERIFY2(result,result?"":result.error().message.c_str());
+   QVERIFY(*result);
+   QCOMPARE((**result).size(),valid?std::size_t{1}:std::size_t{0});
+   if (valid) {
+    const auto& hint=(**result).front();
+    QCOMPARE(std::string(hint.shortId.data(),hint.shortId.size()),std::string("0123456789"));
+    QCOMPARE(hint.version,36U);
+    QCOMPARE(hint.fixedRandom,std::uint8_t{0xA1});
+   }
+  }
+  QVERIFY(client.engine->managedDownloads().empty());
+  QCOMPARE(read(client.profile+"/downloads.config"),inventory);
+  QVERIFY(!QFileInfo::exists(client.profile+"/subscriptions.config"));
+  client.close();
+ }
  void readsPublicationForAnUnseenSubscription_data() {
   QTest::addColumn<bool>("v6");
   QTest::newRow("IPv4-second-hop")<<false;
