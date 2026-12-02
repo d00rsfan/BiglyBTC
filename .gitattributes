@@ -4,3 +4,4 @@ preview/native/tests/fixtures/*.bencode binary
 preview/native/tests/oracle/categories/OriginalAssignmentLifecycleActions.java whitespace=-blank-at-eol
 # Unified patch context preserves the reviewed SDK source bytes.
 preview/native/engine/runtime-binding/sdk-shared-quota.patch whitespace=-blank-at-eol,-space-before-tab
+preview/native/engine/runtime-binding/sdk-tracker-peer-source.patch whitespace=-blank-at-eol,-space-before-tab

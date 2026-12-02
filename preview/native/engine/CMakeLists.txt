@@ -117,9 +117,16 @@ check_cxx_source_compiles("#include <libtorrent/biglybtc_private_i2p_owner.hpp>
 static_assert(libtorrent::BiglybtcI2pDiscoveryAbiV1 == 0x42494401);
 static_assert(sizeof(libtorrent::BiglybtcI2pDiscoveredPeerV1) == 128);
 int main() { return 0; }" BIGLYBTC_HAS_I2P_DISCOVERY_SDK)
+unset(BIGLYBTC_HAS_TRACKER_PEER_SOURCE_SDK CACHE)
+check_cxx_source_compiles("#include <libtorrent/torrent_flags.hpp>
+int main() { return bool(libtorrent::torrent_flags::biglybtc_disable_tracker_peers) ? 0 : 1; }
+" BIGLYBTC_HAS_TRACKER_PEER_SOURCE_SDK)
 unset(CMAKE_REQUIRED_LIBRARIES)
 if(BIGLYBTC_HAS_I2P_DISCOVERY_SDK)
   target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_I2P_DISCOVERY_ABI_V1=1)
+endif()
+if(BIGLYBTC_HAS_TRACKER_PEER_SOURCE_SDK)
+  target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_TRACKER_PEER_SOURCE_SDK=1)
 endif()
 
 # Shared owning HTTP values only. Socket/route/source authority stays in its owner.

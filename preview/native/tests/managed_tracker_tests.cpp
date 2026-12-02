@@ -7,8 +7,10 @@
 #include <QTcpSocket>
 #include <QUdpSocket>
 #include <QtTest>
+#include <algorithm>
 #include <chrono>
 #include <memory>
+#include <optional>
 namespace {
 using namespace biglybtc;
 namespace lt=libtorrent;
@@ -25,17 +27,52 @@ QByteArray peer(unsigned short port) {
   QByteArray bytes("\x7f\0\0\x01",4);
   bytes.append(static_cast<char>(port>>8));bytes.append(static_cast<char>(port));return bytes;
 }
-void tracker(test::OwnedEngineFixture& fixture,const QString& url) {
+void tracker(test::OwnedEngineFixture& fixture,const QString& url,int savedSource = -1) {
   auto doc=core::Document::parse(test::read(fixture.stateFile).toStdString());
   test::require(doc.has_value(),"Invalid tracker fixture state");
   const auto value=url.toUtf8();
   test::require(doc->replaceValue("announce",std::to_string(value.size())+":"+value.toStdString()).has_value(),"Cannot set owned tracker");
+  lt::entry resume(lt::entry::dictionary_type{});
+  resume["data"]["valid"] = 1;
+  resume["data"]["blocks"] = lt::entry::dictionary_type{};
+  resume["data"]["resume data"] = std::string(test::OwnedEngineFixture::PayloadBytes / 16384, '\0');
+  test::require(doc->replaceValue("resume", test::encoded(resume)).has_value(), "Cannot save the generated missing pieces");
+  if (savedSource >= 0) {
+    const auto* saved = doc->find("attributes");
+    auto attributes = core::Document::parse(saved ? core::encodeValue(*saved).value_or("") : "de");
+    test::require(attributes && attributes->replaceValue("peersources", savedSource ? "l7:Trackere" : "le"),
+        "Cannot set the original Tracker source selection");
+    test::require(doc->replaceValue("attributes", attributes->serialize()).has_value(), "Cannot save Tracker source selection");
+  }
   test::write(fixture.stateFile,QByteArray::fromStdString(doc->serialize()));
 }
 engine::NetworkPolicy policy(bool udp) {
   engine::NetworkPolicy value;
   value.mode=engine::NetworkMode::Normal;value.httpTrackers=!udp;value.udpTrackers=udp;
   return value; // Numeric loopback bind/port0, no DHT/PEX/LSD/router/web seeds.
+}
+void trackerSourceCases() {
+  QTest::addColumn<int>("savedSource");
+  QTest::addColumn<bool>("profileDefault");
+  QTest::addColumn<bool>("expectedPeers");
+  QTest::newRow("default-enabled") << -1 << true << true;
+#ifdef BIGLYBTC_TRACKER_PEER_SOURCE_SDK
+  QTest::newRow("torrent-disabled") << 0 << true << false;
+  QTest::newRow("default-disabled") << -1 << false << false;
+  QTest::newRow("torrent-overrides-default") << 1 << false << true;
+#endif
+}
+std::optional<engine::ManagedDownloadStatus> pollDownload(engine::PersistentSession& owner) {
+  static_cast<void>(owner.poll());
+  auto rows = owner.managedDownloads();
+  if (rows.size() != 1) { return {}; }
+  return std::move(rows.front());
+}
+bool trackerReportedCounts(const engine::PersistentSession& owner) {
+  const auto facts = owner.trackerStatistics();
+  return facts && facts->state == core::TrackerReadState::Ready && std::ranges::any_of(facts->rows, [](const auto& row) {
+    return row.verified && row.seeders == 4 && row.leechers == 3;
+  });
 }
 }
 class ManagedTrackerTests final:public QObject {
@@ -78,9 +115,14 @@ private slots:
     if(large){QVERIFY(reason.find("OWNED-BEGIN:")!=std::string::npos);QVERIFY(reason.find("MUST-NOT-APPEAR")==std::string::npos);QVERIFY(reason.find("truncated after 4096 bytes")!=std::string::npos);}
     else{QVERIFY(reason.find("OWNED-400-REASON")!=std::string::npos);QVERIFY(reason.find("\\x0D\\x0A\\x00END")!=std::string::npos);}
   }
+  void httpTrackerActuallyDiscoversOwnedPeer_data() { trackerSourceCases(); }
   void httpTrackerActuallyDiscoversOwnedPeer() {
+    QFETCH(int, savedSource);
+    QFETCH(bool, profileDefault);
+    QFETCH(bool, expectedPeers);
     test::OwnedEngineFixture fixture(false);QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(),30000);
     QTcpServer server;QVERIFY(server.listen(QHostAddress::LocalHost,0));int requests=0;bool invalid=false;
+    QList<QByteArray> requestedPeers;
     connect(&server,&QTcpServer::newConnection,&server,[&]{while(server.hasPendingConnections()) {
       auto* socket=server.nextPendingConnection();auto pending=std::make_shared<QByteArray>();
       connect(socket,&QTcpSocket::disconnected,socket,&QObject::deleteLater);
@@ -89,28 +131,54 @@ private slots:
         if(!pending->contains("\r\n\r\n")) { return; }
         if(!pending->startsWith("GET /announce?")||!pending->contains("info_hash=")) { invalid=true;socket->abort();return; }
         ++requests;
-        const QByteArray body="d8:intervali3600e5:peers6:"+peer(fixture.port())+'e';
+        const auto request = pending->left(pending->indexOf("\r\n")).split(' ');
+        if (request.size() == 3) {
+          for (const auto& field : request.at(1).split('&')) {
+            if (field.startsWith("numwant=") && !request.at(1).contains("event=stopped")) {
+              requestedPeers.push_back(field.mid(8));
+            }
+          }
+        }
+        const QByteArray body="d8:completei4e10:incompletei3e8:intervali3600e5:peers6:"+peer(fixture.port())+'e';
         socket->write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "+QByteArray::number(body.size())+"\r\nConnection: close\r\n\r\n"+body);
         socket->disconnectFromHost();pending->clear();
       });
     }});
-    tracker(fixture,QStringLiteral("http://127.0.0.1:%1/announce").arg(server.serverPort()));
+    tracker(fixture,QStringLiteral("http://127.0.0.1:%1/announce").arg(server.serverPort()),savedSource);
     auto lease=storage::ProfileLease::acquire(fixture.native());QVERIFY(lease);
     auto owner=engine::PersistentSession::create({71,72,73});QVERIFY(owner);
     auto dual=policy(false);dual.ipv6=true;dual.bindAddresses={"127.0.0.1","::1"};
+    dual.trackerPeers=profileDefault;dual.context=engine::NetworkPolicyContext::ExistingLibraryPublic;
     QVERIFY((*owner)->configureNetwork(dual));QVERIFY((*owner)->startIdle(*lease));
-    QVERIFY((*owner)->startManaged(*lease,{*fixture.hash,0,true,false}));
-    const auto completed=[&]{static_cast<void>((*owner)->poll());const auto states=(*owner)->managedDownloads();return states.size()==1&&states[0].complete;};
-    QTRY_VERIFY_WITH_TIMEOUT(completed(),30000);QVERIFY(requests>0);QVERIFY(!invalid);
-    QTest::qWait(150);static_cast<void>((*owner)->poll());QCOMPARE((*owner)->managedDownloads()[0].trackerState,2);QCOMPARE((*owner)->managedDownloads()[0].trackerPeers,1);
-    const auto facts=(*owner)->trackerStatistics();QVERIFY(facts);QCOMPARE(facts->state,core::TrackerReadState::Ready);
-    QVERIFY(!facts->rows.empty());
+    const auto started=(*owner)->startManaged(*lease,{*fixture.hash,0,true,false});
+    QVERIFY2(started,started ? "" : started.error().message.c_str());
+    const auto online=[&]{const auto row=pollDownload(**owner);return row && row->trackerState==2;};
+    const auto completed=[&]{const auto row=pollDownload(**owner);return row && row->complete;};
+    QTRY_VERIFY_WITH_TIMEOUT(online(),12000);QVERIFY(requests>0);QVERIFY(!invalid);
+    QVERIFY(!requestedPeers.empty());
+    for (const auto& value : requestedPeers) {
+      bool valid = false;
+      const auto count = value.toInt(&valid);
+      QVERIFY(valid);
+      QVERIFY(expectedPeers ? count > 0 : count == 0);
+    }
+    if (expectedPeers) { QTRY_VERIFY_WITH_TIMEOUT(completed(),30000); }
+    else { QTest::qWait(400);QVERIFY(!completed()); }
+    const auto row=pollDownload(**owner);QVERIFY(row);QCOMPARE(row->trackerPeers,expectedPeers ? 1 : 0);
+    QVERIFY(trackerReportedCounts(**owner));
     const auto closed=(*owner)->close(std::chrono::steady_clock::now()+5s);
-    QVERIFY(closed.sessionJoined);QVERIFY(closed.retirement.storageReleased);QVERIFY(fixture.intact());
+    QVERIFY(closed.sessionJoined);QVERIFY(closed.retirement.storageReleased);QVERIFY(fixture.accountingIntact(expectedPeers));
   }
+  void udpTrackerActuallyDiscoversOwnedPeer_data() { trackerSourceCases(); }
   void udpTrackerActuallyDiscoversOwnedPeer() {
+    QFETCH(int, savedSource);
+    QFETCH(bool, profileDefault);
+    QFETCH(bool, expectedPeers);
     test::OwnedEngineFixture fixture(false);QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(),30000);
-    QUdpSocket server;QVERIFY(server.bind(QHostAddress::LocalHost,0));int connects=0,announces=0;bool invalid=false;
+    // The provider's UDP connection IDs are cached by address across sessions.
+    const QHostAddress trackerAddress(QStringLiteral("127.0.0.%1").arg((profileDefault ? 4 : 8) + savedSource));
+    QUdpSocket server;QVERIFY(server.bind(trackerAddress,0));int connects=0,announces=0;bool invalid=false;
+    std::vector<std::uint32_t> requestedPeers;
     connect(&server,&QUdpSocket::readyRead,&server,[&]{while(server.hasPendingDatagrams()) {
       QByteArray request;request.resize(server.pendingDatagramSize());QHostAddress sender;quint16 port=0;
       if(server.readDatagram(request.data(),request.size(),&sender,&port)!=request.size()||request.size()<16) { invalid=true;continue; }
@@ -118,19 +186,29 @@ private slots:
       if(action==0&&request.size()==16) {
         ++connects;append(reply,0);append(reply,transaction);append(reply,0x12345678);append(reply,0xabcdef01);
       } else if(action==1&&request.size()>=98) {
-        ++announces;append(reply,1);append(reply,transaction);append(reply,3600);append(reply,0);append(reply,1);reply+=peer(fixture.port());
+        if (number(request,80) != 3) { requestedPeers.push_back(number(request,92)); }
+        ++announces;append(reply,1);append(reply,transaction);append(reply,3600);append(reply,3);append(reply,4);reply+=peer(fixture.port());
       } else { invalid=true;continue; }
       server.writeDatagram(reply,sender,port);
     }});
-    tracker(fixture,QStringLiteral("udp://127.0.0.1:%1/announce").arg(server.localPort()));
+    tracker(fixture,QStringLiteral("udp://%1:%2/announce").arg(trackerAddress.toString()).arg(server.localPort()),savedSource);
     auto lease=storage::ProfileLease::acquire(fixture.native());QVERIFY(lease);
     auto owner=engine::PersistentSession::create({81,82,83});QVERIFY(owner);
-    QVERIFY((*owner)->configureNetwork(policy(true)));QVERIFY((*owner)->startIdle(*lease));
-    QVERIFY((*owner)->startManaged(*lease,{*fixture.hash,0,true,false}));
-    const auto completed=[&]{static_cast<void>((*owner)->poll());const auto states=(*owner)->managedDownloads();return states.size()==1&&states[0].complete;};
-    QTRY_VERIFY_WITH_TIMEOUT(completed(),30000);QVERIFY(connects>0&&announces>0);QVERIFY(!invalid);
+    auto selected=policy(true);selected.trackerPeers=profileDefault;selected.context=engine::NetworkPolicyContext::ExistingLibraryPublic;
+    QVERIFY((*owner)->configureNetwork(selected));QVERIFY((*owner)->startIdle(*lease));
+    const auto started=(*owner)->startManaged(*lease,{*fixture.hash,0,true,false});
+    QVERIFY2(started,started ? "" : started.error().message.c_str());
+    const auto online=[&]{const auto row=pollDownload(**owner);return row && row->trackerState==2;};
+    const auto completed=[&]{const auto row=pollDownload(**owner);return row && row->complete;};
+    QTRY_VERIFY_WITH_TIMEOUT(online(),12000);QVERIFY(connects>0&&announces>0);QVERIFY(!invalid);
+    QVERIFY(!requestedPeers.empty());
+    for (const auto value : requestedPeers) { QVERIFY(expectedPeers ? value > 0 : value == 0); }
+    if (expectedPeers) { QTRY_VERIFY_WITH_TIMEOUT(completed(),30000); }
+    else { QTest::qWait(400);QVERIFY(!completed()); }
+    const auto row=pollDownload(**owner);QVERIFY(row);QCOMPARE(row->trackerPeers,expectedPeers ? 1 : 0);
+    QVERIFY(trackerReportedCounts(**owner));
     const auto closed=(*owner)->close(std::chrono::steady_clock::now()+5s);
-    QVERIFY(closed.sessionJoined);QVERIFY(closed.retirement.storageReleased);QVERIFY(fixture.intact());
+    QVERIFY(closed.sessionJoined);QVERIFY(closed.retirement.storageReleased);QVERIFY(fixture.accountingIntact(expectedPeers));
   }
 };
 QTEST_GUILESS_MAIN(ManagedTrackerTests)

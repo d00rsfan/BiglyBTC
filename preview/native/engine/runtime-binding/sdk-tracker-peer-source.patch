@@ -1,0 +1,82 @@
+--- a/include/libtorrent/torrent_flags.hpp
++++ b/include/libtorrent/torrent_flags.hpp
+@@ -306,4 +306,8 @@
+ 	constexpr torrent_flags_t i2p_torrent = 24_bit;
+ 
++	// BiglyBTC admission policy. Trackers keep receiving announces and scrapes.
++	// Their responses update statistics without supplying connection candidates.
++	constexpr torrent_flags_t biglybtc_disable_tracker_peers = 27_bit;
++
+ 	// all torrent flags combined. Can conveniently be used when creating masks
+ 	// for flags
+--- a/include/libtorrent/torrent.hpp
++++ b/include/libtorrent/torrent.hpp
+@@ -1700,4 +1700,5 @@
+ 		// when this is true, this torrent participates in the DHT
+ 		bool m_enable_dht:1;
++		bool m_enable_tracker_peers:1;
+ 
+ 		// when this is true, this torrent participates in local service discovery
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -267,4 +267,5 @@
+ 		, m_stop_when_ready(p.flags & torrent_flags::stop_when_ready)
+ 		, m_enable_dht(!bool(p.flags & torrent_flags::disable_dht))
++		, m_enable_tracker_peers(!bool(p.flags & torrent_flags::biglybtc_disable_tracker_peers))
+ 		, m_enable_lsd(!bool(p.flags & torrent_flags::disable_lsd))
+ 		, m_i2p(bool(p.flags & torrent_flags::i2p_torrent))
+@@ -943,4 +944,6 @@
+ 		if (!m_enable_dht)
+ 			ret |= torrent_flags::disable_dht;
++		if (!m_enable_tracker_peers)
++			ret |= torrent_flags::biglybtc_disable_tracker_peers;
+ 		if (!m_enable_lsd)
+ 			ret |= torrent_flags::disable_lsd;
+@@ -3176,6 +3179,6 @@
+ 		}
+ 
+-		// if we are aborting. we don't want any new peers
+-		req.num_want = (req.event == event_t::stopped)
++		// A disabled Tracker peer source still updates the tracker's swarm.
++		req.num_want = (req.event == event_t::stopped || !m_enable_tracker_peers)
+ 			? 0 : settings().get_int(settings_pack::num_want);
+ 
+@@ -3855,4 +3858,18 @@
+ 		}
+ #endif
++		auto const report_reply = [&](int peer_count) {
++			// Post unconditionally if the announce was triggered manually.
++			if (m_ses.alerts().should_post<tracker_reply_alert>() || r.triggered_manually)
++				m_ses.alerts().emplace_alert<tracker_reply_alert>(
++					get_handle(), local_endpoint, peer_count, v, r.url);
++		};
++		if (!m_enable_tracker_peers)
++		{
++			update_want_peers();
++			report_reply(0);
++			state_updated();
++			return;
++		}
++
+ 		// for each of the peers we got from the tracker
+ 		for (auto const& i : resp.peers)
+@@ -3968,16 +3985,9 @@
+ 		update_want_peers();
+ 
+-		// post unconditionally if the announce was triggered manually
+-		if (m_ses.alerts().should_post<tracker_reply_alert>()
+-			|| r.triggered_manually)
+-		{
+-			int peer_count = int(resp.peers.size() + resp.peers4.size());
++		int peer_count = int(resp.peers.size() + resp.peers4.size() + resp.peers6.size());
+ #if TORRENT_USE_I2P
+-			peer_count += int(resp.i2p_peers.size());
++		peer_count += int(resp.i2p_peers.size());
+ #endif
+-			m_ses.alerts().emplace_alert<tracker_reply_alert>(
+-				get_handle(), local_endpoint, peer_count
+-				+ int(resp.peers6.size()), v, r.url);
+-		}
++		report_reply(peer_count);
+ 
+ 		do_connect_boost();

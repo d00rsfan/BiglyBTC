@@ -1322,8 +1322,18 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
           && savedAttributes.find("peersources");
       return (policy.pex || explicitSelection) && originalPeerSourceEnabled(savedAttributes, "PeerExchange");
     };
+    const auto trackerPeersEnabled = [&](const Node& savedAttributes) {
+      if (owned || mixed || policy.mode != NetworkMode::Normal ||
+          policy.context != NetworkPolicyContext::ExistingLibraryPublic) { return policy.trackerPeers; }
+      const bool explicitSelection = savedAttributes.find("peersources") != nullptr;
+      return originalPeerSourceEnabled(savedAttributes, "Tracker", policy.trackerPeers || explicitSelection);
+    };
     auto effectivePolicy = policy;
     effectivePolicy.pex = peerExchangeEnabled(attributes.root());
+    effectivePolicy.trackerPeers = trackerPeersEnabled(attributes.root());
+#ifndef BIGLYBTC_TRACKER_PEER_SOURCE_SDK
+    if (!effectivePolicy.trackerPeers) { effectivePolicy.httpTrackers = effectivePolicy.udpTrackers = false; }
+#endif
     auto mainline=originalMainlinePolicy(policy,attributes.root(),info->priv());
     mainline.discover=mainline.discover && selectedNetworks.publicNetwork && selectedNetworks.dhtBackup && (!selectedNetworks.tor||policy.context==NetworkPolicyContext::ExistingLibraryPublic) && (!selectedNetworks.i2p||mixed||policy.context==NetworkPolicyContext::ExistingLibraryPublic);
     mainline.announce=mainline.announce && mainline.discover;
@@ -1370,6 +1380,8 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
     // Cache values are copied before their backing state is relinquished.
     require(effectivePolicy.pex == peerExchangeEnabled(actual.root()),
         "Original peer exchange selection changed during preparation", ErrorCode::Conflict);
+    require(effectivePolicy.trackerPeers == trackerPeersEnabled(actual.root()),
+        "Original Tracker peer source changed during preparation", ErrorCode::Conflict);
     auto rechecked=owned?owned->apply(networks(state.document(),actual.root()),params):mixed?mixed->apply(effectivePolicy,networks(state.document(),actual.root()),params):applyExistingTorrentNetworkPolicy(effectivePolicy,networks(state.document(),actual.root()),params);
     require(rechecked.has_value(),"Authoritative torrent network policy changed",ErrorCode::Conflict);
     // Original RDResumeHandler restores DONE pieces from a valid saved map.

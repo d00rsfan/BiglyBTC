@@ -22,6 +22,11 @@ WINDOWS_PEER_CONNECTION_HEADER = "src/biglybtc_tag_gate.hpp"
 WINDOWS_PEER_CONNECTION_HEADER_SHA256 = "297790aa93c25f58aaa3ae7b6858c84668c888390b665ea9db7cb6b1a689fb6b"
 SUBSCRIPTION_SEED_HEADER = "include/libtorrent/torrent_info.hpp"
 SUBSCRIPTION_SEED_HEADER_SHA256 = "afca5f9f1576d0df47bfe3993d010b94a194b78cb80874bb3429f9c6233f4d51"
+TRACKER_PEER_SOURCE = {
+    "include/libtorrent/torrent_flags.hpp": "651d027d4ffca2423cfd032b95ea49d7548cb1b6e1589df43e2f4505593250d9",
+    "include/libtorrent/torrent.hpp": "a95a6921b87e4e5d21851196f5f4f33e2b816ecb2c8843761cfced9d436db1ea",
+    "src/torrent.cpp": "9afde9d6e5d49d8d2a2f7127ca506d304be42ef7da42386f6c6593f869dbe146",
+}
 WINDOWS_EXPORTS = {
     LINUX_POP_ALERTS: "?pop_alerts@session_handle@libtorrent@@",
     "_ZN10libtorrent14session_handle14remove_torrentERKNS_14torrent_handleENS_5flags13bitfield_flagIhNS_16remove_flags_tagEvEE":
@@ -55,6 +60,10 @@ def verify_tree(root, expected):
 def verify_source(args, daily):
     expected = daily["source_inputs_sha256"]
     installed = daily["headers_sha256"]
+    tracker_peers = all((args.source / path).is_file() and sha256(args.source / path) == digest
+                        for path, digest in TRACKER_PEER_SOURCE.items())
+    if tracker_peers:
+        expected = expected | TRACKER_PEER_SOURCE
     seed_header = args.source / SUBSCRIPTION_SEED_HEADER
     seed_method = seed_header.is_file() and not seed_header.is_symlink() and sha256(seed_header) == SUBSCRIPTION_SEED_HEADER_SHA256
     if seed_method:
@@ -85,6 +94,16 @@ def verify_source(args, daily):
         seed_method = True
     if seed_method:
         installed = installed | {SUBSCRIPTION_SEED_HEADER.removeprefix("include/"): SUBSCRIPTION_SEED_HEADER_SHA256}
+    if args.prepare_tracker_peer_source and not tracker_peers:
+        patch = Path(__file__).with_name("sdk-tracker-peer-source.patch")
+        subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(args.source)],
+                       input=patch.read_bytes(), check=True)
+        expected = expected | TRACKER_PEER_SOURCE
+        verify_tree(args.source, expected)
+        tracker_peers = True
+    if tracker_peers:
+        installed = installed | {name.removeprefix("include/"): digest
+                                 for name, digest in TRACKER_PEER_SOURCE.items() if name.startswith("include/")}
     def digest(inventory):
         return hashlib.sha256(json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     daily = daily | {
@@ -200,6 +219,7 @@ def main():
     parser.add_argument("--platform", choices=("linux", "macos", "windows"), default="linux")
     parser.add_argument("--prepare-windows-source", action="store_true")
     parser.add_argument("--prepare-subscription-seed-source", action="store_true")
+    parser.add_argument("--prepare-tracker-peer-source", action="store_true")
     for name in ("include", "header", "private-header", "receipt"):
         parser.add_argument(f"--{name}", type=Path)
     args = parser.parse_args()
@@ -207,6 +227,8 @@ def main():
         parser.error("Windows source preparation requires --platform windows and no library")
     if args.prepare_subscription_seed_source and args.library:
         parser.error("Subscription seed source preparation must precede building the library")
+    if args.prepare_tracker_peer_source and args.library:
+        parser.error("Tracker peer source preparation must precede building the library")
     manifest = Path(__file__).with_name("provider-original-rate-policy-runtime.json")
     if sha256(manifest) != DAILY_MANIFEST_SHA256:
         raise ValueError("Unexpected daily SDK source manifest")

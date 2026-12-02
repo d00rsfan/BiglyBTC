@@ -160,6 +160,34 @@ int main(int argc, char** argv) {
       CHECK(settings->get_int(Settings::upload_rate_limit) == 0);
       CHECK(settings->get_int(Settings::max_retry_port_bind) == 0 && !settings->get_bool(Settings::listen_system_port_fallback));
     });
+    run("Tracker peer source controls results independently of the available protocol", [] {
+      const auto preferences = config({{"Peer Source Selection Default.Tracker", integer(0)}});
+      const auto standard = normal(&preferences);
+      CHECK(!standard.trackerPeers && !standard.httpTrackers && !standard.udpTrackers);
+      engine::NetworkPolicyOptions options;
+      options.mode = engine::NetworkMode::Normal;
+      options.context = engine::NetworkPolicyContext::ExistingLibraryPublic;
+      const auto existing = engine::readNetworkPolicy(&preferences, options);
+      CHECK(existing && !existing->trackerPeers);
+#ifdef BIGLYBTC_TRACKER_PEER_SOURCE_SDK
+      CHECK(existing->httpTrackers && existing->udpTrackers);
+      lt::add_torrent_params parameters;
+      parameters.ti = metadata();
+      parameters.trackers = {"http://tracker.invalid/announce", "udp://tracker.invalid:80/announce"};
+      CHECK(engine::applyExistingTorrentNetworkPolicy(*existing, {}, parameters));
+      CHECK(parameters.trackers.size() == 2 && (parameters.flags & lt::torrent_flags::biglybtc_disable_tracker_peers));
+      const auto separate = config({{"Peer Source Selection Default.Tracker", integer(0)},
+          {"UDP.NonData.Listen.Port.Same", integer(0)}, {"UDP.NonData.Listen.Port", integer(10000)}});
+      const auto separated = engine::readNetworkPolicy(&separate, options);
+      CHECK(separated && separated->httpTrackers && !separated->udpTrackers);
+      const auto httpProxy = config({{"Peer Source Selection Default.Tracker", integer(0)}, {"Enable.Proxy", integer(1)},
+          {"Proxy.Host", bytes("127.0.0.1")}, {"Proxy.Port", bytes("8080")}});
+      const auto proxied = engine::readNetworkPolicy(&httpProxy, options);
+      CHECK(proxied && proxied->httpTrackers && !proxied->udpTrackers && proxied->proxy.kind == engine::NetworkProxyKind::Http);
+#else
+      CHECK(!existing->httpTrackers && !existing->udpTrackers);
+#endif
+    });
     run("Mainline and Azureus have independent enable switches", [] {
       auto azureusOff = config({{"Plugin.DHT.dht.enabled", integer(0)}});
       CHECK(normal(&azureusOff).dht);

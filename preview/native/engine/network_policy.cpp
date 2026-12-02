@@ -320,10 +320,13 @@ static std::expected<NetworkPolicy, NetworkPolicyError> readNetworkPolicyImpl(
     p.incomingUtp = udp && c.boolean("UDP.Listen.Port.Enable", true)
         && c.boolean("Peer Source Selection Default.Incoming", true);
     p.outgoingUtp = udp;
-    p.httpTrackers = c.boolean("Peer Source Selection Default.Tracker", true)
-        && c.boolean("Tracker Client Enable TCP", true);
-    p.udpTrackers = c.boolean("Peer Source Selection Default.Tracker", true)
-        && c.boolean("Server Enable UDP", true);
+    p.trackerPeers = c.boolean("Peer Source Selection Default.Tracker", true);
+    bool announce = p.trackerPeers;
+#ifdef BIGLYBTC_TRACKER_PEER_SOURCE_SDK
+    announce = announce || (!mixedDefaults && p.context == NetworkPolicyContext::ExistingLibraryPublic);
+#endif
+    p.httpTrackers = announce && c.boolean("Tracker Client Enable TCP", true);
+    p.udpTrackers = announce && c.boolean("Server Enable UDP", true);
     // mlDHT wrapper3b125 uses its external-directory namespace and the separate
     // PluginInfo.mldht.enabled startup switch. Azureus Plugin.DHT is unrelated.
     std::optional<core::Document> defaults;
@@ -365,6 +368,10 @@ static std::expected<NetworkPolicy, NetworkPolicyError> readNetworkPolicyImpl(
     const int udpPort = c.port("UDP.Listen.Port", 6881);
     const bool separate = !c.boolean("UDP.NonData.Listen.Port.Same", true);
     const int nonDataPort = c.port("UDP.NonData.Listen.Port", 6881);
+    if (!p.trackerPeers && ((p.incomingTcp && tcpPort != udpPort) || (separate && nonDataPort != udpPort))) {
+      // The existing engine cannot originate tracker UDP on a second socket.
+      p.udpTrackers = false;
+    }
     const bool needsUdp = p.incomingUtp || p.outgoingUtp || p.udpTrackers;
     require(!needsUdp || !p.incomingTcp || tcpPort == udpPort, Code::Unsupported, "TCP/UDP listen ports");
     require(!separate || !p.udpTrackers || nonDataPort == udpPort,
@@ -454,6 +461,10 @@ static std::expected<NetworkPolicy, NetworkPolicyError> readNetworkPolicyImpl(
       p.proxy = dataProxy ? std::move(data) : std::move(tracker);
       p.proxy.peers = dataProxy;
       p.proxy.trackers = trackerProxy;
+      if (!p.trackerPeers && trackerProxy && p.proxy.kind != NetworkProxyKind::Socks5) {
+        p.udpTrackers = false;
+        if (!p.incomingUtp && !p.outgoingUtp) { p.listenPort = tcpPort; }
+      }
       const bool trackerRemoteDns = c.boolean("Proxy.SOCKS.Tracker.DNS.Disable", true);
       // This original switch gates TRACKER DNS only (AENameServiceJava12).
       // Data-only SOCKS4 consumes numeric peer endpoints; its valid original
@@ -672,6 +683,10 @@ std::expected<void, NetworkPolicyError> applyTorrentNetworkPolicy(
     next.trackers = std::move(trackers);
     next.tracker_tiers = std::move(tiers);
     next.flags |= libtorrent::torrent_flags::override_trackers | libtorrent::torrent_flags::override_web_seeds;
+#ifdef BIGLYBTC_TRACKER_PEER_SOURCE_SDK
+    if (!p.trackerPeers) { next.flags |= libtorrent::torrent_flags::biglybtc_disable_tracker_peers; }
+    else { next.flags &= ~libtorrent::torrent_flags::biglybtc_disable_tracker_peers; }
+#endif
     // Preserve any stronger existing disable bits; never broaden resume policy.
     if (isolated || privateTorrent || !p.dht || !selection.dhtBackup
         || (previousFlags & libtorrent::torrent_flags::disable_dht)) {
