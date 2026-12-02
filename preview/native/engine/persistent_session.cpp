@@ -2886,6 +2886,49 @@ std::expected<void, storage::Error> PersistentSession::queueManaged(const core::
   if (impl_->queuePolicy) { impl_->sampleManaged(value); impl_->applyQueue(); }
   return {};
 }
+std::expected<void, storage::Error> PersistentSession::updateLibraryHostAnnounce(
+    const storage::ProfileLease& lease, const core::TorrentHash& hash, std::string_view announce) try {
+  if (!managedAvailable() || impl_->call || impl_->closingAdmission) {
+    return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Live tracker update requires the managed owner worker"});
+  }
+  if (!impl_->network || impl_->network->mode != NetworkMode::Normal
+      || impl_->network->context != NetworkPolicyContext::ExistingLibraryPublic) { return {}; }
+  const auto found = impl_->managed.find(hash.hex());
+  if (found == impl_->managed.end()) { return {}; }
+  const auto& value = *found->second;
+  if (!value.handle.is_valid() || value.stop || value.removing || value.status.failure || value.mixedSource
+      || value.storage.purpose() != detail::ManagedStoragePurpose::Download || value.storage.identity().full.v2) { return {}; }
+  detail::require(impl_->managedLease && impl_->managedLease->sharesOwnership(lease),
+      "Live tracker update requires the torrent's current profile lease", storage::ErrorCode::Conflict);
+
+  const auto running = value.handle.trackers();
+  lt::add_torrent_params parameters;
+  for (const auto& tracker : running) {
+    parameters.trackers.push_back(tracker.url);
+    parameters.tracker_tiers.push_back(tracker.tier);
+  }
+  preferLibraryHostTracker(parameters, *impl_->network, announce);
+  if (std::ranges::equal(running, parameters.trackers, {}, &lt::announce_entry::url)
+      && std::ranges::equal(running, parameters.tracker_tiers, {}, &lt::announce_entry::tier)) { return {}; }
+
+  std::vector<lt::announce_entry> selected;
+  selected.reserve(parameters.trackers.size());
+  for (std::size_t index = 0; index < parameters.trackers.size(); ++index) {
+    const auto& url = parameters.trackers[index];
+    const auto current = std::ranges::find(running, url, &lt::announce_entry::url);
+    auto tracker = current == running.end() ? lt::announce_entry(url) : *current;
+    if (current == running.end()) { tracker.source = lt::announce_entry::source_client; }
+    tracker.tier = static_cast<std::uint8_t>(parameters.tracker_tiers[index]);
+    selected.push_back(std::move(tracker));
+  }
+  value.handle.replace_trackers(selected);
+  return {};
+} catch (const detail::Failure& failure) {
+  return std::unexpected(failure.error);
+} catch (...) {
+  return std::unexpected(storage::Error{storage::ErrorCode::Io, "Cannot refresh the live Host announce URL"});
+}
+
 std::expected<bool,storage::Error> PersistentSession::rebaseCategory(
     const storage::ProfileLease& lease,const core::TorrentHash& hash){
   return rebaseMetadata(lease,hash,false);

@@ -347,6 +347,8 @@ public:
   // still qualifies this URL. It is never written to torrent state.
   std::expected<void, storage::Error> startManaged(const storage::ProfileLease&,
       const ManagedDownloadOptions&, const RetainedPayloads&, std::string_view libraryHostAnnounce);
+  std::expected<void, storage::Error> updateLibraryHostAnnounce(const storage::ProfileLease&,
+      const core::TorrentHash&, std::string_view announce);
   std::expected<void, storage::Error> pauseManaged(const core::TorrentHash&, bool paused);
   std::expected<void, storage::Error> queueManaged(const core::TorrentHash&, bool forceStart, bool queued);
   std::expected<void, storage::Error> stopManaged(const core::TorrentHash&);

@@ -179,7 +179,33 @@ bool SessionBridge::publicationCommand(ui::PublicationCommand command){
     beginSharePublication(take(std::move(retained)), *p, token, savedMutationEntered);
     host_->publicationCommand=command;
    }else{throw Failure{{storage::ErrorCode::Unsupported,"Unsupported share action"}};}
-  }else{if(!host_->trackerCatalog||!command.row||command.row>host_->trackerCatalog->rows.size()){throw Failure{{storage::ErrorCode::Conflict,"The selected tracker key is stale"}};}const auto row=host_->trackerCatalog->rows[static_cast<std::size_t>(command.row-1)].key;if(command.key.action==A::StartHost){static_cast<void>(take(host_->tracker().start(host_->lease,command.key.session,row,token)));}else if(command.key.action==A::StopHost){static_cast<void>(take(host_->tracker().stop(host_->lease,command.key.session,row,token)));}else if(command.key.action==A::RemoveHost){static_cast<void>(take(host_->tracker().remove(host_->lease,command.key.session,row,token)));}else{throw Failure{{storage::ErrorCode::Unsupported,"Unsupported tracker action"}};}p->committed=true;p->state=ui::PublicationState::Completed;p->message=tr("Actual tracker registration updated.");}
+  } else {
+   if (!host_->trackerCatalog || !command.row || command.row > host_->trackerCatalog->rows.size()) {
+    throw Failure{{storage::ErrorCode::Conflict, "The selected tracker key is stale"}};
+   }
+   const auto row = host_->trackerCatalog->rows[static_cast<std::size_t>(command.row - 1)].key;
+   const auto session = command.key.session;
+   auto& tracker = host_->tracker();
+   if (command.key.action == A::StartHost) {
+    const auto started = take(tracker.start(host_->lease, session, row, token));
+    p->committed = true;
+    const auto& saved = started.saved->records.at(row.sourceIndex);
+    if (host_->engine && saved.passive == false) {
+     const auto hash = core::TorrentHash::parse(*saved.hash);
+     const auto announce = take(tracker.libraryHostAnnounce(host_->lease, session, *hash));
+     if (announce) { take(host_->engine->updateLibraryHostAnnounce(host_->lease, *hash, *announce)); }
+    }
+   } else if (command.key.action == A::StopHost) {
+    static_cast<void>(take(tracker.stop(host_->lease, session, row, token)));
+   } else if (command.key.action == A::RemoveHost) {
+    static_cast<void>(take(tracker.remove(host_->lease, session, row, token)));
+   } else {
+    throw Failure{{storage::ErrorCode::Unsupported, "Unsupported tracker action"}};
+   }
+   p->committed = true;
+   p->state = ui::PublicationState::Completed;
+   p->message = tr("Actual tracker registration updated.");
+  }
  }catch(const Failure& e){p->state=e.error.code==storage::ErrorCode::Cancelled?ui::PublicationState::Cancelled:ui::PublicationState::Rejected;p->message=text(e.error.message);if(p->committed){p->message=tr("Accepted saved library/share changes are retained. This action did not finish: %1").arg(p->message);}notePublicationUncertainty(*p);}catch(...){p->message=tr("Owned publication action failed; inspect recovery state before retrying.");}
  if(p->state==ui::PublicationState::Rejected||p->state==ui::PublicationState::Cancelled||p->state==ui::PublicationState::NeedsReview){
   if(savedMutationEntered&&p->state!=ui::PublicationState::Cancelled){p->uncertain=true;p->state=ui::PublicationState::NeedsReview;}

@@ -257,10 +257,13 @@ private slots:
   QTest::addColumn<bool>("hostTorrent");
   QTest::addColumn<bool>("listenerRunning");
   QTest::addColumn<bool>("addHostAnnounce");
-  QTest::newRow("force-start-and-script") << false << false << false;
-  QTest::newRow("host-starts-listener") << true << false << true;
-  QTest::newRow("host-preserves-listener") << true << true << true;
-  QTest::newRow("host-keeps-original-announce") << true << false << false;
+  QTest::addColumn<bool>("startHostAfterAdmission");
+  QTest::newRow("force-start-and-script") << false << false << false << false;
+  QTest::newRow("host-starts-listener") << true << false << true << false;
+  QTest::newRow("host-preserves-listener") << true << true << true << false;
+  QTest::newRow("host-keeps-original-announce") << true << false << false << false;
+  QTest::newRow("start-host-on-live-torrent") << true << true << true << true;
+  QTest::newRow("start-host-on-live-torrent-with-announce-disabled") << true << true << false << true;
  }
  void archivePublishShowsRemoteCountsInMyTracker() {
   Profile area;
@@ -374,6 +377,7 @@ private slots:
   QFETCH(bool, hostTorrent);
   QFETCH(bool, listenerRunning);
   QFETCH(bool, addHostAnnounce);
+  QFETCH(bool, startHostAfterAdmission);
   Profile area;
   QTcpServer originalTracker;
   QVERIFY(originalTracker.listen(QHostAddress::LocalHost, 0));
@@ -436,7 +440,13 @@ private slots:
    const std::array<std::string,1> tags{"Force"};
    const auto archived=storage::archiveStoppedDownload(*lease,*hash,1700000000000,tags);
    QVERIFY2(archived,archived ? "" : archived.error().message.c_str());
-   const auto actions = hostTorrent ? "7:pp.4096i1e7:pp.8192i1e"
+   if (startHostAfterAdmission) {
+    const auto key = hash->bytes();
+    const auto identifier = b({reinterpret_cast<const char*>(key.data()), key.size()});
+    test::write(area.path + "/tracker.config", QByteArray::fromStdString("d8:torrentsld4:hash" + identifier
+        + "7:passivei0e10:persistenti1e6:statusi1eeee"));
+   }
+   const auto actions = hostTorrent ? (startHostAfterAdmission ? "" : "7:pp.4096i1e7:pp.8192i1e")
        : "7:eos.scr" + b("plugin(simpleapi,method=addtag&tag=From+archive)") + "5:pp.32i1e";
    test::write(area.path+"/tag.config", QByteArray::fromStdString("d1:3d1:1d1:cd" + actions + "4:pp.8i1ee1:n5:Force1:oleeee"));
   }
@@ -519,11 +529,35 @@ private slots:
     checkScrape(probe);
    }
    QCOMPARE(localSeeds, 1);
-   QCOMPARE(originalAnnounces, 0);
+   if (!startHostAfterAdmission) { QCOMPARE(originalAnnounces, 0); }
   };
   if (hostTorrent) {
    if (listenerRunning) { QCOMPARE(retainedConnection.state(), QAbstractSocket::ConnectedState); }
    checkScrape(retainedConnection);
+   if (startHostAfterAdmission) {
+    QTRY_VERIFY_WITH_TIMEOUT(originalAnnounces > 0, 10000);
+    const auto before = qvariant_cast<ui::Presentation>(library.last().first());
+    QVERIFY(before);
+    const auto retained = std::ranges::find(before->items, hash, &ui::LibraryItem::hash);
+    QVERIFY(retained != before->items.end() && retained->providerAdmission);
+    QVERIFY(bridge.publicationCatalog({session, 1, 3, ui::PublicationKind::Tracker}));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && catalogs.size() >= 2, 10000);
+    const auto catalog = qvariant_cast<ui::PublicationCatalogPresentation>(catalogs.last().first());
+    QVERIFY(catalog && catalog->rows.size() == 1 && catalog->rows.front().canStart);
+    publications.clear();
+    ui::PublicationCommand start;
+    start.key = {session, 1, 4, catalog->generation, ui::PublicationKind::Tracker, ui::PublicationAction::StartHost};
+    start.row = catalog->rows.front().row;
+    start.receiver = std::make_shared<std::stop_source>();
+    QVERIFY(bridge.publicationCommand(start));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && terminal(publications), 10000);
+    QVERIFY2(last(publications)->state == ui::PublicationState::Completed, qPrintable(diagnostic(publications)));
+    const auto after = qvariant_cast<ui::Presentation>(library.last().first());
+    QVERIFY(after);
+    const auto same = std::ranges::find(after->items, hash, &ui::LibraryItem::hash);
+    QVERIFY(same != after->items.end());
+    QCOMPARE(same->providerAdmission, retained->providerAdmission);
+   }
    if (addHostAnnounce) {
     checkHostedSeed();
    } else {
