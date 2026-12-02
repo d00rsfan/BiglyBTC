@@ -66,6 +66,7 @@ class QLineEdit;
 class QSplitter;
 class QEvent;
 class QMenu;
+class QSystemTrayIcon;
 
 namespace biglybtc::ui {
 struct LibraryChatNotifications;
@@ -455,6 +456,8 @@ private:
   void updateChatReadContext(bool inactive=false);
   void updateChatIndicator();void tickChatNotifications();void editChatNotificationSettings();
   std::unique_ptr<LibraryChatNotifications> chatNotifications_;
+  QSystemTrayIcon* downloadAlertTray_=nullptr;
+  void showArchiveAlerts(const std::vector<core::ArchiveAlert>&);
   void showDownloadHistory();
   void showSubscriptions();
   std::optional<Target> subscriptionDiscoveryTarget() const;

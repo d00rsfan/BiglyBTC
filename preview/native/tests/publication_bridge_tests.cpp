@@ -482,7 +482,8 @@ private slots:
         + "7:passivei0e10:persistenti1e6:statusi1eeee"));
    }
    const auto actions = hostTorrent ? (startHostAfterAdmission ? "" : "7:pp.4096i1e7:pp.8192i1e")
-       : "7:eos.scr" + b("plugin(simpleapi,method=addtag&tag=From+archive;method=setcategory&category=Restored+category)")
+       : "7:eos.scr" + b("plugin(simpleapi,method=addtag&tag=From+archive;method=setcategory&category=Restored+category;"
+           "method=alert&type=info&caption=Restored&details=Verified)")
            + "5:pp.32i1e";
    test::write(area.path+"/tag.config", QByteArray::fromStdString("d1:3d1:1d1:cd" + actions + "4:pp.8i1ee1:n5:Force1:oleeee"));
   }
@@ -543,6 +544,8 @@ private slots:
   const auto saved=core::readLibrary(*inventory);
   QVERIFY(saved&&saved->downloads.size()==1&&saved->downloads.front().forceStart);
   if (!hostTorrent) {
+   QVERIFY(restored->alerts.size()==1&&restored->alerts.front().caption=="Restored"&&
+       restored->alerts.front().details.ends_with("\n\nVerified")&&!restored->alerts.front().error);
    const auto tags = core::readSavedDownloadTags(test::read(area.path + "/tag.config").toStdString());
    QVERIFY(tags && std::ranges::any_of(tags->tags, [&](const auto& tag) {
     return tag.rawName == "From archive" && tag.uniqueHashes == std::vector{*archivedHash};

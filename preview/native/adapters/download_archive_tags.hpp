@@ -3,6 +3,7 @@
 
 #include "biglybtc/file_policy.hpp"
 #include "biglybtc/library.hpp"
+#include "biglybtc/download_archive_values.hpp"
 #include "library_commands.hpp"
 #include "profile.hpp"
 #include "tag_manager_startup.hpp"
@@ -77,6 +78,7 @@ struct ArchiveTagRestore {
   std::vector<ArchiveTrackerAction> tracker;
   std::vector<Error> warnings;
   std::optional<ArchiveCategoryEdit> categories;
+  std::vector<core::ArchiveAlert> alerts;
 };
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease&,

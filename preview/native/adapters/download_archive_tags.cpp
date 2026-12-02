@@ -256,7 +256,7 @@ struct ScriptPeerSources {
 };
 
 std::optional<std::variant<ScriptTagChange, ScriptCategoryChange, ScriptNetworkChange, ScriptAttributeChanges,
-    ScriptPeerSources, ScriptFileAttributes>>
+    ScriptPeerSources, ScriptFileAttributes, core::ArchiveAlert>>
 simpleApiArchiveCommand(
     std::string_view command) {
   std::map<std::string, std::vector<std::string>> arguments;
@@ -307,6 +307,15 @@ simpleApiArchiveCommand(
     require(value != arguments.end(), ErrorCode::InvalidFormat,
         "Archived Simple API peer source command has no source list");
     return ScriptPeerSources{std::move(value->second.back())};
+  }
+  if (method=="alert") {
+    const auto read=[&](std::string_view key) -> std::optional<std::string> {
+      const auto found=arguments.find(std::string(key));
+      return found==arguments.end()?std::nullopt:std::optional{std::move(found->second.back())};
+    };
+    const auto type=read("type").value_or("info");
+    require(type=="info"||type=="error",ErrorCode::InvalidFormat,"Invalid type in archived Simple API alert");
+    return core::ArchiveAlert{read("caption").value_or(""),read("details").value_or(""),type=="error"};
   }
   const bool category = method == "addcategory" || method == "setcategory";
   const bool add = method == "addtag";
@@ -688,6 +697,8 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   std::vector<ArchivePostRestoreAction> actions;
   std::vector<ArchiveTrackerAction> tracker;
   std::vector<Error> warnings;
+  std::vector<core::ArchiveAlert> alerts;
+  std::optional<std::string> archivedDisplayName;
   std::optional<bool> simpleApiEnabled;
   std::optional<ArchivedPeerSourcePolicy> peerSourcePolicy;
   std::optional<ArchiveScriptFileState> filePolicies;
@@ -886,6 +897,25 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
             applyScriptFileAttributes(*attributes, *filePolicies, options.filePolicies, actions);
             continue;
           }
+          if (auto* alert=std::get_if<core::ArchiveAlert>(&*action)) {
+            const auto currentName=options.textAttributes.find("displayname");
+            if (currentName==options.textAttributes.end()&&!archivedDisplayName) {
+              const auto source=EncodedDocument::parse(std::string(archivedState),compatibleConfigLimits());
+              require(source.has_value(),ErrorCode::InvalidFormat,"Cannot read the archived alert display name");
+              const auto* attributes=source->document().find("attributes");
+              const auto* name=attributes?attributes->find("displayname"):nullptr;
+              if (name&&name->type==core::Node::Type::Bytes) {
+                archivedDisplayName=std::string(name->bytes);
+              } else {
+                const auto layout=readOriginalLayout(lease,source->document());
+                archivedDisplayName=layout?layout->name:hash.hex();
+              }
+            }
+            const auto& display=currentName==options.textAttributes.end()?*archivedDisplayName:currentName->second;
+            alert->details=alert->details.empty()?display:display+"\n\n"+alert->details;
+            alerts.push_back(std::move(*alert));
+            continue;
+          }
           if (const auto* choice = std::get_if<ScriptCategoryChange>(&*action)) {
             if (!categories) { categories = readArchiveCategories(lease, stop); }
             if (!choice->name.empty()) {
@@ -931,12 +961,12 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
     options.filePolicies = std::move(filePolicies->values);
     for (auto& file : *options.filePolicies) { if (file.skipped) { file.priority = 0; } }
   }
-  if (current == original && !lifecycle && options.empty() && actions.empty() && tracker.empty() && warnings.empty()) {
+  if (current == original && !lifecycle && options.empty() && actions.empty() && tracker.empty() && warnings.empty() && alerts.empty()) {
     return std::nullopt;
   }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
       std::move(current), lifecycle, std::move(options), std::move(actions), std::move(tracker), std::move(warnings),
-      std::move(categories)};
+      std::move(categories),std::move(alerts)};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {

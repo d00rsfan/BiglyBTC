@@ -1522,9 +1522,10 @@ void detail::restoreRelocatedArchiveMetainfo(const ProfileLease& lease, Download
 std::expected<void, Error> restoreArchivedDownload(const ProfileLease& lease, const core::TorrentHash& hash,
     std::stop_token stop, DownloadArchiveRestoreObserver observer, const TagManagerStartupMode* tagMode,
     bool markRestored, std::optional<ArchiveLifecycleStart>* lifecycleStart, std::vector<Error>* tagWarnings,
-    std::optional<ArchiveTrackerChange>* trackerChange) try {
+    std::optional<ArchiveTrackerChange>* trackerChange,std::vector<core::ArchiveAlert>* alerts) try {
   if (tagWarnings) { tagWarnings->clear(); }
   if (trackerChange) { trackerChange->reset(); }
+  if (alerts) { alerts->clear(); }
   auto access = take(lease.sourceAccess(true, stop));
   require(!hasPendingArchiveRestore(lease), ErrorCode::Conflict, "Recover the interrupted archive restoration first");
   auto edits = take(detail::prepareDownloadArchiveRestore(lease, hash, tagMode, markRestored, lifecycleStart != nullptr, stop));
@@ -1567,6 +1568,7 @@ std::expected<void, Error> restoreArchivedDownload(const ProfileLease& lease, co
   commit(lease, plan, stop, observer, {}, tagWarnings);
   if (lifecycleStart) { *lifecycleStart = start; }
   if (trackerChange) { *trackerChange = std::move(tracker); }
+  if (alerts&&tagEdit) { *alerts=std::move(tagEdit->alerts); }
   return {};
 } catch (const Error& error) {
   return std::unexpected(error);

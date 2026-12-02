@@ -8,6 +8,7 @@
 #include "torrent_intake_dialog.hpp"
 #include "library_window.hpp"
 #include "chat_notifications.hpp"
+#include <QSystemTrayIcon>
 #include "classic_status_bar.hpp"
 #include "console_page.hpp"
 #include "table_viewport_guard.hpp"
@@ -892,7 +893,7 @@ void LibraryWindow::showDownloadArchive(DownloadArchivePresentation packet) {
   const QPointer<LibraryWindow> guard(this);
   if (downloadArchiveDialog_) { downloadArchiveDialog_->close(); }
   if (!guard || closing_ || packet->session != columnSession_) { return; }
-  auto* dialog = new DownloadArchiveDialog(std::move(packet), this);
+  auto* dialog = new DownloadArchiveDialog(packet, this);
   connect(dialog, &DownloadArchiveDialog::restoreRequested, this, [this](quint64 session, QStringList hashes, bool start) {
     if (!busy_ && !closing_ && session == columnSession_) {
       emit archiveRestoreRequested(session, std::move(hashes), start);
@@ -917,6 +918,45 @@ void LibraryWindow::showDownloadArchive(DownloadArchivePresentation packet) {
   downloadArchiveDialog_ = dialog;
   dialog->setAttribute(Qt::WA_DeleteOnClose);
   dialog->open();
+  if (guard&&!closing_&&packet->session==columnSession_) { showArchiveAlerts(packet->alerts); }
+}
+
+void LibraryWindow::showArchiveAlerts(const std::vector<core::ArchiveAlert>& alerts) {
+  if (alerts.empty()) { return; }
+  if (QSystemTrayIcon::isSystemTrayAvailable()&&QSystemTrayIcon::supportsMessages()) {
+    if (!downloadAlertTray_) {
+      auto icon=windowIcon();
+      if (icon.isNull()) { icon=style()->standardIcon(QStyle::SP_MessageBoxInformation); }
+      downloadAlertTray_=new QSystemTrayIcon(icon,this);
+      downloadAlertTray_->setToolTip(tr("BiglyBTC alerts"));
+      auto* menu=new QMenu(this);
+      connect(menu->addAction(tr("Hide")), &QAction::triggered,downloadAlertTray_,&QSystemTrayIcon::hide);
+      downloadAlertTray_->setContextMenu(menu);
+    }
+    downloadAlertTray_->show();
+    for (const auto& alert:alerts) {
+      downloadAlertTray_->showMessage(QString::fromStdString(alert.caption),QString::fromStdString(alert.details),
+          alert.error?QSystemTrayIcon::Critical:QSystemTrayIcon::Information);
+    }
+    return;
+  }
+
+  QStringList messages;
+  bool error=false;
+  for (const auto& alert:alerts) {
+    auto content=QString::fromStdString(alert.details);
+    if (!alert.caption.empty()) { content.prepend(QString::fromStdString(alert.caption)+QStringLiteral("\n\n")); }
+    messages.push_back(std::move(content));
+    error=error||alert.error;
+  }
+  auto* alert=new QMessageBox(error?QMessageBox::Critical:QMessageBox::Information,tr("Download alerts"),
+      {},QMessageBox::Ok,this);
+  alert->setObjectName(QStringLiteral("archive-tag-alerts"));
+  alert->setTextFormat(Qt::PlainText);
+  alert->setText(messages.join(QStringLiteral("\n\n")));
+  alert->setAttribute(Qt::WA_DeleteOnClose);
+  alert->setWindowModality(Qt::NonModal);
+  alert->show();
 }
 #include "rss_sources_window.inc"
 #include "publication_window.inc"
@@ -1497,6 +1537,11 @@ void LibraryWindow::beginColumnLayoutSession(quint64 session) {
   if(metasearchPage_){const auto id=metasearchPage_->page()?metasearchPage_->page():reserveRssUiIdentity();metasearchPage_->beginSession(session,id);if(!guard||columnSession_!=session){return;}}
   pendingDownloadHistoryCommand_.reset();if(downloadHistoryPage_){downloadHistoryPage_->beginSession(session);if(!guard){return;}}
   if (downloadArchiveDialog_) { downloadArchiveDialog_->close(); if (!guard) { return; } }
+  if (downloadAlertTray_) { downloadAlertTray_->hide(); }
+  for (auto* alert:findChildren<QMessageBox*>(QStringLiteral("archive-tag-alerts"),Qt::FindDirectChildrenOnly)) {
+    alert->close();
+    if (!guard) { return; }
+  }
   latestI2p_.reset();
   latestManualTagEditor_.reset();pendingManualTagCommand_.reset();
   latestCategoryEditor_.reset();pendingCategoryCommand_.reset();

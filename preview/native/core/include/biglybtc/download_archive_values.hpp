@@ -27,4 +27,10 @@ struct ArchivedDownload {
   ArchivedDownloadMetadata metadata;
 };
 
+struct ArchiveAlert {
+  std::string caption;
+  std::string details;
+  bool error=false;
+};
+
 } // namespace biglybtc::core
