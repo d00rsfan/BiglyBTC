@@ -116,6 +116,48 @@ void putResultTags(std::map<std::string, std::string>& fields, const std::vector
   fields["tgs"] = QJsonDocument(tags).toJson(QJsonDocument::Compact).toStdString();
 }
 
+QDateTime rssPublicationDate(QString text) {
+  const auto original = text;
+  static const QRegularExpression legacy(QStringLiteral(
+      "^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),? ([a-z]{3}) ([0-9]{1,2}) "
+      "([0-9]{1,2}(?::[0-9]{2}){0,2}) ([^ ]+) ([0-9]{4})$"),
+      QRegularExpression::CaseInsensitiveOption);
+  const auto old = legacy.match(text);
+  if (old.hasMatch()) {
+    auto time = old.captured(3);
+    if (time.size() == 1 || time[1] == u':') { time.prepend(u'0'); }
+    while (time.size() < 8) { time += QStringLiteral(":00"); }
+    text = old.captured(2) + u' ' + old.captured(1) + u' ' + old.captured(5) + u' ' + time
+        + u' ' + old.captured(4);
+  } else {
+    static const QRegularExpression weekday(QStringLiteral("^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),? "),
+        QRegularExpression::CaseInsensitiveOption);
+    text.remove(weekday);
+  }
+
+  const auto split = text.lastIndexOf(u' ');
+  if (split >= 0) {
+    const auto zone = text.sliced(split + 1).toUpper();
+    // The original Java US locale resolves ambiguous abbreviations such as
+    // CST and IST to the same offsets in a saved RSS result on every host.
+    static constexpr std::pair<const char*, const char*> zones[] = {
+      {"GMT", "+0000"}, {"UTC", "+0000"}, {"EST", "-0500"}, {"EDT", "-0400"},
+      {"CST", "-0600"}, {"CDT", "-0500"}, {"MST", "-0700"}, {"MDT", "-0600"},
+      {"PST", "-0800"}, {"PDT", "-0700"}, {"CET", "+0100"}, {"CEST", "+0200"},
+      {"BST", "+0100"}, {"IST", "+0200"}, {"JST", "+0900"}, {"AEST", "+1000"},
+    };
+    const auto known = std::ranges::find_if(zones, [&](const auto& entry) { return QLatin1StringView(entry.first) == zone; });
+    static const QRegularExpression gmtOffset(QStringLiteral("^GMT([+-][0-9]{2}):([0-9]{2})$"));
+    const auto numeric = gmtOffset.match(zone);
+    if (known != std::end(zones)) { text.replace(split + 1, zone.size(), QString::fromLatin1(known->second)); }
+    else if (numeric.hasMatch()) { text.replace(split + 1, zone.size(), numeric.captured(1) + numeric.captured(2)); }
+  }
+  static const QRegularExpression offset(QStringLiteral("[+-][0-9]{4}$"));
+  if (offset.match(text).hasMatch()) { return QDateTime::fromString(text, Qt::RFC2822Date); }
+  const auto local = QDateTime::fromString(original, QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+  return local.isValid() ? local : QDateTime::fromString(original, QStringLiteral("yyyy-MM-dd"));
+}
+
 std::int64_t publication(const RssDocument& doc, const RssResult& row) {
   if (!row.publicationText) { return 0; }
   auto text = row.publicationText->simplified();
@@ -127,18 +169,7 @@ std::int64_t publication(const RssDocument& doc, const RssResult& row) {
       if (!date.isValid()) { date = QDateTime::fromString(text, Qt::ISODate); }
     }
   } else {
-    if (text.endsWith(QStringLiteral(" GMT"), Qt::CaseInsensitive) ||
-        text.endsWith(QStringLiteral(" UTC"), Qt::CaseInsensitive)) {
-      text.chop(3);
-      text += QStringLiteral("+0000");
-    }
-    static const QRegularExpression offset(QStringLiteral("[+-][0-9]{4}$"));
-    if (offset.match(text).hasMatch()) {
-      date = QDateTime::fromString(text, Qt::RFC2822Date);
-    } else {
-      date = QDateTime::fromString(text, QStringLiteral("yyyy-MM-dd HH:mm:ss"));
-      if (!date.isValid()) { date = QDateTime::fromString(text, QStringLiteral("yyyy-MM-dd")); }
-    }
+    date = rssPublicationDate(std::move(text));
   }
   return date.isValid() ? date.toMSecsSinceEpoch() : 0;
 }

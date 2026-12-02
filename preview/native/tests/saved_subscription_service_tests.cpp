@@ -219,6 +219,43 @@ private slots:
    QCOMPARE(timestamp(updated->rows[0]), timestamp(saved->rows[0]));
    QCOMPARE(timestamp(updated->rows[4]), QStringLiteral("1793957400000"));
  }
+ void rssPublicationDatesMatchTheOriginalZonesAndOlderFormats() {
+   f::Profile area("http://feeds.example.org/feed");
+   const auto index=s::parseSubscriptionIndex(area.configuration.toStdString());
+   const auto empty=s::parseSubscriptionResults("d7:resultslee");
+   QVERIFY(index&&empty);
+   const std::pair<QString,qint64> samples[] = {
+     {"Fri, 06 Nov 2026 09:30:00 EST",1793975400000},
+     {"Thu, 18 Jan 2024 06:00:00 GMT+05:30",1705537800000},
+     {"Fri Nov 06 09:30 EST 2026",1793975400000},
+     {"Fri Nov 06 09 EDT 2026",1793970000000},
+     {"Fri Nov 06 9:30:00 PST 2026",1793986200000},
+     {"Fri 06 Nov 2026 09:30:00 PST",1793986200000},
+     {"Mon, 06 Nov 2026 09:30:00 EST",1793975400000},
+     {"Fri, 06 Nov 2026 09:30:00 CST",1793979000000},
+     {"Fri, 06 Nov 2026 09:30:00 CEST",1793950200000},
+     {"Fri, 06 Nov 2026 09:30:00 JST",1793925000000},
+     {"Fri, 06 Nov 2026 09:30:00 BST",1793953800000},
+     {"Fri, 06 Nov 2026 09:30:00 AEST",1793921400000},
+     {"Fri, 06 Nov 2026 09:30:00 IST",1793950200000},
+     {"Fri, 06 Nov 2026 09:30:00 GMT-03:30",1793970000000},
+   };
+   s::RssDocument incoming;
+   for(const auto& sample:samples){
+     s::RssResult item;
+     item.title=QString::number(incoming.results.size());
+     item.publicationText=sample.first;
+     incoming.results.push_back(std::move(item));
+   }
+   const auto merged=s::reconcileSubscriptionResults(*index,0,*empty,incoming,-7,200000);
+   QVERIFY(merged);
+   const auto saved=s::parseSubscriptionResults(merged->results);
+   QVERIFY(saved&&saved->rows.size()==std::size(samples));
+   for(std::size_t i=0;i<std::size(samples);++i){
+     const auto data=QJsonDocument::fromJson(QByteArray::fromStdString(saved->rows[i].json)).object();
+     QCOMPARE(data.value("ts").toString().toLongLong(),samples[i].second);
+   }
+ }
  void genuineWrongSourceAndReceiverFactoriesCannotAuthorizeService_data(){QTest::addColumn<int>("kind");QTest::newRow("another-subscription-same-OFD")<<0;QTest::newRow("catalog-domain-same-URL")<<1;QTest::newRow("detached-receiver")<<2;}
  void genuineWrongSourceAndReceiverFactoriesCannotAuthorizeService(){
    QFETCH(int,kind);w::Server server;f::Profile area(server.url()),other(server.url());if(kind==0){w::write(area.path+"/subscriptions.config",f::dictionary({{"subs","l"+area.metadataRow+other.metadataRow+"e"}}));const auto stem=QString::fromLatin1(other.shortId.toHex().toUpper());w::write(area.path+"/subs/"+stem+".biglybt",other.body);w::write(area.path+"/subs/"+stem+".results",read(other.resultsPath));}if(kind==1){area.catalog(server.url());}
