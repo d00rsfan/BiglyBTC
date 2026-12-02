@@ -14,6 +14,7 @@ struct Response {
   QByteArray location={};
   QByteArray basicRealm={};
   bool basicAuthentication=false;
+  int redirectStatus=0;
 };
 // Owning result values only. Header limit16KiB, at most8gzip members, strict
 // existing framing/CRC/truncation policy. Unknown profiles fail closed. Caller

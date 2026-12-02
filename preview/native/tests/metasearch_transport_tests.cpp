@@ -38,6 +38,52 @@ template<class F>void closeAndRelease(std::unique_ptr<F>& owner,f::Profile& prof
 class MetasearchTransportTests final:public QObject {
   Q_OBJECT
 private slots:
+  void originalFormPost_data() {
+    QTest::addColumn<int>("redirect");
+    QTest::newRow("direct")<<0;
+    QTest::newRow("i2p")<<-1;
+    QTest::newRow("redirect-302")<<302;
+    QTest::newRow("redirect-307")<<307;
+  }
+  void originalFormPost() {
+    QFETCH(int,redirect);
+    w::Server source,target;
+    source.allowFormPost=true;
+    target.allowFormPost=true;
+    source.body=target.body=json();
+    if (redirect>0) {
+      source.rawReply="HTTP/1.1 "+QByteArray::number(redirect)+" Redirect\r\nLocation: "+
+          QByteArray::fromStdString(target.url("/result"))+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    }
+    constexpr auto path="/%41/search?scope=all&azmethod=post_basic:term=%s&empty=&reserved=%2f";
+    const bool i2p=redirect<0;
+    f::Profile profile(i2p?std::string("i2p:http://feed.i2p")+path:source.url(path));
+    if (i2p) { w::configureI2pProxy(profile.path,source.serverPort()); }
+    auto opened=i2p?Query::openOneShot(*profile.lease,profile.path.toStdString(),Session,f::Profile::selector(),Text):
+        query(profile,profile.endpoint());
+    QVERIFY(opened);
+    auto owner=std::move(*opened);
+    QueryPump pump{*owner,profile};
+    QTRY_VERIFY_WITH_TIMEOUT(!pump.step()||pump.completion,10000);
+    QVERIFY(!pump.failure&&pump.completion);
+    QCOMPARE(pump.completion->bytes,source.body);
+    QCOMPARE(source.requests.size(),qsizetype{1});
+    const auto& request=source.requests.front();
+    QVERIFY(request.startsWith(i2p?"POST http://feed.i2p/%41/search?scope=all HTTP/1.1\r\n":
+        "POST /%41/search?scope=all HTTP/1.1\r\n"));
+    QVERIFY(request.contains("\r\nContent-Type: application/x-www-form-urlencoded\r\n"));
+    const QByteArray form="term=needle+%CE%BC+%2B*%2F%7E&empty=&reserved=%2f";
+    QVERIFY(request.endsWith("\r\n\r\n"+form));
+    QVERIFY(!request.contains("azmethod="));
+    if (redirect>0) {
+      QCOMPARE(target.requests.size(),qsizetype{1});
+      const auto& forwarded=target.requests.front();
+      QVERIFY(forwarded.startsWith(redirect==307?"POST /result HTTP/1.1\r\n":"GET /result HTTP/1.1\r\n"));
+      QCOMPARE(forwarded.endsWith("\r\n\r\n"+form),redirect==307);
+    }
+    QVERIFY(source.failure.isEmpty()&&target.failure.isEmpty());
+    closeAndRelease(owner,profile);
+  }
   void i2pSearchKeepsQueryBytesAndOmitsTheReferer() {
     w::Server proxy;
     proxy.body = json();

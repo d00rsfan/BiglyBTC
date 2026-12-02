@@ -10,6 +10,16 @@ private slots:
  void literalUtf8FormEncoding(){QFETCH(QString,query);QFETCH(QString,encoded);auto value=s::expandMetasearchQuery("https://feeds.example.org/api/%s?q=%s&fixed=%2F",query.toUtf8().toStdString());QVERIFY(value);QCOMPARE(*value,("https://feeds.example.org/api/"+encoded+"?q="+encoded+"&fixed=%2F").toStdString());}
  void authorityAndUnsupportedMethodsNeverExpand_data(){QTest::addColumn<QString>("url");for(const auto& [name,url]:std::initializer_list<std::pair<const char*,const char*>>{{"scheme","%s://feeds.example.org/"},{"host","https://%s.example.org/"},{"user","https://%s@feeds.example.org/"},{"port","https://feeds.example.org:%s/"},{"POST","https://feeds.example.org/?azmethod=post"},{"unknown-macro","https://feeds.example.org/?q=%q"}}){QTest::newRow(name)<<QString::fromLatin1(url);}}
  void authorityAndUnsupportedMethodsNeverExpand(){QFETCH(QString,url);QVERIFY(!s::expandMetasearchQuery(url.toStdString(),"query"));}
+ void parsesOriginalFormPostAfterExpandingTheQuery(){
+  const auto expanded=s::expandMetasearchQuery("https://feeds.example.org/?fixed=%2F&azmethod=post_basic:needle=%s&blank=","μ +");
+  QVERIFY(expanded);
+  const auto request=s::metasearchRequestParts(*expanded);
+  QVERIFY(request&&request->form);
+  QCOMPARE(request->url,std::string_view("https://feeds.example.org/?fixed=%2F"));
+  QCOMPARE(*request->form,std::string_view("needle=%CE%BC+%2B&blank="));
+  QVERIFY(!s::expandMetasearchQuery("https://feeds.example.org/azmethod=post_basic:q=%s","value"));
+  QVERIFY(!s::expandMetasearchQuery("https://feeds.example.org/?azmethod=post_basic","value"));
+ }
  void catalogPreservesUnknownUpdaterAndDisabledRows(){
   auto supported=f::engine(7,"json",f::b("update_url")+f::b("https://updates.example.org/template"));auto disabled=biglybtc::core::Document::parse(f::engine(8,"disabled"));QVERIFY(disabled);QVERIFY(disabled->replaceValue("selected","i0e"));const auto bytes=f::catalog(supported+disabled->serialize());auto value=s::readMetasearchCatalog(bytes);QVERIFY(value);QCOMPARE(value->source->originalBytes(),bytes);QCOMPARE(value->rows.size(),std::size_t{2});QVERIFY(value->rows[0].recipe&&!value->rows[0].issue);QVERIFY(value->rows[1].issue&&!value->rows[1].diagnostic.empty());
  }

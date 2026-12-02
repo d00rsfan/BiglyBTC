@@ -9,6 +9,7 @@ class SavedMetasearchResultHandle;
 struct SavedMetasearchDescription : RssGetDescription {
   SavedMetasearchSelector selected;
   std::string query;
+  std::optional<std::string> form;
   std::shared_ptr<const MetasearchRecipe> recipe;
 };
 // Read-only real configured source/query observation; never caller URL authority.

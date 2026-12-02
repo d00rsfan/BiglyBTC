@@ -67,7 +67,7 @@ Response decodeResponse(const QByteArray& wire,bool eof,ResponseProfile profile)
   }
   // HttpURLConnection2855 follows these ordinary same-protocol redirects.
   //305 would introduce a proxy,308 is outside the inspected JDK17 branch.
-  if(code==300||code==301||code==302||code==303||code==307){if(location.isEmpty()){return {false,true,{}};}return {true,false,{},false,location};}
+  if(code==300||code==301||code==302||code==303||code==307){if(location.isEmpty()){return {false,true,{}};}return {true,false,{},false,location,{},false,code};}
   if(code==401&&!authentication.isEmpty()){
     const auto realm=basicRealm(authentication);if(!realm){return {false,true,{}};}
     Response result;result.complete=true;result.basicRealm=*realm;result.basicAuthentication=true;return result;

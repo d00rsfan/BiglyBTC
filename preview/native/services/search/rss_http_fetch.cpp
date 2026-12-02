@@ -125,6 +125,7 @@ struct Configuration {
   BodyKind bodyKind=BodyKind::RssDocument;
   QByteArray referer; // Only a real saved query/result supplies this owned header.
   std::optional<MetasearchInitialTarget> initialMetasearchTarget;
+  std::optional<QByteArray> metasearchForm;
   std::optional<I2pHttpProxy> i2pProxy;
   QSslConfiguration tls;
   std::vector<QHostAddress> locals;
@@ -313,9 +314,16 @@ private:
     if(config_.initialMetasearchTarget){path=config_.initialMetasearchTarget->bytes;}
     const auto host=authority();
     if(config_.i2pProxy&&url_.scheme()=="http"){path="http://"+host+path;}
-    auto packet="GET "+path+" HTTP/1.1\r\nHost: "+host+"\r\nUser-Agent: BiglyBTC\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n";
+    auto packet=(config_.metasearchForm?"POST ":"GET ")+path+
+        " HTTP/1.1\r\nHost: "+host+"\r\nUser-Agent: BiglyBTC\r\nAccept-Encoding: gzip\r\nConnection: close\r\n";
     if(config_.bodyKind!=BodyKind::RssDocument&&!config_.i2pProxy&&!config_.referer.isEmpty()){
-      packet.chop(2);packet+="Referer: "+config_.referer+"\r\n\r\n";
+      packet+="Referer: "+config_.referer+"\r\n";
+    }
+    if (config_.metasearchForm) {
+      packet+="Content-Type: application/x-www-form-urlencoded\r\nContent-Length: "+
+          QByteArray::number(config_.metasearchForm->size())+"\r\n\r\n"+*config_.metasearchForm;
+    } else {
+      packet+="\r\n";
     }
     if(packet.size()>8192||gets_>=config_.description.maximumGets){fail(Error::Limit);return;}
     if(!current(hop_)||config_.epoch->sourceRevision()!=revision){return;}
@@ -360,6 +368,7 @@ private:
       if(!canonicalUrl(next,config_.i2pProxy.has_value())||next.scheme()!=url_.scheme()){fail(Error::UnsupportedRoute);return;}
       if(static_cast<std::size_t>(visited_.size())>=config_.description.maximumGets||visited_.contains(next.toEncoded())){fail(Error::Limit);return;}
       config_.initialMetasearchTarget.reset();
+      if (value.redirectStatus!=307) { config_.metasearchForm.reset(); }
       cancelLookup();clearSocket();received_.clear();url_=next;visited_.push_back(next.toEncoded());++hop_;
       phase(Phase::BeforeDNS);arm();return;
     }
@@ -526,6 +535,7 @@ struct RssHttpFetch::Impl {
       if(!canonicalUrl(config.initial,config.i2pProxy.has_value())){return std::unexpected(Error::UnsupportedRoute);}
       if(const auto* query=std::get_if<SavedMetasearchSourceSnapshot>(&*result->source)){
         auto target=metasearchInitialTarget(*query);if(!target){return std::unexpected(target.error());}config.initialMetasearchTarget=std::move(*target);
+        if (query->description().form) { config.metasearchForm=QByteArray::fromStdString(*query->description().form); }
       }
       std::optional<std::string> referer;const bool canonicalReferer=std::holds_alternative<SavedSubscriptionResultSnapshot>(*result->source);
       if(const auto* saved=std::get_if<SavedSubscriptionResultSnapshot>(&*result->source)){referer=saved->description().referer;}

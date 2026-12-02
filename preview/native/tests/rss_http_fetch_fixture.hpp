@@ -74,6 +74,7 @@ public:
   QByteArray body=rss(),location,encoding,rawReply,tunnelAuthority;
   QList<QByteArray> requests,tunnels;
   QString failure;
+  bool allowFormPost=false;
   bool chunked=false,holdReply=false,holdBody=false,redirectEachRequest=false;int connections=0,encrypted=0,bodyPrefixBytes=0;
   const Certificate* tls=nullptr;
   QList<QPointer<QTcpSocket>> held;
@@ -111,8 +112,19 @@ protected:
         static_cast<QSslSocket*>(socket)->startServerEncryption();
         return;
       }
+      const bool form=allowFormPost&&bytes->startsWith("POST ");
+      if (form) {
+        const auto fieldsEnd=bytes->indexOf("\r\n\r\n");
+        const QByteArray field="\r\nContent-Length: ";
+        const auto lengthField=bytes->indexOf(field);
+        bool parsed=false;
+        const auto length=lengthField>=0&&lengthField<fieldsEnd?
+            bytes->mid(lengthField+field.size(),fieldsEnd-lengthField-field.size()).split('\n').front().trimmed().toLongLong(&parsed):0;
+        if (!parsed||length<0||length>4096) { failure="Invalid form request length";socket->abort();return; }
+        if (bytes->size()<fieldsEnd+4+length) { return; }
+      }
       *done=true;requests.push_back(*bytes);
-      if(!bytes->startsWith("GET ")||bytes->contains("info_hash=")||bytes->startsWith("HEAD ")){failure="RSS emitted a tracker or non-GET request";socket->abort();return;}
+      if((!form&&!bytes->startsWith("GET "))||bytes->contains("info_hash=")){failure="Unexpected HTTP method or tracker request";socket->abort();return;}
       if(holdReply){held.push_back(socket);}else{reply(socket,true);}
     });
     QObject::connect(socket,&QTcpSocket::disconnected,socket,&QObject::deleteLater);

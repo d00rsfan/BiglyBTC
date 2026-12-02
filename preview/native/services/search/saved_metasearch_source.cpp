@@ -54,9 +54,12 @@ std::expected<SavedMetasearchSourceSnapshot,E> SavedMetasearchSourceSnapshot::re
     auto catalog=core::Document::parse(data->files[0].bytes,ConfigLimits);if(!catalog){return std::unexpected(E::Malformed);}
     auto entries=readMetasearchCatalog(catalog->originalBytes());if(!entries){return std::unexpected(E::Malformed);}if(selector.sourceIndex>=entries->rows.size()){return std::unexpected(E::Ambiguous);}const auto& selected=entries->rows[selector.sourceIndex];if(selected.selected!=selector){return std::unexpected(E::Ambiguous);}if(selected.issue||!selected.recipe){return std::unexpected(E::Unsupported);}
     if(!validateMetasearchRecipeQuery(*selected.recipe,query)){return std::unexpected(E::Unsupported);}
-    auto expanded=expandMetasearchQuery(selected.recipe->configuredUrl,query);if(!expanded){return std::unexpected(E::Unsupported);}auto route=context(*expanded,true,ContextSpelling::JavaFormQuery);if(!route){return std::unexpected(route.error());}
+    const auto expanded=expandMetasearchQuery(selected.recipe->configuredUrl,query);if(!expanded){return std::unexpected(E::Unsupported);}
+    const auto request=metasearchRequestParts(*expanded);if(!request){return std::unexpected(E::Unsupported);}
+    const auto route=context(request->url,true,ContextSpelling::JavaFormQuery);if(!route){return std::unexpected(route.error());}
     const auto configuredText=webRequestUrl(selected.recipe->configuredUrl);const auto configured=QString::fromUtf8(configuredText.data(),static_cast<qsizetype>(configuredText.size()));const auto rootPattern=QRegularExpression(QStringLiteral("((?:tor:)?https?://[^/]+)")).match(configured),basePattern=QRegularExpression(QStringLiteral("((?:tor:)?https?://.*/)")).match(configured);
-    SavedMetasearchDescription value;value.selected=selector;value.query=std::move(query);value.recipe=std::make_shared<const MetasearchRecipe>(*selected.recipe);value.literalGetUrl=std::move(*expanded);value.context={rootPattern.hasMatch()?rootPattern.captured(1):QString{},basePattern.hasMatch()?basePattern.captured(1):QString{}};
+    SavedMetasearchDescription value;value.selected=selector;value.query=std::move(query);value.recipe=std::make_shared<const MetasearchRecipe>(*selected.recipe);value.literalGetUrl=request->url;value.context={rootPattern.hasMatch()?rootPattern.captured(1):QString{},basePattern.hasMatch()?basePattern.captured(1):QString{}};
+    if (request->form) { value.form.emplace(*request->form); }
     auto config=core::Document::parse(data->files[3].present?data->files[3].bytes:"de",{SettingsBytes,SettingsBytes,65536,64});
     if(!config){return std::unexpected(E::Malformed);}auto supported=settings(config->root(),selector.id,value);if(!supported){return std::unexpected(supported.error());}
     if(webRequestUrl(value.literalGetUrl).starts_with("https://")){

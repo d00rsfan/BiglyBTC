@@ -53,6 +53,11 @@ std::expected<MetasearchCatalog,MetasearchValueError> readMetasearchCatalog(std:
 // parameter; existing well-formed %HH escapes remain unchanged.
 std::expected<std::string,MetasearchValueError> expandMetasearchQuery(
     std::string_view actualConfiguredTemplate,std::string_view queryUtf8);
+struct MetasearchRequestParts {
+  std::string_view url;
+  std::optional<std::string_view> form;
+};
+std::expected<MetasearchRequestParts,MetasearchValueError> metasearchRequestParts(std::string_view expanded) noexcept;
 struct MetasearchResultKey {
   std::uint64_t queryNonce=0,rowId=0;
   bool operator==(const MetasearchResultKey&)const=default;

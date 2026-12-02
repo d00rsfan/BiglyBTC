@@ -75,9 +75,20 @@ std::expected<void,E> validateMetasearchRecipeQuery(const MetasearchRecipe& reci
   }return {};
 }catch(const Failure& e){return std::unexpected(e.error);}catch(const std::bad_alloc&){return std::unexpected(E::Memory);}
 }
+std::expected<MetasearchRequestParts,E> metasearchRequestParts(std::string_view expanded) noexcept {
+  constexpr std::string_view marker="azmethod=",basic="azmethod=post_basic:";
+  const auto method=expanded.find(marker);
+  if (method==expanded.npos) { return MetasearchRequestParts{expanded,{}}; }
+  if (!method||(expanded[method-1]!='?'&&expanded[method-1]!='&')||
+      !expanded.substr(method).starts_with(basic)||expanded.find('?')>=method) {
+    return std::unexpected(E::Unsupported);
+  }
+  return MetasearchRequestParts{expanded.substr(0,method-1),expanded.substr(method+basic.size())};
+}
+
 std::expected<std::string,E> expandMetasearchQuery(std::string_view format,std::string_view query){try{
   require(format.size()<=2048&&query.size()<=1024,E::Limit);require(utf8(query)&&query.find('\0')==query.npos,E::Malformed);require(!query.empty(),E::Unsupported);
-  const auto target=format.starts_with("i2p:")?format.substr(4):format;require(target.starts_with("http://")||target.starts_with("https://"),E::Unsupported);require(format.find("azmethod=")==format.npos&&format.find(":COOKIE:")==format.npos&&format.find('#')==format.npos,E::Unsupported);
+  const auto target=format.starts_with("i2p:")?format.substr(4):format;require(target.starts_with("http://")||target.starts_with("https://"),E::Unsupported);require(metasearchRequestParts(format).has_value()&&format.find(":COOKIE:")==format.npos&&format.find('#')==format.npos,E::Unsupported);
   std::string encoded;constexpr char Hex[]="0123456789ABCDEF";for(const unsigned char c:query){if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.'||c=='*'){encoded+=static_cast<char>(c);}else if(c==' '){encoded+='+';}else{encoded+='%';encoded+=Hex[c>>4];encoded+=Hex[c&15];}}
   std::string out;const auto authorityEnd=format.find_first_of("/?#",format.find("://")+3);const auto hex=[](unsigned char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F');};
   for(std::size_t i=0;i<format.size();++i){const auto c=static_cast<unsigned char>(format[i]);require(c>=33&&c<=126&&c!='\\',E::Unsupported);if(c!='%'){out+=static_cast<char>(c);continue;}if(i+1<format.size()&&format[i+1]=='s'){require(authorityEnd!=format.npos&&i>=authorityEnd,E::Unsupported);out+=encoded;++i;}else{require(i+2<format.size()&&hex(format[i+1])&&hex(format[i+2]),E::Unsupported);out.append(format.substr(i,3));i+=2;}}
