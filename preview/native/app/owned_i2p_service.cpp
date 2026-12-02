@@ -46,7 +46,9 @@ struct OwnedI2pService::Impl {
   std::shared_ptr<const storage::ProfileLease> lease;
   QThread thread;QThread* caller=QThread::currentThread();
   mutable std::mutex mutex;mutable std::vector<TorrentObservation> last;
-  mutable Phase lastPhase=Phase::Prepared;std::map<std::string,engine::PendingMagnet> magnetIntents;
+  mutable Phase lastPhase=Phase::Prepared;
+  mutable std::uint64_t lastGeneration=0;
+  std::map<std::string,engine::PendingMagnet> magnetIntents;
   std::optional<core::TorrentHash> lastSubscriptionAttempt;
   bool closed=false,joined=false,externalQueue=false,checkpointOmitted=false;std::optional<Error> closeError;
   explicit Impl(std::unique_ptr<provider::OwnedProfile> p,std::shared_ptr<const storage::ProfileLease> l,std::unique_ptr<provider::ContactOwner> cache):owner(std::move(p)),contacts(std::move(cache)),lease(std::move(l)){}
@@ -57,6 +59,7 @@ struct OwnedI2pService::Impl {
   }
   void capture()const{
     lastPhase=static_cast<Phase>(owner->phase());
+    lastGeneration=owner->generation();
     std::vector<TorrentObservation> next;
     for(const auto& observed:owner->observations()){
       const auto& a=observed.torrent;Observation v;v.phase=static_cast<Phase>(a.phase);v.publicIdentity=a.publicIdentity;v.admission=a.admission;v.generation=a.generation;
@@ -207,6 +210,25 @@ std::expected<std::unique_ptr<OwnedI2pService>,storage::Error> OwnedI2pService::
   return startPrepared(lease,std::move(options),[&](std::string_view config) {
     return provider::OwnedProfile::prepareSubscription(lease,hash,std::move(resolve),startup,config);
   },true);
+}
+std::expected<std::unique_ptr<OwnedI2pService>,storage::Error> OwnedI2pService::startStoppedSubscriptionDiscovery(
+    const storage::ProfileLease& lease,const core::TorrentHash& hash,I2pServiceOptions options,
+    const storage::TagManagerStartupMode* startup) {
+  return startPrepared(lease,std::move(options),[&](std::string_view config) {
+    return provider::OwnedProfile::prepareStoppedSubscriptionDiscovery(lease,hash,startup,config);
+  },true);
+}
+std::expected<std::uint64_t,storage::Error> OwnedI2pService::findStoppedSubscriptionAssociations(const core::TorrentHash& hash) {
+  auto& state=*impl_;
+  std::lock_guard lock(state.mutex);
+  if (state.closed||state.checkpointOmitted||QThread::currentThread()!=state.caller) {
+    return std::unexpected(Error{Code::Conflict,"The original I2P session is unavailable"});
+  }
+  auto target=state.owner->prepareStoppedSubscriptionTarget(hash);
+  if (!target) { return std::unexpected(target.error()); }
+  std::expected<std::uint64_t,Error> result=std::unexpected(Error{Code::Conflict,"The original I2P session is unavailable"});
+  state.onOwner([&]{result=state.owner->findStoppedSubscriptionAssociations(std::move(*target));});
+  return result;
 }
 void OwnedI2pService::updateSubscriptionSeeds(std::span<const core::TorrentHash> wanted,
     const engine::HeldSubscriptionSeedResolver& resolve) {
@@ -386,7 +408,7 @@ std::optional<std::size_t> OwnedI2pService::peerSetCount(const core::TorrentHash
 }
 std::optional<storage::Error> OwnedI2pService::contactCacheDiagnostic()const{auto& s=*impl_;std::lock_guard lock(s.mutex);return s.contacts?s.contacts->diagnostic():std::nullopt;}
 OwnedI2pService::Observation OwnedI2pService::observation()const{
-  const auto rows=observations();Observation out;out.joined=impl_->joined;if(rows.empty()){out.phase=impl_->closed?Phase::Withdrawn:impl_->lastPhase;return out;}out=rows.front().value;
+  const auto rows=observations();Observation out;out.joined=impl_->joined;if(rows.empty()){out.phase=impl_->closed?Phase::Withdrawn:impl_->lastPhase;out.generation=impl_->lastGeneration;return out;}out=rows.front().value;
   if(rows.size()>1){bool capped=false;out.backupBaseline.reset();out.lastActiveTagMillis.reset();out.downloadTagMembers.reset();out.verifiedBytes=0;out.payloadDownloaded=0;out.payloadUploaded=0;out.downloadRate=0;out.uploadRate=0;out.peers=0;out.seeds=0;out.checked=true;out.seeding=true;out.cumulativeReceived=0;out.cumulativeSent=0;out.trackerAnnounces=out.trackerReplies=out.trackerErrors=0;
     for(const auto& entry:rows){const auto& v=entry.value;out.verifiedBytes=displaySum(out.verifiedBytes,v.verifiedBytes,capped);out.payloadDownloaded=payloadSum(out.payloadDownloaded,v.payloadDownloaded,capped);out.payloadUploaded=payloadSum(out.payloadUploaded,v.payloadUploaded,capped);out.downloadRate=displaySum(out.downloadRate,v.downloadRate,capped);out.uploadRate=displaySum(out.uploadRate,v.uploadRate,capped);out.peers=displaySum(out.peers,v.peers,capped);out.seeds=displaySum(out.seeds,v.seeds,capped);
       out.cumulativeReceived=out.cumulativeReceived&&v.cumulativeReceived?engine::cumulativePayload(out.cumulativeReceived,*v.cumulativeReceived):std::nullopt;
@@ -630,6 +652,13 @@ std::expected<std::unique_ptr<OwnedI2pService>,storage::Error> OwnedI2pService::
     const storage::ProfileLease&,const core::TorrentHash&,engine::HeldSubscriptionSeedResolver,I2pServiceOptions,
     const storage::TagManagerStartupMode*) {
   return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"Private I2P subscription provider unavailable"});
+}
+std::expected<std::unique_ptr<OwnedI2pService>,storage::Error> OwnedI2pService::startStoppedSubscriptionDiscovery(
+    const storage::ProfileLease&,const core::TorrentHash&,I2pServiceOptions,const storage::TagManagerStartupMode*) {
+  return std::unexpected(Error{Code::Unsupported,"The original I2P session is unavailable"});
+}
+std::expected<std::uint64_t,storage::Error> OwnedI2pService::findStoppedSubscriptionAssociations(const core::TorrentHash&) {
+  return std::unexpected(Error{Code::Unsupported,"The original I2P session is unavailable"});
 }
 void OwnedI2pService::updateSubscriptionSeeds(std::span<const core::TorrentHash>,const engine::HeldSubscriptionSeedResolver&) {}
 std::expected<void,storage::Error> OwnedI2pService::addMagnet(const engine::PendingMagnet&){return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"I2P metadata provider unavailable"});}

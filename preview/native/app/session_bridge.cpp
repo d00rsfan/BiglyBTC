@@ -2098,10 +2098,14 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       result->items.back().canFindSubscriptions=normalNetwork&&chats&&!privateOnly()&&!guardedFileReview&&
           unique&&saved.persistent&&!pendingTargets.contains(hash)&&
           (selectedRoute==Route::Public||selectedRoute==Route::Mixed);
-      if (i2pRow&&i2pFacts.contains(hash)) {
-        const auto& current=i2pFacts.at(hash);
-        result->items.back().canFindSubscriptions=normalNetwork&&!guardedFileReview&&current.current&&
-            current.phase==OwnedI2pService::Phase::Active&&current.failure.empty();
+      if (i2pRow) {
+        result->items.back().canFindSubscriptions=normalNetwork&&!guardedFileReview&&unique&&saved.persistent&&
+            !pendingTargets.contains(hash)&&i2pOptions&&OwnedI2pService::available()&&(stopped||paused);
+        if (i2pFacts.contains(hash)) {
+          const auto& current=i2pFacts.at(hash);
+          result->items.back().canFindSubscriptions|=normalNetwork&&!guardedFileReview&&current.current&&
+              current.phase==OwnedI2pService::Phase::Active&&current.failure.empty();
+        }
       }
 #endif
       if(i2pRow&&i2pPackets.contains(hash)&&i2pPackets.at(hash).failure.isEmpty()){result->items.back().liveDownloadRate=i2pPackets.at(hash).downloadRate;result->items.back().liveUploadRate=i2pPackets.at(hash).uploadRate;}

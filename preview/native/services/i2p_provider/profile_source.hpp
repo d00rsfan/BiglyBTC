@@ -18,6 +18,19 @@ class OwnedTorrent;
 class PendingMagnetSource;
 class OwnedProfile;
 struct TagSourceRefresh;
+class ProfileSource;
+class StoppedSubscriptionTarget final {
+public:
+  ~StoppedSubscriptionTarget();
+  const core::TorrentHash& hash() const noexcept;
+  bool usable(const ProfileSource&) const noexcept;
+  bool current(const ProfileSource&,std::uint64_t revision) const noexcept;
+private:
+  friend class ProfileSource;
+  struct Impl;
+  explicit StoppedSubscriptionTarget(std::unique_ptr<Impl>);
+  std::unique_ptr<Impl> impl_;
+};
 // Filesystem methods belong to an external lifetime/I/O worker, never the
 // socket thread. Public observations contain no key bytes or ephemeral auth.
 class ProfileSource final:public std::enable_shared_from_this<ProfileSource> {
@@ -133,6 +146,8 @@ private:
   std::expected<void,storage::Error> publishImpl(const std::optional<core::TorrentHash>&,
       const std::function<std::expected<void,storage::Error>()>&,Publication = Publication::Library);
   std::expected<void,storage::Error> bindPendingMetadata(std::shared_ptr<const engine::PendingMetadataSource>);
+  std::expected<std::shared_ptr<StoppedSubscriptionTarget>,storage::Error> prepareStoppedSubscriptionTarget(
+      const core::TorrentHash&);
   std::expected<std::shared_ptr<SubscriptionSource>,storage::Error> prepareSubscriptionSource(
       const core::TorrentHash&,engine::HeldSubscriptionSeedResolver);
   struct Impl;

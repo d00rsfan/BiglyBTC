@@ -230,6 +230,7 @@ struct OwnedProfile::Impl {
   std::uint64_t admission=0,generation=0;bool startRequested=false,bridgeRequested=false,installQueued=false,memberInstallRequested=false;std::int64_t started=nowMillis();
   std::uint32_t queueUnavailable=0;std::string failure;
   bool sourcePaused=false;
+  bool discoveryFirst=false,runtimeConfigured=false;
   bool externalQueue=false,externalSnapshotValid=false;std::uint64_t externalQueueSequence=0;
   std::optional<core::SessionRateLimits> externalRates;
   bool onThread()const{return QThread::currentThread()==q->thread();}
@@ -268,15 +269,19 @@ struct OwnedProfile::Impl {
     }
   }
   void requestInstall(){
-    if(phase!=Phase::Starting||!bridge||installQueued||bridge->observation().phase!=Bridge::Phase::Ready){return;}
-    if(std::ranges::none_of(members,[](const auto& entry){return !entry.second->retired.requested;})&&std::ranges::none_of(magnets,[](const auto& entry){return !entry.second->cancel&&!entry.second->released.load();})
-        && std::ranges::none_of(subscriptions,[](const auto& entry){ return !entry.second.data().source->revoked(); })){return;}
+    if ((phase!=Phase::Starting&&phase!=Phase::Active)||runtimeConfigured||!bridge||installQueued||
+        bridge->observation().phase!=Bridge::Phase::Ready) { return; }
+    const bool hasDownload=subscriptionDownload&&!subscriptionDownload->result;
+    if (!(discoveryFirst&&phase==Phase::Starting)&&!hasDownload&&
+        std::ranges::none_of(members,[](const auto& entry){return !entry.second->retired.requested;})&&
+        std::ranges::none_of(magnets,[](const auto& entry){return !entry.second->cancel&&!entry.second->released.load();})&&
+        std::ranges::none_of(subscriptions,[](const auto& entry){return !entry.second.data().source->revoked();})) { return; }
     installQueued=true;if(!bridge->installProvider([this](void* policy){installQueued=false;return installSession(policy);})){installQueued=false;close();}
   }
   void close(const char* reason=nullptr){
     if(failure.empty()){if(bridge&&bridge->observation().phase==Bridge::Phase::Withdrawn){failure=bridge->failureReason();}else if(channel&&channel->failure()!=i2cp::InitialChannel::Failure::None){const auto* key=QMetaEnum::fromType<i2cp::InitialChannel::Failure>().valueToKey(static_cast<int>(channel->failure()));failure=std::string("I2CP: ")+(key?key:"Unknown");}else if(reason){failure=reason;}}if(phase==Phase::Withdrawn){return;}phase=Phase::Withdrawn;timer.stop();source->revoke();identity.reset();
     if(bridge){bridge->close();}if(channel){channel->close();}if(permit){permit->stop();}
-    if(session){if(generation){(void)lt::biglybtc_withdraw_private_i2p_owner_v1(session.get(),generation);}joining.emplace(session->abort());session.reset();}
+    if(session){if(runtimeConfigured){(void)lt::biglybtc_withdraw_private_i2p_owner_v1(session.get(),generation);}joining.emplace(session->abort());session.reset();}
     for(auto& [key,m]:magnets){(void)key;m->data().lifetime->retained.store(false);m->handle={};
       if(!m->ready&&!m->failure){m->failure=Error{Code::Conflict,failure.empty()
         ?"I2P metadata session withdrew; original intent retained":failure};}
@@ -427,6 +432,19 @@ struct OwnedProfile::Impl {
     download.handle={};
     download.result=std::move(result);
   }
+  void installSubscriptionDownload(SubscriptionDownload& download,bool configured=false) {
+    const auto tuple=registration(download);
+    if (!configured&&lt::biglybtc_admit_private_i2p_torrent_v1(session.get(),&tuple)!=0) {
+      finishSubscriptionDownload(std::unexpected(Error{Code::Conflict,"The I2P subscription torrent is already owned"}));
+      return;
+    }
+    download.registered=true;
+    lt::error_code error;
+    download.handle=session->add_torrent(download.prepared.parameters,error);
+    if (error||!download.handle.is_valid()||!discoverSubscriptionDownload(download)) {
+      finishSubscriptionDownload(std::unexpected(Error{Code::Io,"Cannot start the I2P subscription transfer"}));
+    }
+  }
   void advanceSubscriptionDownload(std::optional<std::uint64_t> revision={}) {
     if (!subscriptionDownload||subscriptionDownload->result) { return; }
     auto& download=*subscriptionDownload;
@@ -436,18 +454,9 @@ struct OwnedProfile::Impl {
       return;
     }
     if (!download.registered) {
+      if (!runtimeConfigured) { requestInstall();return; }
       if (!revision) { requestStartup();return; }
-      const auto tuple=registration(download);
-      if (lt::biglybtc_admit_private_i2p_torrent_v1(session.get(),&tuple)!=0) {
-        finishSubscriptionDownload(std::unexpected(Error{Code::Conflict,"The I2P subscription torrent is already owned"}));
-        return;
-      }
-      download.registered=true;
-      lt::error_code error;
-      download.handle=session->add_torrent(download.prepared.parameters,error);
-      if (error||!download.handle.is_valid()||!discoverSubscriptionDownload(download)) {
-        finishSubscriptionDownload(std::unexpected(Error{Code::Io,"Cannot start the I2P subscription transfer"}));
-      }
+      installSubscriptionDownload(download);
       return;
     }
     if (!download.handle.is_valid()) {
@@ -697,8 +706,16 @@ struct OwnedProfile::Impl {
     if(m.data().tagTarget&&!m.data().tagTarget->boundTo(m.handle)){m.handle.pause();return false;}
     m.installed=true;m.pauseSettled=false;m.pausePending=false;return true; // No resume until a genuine checked/paused queue fence.
   }
+  bool activateDiscovery() {
+    if (phase==Phase::Active) { return true; }
+    phase=Phase::Active;
+    if (discoveryOptions&&!bridge->beginDiscovery(*discoveryOptions,contactExchange,&options.router,{},
+        std::move(mixedPublicationOptions))) { return false; }
+    timer.start(250);
+    return true;
+  }
   bool installSession(void* opaque){
-    if(phase!=Phase::Starting){return false;}
+    if ((phase!=Phase::Starting&&phase!=Phase::Active)||runtimeConfigured) { return false; }
     auto firstLive=std::ranges::find_if(members,[](const auto& entry){return !entry.second->retired.requested;});
     // A queued bridge-install turn may race a genuine never-installed Stop.
     // Keep the shared endpoint unconfigured until another live member exists.
@@ -707,12 +724,21 @@ struct OwnedProfile::Impl {
     const auto firstSeed = std::ranges::find_if(subscriptions, [&](const auto& entry) {
       return subscriptionCurrent(entry.second, revision);
     });
-    if(firstLive==members.end()&&firstMagnet==magnets.end()&&firstSeed==subscriptions.end()){return true;}
-    auto& policy=*static_cast<lt::BiglybtcPrivateI2pOwnerPolicyV1*>(opaque);generation=policy.generation;
+    auto& policy=*static_cast<lt::BiglybtcPrivateI2pOwnerPolicyV1*>(opaque);
+    const bool firstDownload=firstLive==members.end()&&firstMagnet==magnets.end()&&firstSeed==subscriptions.end();
+    if (firstDownload&&(!subscriptionDownload||subscriptionDownload->result||
+        !subscriptionDownloadCurrent(*subscriptionDownload,revision))) {
+      if (!discoveryFirst) { return true; }
+      generation=policy.generation;
+      return activateDiscovery();
+    }
+    generation=policy.generation;
     const auto tuple=firstLive!=members.end()?registration(*firstLive->second)
-        :firstMagnet!=magnets.end()?registration(*firstMagnet->second):registration(firstSeed->second);
+        :firstMagnet!=magnets.end()?registration(*firstMagnet->second)
+        :firstDownload?registration(*subscriptionDownload):registration(firstSeed->second);
     policy.admission=tuple.admission;policy.hashes=tuple.hashes;policy.torrent_v1=tuple.torrent_v1;policy.torrent_v2=tuple.torrent_v2;
     if(lt::biglybtc_configure_private_i2p_owner_v1(session.get(),&policy)!=0){return false;}
+    runtimeConfigured=true;
     lt::settings_pack network;network.set_str(lt::settings_pack::i2p_hostname,"127.0.0.1");network.set_int(lt::settings_pack::i2p_port,policy.bridge_port);session->apply_settings(network);
     // All I2P peers are subject to the shared global class even though the
     // authenticated private bridge itself is a loopback transport.
@@ -726,16 +752,15 @@ struct OwnedProfile::Impl {
     for(auto& [key,m]:magnets){(void)key;if(m->cancel||m->released.load()){continue;}if(!install(*m,firstRecord)){return false;}firstRecord=false;}
     // A subscription-only owner uses the first signed hash to configure the
     // measured endpoint. SDK disk checking starts when DHT reports a peer.
-    if (firstRecord) { firstSeed->second.registered = true; }
-    phase=Phase::Active;
-    if (discoveryOptions&&!bridge->beginDiscovery(*discoveryOptions,contactExchange,&options.router,{},
-        std::move(mixedPublicationOptions))) { return false; }
+    if (firstRecord&&!firstDownload) { firstSeed->second.registered = true; }
+    if (!activateDiscovery()) { return false; }
+    if (firstDownload) { installSubscriptionDownload(*subscriptionDownload,true); }
     for(auto& [key,m]:members){(void)key;startDiscovery(*m);}for(auto& [key,m]:magnets){(void)key;startDiscovery(*m);}
     for (auto& [key, seed] : subscriptions) {
       (void)key;
       if (subscriptionCurrent(seed,revision)) { seed.discovering=startDiscovery(seed); }
     }
-    timer.start(250);return true;
+    return true;
   }
   void alerts(){
     if(!session){return;}std::vector<lt::alert*> batch;session->pop_alerts(&batch);if(batch.size()>4096){failure="I2P alert batch exceeded4096";close();return;}
@@ -909,7 +934,8 @@ struct OwnedProfile::Impl {
     }
     if(!source->revisionCurrent(*revision)||!channel->resumeAuthorizedEffects()){close("I2P owner effect authority refused");return;}
     if(startRequested){startRequested=false;const auto wall=QDateTime::currentMSecsSinceEpoch();if(!identity||wall<=0||!channel->createLeaseSession(std::move(*identity),options.session,static_cast<std::uint64_t>(wall))){close();return;}identity.reset();}
-    if(phase==Phase::Active&&memberInstallRequested){
+    if (phase==Phase::Active&&!runtimeConfigured&&memberInstallRequested) { requestInstall(); }
+    if (phase==Phase::Active&&runtimeConfigured&&memberInstallRequested) {
       memberInstallRequested=false;
       const bool waitForCapacity = !subscriptions.empty() && privateAdmissionCount()>Bridge::MaximumDiscoveryJobs;
       try{for(auto& [key,m]:members){if(waitForCapacity||subscriptions.contains(key)||m->installed||m->retired.requested||!m->failure.empty()){continue;}if(!source->revisionCurrent(*revision)||!install(*m)){fail(*m,{Code::Io,"Cannot install measured I2P member under its fresh source permit"});}else{startDiscovery(*m);}}
@@ -965,6 +991,42 @@ std::expected<std::unique_ptr<OwnedProfile>,Error> OwnedProfile::prepareSession(
   parameters.disk_io_constructor = engine::detail::metadataDiskConstructor(owner->impl_->disks);
   owner->impl_->session = std::make_unique<lt::session>(std::move(parameters));
   return owner;
+}
+
+std::expected<std::unique_ptr<OwnedProfile>,Error> OwnedProfile::prepareStoppedSubscriptionDiscovery(
+    const storage::ProfileLease& lease,const core::TorrentHash& hash,const storage::TagManagerStartupMode* startup,
+    std::string_view expectedConfiguration) try {
+  auto pin=privateOwnerRuntimePin();
+  if (!pin||lt::biglybtc_private_i2p_torrents_abi_v1()!=lt::BiglybtcPrivateI2pTorrentsAbiV1) {
+    return std::unexpected(Error{Code::Unsupported,"Approved multi-torrent private I2P provider required"});
+  }
+  { const auto access=bootstrapSourceAccess(lease,expectedConfiguration);if (!access) { return std::unexpected(access.error()); } }
+  auto owner=prepareSession(lease,startup,std::move(pin));
+  if (!owner) { return owner; }
+  const auto target=(*owner)->prepareStoppedSubscriptionTarget(hash);
+  if (!target) { return std::unexpected(target.error()); }
+  auto& state=*(*owner)->impl_;
+  if (!entropy(state.admission)) { return std::unexpected(Error{Code::Io,"I2P discovery session entropy unavailable"}); }
+  state.discoveryFirst=true;
+  return owner;
+} catch (...) { return std::unexpected(Error{Code::Io,"Cannot prepare the stopped I2P discovery session"}); }
+
+std::expected<std::shared_ptr<StoppedSubscriptionTarget>,Error> OwnedProfile::prepareStoppedSubscriptionTarget(
+    const core::TorrentHash& hash) {
+  if (impl_->ioWorker!=std::this_thread::get_id()) {
+    return std::unexpected(Error{Code::Conflict,"The stopped subscription source requires the profile worker"});
+  }
+  return impl_->source->prepareStoppedSubscriptionTarget(hash);
+}
+std::expected<std::uint64_t,Error> OwnedProfile::findStoppedSubscriptionAssociations(
+    std::shared_ptr<StoppedSubscriptionTarget> target) {
+  auto& state=*impl_;
+  if (!state.onThread()||state.phase!=Phase::Active||state.sourcePaused||!state.bridge) {
+    return std::unexpected(Error{Code::Conflict,"The original I2P session is unavailable"});
+  }
+  const auto request=state.bridge->findStoppedSubscriptionAssociations(std::move(target));
+  return request?std::expected<std::uint64_t,Error>{*request}:
+      std::unexpected(Error{Code::Busy,"The I2P association lookup is unavailable or already running"});
 }
 
 std::expected<std::unique_ptr<OwnedProfile>,Error> OwnedProfile::prepare(const storage::ProfileLease& lease,const core::TorrentHash& hash,const Retained& external,const storage::TagManagerStartupMode* startup,std::optional<std::string_view> expectedConfiguration){
@@ -1826,6 +1888,7 @@ std::optional<std::size_t> OwnedProfile::peerSetCount(const core::TorrentHash& h
   }catch(...){return {};}
 }
 OwnedProfile::Phase OwnedProfile::phase()const noexcept{return impl_->phase;}
+std::uint64_t OwnedProfile::generation() const noexcept { return impl_->generation; }
 bool OwnedProfile::sourceCurrent()const noexcept{return impl_->source->prepared();}
 void OwnedProfile::revokeSource()noexcept{impl_->source->revoke();}
 void OwnedProfile::close(){if(impl_->onThread()){impl_->close();}}

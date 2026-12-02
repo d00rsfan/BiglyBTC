@@ -62,6 +62,7 @@ private:
   std::optional<search::I2pSubscriptionUpgrade> takeSubscriptionUpgrade();
   using AssociationHints = SubscriptionAssociationRead::Outcome;
   std::optional<std::uint64_t> findSubscriptionAssociations(const core::TorrentHash&,std::uint64_t admission);
+  std::optional<std::uint64_t> findStoppedSubscriptionAssociations(std::shared_ptr<StoppedSubscriptionTarget>);
   std::expected<std::optional<AssociationHints>,storage::Error> takeSubscriptionAssociations(std::uint64_t request);
   void cancelSubscriptionAssociations(std::uint64_t request);
   void cancelDiscovery(std::uint64_t admission);

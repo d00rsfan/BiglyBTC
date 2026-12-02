@@ -235,10 +235,13 @@ private slots:
   void findsAndSubscribesToAnI2pFeed_data() {
     QTest::addColumn<bool>("publicFallback");
     QTest::addColumn<bool>("failedFirstPlatformRequest");
-    QTest::newRow("platform")<<false<<false;
-    QTest::newRow("platform-retries-next-id")<<false<<true;
+    QTest::addColumn<bool>("stopped");
+    QTest::newRow("platform")<<false<<false<<false;
+    QTest::newRow("platform-retries-next-id")<<false<<true<<false;
+    QTest::newRow("stopped-platform")<<false<<false<<true;
 #ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
-    QTest::newRow("public-ddb-fallback")<<true<<false;
+    QTest::newRow("public-ddb-fallback")<<true<<false<<false;
+    QTest::newRow("stopped-ddb-fallback")<<true<<false<<true;
 #endif
   }
   void findsAndSubscribesToAnI2pFeed() {
@@ -248,6 +251,7 @@ private slots:
     namespace i2p=services::i2p;
     QFETCH(bool,publicFallback);
     QFETCH(bool,failedFirstPlatformRequest);
+    QFETCH(bool,stopped);
     if (!i2p::provider::privateOwnerRuntimePin()) { QSKIP("Approved private I2P SDK required"); }
     profile::Fixture area;
     const auto signedReply=test::signedPlatformReply(QString::fromUtf8(BIGLYBTC_I2P_TEST_KEYS_DIR)
@@ -322,6 +326,14 @@ private slots:
     QVERIFY(state&&state->replaceValue("attributes",profile::dict({
         {"networks","l3:I2Pe"},{"peersources","l3:DHTe"}})));
     profile::write(area.state(),state->serialize());
+    if (stopped) {
+      auto inventory=core::Document::parse(profile::read(area.path/"downloads.config"));
+      const auto* rows=inventory?inventory->find("downloads"):nullptr;
+      QVERIFY(rows&&rows->children.size()==1);
+      auto row=core::Document::parse(core::encodeValue(rows->children.front()).value());
+      QVERIFY(row&&row->replaceValue("state","i70e")&&inventory->replaceValue("downloads","l"+row->serialize()+"e"));
+      profile::write(area.path/"downloads.config",inventory->serialize());
+    }
     area.lease.reset();
 
     using Bridge=app::SessionBridge;
@@ -421,6 +433,14 @@ private slots:
     const auto& saved=registry->children.front();
     QVERIFY(saved.find("subscribed")&&saved.find("subscribed")->integer==1);
     QCOMPARE(profile::read(area.path/"subs"/(id.toHex().toUpper().toStdString()+".biglybt")),signedReply.body);
+    if (stopped) {
+      const auto inventory=core::Document::parse(profile::read(area.path/"downloads.config"));
+      QVERIFY(inventory);
+      const auto library=core::readLibrary(*inventory);
+      QVERIFY(library&&library->downloads.size()==1);
+      QCOMPARE(library->downloads.front().startup,core::StartupState::Stopped);
+      QVERIFY(!std::filesystem::exists(std::filesystem::path(area.payloadDirectory.path().toStdU16String())/"owned.bin"));
+    }
 #else
     QSKIP("The original I2P discovery owner is unavailable");
 #endif

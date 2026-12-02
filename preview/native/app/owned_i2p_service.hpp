@@ -94,6 +94,9 @@ public:
   static std::expected<std::unique_ptr<OwnedI2pService>,storage::Error> startSubscription(
       const storage::ProfileLease&,const core::TorrentHash&,engine::HeldSubscriptionSeedResolver,I2pServiceOptions,
       const storage::TagManagerStartupMode* startup);
+  static std::expected<std::unique_ptr<OwnedI2pService>,storage::Error> startStoppedSubscriptionDiscovery(
+      const storage::ProfileLease&,const core::TorrentHash&,I2pServiceOptions,const storage::TagManagerStartupMode*);
+  std::expected<std::uint64_t,storage::Error> findStoppedSubscriptionAssociations(const core::TorrentHash&);
   void updateSubscriptionSeeds(std::span<const core::TorrentHash>,const engine::HeldSubscriptionSeedResolver&);
   std::optional<search::I2pSubscriptionUpgrade> takeSubscriptionUpgrade();
   std::expected<void,storage::Error> downloadSubscriptionUpgrade(const std::array<char,20>& previous,std::uint32_t version);

@@ -247,6 +247,21 @@ std::string positionInvariant(const std::string& bytes,bool published=false){
 Stamp memberCapture(const storage::ProfileLease& lease,const core::TorrentHash& hash,const std::string& directory,bool running=true,bool mixed=false){
   auto value=capture(lease,&hash,directory,running,mixed);value.inventory=inventoryScope(value.inventory,hash,true);return value;
 }
+Stamp stoppedSubscriptionCapture(const storage::ProfileLease& lease,const core::TorrentHash& hash,const std::string& directory) {
+  auto value=memberCapture(lease,hash,directory,false,false);
+  const auto config=core::Document::parse(value.config,SourceLimits);
+  const auto inventory=core::Document::parse(value.inventory,SourceLimits);
+  const auto state=core::Document::parse(value.state,SourceLimits);
+  require(config&&inventory&&state,ErrorCode::InvalidFormat,"Cannot read selected I2P discovery source");
+  const auto library=core::readLibrary(*inventory);
+  require(bool(library),ErrorCode::InvalidFormat,"Cannot read selected I2P download");
+  const auto row=std::ranges::find_if(library->downloads,[&](const auto& item) { return item.hash==hash; });
+  require(row!=library->downloads.end()&&(row->startup==core::StartupState::Stopped||
+      std::ranges::any_of(library->paused,[&](const auto& item) { return item.hash==hash; })),
+      ErrorCode::Conflict,"The selected I2P download is no longer stopped");
+  require(sourceSelection(*state,*config).discovery,ErrorCode::Unsupported,"The selected I2P discovery source is unavailable");
+  return value;
+}
 Stamp pendingCapture(const storage::ProfileLease& lease,const engine::PendingMagnet& intent,const std::string& directory,bool mixed){
   auto value=capture(lease,nullptr,directory,true,mixed);
   // This policy is a pure syntax projection for existing Public hints. It does
@@ -267,6 +282,23 @@ Stamp pendingCapture(const storage::ProfileLease& lease,const engine::PendingMag
 }
 
 }
+struct StoppedSubscriptionTarget::Impl {
+  std::shared_ptr<const ProfileSource> owner;
+  core::TorrentHash hash;
+  Stamp state;
+  std::atomic_uint64_t revision;
+  std::atomic_bool revoked{false};
+};
+StoppedSubscriptionTarget::StoppedSubscriptionTarget(std::unique_ptr<Impl> impl):impl_(std::move(impl)) {}
+StoppedSubscriptionTarget::~StoppedSubscriptionTarget()=default;
+const core::TorrentHash& StoppedSubscriptionTarget::hash() const noexcept { return impl_->hash; }
+bool StoppedSubscriptionTarget::usable(const ProfileSource& owner) const noexcept {
+  return impl_->owner.get()==&owner&&!impl_->revoked;
+}
+bool StoppedSubscriptionTarget::current(const ProfileSource& owner,std::uint64_t revision) const noexcept {
+  return usable(owner)&&impl_->revision==revision;
+}
+
 struct ProfileSource::Impl {
   std::shared_ptr<const storage::ProfileLease> lease;
   std::optional<storage::TagManagerStartupMode> tagMode;std::optional<RateStamps> rateSource;
@@ -297,6 +329,7 @@ struct ProfileSource::Impl {
   std::shared_ptr<ProfileSource> anchor;
   std::vector<std::weak_ptr<ProfileSource>> children;
   std::vector<std::weak_ptr<SubscriptionSource>> subscriptions;
+  std::weak_ptr<StoppedSubscriptionTarget> stoppedSubscriptionTarget;
   std::vector<engine::detail::ManagedPayloadClaim> claimed;
   std::vector<storage::OriginalTorrentIdentity> retainedIdentities;
   std::vector<engine::detail::ManagedPayloadClaim> admissionClaims;
@@ -627,12 +660,40 @@ std::expected<void,storage::Error> ProfileSource::validate(const storage::Profil
           for (const auto& weak : impl_->subscriptions) {
             if (auto subscription = weak.lock()) { subscription->refresh(access); }
           }
+          if (const auto target=impl_->stoppedSubscriptionTarget.lock();target&&!target->impl_->revoked) {
+            auto& proof=*target->impl_;
+            try {
+              if (stoppedSubscriptionCapture(*impl_->lease,proof.hash,impl_->directory)==proof.state) {
+                proof.revision=access.revision();
+              } else { proof.revoked=true; }
+            } catch (...) { proof.revoked=true; }
+          }
         }
       }
     }
     require(impl_->namedCurrent(),ErrorCode::Conflict,"Original I2P source changed while reading");impl_->dirty=false;return {};
   }catch(const Rejected& error){const_cast<ProfileSource*>(this)->revoke();return std::unexpected(error.error);}catch(...){const_cast<ProfileSource*>(this)->revoke();return std::unexpected(Error{ErrorCode::Io,"Owned I2P source validation failed"});}
 }
+
+std::expected<std::shared_ptr<StoppedSubscriptionTarget>,storage::Error> ProfileSource::prepareStoppedSubscriptionTarget(
+    const core::TorrentHash& hash) try {
+  auto access=take(impl_->lease->sourceAccess());
+  require(impl_->session&&!impl_->mixed&&!impl_->publishing&&impl_->lease->authorizesObservation(access),
+      ErrorCode::Conflict,"A stopped subscription lookup requires its own pure I2P source");
+  const auto valid=validate(access);
+  if (!valid) { return std::unexpected(valid.error()); }
+  require(impl_->stoppedSubscriptionTarget.expired(),ErrorCode::Busy,"A stopped subscription lookup is already open");
+  auto state=stoppedSubscriptionCapture(*impl_->lease,hash,impl_->directory);
+  auto data=std::make_unique<StoppedSubscriptionTarget::Impl>();
+  data->owner=shared_from_this();
+  data->hash=hash;
+  data->state=std::move(state);
+  data->revision=access.revision();
+  auto target=std::shared_ptr<StoppedSubscriptionTarget>(new StoppedSubscriptionTarget(std::move(data)));
+  impl_->stoppedSubscriptionTarget=target;
+  return target;
+} catch(const Rejected& error) { return std::unexpected(error.error); }
+catch (...) { return std::unexpected(Error{ErrorCode::Io,"Cannot retain the stopped I2P subscription source"}); }
 
 std::expected<std::shared_ptr<SubscriptionSource>,storage::Error> ProfileSource::prepareSubscriptionSource(
     const core::TorrentHash& hash, engine::HeldSubscriptionSeedResolver resolver) {

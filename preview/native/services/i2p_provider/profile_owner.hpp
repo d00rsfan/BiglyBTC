@@ -82,6 +82,10 @@ public:
       const storage::ProfileLease&,const core::TorrentHash&,engine::HeldSubscriptionSeedResolver,
       const storage::TagManagerStartupMode* startup=nullptr,
       std::optional<std::string_view> expectedConfiguration=std::nullopt);
+  static std::expected<std::unique_ptr<OwnedProfile>,storage::Error> prepareStoppedSubscriptionDiscovery(
+      const storage::ProfileLease&,const core::TorrentHash&,const storage::TagManagerStartupMode*,std::string_view expectedConfiguration);
+  std::expected<std::shared_ptr<StoppedSubscriptionTarget>,storage::Error> prepareStoppedSubscriptionTarget(const core::TorrentHash&);
+  std::expected<std::uint64_t,storage::Error> findStoppedSubscriptionAssociations(std::shared_ptr<StoppedSubscriptionTarget>);
   class PreparedSubscription final {
   public:
     ~PreparedSubscription();
@@ -213,6 +217,7 @@ public:
   std::optional<std::size_t> peerSetCount(const core::TorrentHash&,
       std::uint64_t admission,std::uint64_t generation)const;
   Phase phase()const noexcept;
+  std::uint64_t generation() const noexcept;
   bool sourceCurrent()const noexcept;
   void revokeSource()noexcept; // Atomic source revocation; no Qt or SDK wait.
   void close();
