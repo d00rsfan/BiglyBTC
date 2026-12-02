@@ -503,13 +503,14 @@ void verifyArchiveScriptActions(ArchiveScriptTest test) {
       "Retain the script definition and retire the restored archive");
 }
 
-void verifyArchiveScriptDhtTrackerOption() {
+void verifyArchiveScriptTrackerOptions() {
   struct Scenario {
     std::string_view arguments;
     int expected;
     bool warning = false;
     bool disabledPlugin = false;
     bool malformedOptions = false;
+    std::string_view plugin="azbpdhdtracker";
   };
   constexpr Scenario scenarios[] = {
     {"id%3DDHT%26enableannounce%3DN", 0},
@@ -519,26 +520,29 @@ void verifyArchiveScriptDhtTrackerOption() {
     {"id%3Dunknown%26enableannounce%3D0", 2, true},
     {"id%3DDHT%26enableannounce%3D0", 2, true, true},
     {"id%3DDHT%26enableannounce%3D0", 2, true, false, true},
+    {"id%3DI2P%26enableannounce%3Dfalse", 0, false, false, false, "azneti2phelper"},
+    {"id%3DAZNETI2PHELPER%26enableannounce%3D1", 1, false, false, false, "azneti2phelper"},
+    {"id%3DI2P%26enableannounce%3D0", 2, true, true, false, "azneti2phelper"},
   };
   for (const auto& scenario : scenarios) {
     QTemporaryDir area;
-    require(area.isValid(), "Create the isolated archive DHT Tracker profile");
+    require(area.isValid(), "Create the isolated archive tracker plugin profile");
     const std::filesystem::path root(area.path().toStdU16String());
     std::filesystem::create_directory(root / "active");
     std::filesystem::create_directory(root / "dlarchive");
     const auto tracker = scenario.malformedOptions ? "7:invalid" : "d14:enableannouncei2e6:opaque4:keepe";
-    const auto torrent = "d10:attributesd11:peersourcesl7:Tracker3:DHte13:pluginoptionsd14:azbpdhdtracker"
-        + std::string(tracker) + "5:mldhtd14:enableannouncei0eeee4:infod6:lengthi7e4:name11:fixture.bin"
+    const auto torrent = "d10:attributesd11:peersourcesl7:Tracker3:DHte13:pluginoptionsd"
+        + encode(scenario.plugin) + tracker + "5:mldhtd14:enableannouncei0eeee4:infod6:lengthi7e4:name11:fixture.bin"
         "12:piece lengthi16384e6:pieces20:" + std::string(20, 'p') + "ee";
     const auto state = core::Document::parse(torrent);
-    require(state.has_value(), "Build the archived DHT Tracker state");
+    require(state.has_value(), "Build the archived tracker plugin state");
     const auto hash = storage::digestOriginalTorrentIdentity(*state).value().originalKey;
     const auto bytes = hash.bytes();
     const auto key = encode({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
     write(root / "dlarchive" / (hash.hex() + ".dat"), torrent);
     write(root / "downloads.config", "d9:downloadslee");
     if (scenario.disabledPlugin) {
-      write(root / "biglybt.config", "d" + encode("PluginInfo.azbpdhdtracker.enabled") + "i0ee");
+      write(root / "biglybt.config", "d" + encode("PluginInfo."+std::string(scenario.plugin)+".enabled") + "i0ee");
     }
     const auto row = "d8:save_dir" + encode(platform::pathToUtf8(root)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
         + encode(platform::pathToUtf8(root / "fixture.torrent")) + "12:torrent_hash" + key + 'e';
@@ -548,23 +552,23 @@ void verifyArchiveScriptDhtTrackerOption() {
     write(root / "tag.config", "d1:3d1:1d1:cd7:eos.scr" + encode(script) + "5:pp.32i1ee1:n6:Script1:oleeee");
 
     auto lease = storage::ProfileLease::acquire(root);
-    require(lease.has_value(), "Open the isolated archive DHT Tracker profile");
+    require(lease.has_value(), "Open the isolated archive tracker plugin profile");
     const auto mode = storage::TagManagerStartupMode::capture(*lease);
-    require(mode.has_value(), "Capture archived DHT Tracker script settings");
+    require(mode.has_value(), "Capture archived tracker plugin script settings");
     std::vector<storage::Error> warnings;
     const auto restored = storage::restoreArchivedDownload(*lease, hash, {}, nullptr, &*mode, false, nullptr, &warnings);
     if (!restored) { throw std::runtime_error(restored.error().message); }
-    require(warnings.size() == (scenario.warning ? 1u : 0u), "Report an invalid or unavailable DHT Tracker option");
+    require(warnings.size() == (scenario.warning ? 1u : 0u), "Report an invalid or unavailable tracker plugin option");
     const auto active = core::Document::parse(read(root / "active" / (hash.hex() + ".dat")));
     const auto* attributes = active ? active->find("attributes") : nullptr;
     const auto* options = attributes ? attributes->find("pluginoptions") : nullptr;
-    const auto* dht = options ? options->find("azbpdhdtracker") : nullptr;
+    const auto* dht = options ? options->find(scenario.plugin) : nullptr;
     const auto* mldht = options ? options->find("mldht") : nullptr;
     const auto* enabled = dht ? dht->find("enableannounce") : nullptr;
     const auto* opaque = dht ? dht->find("opaque") : nullptr;
     require(scenario.malformedOptions ? dht && dht->bytes == "invalid" :
         enabled && enabled->integer == scenario.expected && opaque && opaque->bytes == "keep",
-        "Update only the option for the selected DHT Tracker plugin");
+        "Update only the option for the selected tracker plugin");
     const auto* sources = attributes ? attributes->find("peersources") : nullptr;
     const auto* display = attributes ? attributes->find("displayname") : nullptr;
     const auto* comment = attributes ? attributes->find("comment") : nullptr;
@@ -1917,7 +1921,7 @@ int main(int argc, char** argv) try {
       ArchiveScriptTest::ClearNetworks, ArchiveScriptTest::InvalidNetwork, ArchiveScriptTest::InvalidAttribute}) {
     verifyArchiveScriptActions(test);
   }
-  verifyArchiveScriptDhtTrackerOption();
+  verifyArchiveScriptTrackerOptions();
   verifyArchiveScriptPeerSources();
   verifyArchiveScriptFilePriorities();
   for (const auto test : {ArchiveFileSelectionTest::Skip, ArchiveFileSelectionTest::RoundTrip, ArchiveFileSelectionTest::Partial,

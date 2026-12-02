@@ -60,6 +60,7 @@ public:
       const std::function<std::expected<void,storage::Error>()>&);
   std::expected<void,storage::Error> releasePendingChild(const core::TorrentHash&);
   bool discoveryAllowed()const noexcept;
+  bool acceptDhtAnnouncementPeers()const noexcept;
   bool mixedMode()const noexcept;
   // Worker-only read after intentional transport withdrawal. Checks exact held
   // profile/key/metadata snapshots even when effects are revoked. Does not

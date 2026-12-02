@@ -114,7 +114,7 @@ bool bootstrapSettled(StateHandle directory,bool mixed){
   return std::ranges::all_of(names, [&](const auto* name) { return absent(directory, name); });
 }
 std::string folded(std::string_view value){std::string out(value);for(auto& c:out){if(c>='A'&&c<='Z'){c=static_cast<char>(c+'a'-'A');}}return out;}
-struct Sources {bool tracker=false,discovery=false;};
+struct Sources {bool tracker=false,discovery=false,announcementPeers=true;};
 Sources sourceSelection(const core::Document& state,const core::Document& config){
   const auto* attrs=state.find("attributes");require(attrs&&unique(*attrs),ErrorCode::InvalidFormat,"Unique owned I2P attributes required");
   bool tracker=false,dht=false,trackerDenied=false,dhtDenied=false;
@@ -138,7 +138,12 @@ Sources sourceSelection(const core::Document& state,const core::Document& config
   const auto* info=state.find("info");const auto* priv=info?info->find("private"):nullptr;
   require(!priv||priv->type==core::Node::Type::Integer,ErrorCode::InvalidFormat,"Malformed original private flag");
   const bool reallyPrivate=priv&&priv->integer!=0;
-  return {tracker&&!trackerDenied,pluginDht&&!reallyPrivate&&(decentralized||(backup&&dht&&!dhtDenied))};
+  const auto* options=attrs->find("pluginoptions");
+  const auto* i2p=options?options->find("azneti2phelper"):nullptr;
+  const auto* announcePeers=i2p?i2p->find("enableannounce"):nullptr;
+  const bool acceptPeers=(!options||unique(*options))&&(!i2p||unique(*i2p))&&
+      (!announcePeers||(announcePeers->type==core::Node::Type::Integer&&static_cast<std::uint32_t>(announcePeers->integer)!=0));
+  return {tracker&&!trackerDenied,pluginDht&&!reallyPrivate&&(decentralized||(backup&&dht&&!dhtDenied)),acceptPeers};
 }
 std::string pendingKey(const core::TorrentHash& hash){constexpr char alphabet[]="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";std::string out;unsigned bits=0,count=0;for(auto b:hash.bytes()){bits=(bits<<8)|std::to_integer<unsigned>(b);count+=8;while(count>=5){count-=5;out+=alphabet[(bits>>count)&31];}}if(count){out+=alphabet[(bits<<(5-count))&31];}return out;}
 std::string pendingConfigInvariant(const std::string& bytes,const core::TorrentHash& hash){
@@ -322,7 +327,7 @@ struct ProfileSource::Impl {
   std::shared_ptr<const engine::MixedManagedSource> managed;
   std::optional<engine::PendingMagnet> pending;
   std::shared_ptr<const engine::PendingMetadataSource> metadata;
-  std::atomic_bool discovery{false};
+  std::atomic_bool discovery{false},acceptAnnouncementPeers{true};
   Stamp memberSnapshot(bool running=true)const{return pending?pendingCapture(*lease,*pending,directory,mixed):memberCapture(*lease,hash,directory,running,mixed);}
   bool managedCurrent()const noexcept{return pending?(!stamp||(metadata&&metadata->effectsCurrent())):!mixed||session||(managed&&managed->current());}
   const char* keyName()const noexcept{return mixed?"dest_key.dat":"dest_key1.dat";}
@@ -455,6 +460,7 @@ const Destination& ProfileSource::destination()const noexcept{return impl_->publ
 const engine::OwnedI2pPolicy& ProfileSource::policy()const noexcept{return impl_->policy;}
 const core::TorrentHash& ProfileSource::hash()const noexcept{return impl_->hash;}
 bool ProfileSource::discoveryAllowed()const noexcept{return prepared()&&impl_->discovery.load(std::memory_order_acquire)&&(!impl_->anchor||impl_->anchor->prepared());}
+bool ProfileSource::acceptDhtAnnouncementPeers()const noexcept{return impl_->acceptAnnouncementPeers.load(std::memory_order_acquire);}
 bool ProfileSource::prepared()const noexcept{return impl_->stamp.has_value()&&!impl_->revoked&&impl_->privateRatesCurrent()&&impl_->managedCurrent()&&(!impl_->anchor||impl_->anchor->prepared());}
 void ProfileSource::revoke()noexcept{impl_->revoked=true;revokeTransportEffects();}
 void ProfileSource::revokeTransportEffects() noexcept {
@@ -541,7 +547,7 @@ std::expected<engine::detail::ManagedStorage,storage::Error> ProfileSource::prep
     if(impl_->anchor){impl_->admissionClaims.assign(storage.claims().begin(),storage.claims().end());impl_->admissionIdentity=storage.identity();}
     auto actualState=take(core::Document::parse(impl_->stamp->state,SourceLimits).transform_error([](const auto&){return Error{ErrorCode::InvalidFormat,"Invalid prepared I2P state"};}));
     auto actualConfig=take(core::Document::parse(impl_->stamp->config,SourceLimits).transform_error([](const auto&){return Error{ErrorCode::InvalidFormat,"Invalid prepared I2P config"};}));
-    const auto permissions=sourceSelection(actualState,actualConfig);impl_->discovery=permissions.discovery;if(!permissions.tracker){impl_->trackers.clear();}
+    const auto permissions=sourceSelection(actualState,actualConfig);impl_->discovery=permissions.discovery;impl_->acceptAnnouncementPeers=permissions.announcementPeers;if(!permissions.tracker){impl_->trackers.clear();}
     const std::weak_ptr<ProfileSource> source=shared_from_this();impl_->authority=std::shared_ptr<i2cp::EffectAuthority>(new i2cp::EffectAuthority([source](std::uint64_t revision){auto held=source.lock();return held&&held->revisionCurrent(revision);},impl_->lease->sourceRevision()));return storage;
   }catch(const Rejected& error){revoke();return std::unexpected(error.error);}catch(...){revoke();return std::unexpected(Error{ErrorCode::Io,"Owned I2P storage preparation failed"});}
 }
@@ -834,7 +840,7 @@ std::expected<void,storage::Error> ProfileSource::bindMixedManaged(std::shared_p
         &&managed->current()&&!impl_->revoked&&!root.revoked,ErrorCode::Conflict,"Mixed admission changed before binding");
     auto stateDoc=take(core::Document::parse(now.state,SourceLimits).transform_error([](const auto&){return Error{ErrorCode::InvalidFormat,"Invalid mixed state"};}));
     auto configDoc=take(core::Document::parse(now.config,SourceLimits).transform_error([](const auto&){return Error{ErrorCode::InvalidFormat,"Invalid mixed config"};}));
-    const auto permissions=sourceSelection(stateDoc,configDoc);impl_->discovery=permissions.discovery;if(!permissions.tracker){trackers.clear();}
+    const auto permissions=sourceSelection(stateDoc,configDoc);impl_->discovery=permissions.discovery;impl_->acceptAnnouncementPeers=permissions.announcementPeers;if(!permissions.tracker){trackers.clear();}
     impl_->admissionIdentity=managed->identity();impl_->admissionClaims=std::move(claims);impl_->trackers=std::move(trackers);
     impl_->managed=std::move(managed);impl_->stamp=std::move(now);impl_->authority=std::move(authority);return {};
   }catch(const Rejected& error){revoke();return std::unexpected(error.error);}catch(...){revoke();return std::unexpected(Error{ErrorCode::Io,"Cannot bind actual mixed managed source"});}
@@ -941,7 +947,7 @@ std::expected<void,storage::Error> ProfileSource::publishImpl(const std::optiona
           member.stamp=memberCapture(*impl_->lease,*target,impl_->directory,true,member.mixed);
           auto state=take(core::Document::parse(member.stamp->state,SourceLimits).transform_error([](const auto&){return Error{ErrorCode::InvalidFormat,"Invalid published source state"};}));
           auto config=take(core::Document::parse(member.stamp->config,SourceLimits).transform_error([](const auto&){return Error{ErrorCode::InvalidFormat,"Invalid published source config"};}));
-          const auto permissions=sourceSelection(state,config);member.discovery=permissions.discovery;if(!permissions.tracker){member.trackers.clear();}
+          const auto permissions=sourceSelection(state,config);member.discovery=permissions.discovery;member.acceptAnnouncementPeers=permissions.announcementPeers;if(!permissions.tracker){member.trackers.clear();}
           member.bind(member.active.get(),target->hex()+".dat");require(member.namedCurrent(),ErrorCode::Conflict,"Published I2P child path changed");
         }else{require(member.namedCurrent()&&memberCapture(*impl_->lease,*target,impl_->directory,true,member.mixed)==*member.accepted,ErrorCode::Conflict,"Unprepared I2P child changed during publication");}
       }else if(!member.revoked){require(member.namedCurrent()&&member.memberSnapshot(true)==*member.snapshot(),ErrorCode::Conflict,"I2P publication changed sibling metadata");}

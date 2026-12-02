@@ -340,7 +340,12 @@ struct OwnedProfile::Impl {
   void startDiscovery(Member& m){
     if(!bridge||!discoveryOptions||!m.installed||m.retired.requested||!m.data().source->discoveryAllowed()){return;}
     dht::Id wire{};std::transform(m.data().hash.bytes().begin(),m.data().hash.bytes().end(),wire.begin(),[](std::byte value){return std::to_integer<Byte>(value);});const auto id=m.data().admission;const auto hash=m.data().hash;
-    (void)bridge->discover(m.data().source,hash,wire,id,m.handle.status().is_seeding,[this,id,hash](const Hash& peer,std::uint64_t op){auto* target=find(hash);return target&&target->data().admission==id&&!target->retired.requested&&discovered(*target,peer,op);});
+    (void)bridge->discover(m.data().source,hash,wire,id,m.handle.status().is_seeding,
+        [this,id,hash](const Hash& peer,std::uint64_t operation) {
+          auto* target=find(hash);
+          return target&&target->data().admission==id&&!target->retired.requested&&
+              (!target->data().source->acceptDhtAnnouncementPeers()||discovered(*target,peer,operation));
+        });
   }
   void startDiscovery(Magnet& m){
     if(!bridge||!discoveryOptions||!m.installed||m.cancel||!m.data().source->discoveryAllowed()){return;}

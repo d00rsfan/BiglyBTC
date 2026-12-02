@@ -62,7 +62,7 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
         ErrorCode::InvalidFormat, "Cannot apply archived file priorities");
   }
   if (options.parameters.empty() && options.textAttributes.empty() && !options.networks &&
-      !options.peerSources && !options.lastCompleted && !options.category && !options.azureusDhtAnnounce) {
+      !options.peerSources && !options.lastCompleted && !options.category && options.pluginAnnounces.empty()) {
     return std::nullopt;
   }
 
@@ -109,13 +109,16 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
         : attributes.replaceValue("category", std::to_string(name.size()) + ':' + name).has_value();
     require(edited, ErrorCode::InvalidFormat, "Cannot save the archived download category");
   }
-  if (options.azureusDhtAnnounce) {
-    auto plugins = archiveOptionsDictionary(attributes, "pluginoptions");
-    auto tracker = archiveOptionsDictionary(plugins, "azbpdhdtracker");
-    require(tracker.replaceValue("enableannounce", *options.azureusDhtAnnounce ? "i1e" : "i0e").has_value()
-        && plugins.replaceValue("azbpdhdtracker", tracker.serialize()).has_value()
-        && attributes.replaceValue("pluginoptions", plugins.serialize()).has_value(), ErrorCode::InvalidFormat,
-        "Cannot save the archived DHT Tracker option");
+  if (!options.pluginAnnounces.empty()) {
+    auto plugins=archiveOptionsDictionary(attributes,"pluginoptions");
+    for (const auto& [plugin,enable]:options.pluginAnnounces) {
+      auto tracker=archiveOptionsDictionary(plugins,plugin);
+      require(tracker.replaceValue("enableannounce",enable?"i1e":"i0e").has_value()
+          &&plugins.replaceValue(plugin,tracker.serialize()).has_value(),ErrorCode::InvalidFormat,
+          "Cannot save the archived tracker plugin option");
+    }
+    require(attributes.replaceValue("pluginoptions",plugins.serialize()).has_value(),ErrorCode::InvalidFormat,
+        "Cannot save the archived plugin options");
   }
   require(state->replaceValue("attributes", attributes.serialize()).has_value(), ErrorCode::InvalidFormat,
       "Cannot save archived torrent options");

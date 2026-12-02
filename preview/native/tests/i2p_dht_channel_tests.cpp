@@ -1331,6 +1331,86 @@ private slots:
     (*owner)->close();
     (*owner)->join();
   }
+  void i2pTrackerPluginFiltersAnnouncedPeers_data() {
+    QTest::addColumn<bool>("allowPeers");
+    QTest::newRow("enableannounce")<<true;
+    QTest::newRow("disableannounce")<<false;
+  }
+  void i2pTrackerPluginFiltersAnnouncedPeers() {
+    QFETCH(bool,allowPeers);
+    namespace original=owned_i2p_test;
+    namespace provider=i2p::provider;
+    if (!provider::privateOwnerRuntimePin()) { QSKIP("Approved private I2P SDK required"); }
+    original::Fixture profile;
+    original::write(profile.state(),original::dict({{"info",profile.info},{"attributes",original::dict({
+        {"networks","l3:I2Pe"},{"peersources","l3:DHTe"},{"storetypes","l1:Le"},
+        {"pluginoptions",allowPeers?"d14:azneti2phelperd14:enableannouncei1eee":"d14:azneti2phelperd14:enableannouncei0eee"}})}}));
+    original::write(profile.path/"fixture.torrent",original::dict({{"info",profile.info}}));
+    auto owner=provider::OwnedProfile::prepare(*profile.lease,profile.hash);
+    QVERIFY2(owner,owner?"":owner.error().message.c_str());
+    Router router;
+    auto remote=signer("dsa");
+    const auto contact=seedContact(remote);
+    const auto peer=i2p::generateClientIdentity();
+    QVERIFY(contact&&peer);
+    registerSeedOwner(router,**owner,*contact);
+    QTRY_COMPARE((*owner)->phase(),provider::OwnedProfile::Phase::Active);
+    std::optional<d::Message> lookup;
+    const auto libraryQuery=[&] {
+      while (!lookup&&router.next()) {
+        auto candidate=signedSeedQuery(router.take(),*contact,false);
+        if (candidate&&std::ranges::equal(candidate->target,profile.hash.bytes(),
+            [](i2p::Byte a,std::byte b){return a==std::to_integer<i2p::Byte>(b);})) {
+          lookup=std::move(candidate);
+        }
+      }
+      return lookup.has_value();
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(libraryQuery(),6000);
+    d::Message reply;
+    reply.kind=d::Kind::Reply;
+    reply.id=contact->id;
+    reply.transaction=lookup->transaction;
+    reply.token={2,3,5};
+    reply.hasPeers=true;
+    reply.peers={{peer->destination()->hash,false}};
+    replyToSeed(router,100,reply);
+    bool announced=false,requested=false;
+    const auto observe=[&] {
+      while (router.next()) {
+        const auto frame=router.take();
+        if (const auto host=cp::decodeHostLookup(frame);host&&host->hash==peer->destination()->hash) {
+          requested=true;
+          const auto unknown=cp::encodeHostReply({7,host->request,1,std::nullopt});
+          QVERIFY(unknown&&router.send(*unknown));
+          continue;
+        }
+        const auto packet=cp::decodeDhtSendDatagram(frame);
+        if (!packet) { continue; }
+        const auto mux=cp::decodeDhtMuxDatagram(packet->payload);
+        if (!mux||mux->protocol!=18) { continue; }
+        const auto announcement=d::decode(mux->datagram);
+        if (!announcement||announcement->method!=d::Method::AnnouncePeer||announcement->target!=lookup->target) { continue; }
+        announced=true;
+        d::Message ack;
+        ack.kind=d::Kind::Reply;
+        ack.transaction=announcement->transaction;
+        ack.id=contact->id;
+        replyToSeed(router,101,ack);
+      }
+    };
+    QTRY_VERIFY_WITH_TIMEOUT((observe(),announced),6000);
+    if (allowPeers) {
+      QTRY_VERIFY_WITH_TIMEOUT((observe(),requested),6000);
+    } else {
+      QTest::qWait(1200);
+      observe();
+      QVERIFY(!requested);
+    }
+    (*owner)->close();
+    (*owner)->join();
+  }
+
   void actualPrivateProfileTransferInBackup_data() {
     QTest::addColumn<bool>("receive");
     QTest::addColumn<bool>("pause");

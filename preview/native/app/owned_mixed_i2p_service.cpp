@@ -164,7 +164,8 @@ struct OwnedMixedI2pService::Impl {
         auto found=routes.find(target.hex());if(closing||found==routes.end()||!found->second.status.active
           ||found->second.status.generation!=g||found->second.status.routeNonce!=nonce
           ||found->second.managed!=owned||found->second.metadata!=metadata||!routeCurrent(found->second)){return false;}
-        return metadata?transport->discoveredPeer(*metadata,g,nonce,peer,operation).has_value():transport->discoveredPeer(*owned,g,nonce,peer,operation).has_value();
+        if (metadata) { return transport->discoveredPeer(*metadata,g,nonce,peer,operation).has_value(); }
+        return !found->second.child->acceptDhtAnnouncementPeers()||transport->discoveredPeer(*owned,g,nonce,peer,operation).has_value();
       };
       const bool accepted=route.metadata?bridge->discover(route.magnet,target,wire,nonce,false,deliver):bridge->discover(route.child,target,wire,nonce,false,deliver);
       if(!accepted){route.status.failure="Mixed I2P DHT source request refused";}

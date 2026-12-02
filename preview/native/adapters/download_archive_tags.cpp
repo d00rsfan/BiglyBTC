@@ -476,7 +476,8 @@ bool scriptBoolean(std::string_view value) {
   return false;
 }
 
-bool scriptAzureusAnnounce(const ProfileLease& lease, std::string_view archivedState, std::string_view value) {
+std::pair<std::string,bool> scriptPluginAnnounce(const ProfileLease& lease, std::string_view archivedState,
+    std::string_view value) {
   std::optional<std::string> plugin;
   std::optional<bool> enable;
   while (!value.empty()) {
@@ -488,27 +489,29 @@ bool scriptAzureusAnnounce(const ProfileLease& lease, std::string_view archivedS
     if (name == "enableannounce") { enable = scriptBoolean(setting); }
   }
   require(plugin.has_value(), ErrorCode::InvalidFormat, "Archived plugin option has no plugin ID");
-  require(*plugin == "dht" || *plugin == "azbpdhdtracker", ErrorCode::Unsupported,
+  if (*plugin == "dht") { *plugin = "azbpdhdtracker"; }
+  if (*plugin == "i2p") { *plugin = "azneti2phelper"; }
+  require(*plugin == "azbpdhdtracker" || *plugin == "azneti2phelper", ErrorCode::Unsupported,
       "Archived plugin option provider is unavailable");
   require(enable.has_value(), ErrorCode::InvalidFormat, "Archived plugin option has no enableannounce value");
 
   const auto settings = ConfigFile::load(lease, "biglybt.config", compatibleConfigLimits());
   if (!settings && settings.error().code != ErrorCode::Missing) { throw settings.error(); }
   require(!settings || settings->recoverySource() == RecoverySource::Primary, ErrorCode::Conflict,
-      "Resolve saved DHT Tracker plugin settings first");
-  const auto* enabled = settings ? settings->document().find("PluginInfo.azbpdhdtracker.enabled") : nullptr;
+      "Resolve the saved tracker plugin settings first");
+  const auto* enabled = settings ? settings->document().find("PluginInfo." + *plugin + ".enabled") : nullptr;
   require(!enabled || (enabled->type == core::Node::Type::Integer && static_cast<std::uint32_t>(enabled->integer) != 0),
-      ErrorCode::Unsupported, "The saved DHT Tracker plugin is disabled");
+      ErrorCode::Unsupported, "The selected tracker plugin is disabled");
 
   const auto saved = EncodedDocument::parse(std::string(archivedState), compatibleConfigLimits());
-  require(saved.has_value(), ErrorCode::InvalidFormat, "Cannot read the archived DHT Tracker option");
+  require(saved.has_value(), ErrorCode::InvalidFormat, "Cannot read the archived tracker plugin option");
   const auto* attributes = saved->document().find("attributes");
   const auto* options = attributes ? attributes->find("pluginoptions") : nullptr;
-  const auto* tracker = options ? options->find("azbpdhdtracker") : nullptr;
+  const auto* tracker = options ? options->find(*plugin) : nullptr;
   require((!options || options->type == core::Node::Type::Dictionary) &&
       (!tracker || tracker->type == core::Node::Type::Dictionary), ErrorCode::InvalidFormat,
-      "Invalid archived DHT Tracker options dictionary");
-  return *enable;
+      "Invalid archived tracker plugin options dictionary");
+  return {std::move(*plugin),*enable};
 }
 
 void applyScriptAttributes(const ProfileLease& lease, std::string_view archivedState,
@@ -528,7 +531,8 @@ void applyScriptAttributes(const ProfileLease& lease, std::string_view archivedS
       options.parameters.insert_or_assign("stats.download.completed.time", millis);
       options.lastCompleted = millis;
     } else if (name == "pluginoption") {
-      options.azureusDhtAnnounce = scriptAzureusAnnounce(lease, archivedState, value);
+      auto [plugin,enable]=scriptPluginAnnounce(lease,archivedState,value);
+      options.pluginAnnounces.insert_or_assign(std::move(plugin),enable);
     } else {
       throw Error{ErrorCode::Unsupported, "Archived Simple API download attribute is unavailable"};
     }
