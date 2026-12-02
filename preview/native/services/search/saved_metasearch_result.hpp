@@ -46,6 +46,7 @@ struct SavedMetasearchMagnetDescription {
   MetasearchResultKey key;
   SavedMetasearchSelector engine;
   std::string query,name;
+  bool i2pSource = false;
 };
 class SavedMetasearchMagnetHandle final {
 public:

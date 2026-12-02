@@ -34,7 +34,7 @@ private:
   friend class ::biglybtc::app::SessionBridge;
   bool matchesQuery(const storage::ProfileLease&,const std::filesystem::path&,
       std::uint64_t,const SavedMetasearchSelector&,std::string_view queryUtf8,
-      std::stop_token)const noexcept;
+      const std::optional<I2pHttpProxy>&,std::stop_token)const noexcept;
   explicit MetasearchHttpFetch(std::unique_ptr<RssHttpFetch::Impl>);
   std::unique_ptr<RssHttpFetch::Impl> impl_;
 };

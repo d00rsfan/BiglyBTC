@@ -4,7 +4,7 @@
 #include "metasearch_http_fetch.hpp"
 #include <functional>
 namespace biglybtc::search {
-enum class MetasearchServiceMode {ReadOnlyPreview,Normal};
+enum class MetasearchServiceMode {ReadOnlyPreview,Normal,I2pOnly};
 enum class MetasearchServiceError {Source,WrongWorker,Unsupported,Busy,Cancelled,Limit,Closed,Memory,Fetch,Parse};
 struct MetasearchResultRecord {MetasearchResultKey key;SavedMetasearchSelector engine;MetasearchRowValues values;};
 struct MetasearchEngineOutcome {

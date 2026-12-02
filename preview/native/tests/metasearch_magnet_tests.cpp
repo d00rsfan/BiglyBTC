@@ -56,12 +56,64 @@ private slots:
   QTest::newRow("hybrid-full-identities")<<QString::fromStdString(V1+"&xt=urn:btmh:1220"+std::string(64,'b'))<<true<<true<<true;
   QTest::newRow("http-domain")<<QStringLiteral("https://files.example.org/torrent")<<false<<false<<false;
   QTest::newRow("i2p-route")<<QString::fromStdString(V1+"&net=I2P")<<true<<false<<false;
+  QTest::newRow("implicit-maggot-i2p-route")<<QString::fromStdString(V1+"&maggot_sha1=1")<<true<<false<<false;
   QTest::newRow("explicit-metadata-url")<<QString::fromStdString(V1+"&xs=https%3A%2F%2Ffiles.example.org%2Fa")<<true<<false<<false;
   QTest::newRow("conflicting-v1")<<QString::fromStdString(V1+"&xt=urn:btih:"+std::string(40,'a'))<<true<<false<<false;
   QTest::newRow("zero-hash")<<QString::fromStdString("magnet:?xt=urn:btih:"+std::string(40,'0'))<<true<<false<<false;
  }
  void supportedFullIdentitiesAndUnsupportedRoutes(){
   QFETCH(QString,uri);QFETCH(bool,handleExpected);QFETCH(bool,reviewExpected);QFETCH(bool,v2);f::w::Server server;reply(server,uri.toStdString());f::Profile area(server.url("/search?q=%s"));const auto net=policy(area);const auto original=f::bytes(area.path+"/biglybt.config");int made=0;auto service=s::SavedMetasearchService::open(*area.lease,area.path.toStdString(),301,s::MetasearchServiceMode::Normal,f::factory(area,made));QVERIFY(service);const auto key=performSearch(**service,area);std::stop_source receiver;auto handle=(*service)->retainMagnetResult(*area.lease,301,key,receiver.get_token());QCOMPARE(bool(handle),handleExpected);if(handle){auto review=s::MetasearchMagnetAdmission::prepare(*area.lease,area.path.toStdString(),301,*handle,net,receiver.get_token());QCOMPARE(bool(review),reviewExpected);if(review){QCOMPARE((*review)->description().identity.find("btmh:1220")!=std::string::npos,v2);}}QCOMPARE(f::bytes(area.path+"/biglybt.config"),original);noIntake(area);QVERIFY((*service)->close());
+ }
+ void i2pResultsRequireTheirExplicitPrivateNetwork_data(){
+  QTest::addColumn<QString>("arguments");QTest::addColumn<bool>("accepted");
+  QTest::newRow("original-i2p")<<QStringLiteral("&net=I2P")<<true;
+  QTest::newRow("original-lowercase-network")<<QStringLiteral("&net=i2p")<<true;
+  QTest::newRow("implicit-network")<<QString{}<<false;
+  QTest::newRow("encoded-network")<<QStringLiteral("&net=%492P")<<false;
+  QTest::newRow("mixed-network")<<QStringLiteral("&net=I2P&net=Public")<<false;
+  QTest::newRow("public-tracker")<<QStringLiteral("&net=I2P&tr=http%3A%2F%2Fexample.org%2Fannounce")<<false;
+ }
+ void i2pResultsRequireTheirExplicitPrivateNetwork(){
+  QFETCH(QString,arguments);QFETCH(bool,accepted);
+  f::w::Server proxy;const auto uri=V1+arguments.toStdString();reply(proxy,uri);
+  f::Profile area("http://owned.i2p/search?q=%s");f::w::configureI2pProxy(area.path,proxy.serverPort());
+  const auto original=f::bytes(area.path+"/biglybt.config");const auto net=policy(area);
+  auto service=s::SavedMetasearchService::open(*area.lease,area.path.toStdString(),301,s::MetasearchServiceMode::I2pOnly);
+  QVERIFY(service);const auto key=performSearch(**service,area);QCOMPARE(proxy.requests.size(),qsizetype{1});
+  QVERIFY(proxy.requests.front().startsWith("GET http://owned.i2p/search?q=query HTTP/1.1\r\n"));
+  std::stop_source receiver;
+  auto handle=(*service)->retainMagnetResult(*area.lease,301,key,receiver.get_token());
+  QVERIFY(handle&&handle->description().i2pSource);
+  auto review=s::MetasearchMagnetAdmission::prepare(*area.lease,area.path.toStdString(),301,*handle,net,receiver.get_token());
+  QCOMPARE(bool(review),accepted);QCOMPARE(f::bytes(area.path+"/biglybt.config"),original);
+  if(review){
+    QCOMPARE((*review)->description().network,e::MagnetNetwork::I2p);
+    const auto dest=destination(area);
+    const auto nestedPublish=[&](const auto& commit) -> std::expected<void,storage::Error> {
+      auto nested=area.lease->sourceAccess();
+      if(!nested||nested->observationsAllowed()){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Expected nested publication"});}
+      return commit();
+    };
+    auto result=(*review)->confirm(*area.lease,301,dest.toStdString(),net,{},nestedPublish);
+    QCOMPARE(result.state,e::PendingMagnetCommitState::Committed);QVERIFY(result.pending);
+    QCOMPARE(result.pending->uri,uri);QVERIFY(result.pending->stopped);
+    auto restored=e::readPendingMagnets(*area.lease,net,e::MagnetNetwork::I2p);
+    QVERIFY(restored&&restored->size()==1);QCOMPARE(restored->front().networks,std::vector<std::string>{"I2P"});
+    QVERIFY(!handle->current(*area.lease,301));
+  }
+  noIntake(area);QVERIFY((*service)->close());
+ }
+ void privateSearchRefusesADirectProviderBeforeItCanStart(){
+  f::w::Server direct;
+  f::Profile area(direct.url("/search?q=%s"));
+  int providers=0;
+  auto service=s::SavedMetasearchService::open(*area.lease,area.path.toStdString(),301,
+      s::MetasearchServiceMode::I2pOnly,f::factory(area,providers));
+  QVERIFY(service&&(*service)->beginSearch(*area.lease,301,{area.selector()},"query"));
+  auto result=(*service)->poll(*area.lease,301);
+  QVERIFY(result&&*result&&(**result).done&&(**result).engine.failure==s::MetasearchServiceError::Unsupported);
+  QVERIFY((**result).engine.rows.empty());QCOMPARE(providers,0);QCOMPARE(direct.connections,0);
+  QVERIFY((*service)->close());
  }
  void precommitRevocationUsesActualSourceReceiverAndDestination_data(){QTest::addColumn<int>("mode");QTest::newRow("download-cancel")<<0;QTest::newRow("dispatch-cancel")<<1;QTest::newRow("query-replacement")<<2;QTest::newRow("actual-source-edit")<<3;QTest::newRow("stale-live-policy")<<4;QTest::newRow("other-session")<<5;QTest::newRow("symbolic-destination")<<6;QTest::newRow("detached-download-token")<<7;QTest::newRow("stale-tracker-peer-policy")<<8;}
  void precommitRevocationUsesActualSourceReceiverAndDestination(){

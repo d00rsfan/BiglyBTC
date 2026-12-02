@@ -904,8 +904,9 @@ std::expected<std::unique_ptr<MetasearchHttpFetch>,RssFetchError> MetasearchHttp
 }
 #endif
 bool MetasearchHttpFetch::matchesQuery(const storage::ProfileLease& caller,const std::filesystem::path& path,
-    std::uint64_t session,const SavedMetasearchSelector& selected,std::string_view query,std::stop_token stop)const noexcept{
-  try{if(!impl_||impl_->closed||std::this_thread::get_id()!=impl_->worker||!impl_->source||!impl_->lease||!caller.sharesOwnership(*impl_->lease)||impl_->profile!=path||impl_->session!=session||impl_->receiverToken!=stop||impl_->bodyKind!=BodyKind::MetasearchDocument){return false;}const auto* source=std::get_if<SavedMetasearchSourceSnapshot>(&*impl_->source);return source&&source->description().selected==selected&&std::string_view(source->description().query)==query;}catch(...){return false;}
+    std::uint64_t session,const SavedMetasearchSelector& selected,std::string_view query,
+    const std::optional<I2pHttpProxy>& proxy,std::stop_token stop)const noexcept{
+  try{if(!impl_||impl_->closed||std::this_thread::get_id()!=impl_->worker||!impl_->source||!impl_->lease||!caller.sharesOwnership(*impl_->lease)||impl_->profile!=path||impl_->session!=session||impl_->receiverToken!=stop||impl_->bodyKind!=BodyKind::MetasearchDocument){return false;}const auto* source=std::get_if<SavedMetasearchSourceSnapshot>(&*impl_->source);return source&&source->description().selected==selected&&std::string_view(source->description().query)==query&&source->description().i2pProxy==proxy;}catch(...){return false;}
 }
 RssFetchObservation MetasearchHttpFetch::observation()const{std::lock_guard lock(impl_->box->mutex);return impl_->box->view;}
 void MetasearchHttpFetch::requestCancel()noexcept{impl_->box->cancel();}

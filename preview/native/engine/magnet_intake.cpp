@@ -172,6 +172,21 @@ bool originalI2pNetwork(std::string_view uri){
 std::vector<std::string> choices(MagnetNetwork network) {
   return network==MagnetNetwork::I2p?std::vector<std::string>{"I2P"}:network==MagnetNetwork::PublicAndI2p?std::vector<std::string>{"Public","I2P"}:std::vector<std::string>{"Public"};
 }
+std::string magnetNetworkName(std::string name) {
+  const auto normal=lower(name);
+  if(normal=="public"){return "Public";}
+  if(normal=="i2p"){return "I2P";}
+  return name;
+}
+std::string magnetArgumentName(std::string_view value) {
+  auto name=lower(decode(value));
+  const auto dot=name.rfind('.');
+  if(dot!=std::string::npos&&dot+1<name.size()
+      &&std::all_of(name.begin()+static_cast<std::ptrdiff_t>(dot+1),name.end(),[](char c){return c>='0'&&c<='9';})){
+    name.resize(dot);
+  }
+  return name;
+}
 MagnetNetwork selection(const std::vector<std::string>& values) {
   bool pub=false,i2p=false;
   require(!values.empty()&&values.size()<=2,Code::Unsupported,"Unsupported magnet network set");
@@ -215,14 +230,10 @@ PendingMagnet parse(std::string_view uri, std::optional<fs::path> destination, b
     require(++fields <= 512, Code::InvalidFormat, "Too many magnet parameters");
     const auto ampersand = query.find('&');
     const auto field = query.substr(0, ampersand);
+    require(!field.starts_with("maggot_sha1"),Code::Unsupported,"Maggot metadata requires its own I2P adapter");
     const auto equals = field.find('=');
     require(equals != std::string_view::npos && equals != 0, Code::InvalidFormat, "Malformed magnet query field");
-    auto key = lower(decode(field.substr(0, equals)));
-    const auto dot = key.rfind('.');
-    if (dot != std::string::npos && dot + 1 < key.size()
-        && std::all_of(key.begin() + static_cast<std::ptrdiff_t>(dot + 1), key.end(), [](char c) { return c >= '0' && c <= '9'; })) {
-      key.resize(dot);
-    }
+    const auto key = magnetArgumentName(field.substr(0,equals));
     const auto value = decode(field.substr(equals + 1));
     if (key == "xt") {
       const auto lc = lower(value);
@@ -241,7 +252,8 @@ PendingMagnet parse(std::string_view uri, std::optional<fs::path> destination, b
     } else if (key == "dn") {
       require(value.size() <= 512, Code::InvalidFormat, "Magnet display name exceeds limit"); result.displayName = value;
     } else if (key == "net") {
-      if(std::find(selectedNetworks.begin(),selectedNetworks.end(),value)==selectedNetworks.end()){selectedNetworks.push_back(value);}
+      auto name=magnetNetworkName(value);
+      if(std::find(selectedNetworks.begin(),selectedNetworks.end(),name)==selectedNetworks.end()){selectedNetworks.push_back(std::move(name));}
     } else if (key == "x.pe" || key == "xsource") {
       require(result.peers.size() < 128, Code::InvalidFormat, "Too many magnet peer hints"); result.peers.push_back(numericPeer(value));
     } else if (key == "dht") {
@@ -365,7 +377,14 @@ PendingMagnet row(const Configuration& c, const Node& node, std::string_view key
     // Original Java rows encode explicit network choices in their args.
     const auto query=args.starts_with("magnet:?")?std::string_view(args).substr(8):std::string_view(args);
     std::vector<std::string> values;auto remaining=query;
-    while(!remaining.empty()){const auto end=remaining.find('&');const auto field=remaining.substr(0,end);const auto equal=field.find('=');if(equal!=std::string_view::npos&&[&]{auto key=lower(decode(field.substr(0,equal)));const auto dot=key.rfind('.');if(dot!=std::string::npos&&dot+1<key.size()&&std::all_of(key.begin()+static_cast<std::ptrdiff_t>(dot+1),key.end(),[](char c){return c>='0'&&c<='9';})){key.resize(dot);}return key=="net";}()){auto value=decode(field.substr(equal+1));if(std::find(values.begin(),values.end(),value)==values.end()){values.push_back(std::move(value));}}if(end==std::string_view::npos){break;}remaining.remove_prefix(end+1);}
+    while(!remaining.empty()){
+      const auto end=remaining.find('&');const auto field=remaining.substr(0,end);const auto equal=field.find('=');
+      if(equal!=std::string_view::npos&&magnetArgumentName(field.substr(0,equal))=="net"){
+        auto value=magnetNetworkName(decode(field.substr(equal+1)));
+        if(std::find(values.begin(),values.end(),value)==values.end()){values.push_back(std::move(value));}
+      }
+      if(end==std::string_view::npos){break;}remaining.remove_prefix(end+1);
+    }
     if(!values.empty()){context=selection(values);}
   }
   auto result = parse(args.starts_with("magnet:?") ? args : "magnet:?" + args, std::move(destination), state == 3, network,context);
@@ -464,15 +483,21 @@ std::expected<PendingMagnet, Error> parseMagnetIntent(std::string_view uri, cons
   catch (const Failure& error) { return std::unexpected(error.error); }
   catch (const std::exception&) { return std::unexpected(Error{Code::Io, "Cannot prepare bounded magnet intent"}); }
 }
-std::expected<PendingMagnet,Error> inspectPublicMagnet(std::string_view uri,const NetworkPolicy& policy){
-  try{return parse(uri,std::nullopt,true,policy,MagnetNetwork::Public);}
+std::expected<PendingMagnet,Error> inspectSourceBoundMagnet(std::string_view uri,const NetworkPolicy& policy,MagnetNetwork network){
+  try{
+    auto intent=parse(uri,std::nullopt,true,policy,network);
+    require(network==MagnetNetwork::Public||(network==MagnetNetwork::I2p&&originalI2pNetwork(uri)),
+        Code::Unsupported,"An I2P search magnet must explicitly select I2P in its original link");
+    return intent;
+  }
   catch(const Failure& error){return std::unexpected(error.error);}
-  catch(const std::exception&){return std::unexpected(Error{Code::Io,"Cannot inspect bounded Public magnet"});}
+  catch(const std::exception&){return std::unexpected(Error{Code::Io,"Cannot inspect bounded search magnet"});}
 }
 PendingMagnetCommitBoundary::PendingMagnetCommitBoundary(std::shared_ptr<const storage::ProfileLease> lease,
-    std::uint64_t revision,std::stop_token query,std::stop_token receiver,std::stop_token dispatch)
-    :lease_(std::move(lease)),revision_(revision),query_(query),receiver_(receiver),dispatch_(dispatch){}
+    std::uint64_t revision,MagnetNetwork network,std::stop_token query,std::stop_token receiver,std::stop_token dispatch)
+    :lease_(std::move(lease)),revision_(revision),network_(network),query_(query),receiver_(receiver),dispatch_(dispatch){}
 struct PendingMagnetCommitAccess {
+  static MagnetNetwork network(const PendingMagnetCommitBoundary& boundary) noexcept {return boundary.network_;}
   static std::expected<void,Error> current(const PendingMagnetCommitBoundary& boundary,const storage::ProfileLease& lease){
     if(!boundary.lease_||!lease.sharesOwnership(*boundary.lease_)||lease.sourceRevision()!=boundary.revision_){return std::unexpected(Error{Code::Conflict,"Magnet source revision changed before pending publication"});}
     if(boundary.query_.stop_requested()||boundary.receiver_.stop_requested()||boundary.dispatch_.stop_requested()){return std::unexpected(Error{Code::Conflict,"Magnet request cancelled before pending publication"});}return {};
@@ -522,9 +547,9 @@ PendingMagnetCommitResult queueSourceBoundPendingMagnet(storage::ProfileLease& l
     const PendingMagnet& supplied,const NetworkPolicy& network,const PendingMagnetCommitBoundary& boundary){
   bool started=false;
   try{
-    auto access=take(lease.sourceAccess());require(access.observationsAllowed(),Code::Unsupported,"Source-bound magnet commit requires an unnested source boundary");
+    auto access=take(lease.sourceAccess());
     take(PendingMagnetCommitAccess::current(boundary,lease));take(storage::requireNoPendingSubscriptionAcquisition(lease));
-    auto saved=queue(lease,supplied,network,MagnetNetwork::Public,&boundary,started);
+    auto saved=queue(lease,supplied,network,PendingMagnetCommitAccess::network(boundary),&boundary,started);
     // No post-save source/cancel check: the original recovery row is durable.
     return {PendingMagnetCommitState::Committed,std::move(saved),std::nullopt};
   }catch(const Failure& error){return {started?PendingMagnetCommitState::Uncertain:PendingMagnetCommitState::Rejected,std::nullopt,error.error};}

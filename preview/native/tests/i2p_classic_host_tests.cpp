@@ -42,6 +42,9 @@
 #include "../services/i2p_provider/owner_runtime_guard.hpp"
 #include <QAction>
 #include <QDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QListWidget>
 #include <QPushButton>
 #include <QTableView>
@@ -59,6 +62,105 @@ class I2pClassicHostTests final:public QObject {
   }
 #endif
 private slots:
+#if BIGLYBTC_HOST_I2P_OWNER
+  void searchMagnetUsesExplicitI2pRoute_data() {
+    QTest::addColumn<bool>("existingOwner");
+    QTest::newRow("new-i2p-owner")<<false;
+    QTest::newRow("existing-i2p-owner")<<true;
+  }
+  void searchMagnetUsesExplicitI2pRoute() {
+    namespace fixture=owned_i2p_test;
+    QFETCH(bool,existingOwner);
+    fixture::Fixture area;
+    QTcpServer proxy,router;
+    QVERIFY(proxy.listen(QHostAddress::LocalHost,0));
+    QVERIFY(router.listen(QHostAddress::LocalHost,0));
+    QSignalSpy routerConnections(&router,&QTcpServer::newConnection);
+    QList<QByteArray> requests;
+    const auto link=QStringLiteral("magnet:?xt=urn:btih:")+QString(40,u'd')+QStringLiteral("&net=I2P");
+    const auto body=QJsonDocument(QJsonObject{{"rows",QJsonArray{
+        QJsonObject{{"name","Owned I2P magnet"},{"download",link}}}}}).toJson(QJsonDocument::Compact);
+    connect(&proxy,&QTcpServer::newConnection,this,[&]{
+      auto* socket=proxy.nextPendingConnection();
+      auto request=std::make_shared<QByteArray>();
+      connect(socket,&QTcpSocket::readyRead,socket,[&,socket,request]{
+        *request+=socket->readAll();
+        if(!request->contains("\r\n\r\n")){return;}
+        requests.push_back(*request);
+        const auto response="HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "+QByteArray::number(body.size())+"\r\n\r\n"+body;
+        socket->write(response);socket->disconnectFromHost();
+      });
+      connect(socket,&QTcpSocket::disconnected,socket,&QObject::deleteLater);
+    });
+    auto config=storage::ConfigFile::load(*area.lease,"biglybt.config");QVERIFY(config);
+    const auto setting=[&](auto key,auto value){return config->document().replaceValue(key,std::move(value)).has_value();};
+    QVERIFY(setting("Plugin.azneti2phelper.azi2phelper.httpproxy.enable",std::string("i1e")));
+    QVERIFY(setting("Plugin.azneti2phelper.azi2phelper.httpproxy.port","i"+std::to_string(proxy.serverPort())+"e"));
+    QVERIFY(config->save(*area.lease));
+    const auto maps="l"+fixture::dict({{"name",fixture::b("name")},{"field","i1e"}})
+        +fixture::dict({{"name",fixture::b("download")},{"field","i102e"}})+"e";
+    const auto search=fixture::dict({{"type","i2e"},{"id","i7e"},{"uid",fixture::b("owned-search")},
+        {"name",fixture::b("Owned I2P search")},{"selected","i2e"},{"source","i2e"},{"version","i1e"},
+        {"az_version","i5e"},{"web.maps",maps},{"json.path",fixture::b("rows")},
+        {"web.search_url_format",fixture::b("http://owned.i2p/query?q=%s")}});
+    fixture::write(area.path/"metasearch.config",fixture::dict({{"engines","l"+search+"e"}}));
+    fixture::write(area.path/"downloads.config","d9:downloadslee");
+    const auto previous="magnet:?xt=urn:btih:"+std::string(40,'b')+"&net=I2P";
+    if(existingOwner){
+      const auto destination=std::filesystem::path(area.payloadDirectory.path().toStdString());
+      auto intent=engine::parseMagnetIntent(previous,destination,true,{},engine::MagnetNetwork::I2p);
+      QVERIFY(intent&&engine::queuePendingMagnet(*area.lease,*intent,{},engine::MagnetNetwork::I2p));
+    }
+    area.lease.reset();
+    app::I2pServiceOptions options;options.routerPort=router.serverPort();
+    app::SessionBridge bridge(nullptr,{},{},{},options);
+    QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::metasearchCatalogReady),
+        searches(&bridge,&app::SessionBridge::metasearchReady),downloads(&bridge,&app::SessionBridge::metasearchDownloadReady),
+        closed(&bridge,&app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.openNormal(area.path));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+    if(existingOwner){QTRY_VERIFY_WITH_TIMEOUT(!routerConnections.empty(),5000);}
+    else{QCOMPARE(routerConnections.size(),qsizetype{0});}
+    const auto session=sessions.front().front().toULongLong();
+    QVERIFY(bridge.metasearchCatalog({session,1,1}));QTRY_COMPARE_WITH_TIMEOUT(catalogs.size(),1,5000);
+    const auto catalog=qvariant_cast<ui::MetasearchCatalogPresentation>(catalogs.back().front());
+    QVERIFY(catalog&&catalog->normalNetwork&&catalog->engines.size()==1&&catalog->engines[0].queryable);
+    const ui::MetasearchQueryKey query{session,1,2,catalog->generation};
+    QVERIFY(bridge.metasearchQuery({query,QStringLiteral("magnet"),{catalog->engines[0].key},std::make_shared<std::stop_source>()}));
+    ui::MetasearchPresentation results;
+    const auto ready=[&]{
+      if(searches.empty()){return false;}
+      results=qvariant_cast<ui::MetasearchPresentation>(searches.back().front());
+      return results&&results->state==ui::MetasearchState::Ready;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&ready(),10000);
+    QCOMPARE(requests.size(),qsizetype{1});QVERIFY(requests.front().startsWith("GET http://owned.i2p/query?q=magnet HTTP/1.1\r\n"));
+    QVERIFY(results->rows.size()==1&&results->rows[0].downloadable);
+    const ui::MetasearchDownloadKey key{query,results->rows[0].key,3};
+    QVERIFY(bridge.metasearchDownload({key,std::make_shared<std::stop_source>()}));QTRY_COMPARE_WITH_TIMEOUT(downloads.size(),1,5000);
+    const auto review=qvariant_cast<ui::MetasearchDownloadPresentation>(downloads.back().front());
+    QVERIFY2(review->state==ui::MetasearchDownloadState::MagnetReviewReady,qPrintable(review->message));
+    QVERIFY(review->magnetReview);QCOMPARE(review->magnetReview->network,ui::TorrentIntakeNetwork::I2p);
+    if(!existingOwner){QCOMPARE(routerConnections.size(),qsizetype{0});}
+    const auto before=core::Document::parse(fixture::read(area.path/"biglybt.config"));
+    QVERIFY(before);const auto* beforePending=before->find("MagnetPlugin.active.magnets");
+    QCOMPARE(beforePending?beforePending->children.size()/2:std::size_t{0},existingOwner?std::size_t{1}:std::size_t{0});
+    ui::MetasearchMagnetSubmission confirmation{key,review->magnetReview->revision,area.payloadDirectory.path(),ui::TorrentIntakeNetwork::Public};
+    QVERIFY(!bridge.confirmMetasearchMagnet(confirmation));
+    confirmation.network=ui::TorrentIntakeNetwork::I2p;QVERIFY(bridge.confirmMetasearchMagnet(confirmation));
+    QTRY_COMPARE_WITH_TIMEOUT(downloads.size(),2,10000);
+    const auto completed=qvariant_cast<ui::MetasearchDownloadPresentation>(downloads.back().front());
+    QVERIFY2(completed->magnetCommitted&&completed->magnetAdmitted,qPrintable(completed->message));
+    QTRY_VERIFY_WITH_TIMEOUT(!routerConnections.empty(),10000);
+    QCOMPARE(requests.size(),qsizetype{1});
+    QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+    auto lease=storage::ProfileLease::acquire(area.path);QVERIFY(lease);
+    auto pending=engine::readPendingMagnets(*lease,{},engine::MagnetNetwork::I2p);
+    QVERIFY(pending);QCOMPARE(pending->size(),existingOwner?std::size_t{2}:std::size_t{1});
+    QVERIFY(std::ranges::any_of(*pending,[&](const auto& row){return row.uri==link.toStdString()&&row.stopped;}));
+    if(existingOwner){QVERIFY(std::ranges::any_of(*pending,[&](const auto& row){return row.uri==previous&&row.stopped;}));}
+    QCOMPARE(fixture::read(area.path/"downloads.config"),std::string("d9:downloadslee"));
+  }
+#endif
 #ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
   void findsPublicSubscriptionForStoppedTorrent_data() {
     QTest::addColumn<QByteArray>("networks");

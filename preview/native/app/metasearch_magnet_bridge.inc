@@ -6,7 +6,7 @@ bool SessionBridge::confirmMetasearchMagnet(ui::MetasearchMagnetSubmission comma
      ||!guiMetasearchDownload_->receiver||guiMetasearchDownload_->receiver->stop_requested()
      ||!guiMetasearch_->receiver||guiMetasearch_->receiver->stop_requested()
      ||command.key.query.session!=publishedColumnLayoutSession_||command.destination.isEmpty()
-     ||command.network!=ui::TorrentIntakeNetwork::Public){return false;}
+     ||command.network!=(i2pOptions_?ui::TorrentIntakeNetwork::I2p:ui::TorrentIntakeNetwork::Public)){return false;}
  startingMetasearchDownload_=command.key;QPointer<SessionBridge> alive(this);
  const bool accepted=dispatch([this,command](std::stop_token stop){
   auto p=std::make_shared<ui::MetasearchDownloadPacket>();p->key=command.key;ui::Presentation library;
@@ -17,11 +17,13 @@ bool SessionBridge::confirmMetasearchMagnet(ui::MetasearchMagnetSubmission comma
        ||!host_->metasearchMagnetAdmission||!host_->metasearchMagnetHandle
        ||!host_->metasearchCommand||host_->metasearchCommand->key!=command.key.query
        ||host_->metasearchPacket.state!=ui::MetasearchState::Ready||!host_->rssFetchAllowed()
-       ||host_->privateOnly()||host_->coexistence()||!host_->engine||!host_->engine->managedAvailable()
        ||storage::hasPendingOriginalCompaction(host_->lease)||storage::hasPendingTorrentIntake(host_->lease)){
-    throw Failure{{storage::ErrorCode::Conflict,"This magnet review is stale or Public metadata admission is unavailable"}};
+    throw Failure{{storage::ErrorCode::Conflict,"This magnet review has expired or requires profile recovery"}};
    }
-   if(command.network!=ui::TorrentIntakeNetwork::Public){throw Failure{{storage::ErrorCode::Unsupported,"This review supports the Public network only"}};}
+   const auto network=host_->metasearchMagnetAdmission->description().network;
+   if(command.network!=metasearchMagnetNetwork(network)||!host_->metasearchMagnetRouteAvailable(network)){
+    throw Failure{{storage::ErrorCode::Unsupported,"The reviewed magnet network is unavailable or has changed"}};
+   }
    if(!host_->metasearchMagnetHandle->current(host_->lease,host_->columnLayoutSession)
        ||host_->metasearchDownloadCommand->receiver->stop_requested()){
     throw Failure{{storage::ErrorCode::Cancelled,"The actual search source or receiver changed before confirmation"}};
@@ -31,15 +33,11 @@ bool SessionBridge::confirmMetasearchMagnet(ui::MetasearchMagnetSubmission comma
    const auto& hash=host_->metasearchMagnetAdmission->hash();
    // Hash comparisons only refuse duplicate live/library ownership; they never
    // mint admission authority or replace the actual private reviewed handle.
-   take(host_->subscriptionTargetAvailable(hash));
+   take(host_->metasearchMagnetTargetAvailable(hash,network));
    const auto existing=take(storage::readLibraryView(host_->lease));for(const auto& row:existing.items){if(row.saved.hash&&*row.saved.hash==hash){throw Failure{{storage::ErrorCode::Conflict,"This magnet is already in the library"}};}}
-   engine::PendingMagnetCommitResult outcome;
-   const auto published=host_->publishPending(hash,[&]()->std::expected<void,storage::Error>{
-    outcome=host_->metasearchMagnetAdmission->confirm(host_->lease,host_->columnLayoutSession,
-        std::filesystem::path(destination.toStdString()),host_->networkPolicy,stop);
-    if(outcome.state!=engine::PendingMagnetCommitState::Committed){return std::unexpected(outcome.failure.value_or(storage::Error{storage::ErrorCode::Conflict,"The magnet confirmation did not commit"}));}
-    return {};
-   });
+   const auto outcome=host_->metasearchMagnetAdmission->confirm(host_->lease,host_->columnLayoutSession,
+       platform::pathFromUtf8(destination.toStdString()),host_->networkPolicy,stop,
+       [&](const auto& publish){return host_->publishPending(hash,publish);});
    if(outcome.state==engine::PendingMagnetCommitState::Committed){
     // Set committed truth before any optional admission, refresh or GUI work.
     p->magnetCommitted=true;p->state=ui::MetasearchDownloadState::Finished;
@@ -53,7 +51,7 @@ bool SessionBridge::confirmMetasearchMagnet(ui::MetasearchMagnetSubmission comma
     if(outcome.failure){p->message+=QStringLiteral("\n")+text(outcome.failure->message).left(1024);}
     host_->fileRecoveryRequired=true;
    }else{
-    const auto error=outcome.failure.value_or(published?storage::Error{storage::ErrorCode::Conflict,"The magnet was not saved"}:published.error());
+    const auto error=outcome.failure.value_or(storage::Error{storage::ErrorCode::Conflict,"The magnet was not saved"});
     throw Failure{error};
    }
    // Saving changes the exact watched configuration. Retire old actionable

@@ -551,8 +551,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
   }
   // Serialized Host-worker observation. Disk state cannot certify that an
   // engine, pending admission or anonymous controller has released a target.
-  bool targetDetached(const core::TorrentHash& hash, bool allowStoppedRecord) const {
-    if(i2p||mixed||fileRecoveryRequired||recoveryDrainStarted){return false;}
+  bool targetDetached(const core::TorrentHash& hash, bool allowStoppedRecord, bool allowPrivateSession=false) const {
+    if((!allowPrivateSession&&(i2p||mixed))||fileRecoveryRequired||recoveryDrainStarted){return false;}
     const auto key=hash.hex();
     if(recheckTargets.contains(key)||pendingIntents.contains(key)||pendingTargets.contains(key)||privateImports.contains(key)
         ||allocationPending.contains(key)||verifiedSeedPending.contains(key)){return false;}
@@ -567,6 +567,11 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       }
       for(const auto& row:engine->pendingMagnets()){if(row.hash==hash){return false;}}
     }
+    if(i2p&&(!i2p->sourceCurrent()
+        ||std::ranges::any_of(i2p->observations(),[&](const auto& row){return row.hash==hash;})
+        ||std::ranges::any_of(i2p->pendingMagnets(),[&](const auto& row){return row.hash==hash;}))){return false;}
+    if(mixed&&(!mixed->sourceCurrent()
+        ||std::ranges::any_of(mixed->observations(),[&](const auto& row){return row.hash==hash;}))){return false;}
     return true;
   }
   std::expected<void,storage::Error> subscriptionTargetAvailable(const core::TorrentHash& hash) const {
@@ -3137,26 +3142,28 @@ bool SessionBridge::importTorrentFiles(ui::TorrentIntakeSubmission submission) {
       checkpoint(stop); // No payload/network work happens before the explicit commit.
       const auto hash=host_->intakeMetadata->hash();
       storage::IntakeHistoryOutcome history;
-      const auto import=[&]()->std::expected<void,storage::Error>{
-        std::optional<storage::ProfileSourceAccess> sourceGate;
-        std::stop_source importCancellation;
-        std::stop_callback dispatchCancellation(stop,[&]{importCancellation.request_stop();});
-        std::optional<std::stop_callback<std::function<void()>>> resultCancellation;
-        auto importStop=stop;
-        if(host_->metasearchDownloadCommand){
-          resultCancellation.emplace(host_->metasearchDownloadCommand->receiver->get_token(),[&]{importCancellation.request_stop();});
-          importStop=importCancellation.get_token();
-          if(!host_->metasearchReviewCurrent(submission.request)){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"The search source or query changed before import"});}
-          auto current=host_->metasearchResultHandle->current(host_->lease,host_->columnLayoutSession);
-          auto access=host_->lease.sourceAccess();
-          if(!current||!access||access->revision()!=*current||host_->metasearchDownloadCommand->receiver->stop_requested()){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"The search source changed at publication"});}
-          sourceGate.emplace(std::move(*access));
+      std::optional<storage::ProfileSourceAccess> sourceGate;
+      std::stop_source importCancellation;
+      std::stop_callback dispatchCancellation(stop,[&]{importCancellation.request_stop();});
+      std::optional<std::stop_callback<std::function<void()>>> resultCancellation;
+      auto importStop=stop;
+      if(host_->metasearchDownloadCommand){
+        resultCancellation.emplace(host_->metasearchDownloadCommand->receiver->get_token(),[&]{importCancellation.request_stop();});
+        importStop=importCancellation.get_token();
+        const auto current=host_->metasearchResultHandle->current(host_->lease,host_->columnLayoutSession);
+        auto access=host_->lease.sourceAccess();
+        if(!current||!access||!access->observationsAllowed()||access->revision()!=*current||importStop.stop_requested()){
+          throw Failure{{storage::ErrorCode::Conflict,"The search source changed at publication"}};
         }
+        sourceGate.emplace(std::move(*access));
+      }
+      const auto import=[&]()->std::expected<void,storage::Error>{
         auto imported=storage::importTorrentWithFileOptions(host_->lease,*host_->intakeMetadata,
           platform::pathFromUtf8(submission.destination.toUtf8().toStdString()),!start,submission.files,nullptr,force,importStop,submission.limits,submission.sequentialDownload,queued,paused,submission.trackers,std::move(saveName),submission.verifyExisting,std::move(submission.fileDestinations),submission.goal,submission.allocation,privateI2p?storage::TorrentIntakeNetwork::I2p:mixedNetwork?storage::TorrentIntakeNetwork::Mixed:storage::TorrentIntakeNetwork::Public,host_->normalNetwork?&history:nullptr,
           host_->normalNetwork&&host_->tagManagerAtOpen ? &*host_->tagManagerAtOpen : nullptr);
         if(!imported){return std::unexpected(imported.error());}if(*imported!=hash){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Imported torrent identity changed"});}return {};};
       take(host_->publishTarget(hash,import));
+      sourceGate.reset();
       result->imported=true;
       result->hash=text(hash.hex());
       host_->intakeMetadata.reset();

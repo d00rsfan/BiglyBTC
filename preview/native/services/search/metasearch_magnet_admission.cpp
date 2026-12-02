@@ -19,8 +19,7 @@ auto policyValues(const engine::NetworkPolicy& p){
       p.mainlineOriginalBindPlan,p.mainlineOriginalAutostart4,p.mainlineOriginalAutostart6,p.mainlineMultihoming4,p.mainlineMultihoming6);
 }
 std::expected<void,Error> policyCurrent(const storage::ProfileLease& lease,const engine::NetworkPolicy& supplied){
-  // This first source-bound action supports the existing direct Public owner.
-  // Re-read actual saved settings so an old Host policy is never permission.
+  // Re-read actual saved settings before using the direct Public owner.
   if(supplied.mode!=engine::NetworkMode::Normal||supplied.proxy.kind!=engine::NetworkProxyKind::None){return failure(Code::Unsupported,"Source-bound magnets require the current direct Public policy");}
   auto file=storage::ConfigFile::load(lease,"biglybt.config");
   if(!file&&file.error().code!=Code::Missing){return std::unexpected(file.error());}
@@ -54,9 +53,12 @@ std::expected<std::unique_ptr<MetasearchMagnetAdmission>,Error> MetasearchMagnet
   if(!receiver.stop_possible()||receiver!=handle.receiverToken()||receiver.stop_requested()){return failure(Code::Conflict,"Magnet download receiver changed or cancelled");}
   if(!profile_files::directory(caller,profile)){return failure(Code::UnsafePath,"Magnet review requires its actual canonical profile");}
   auto current=handle.current(caller,session);if(!current){return failure(Code::Conflict,"Search result is no longer current");}
-  auto direct=policyCurrent(caller,policy);if(!direct){return std::unexpected(direct.error());}
+  const auto network=handle.description().i2pSource?engine::MagnetNetwork::I2p:engine::MagnetNetwork::Public;
+  if(network==engine::MagnetNetwork::Public){
+    auto direct=policyCurrent(caller,policy);if(!direct){return std::unexpected(direct.error());}
+  }
   // Pure existing identity/source parsing; no destination or I/O permission.
-  auto intent=engine::inspectPublicMagnet(handle.uri(),policy);
+  auto intent=engine::inspectSourceBoundMagnet(handle.uri(),policy,network);
   if(!intent){return std::unexpected(intent.error());}
   if(const auto& expected=handle.expectedV1Hash();expected){
     if(!intent->requested.has_v1()||!std::equal(expected->begin(),expected->end(),intent->requested.v1.data(),[](std::byte a,char b){return std::to_integer<unsigned char>(a)==static_cast<unsigned char>(b);})){return failure(Code::Conflict,"Mapped result hash differs from the actual magnet identity");}
@@ -64,24 +66,42 @@ std::expected<std::unique_ptr<MetasearchMagnetAdmission>,Error> MetasearchMagnet
   auto retained=handle.retainedCopy(caller,session);if(!retained){return failure(Code::Conflict,"Search result changed during magnet review");}
   auto lease=caller.retain();if(!lease){return std::unexpected(lease.error());}
   auto value=std::make_unique<Impl>();value->lease=std::move(*lease);value->profile=profile;value->session=session;value->handle.emplace(std::move(*retained));value->intent=std::move(*intent);
-  const auto& description=handle.description();value->review={description.key,description.engine,description.query,description.name.empty()?value->intent.displayName:description.name,hashText(value->intent)};
+  const auto& description=handle.description();value->review={description.key,description.engine,description.query,description.name.empty()?value->intent.displayName:description.name,hashText(value->intent),network};
   return std::unique_ptr<MetasearchMagnetAdmission>(new MetasearchMagnetAdmission(std::move(value)));
 }catch(const std::bad_alloc&){return failure(Code::Io,"Cannot allocate bounded source-bound magnet review");}}
 engine::PendingMagnetCommitResult MetasearchMagnetAdmission::confirm(storage::ProfileLease& caller,std::uint64_t session,
-    const std::filesystem::path& destination,const engine::NetworkPolicy& policy,std::stop_token dispatch){try{
+    const std::filesystem::path& destination,const engine::NetworkPolicy& policy,std::stop_token dispatch,const Publish& publish){try{
   if(!impl_||impl_->worker!=std::this_thread::get_id()||impl_->consumed||!impl_->handle||!impl_->lease||session!=impl_->session||!caller.sharesOwnership(*impl_->lease)||!profile_files::directory(caller,impl_->profile)){
     return rejected({Code::Conflict,"Magnet review is stale, consumed or on another profile worker"});}
   if(dispatch.stop_requested()){return rejected({Code::Conflict,"Magnet confirmation cancelled before publication"});}
   auto current=impl_->handle->current(caller,session);if(!current){return rejected({Code::Conflict,"Search result changed before magnet confirmation"});}
-  auto direct=policyCurrent(caller,policy);if(!direct){return rejected(direct.error());}
-  auto intent=engine::parseMagnetIntent(impl_->handle->uri(),destination,true,policy,engine::MagnetNetwork::Public);if(!intent){return rejected(intent.error());}
+  const auto network=impl_->intent.network;
+  if(network==engine::MagnetNetwork::Public){
+    auto direct=policyCurrent(caller,policy);if(!direct){return rejected(direct.error());}
+  }
+  auto intent=engine::parseMagnetIntent(impl_->handle->uri(),destination,true,policy,network);if(!intent){return rejected(intent.error());}
   // Preparation does not create or inspect a destination. Confirm authenticates
   // its actual existing directory without following symlinks before any save.
   const auto folder = storage::detail::openStatePathDirectory(destination);
   if (!folder) { return rejected({Code::UnsafePath,"Reviewed destination is missing, symbolic or inaccessible"}); }
   current=impl_->handle->current(caller,session);if(!current){return rejected({Code::Conflict,"Search source changed before pending save"});}
-  engine::PendingMagnetCommitBoundary boundary(impl_->lease,*current,impl_->handle->queryToken(),impl_->handle->receiverToken(),dispatch);
-  auto result=engine::queueSourceBoundPendingMagnet(caller,*intent,policy,boundary);
+  // Source checking happens before the I2P owners open their nested write
+  // guards. Hold the same profile revision through their atomic publication.
+  auto access=caller.sourceAccess();
+  if(!access||!access->observationsAllowed()||access->revision()!=*current){
+    return rejected({Code::Conflict,"Search source changed at pending publication"});
+  }
+  engine::PendingMagnetCommitBoundary boundary(impl_->lease,*current,network,impl_->handle->queryToken(),impl_->handle->receiverToken(),dispatch);
+  engine::PendingMagnetCommitResult result;
+  const auto commit=[&]() -> std::expected<void,Error> {
+    result=engine::queueSourceBoundPendingMagnet(caller,*intent,policy,boundary);
+    if(result.state!=engine::PendingMagnetCommitState::Committed){
+      return std::unexpected(result.failure.value_or(Error{Code::Conflict,"The magnet confirmation did not commit"}));
+    }
+    return {};
+  };
+  const auto published=publish?publish(commit):commit();
+  if(!published&&!result.failure&&result.state==engine::PendingMagnetCommitState::Rejected){result.failure=published.error();}
   if(result.state!=engine::PendingMagnetCommitState::Rejected){impl_->consumed=true;impl_->handle.reset();impl_->lease.reset();}
   return result;
 }catch(const std::bad_alloc&){return rejected({Code::Io,"Cannot prepare bounded magnet confirmation"});}}

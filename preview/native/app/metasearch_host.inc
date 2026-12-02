@@ -15,6 +15,17 @@
   std::unique_ptr<QTemporaryFile> metasearchTemporaryFile;
   std::optional<quint64> metasearchReviewRequest;
   bool metasearchProviderActive()const noexcept{return (metasearch&&metasearch->active())||bool(metasearchMetadataFetch);}
+  bool metasearchMagnetRouteAvailable(engine::MagnetNetwork network) const noexcept {
+    if(network==engine::MagnetNetwork::Public){return !i2pOptions&&engine&&engine->managedAvailable();}
+    return network==engine::MagnetNetwork::I2p&&i2pOptions&&OwnedI2pService::available()
+        &&!bootstrapFailure(false)&&tagManagerAtOpen&&(!i2p||i2p->sourceCurrent());
+  }
+  std::expected<void,storage::Error> metasearchMagnetTargetAvailable(const core::TorrentHash& hash,engine::MagnetNetwork network) const {
+    if(!targetDetached(hash,false,network==engine::MagnetNetwork::I2p)){
+      return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"This magnet is still controlled by a live or pending operation"});
+    }
+    return {};
+  }
   bool metasearchCatalogCurrent()const {
     if(!metasearchCatalogSource||!metasearchCatalogSource->primary||!metasearchCatalogSource->value.source){return false;}
     const auto now=rss_detail::readCatalog(lease);
@@ -46,7 +57,8 @@
   bool metasearchReviewCurrent(quint64 request)const {
     return metasearchDownloadCommand&&metasearchReviewRequest&&request==*metasearchReviewRequest
         &&metasearchResultHandle&&metasearchDownloadCommand->receiver&&!metasearchDownloadCommand->receiver->stop_requested()
-        &&rssFetchAllowed()&&!privateOnly()&&!coexistence()&&metasearchResultHandle->current(lease,columnLayoutSession).has_value();
+        &&rssFetchAllowed()&&(!i2pOptions||metasearchResultHandle->description().i2pProxy)
+        &&metasearchResultHandle->current(lease,columnLayoutSession).has_value();
   }
   ui::TorrentIntakeNetwork metasearchReviewNetwork() const {
     return metasearchResultHandle&&metasearchResultHandle->description().i2pProxy

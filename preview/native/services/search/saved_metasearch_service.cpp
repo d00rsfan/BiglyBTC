@@ -25,6 +25,9 @@ struct SavedMetasearchService::Impl {
   std::map<std::uint64_t,Retained> retained;
   struct RankDivisor {std::string url,path;float value;};
   std::map<std::pair<std::int64_t,std::string>,RankDivisor> lastRankDivisors;
+  bool canSearch() const noexcept {
+    return mode==MetasearchServiceMode::Normal||mode==MetasearchServiceMode::I2pOnly;
+  }
   std::expected<void,E> guard(const storage::ProfileLease& caller,std::uint64_t current)const{
     if(worker!=std::this_thread::get_id()){return std::unexpected(E::WrongWorker);}if(closed){return std::unexpected(E::Closed);}
     if(!lease||current!=session||!caller.sharesOwnership(*lease)||!profile_files::directory(caller,profile)){return std::unexpected(E::Source);}return {};
@@ -39,7 +42,11 @@ struct SavedMetasearchService::Impl {
 SavedMetasearchService::SavedMetasearchService(std::unique_ptr<Impl> impl):impl_(std::move(impl)){}
 SavedMetasearchService::~SavedMetasearchService(){if(impl_){impl_->invalidate();}}
 std::expected<std::unique_ptr<SavedMetasearchService>,E> SavedMetasearchService::open(const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,MetasearchServiceMode mode,MetasearchFetchFactory factory){try{
-  if(!session||!profile_files::directory(lease,profile)||(mode!=MetasearchServiceMode::Normal&&mode!=MetasearchServiceMode::ReadOnlyPreview)){return std::unexpected(E::Source);}auto retained=lease.retain();if(!retained){return std::unexpected(E::Source);}
+  if(!session||!profile_files::directory(lease,profile)
+      ||(mode!=MetasearchServiceMode::Normal&&mode!=MetasearchServiceMode::I2pOnly&&mode!=MetasearchServiceMode::ReadOnlyPreview)){
+    return std::unexpected(E::Source);
+  }
+  auto retained=lease.retain();if(!retained){return std::unexpected(E::Source);}
   auto value=std::make_unique<Impl>();value->lease=*retained;value->profile=std::move(profile);value->session=session;value->mode=mode;value->factory=std::move(factory);return std::unique_ptr<SavedMetasearchService>(new SavedMetasearchService(std::move(value)));
 }catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
 std::expected<std::vector<MetasearchCatalogRow>,E> SavedMetasearchService::catalog(const storage::ProfileLease& caller,std::uint64_t session){try{
@@ -58,7 +65,7 @@ std::expected<std::vector<MetasearchCatalogRow>,E> SavedMetasearchService::catal
   return std::move(value->rows);
 }catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
 std::expected<std::uint64_t,E> SavedMetasearchService::beginSearch(const storage::ProfileLease& caller,std::uint64_t session,std::vector<SavedMetasearchSelector> selected,std::string query,std::stop_token receiver){try{
-  auto valid=impl_->guard(caller,session);if(!valid){return std::unexpected(valid.error());}if(impl_->mode!=MetasearchServiceMode::Normal){return std::unexpected(E::Unsupported);}if(receiver.stop_requested()){return std::unexpected(E::Cancelled);}if(selected.empty()||selected.size()>8){return std::unexpected(E::Limit);}
+  auto valid=impl_->guard(caller,session);if(!valid){return std::unexpected(valid.error());}if(!impl_->canSearch()){return std::unexpected(E::Unsupported);}if(receiver.stop_requested()){return std::unexpected(E::Cancelled);}if(selected.empty()||selected.size()>8){return std::unexpected(E::Limit);}
   std::set<std::tuple<std::size_t,std::int64_t,std::string>> unique;for(const auto& row:selected){if(row.uid.empty()||row.uid.size()>256||!unique.emplace(row.sourceIndex,row.id,row.uid).second){return std::unexpected(E::Source);}}
   if(!expandMetasearchQuery("https://feeds.example.org/search?q=%s",query)){return std::unexpected(E::Unsupported);}
   impl_->invalidate();impl_->selected=std::move(selected);impl_->query=std::move(query);impl_->cursor=0;impl_->failed=false;impl_->nextRow=1;
@@ -78,10 +85,15 @@ std::expected<std::optional<MetasearchSearchUpdate>,E> SavedMetasearchService::p
   if(!impl_->fetch){
     auto actual=SavedMetasearchSourceSnapshot::read(caller,impl_->profile,session,outcome.engine,impl_->query);
     if(!actual){outcome.failure=E::Source;outcome.diagnostic="The selected engine or its source policy is unavailable";return std::optional{impl_->finish(std::move(outcome))};}
+    if(impl_->mode==MetasearchServiceMode::I2pOnly&&!actual->description().i2pProxy){
+      outcome.failure=E::Unsupported;
+      outcome.diagnostic="This search session requires a saved I2P HTTP proxy route";
+      return std::optional{impl_->finish(std::move(outcome))};
+    }
     impl_->source=std::make_shared<const SavedMetasearchSourceSnapshot>(std::move(*actual));const auto token=impl_->lifetime->get_token();
     if(impl_->factory){impl_->fetch=impl_->factory(caller,impl_->profile,session,outcome.engine,impl_->query,token);}else{auto opened=MetasearchHttpFetch::openOneShot(caller,impl_->profile,session,outcome.engine,impl_->query,token);if(opened){impl_->fetch=std::move(*opened);}}
     const auto observed=impl_->fetch?impl_->fetch->observation():RssFetchObservation{};
-    if(!impl_->fetch||!impl_->fetch->matchesQuery(caller,impl_->profile,session,outcome.engine,impl_->query,token)||observed.phase!=RssFetchPhase::BeforeDNS||observed.gets||observed.resolverSubmissions||observed.failure||impl_->lifetime->stop_requested()||!impl_->source->current(caller,session)){
+    if(!impl_->fetch||!impl_->fetch->matchesQuery(caller,impl_->profile,session,outcome.engine,impl_->query,impl_->source->description().i2pProxy,token)||observed.phase!=RssFetchPhase::BeforeDNS||observed.gets||observed.resolverSubmissions||observed.failure||impl_->lifetime->stop_requested()||!impl_->source->current(caller,session)){
       outcome.failure=E::Source;outcome.diagnostic="The search owner does not match the selected engine, query and receiver";return std::optional{impl_->finish(std::move(outcome))};
     }
   }
@@ -109,12 +121,12 @@ std::expected<std::optional<MetasearchSearchUpdate>,E> SavedMetasearchService::p
   return std::optional{impl_->finish(std::move(outcome))};
 }catch(const std::bad_alloc&){impl_->invalidate();return std::unexpected(E::Memory);}}
 std::expected<SavedMetasearchResultHandle,E> SavedMetasearchService::retainResult(const storage::ProfileLease& caller,std::uint64_t session,MetasearchResultKey key){
-  auto valid=impl_->guard(caller,session);if(!valid){return std::unexpected(valid.error());}if(impl_->mode!=MetasearchServiceMode::Normal||!impl_->lifetime||impl_->lifetime->stop_requested()||key.queryNonce!=impl_->nonce){return std::unexpected(E::Source);}const auto found=impl_->retained.find(key.rowId);if(found==impl_->retained.end()){return std::unexpected(E::Source);}
+  auto valid=impl_->guard(caller,session);if(!valid){return std::unexpected(valid.error());}if(!impl_->canSearch()||!impl_->lifetime||impl_->lifetime->stop_requested()||key.queryNonce!=impl_->nonce){return std::unexpected(E::Source);}const auto found=impl_->retained.find(key.rowId);if(found==impl_->retained.end()){return std::unexpected(E::Source);}
   auto handle=SavedMetasearchResultHandle::mint(caller,session,found->second.source,found->second.row,key,impl_->lifetime);if(!handle){return std::unexpected(E::Unsupported);}return std::move(*handle);
 }
 std::expected<SavedMetasearchMagnetHandle,E> SavedMetasearchService::retainMagnetResult(const storage::ProfileLease& caller,std::uint64_t session,MetasearchResultKey key,std::stop_token receiver){
   auto valid=impl_->guard(caller,session);if(!valid){return std::unexpected(valid.error());}
-  if(impl_->mode!=MetasearchServiceMode::Normal||!impl_->lifetime||impl_->lifetime->stop_requested()||key.queryNonce!=impl_->nonce){return std::unexpected(E::Source);}
+  if(!impl_->canSearch()||!impl_->lifetime||impl_->lifetime->stop_requested()||key.queryNonce!=impl_->nonce){return std::unexpected(E::Source);}
   const auto found=impl_->retained.find(key.rowId);if(found==impl_->retained.end()){return std::unexpected(E::Source);}
   auto handle=SavedMetasearchMagnetHandle::mint(caller,session,found->second.source,found->second.row,key,impl_->lifetime,receiver);
   if(!handle){return std::unexpected(E::Unsupported);}return std::move(*handle);

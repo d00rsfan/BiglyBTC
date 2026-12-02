@@ -10,7 +10,7 @@ void LibraryWindow::showMetasearchMagnetReview(MetasearchDownloadPresentation pa
   metasearchMagnetDialog_=new MetasearchMagnetDialog(this);
   connect(metasearchMagnetDialog_,&MetasearchMagnetDialog::submitted,this,[this](MetasearchMagnetSubmission command){
    const auto frame=metasearchMagnetDialog_?metasearchMagnetDialog_->review():MetasearchDownloadPresentation{};
-   if(closing_||busy_||offlinePreview_||!metasearchPage_||!metasearchPage_->ownsDownload(command.key,true)||!metasearchMagnetReview_||*metasearchMagnetReview_!=command.key||command.key.query.session!=columnSession_||!frame||!frame->magnetReview||frame->key!=command.key||frame->magnetReview->revision!=command.revision){if(metasearchMagnetDialog_){metasearchMagnetDialog_->refuse(command);}return;}
+   if(closing_||busy_||offlinePreview_||!metasearchPage_||!metasearchPage_->ownsDownload(command.key,true)||!metasearchMagnetReview_||*metasearchMagnetReview_!=command.key||command.key.query.session!=columnSession_||!frame||!frame->magnetReview||frame->key!=command.key||frame->magnetReview->revision!=command.revision||frame->magnetReview->network!=command.network){if(metasearchMagnetDialog_){metasearchMagnetDialog_->refuse(command);}return;}
    emit metasearchMagnetConfirmed(std::move(command)); // No raw URI/hash comes from the widget.
   });
   connect(metasearchMagnetDialog_,&MetasearchMagnetDialog::cancelled,this,[this](MetasearchDownloadKey key){if(metasearchMagnetReview_&&*metasearchMagnetReview_==key){metasearchMagnetReview_.reset();emit metasearchDownloadCancelRequested(key);}});

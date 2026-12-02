@@ -14,6 +14,7 @@ namespace biglybtc::search {
 struct I2pHttpProxy {
   QHostAddress address;
   quint16 port;
+  bool operator==(const I2pHttpProxy&) const = default;
 };
 
 inline std::string_view webRequestUrl(std::string_view savedUrl) {

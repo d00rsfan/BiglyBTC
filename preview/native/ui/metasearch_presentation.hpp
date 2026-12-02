@@ -26,7 +26,11 @@ struct MetasearchPacket {MetasearchQueryKey key;quint64 sequence=0,queryNonce=0;
 using MetasearchPresentation=std::shared_ptr<const MetasearchPacket>;
 struct MetasearchDownloadKey {MetasearchQueryKey query;MetasearchResultKey result;quint64 request=0;bool operator==(const MetasearchDownloadKey&)const=default;};
 struct MetasearchDownloadCommand {MetasearchDownloadKey key;std::shared_ptr<std::stop_source> receiver;};
-struct MetasearchMagnetReview {quint64 revision=0;QString identity,name,source,query;};
+struct MetasearchMagnetReview {
+  quint64 revision=0;
+  QString identity,name,source,query;
+  TorrentIntakeNetwork network=TorrentIntakeNetwork::Public;
+};
 struct MetasearchMagnetSubmission {MetasearchDownloadKey key;quint64 revision=0;QString destination;TorrentIntakeNetwork network=TorrentIntakeNetwork::Public;};
 enum class MetasearchDownloadState {Started,ReviewReady,MagnetReviewReady,Finished,NeedsReview,Rejected,Cancelled};
 struct MetasearchDownloadPacket {MetasearchDownloadKey key;MetasearchDownloadState state=MetasearchDownloadState::Rejected;QString message;TorrentIntakePresentation review;std::optional<MetasearchMagnetReview> magnetReview;bool magnetCommitted=false,magnetAdmitted=false,magnetUncertain=false;QString pendingHash;};

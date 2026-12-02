@@ -3,6 +3,9 @@
 namespace {
 ui::MetasearchEngineKey metasearchKey(const search::SavedMetasearchSelector& value){return {static_cast<quint64>(value.sourceIndex),value.id,QByteArray::fromStdString(value.uid)};}
 search::SavedMetasearchSelector metasearchSelector(const ui::MetasearchEngineKey& value){return {static_cast<std::size_t>(value.sourceIndex),value.id,value.uid.toStdString()};}
+ui::TorrentIntakeNetwork metasearchMagnetNetwork(engine::MagnetNetwork network){
+  return network==engine::MagnetNetwork::I2p?ui::TorrentIntakeNetwork::I2p:ui::TorrentIntakeNetwork::Public;
+}
 QString metasearchFailure(search::MetasearchServiceError error){
   using E=search::MetasearchServiceError;switch(error){
     case E::Cancelled:return SessionBridge::tr("Cancelled");
@@ -21,8 +24,9 @@ search::SavedMetasearchService& SessionBridge::ensureMetasearch(){
   if(!host_->metasearch){
     search::MetasearchFetchFactory factory;
     if(metasearchFetchFactory_){const auto actual=metasearchFetchFactory_;factory=[actual](const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,const search::SavedMetasearchSelector& selected,const std::string& query,std::stop_token receiver){return actual(lease,path,session,metasearchKey(selected),text(query),receiver);};}
-    auto value=search::SavedMetasearchService::open(host_->lease,host_->profile,host_->columnLayoutSession,
-        host_->normalNetwork?search::MetasearchServiceMode::Normal:search::MetasearchServiceMode::ReadOnlyPreview,std::move(factory));
+    using Mode=search::MetasearchServiceMode;
+    const auto mode=!host_->normalNetwork?Mode::ReadOnlyPreview:host_->i2pOptions?Mode::I2pOnly:Mode::Normal;
+    auto value=search::SavedMetasearchService::open(host_->lease,host_->profile,host_->columnLayoutSession,mode,std::move(factory));
     if(!value){throw Failure{{storage::ErrorCode::Conflict,"Saved search service could not open"}};}host_->metasearch=std::move(*value);
   }
   return *host_->metasearch;
@@ -93,7 +97,7 @@ bool SessionBridge::metasearchQuery(ui::MetasearchQueryCommand command){
     auto p=std::make_shared<ui::MetasearchPacket>();p->key=command.key;p->sequence=1;
     try{checkpoint(stop);if(!host_||host_->columnLayoutSession!=command.key.session||command.key.request<=host_->metasearchLastRequest){throw Failure{{storage::ErrorCode::Conflict,"Stale search request"}};}
       host_->metasearchLastRequest=command.key.request;host_->closeMetasearchDownload();
-      if(!host_->rssFetchAllowed()||host_->privateOnly()||host_->coexistence()||command.key.catalogGeneration!=host_->metasearchCatalogGeneration||!host_->metasearchCatalogCurrent()){throw Failure{{storage::ErrorCode::Conflict,"Saved search engine catalog changed"}};}
+      if(!host_->rssFetchAllowed()||command.key.catalogGeneration!=host_->metasearchCatalogGeneration||!host_->metasearchCatalogCurrent()){throw Failure{{storage::ErrorCode::Conflict,"Saved search engine catalog changed"}};}
       if(host_->rssFetch||host_->subscriptionAcquisition||(host_->subscriptions&&host_->subscriptions->active())){throw Failure{{storage::ErrorCode::Busy,"Another saved-source operation is active"}};}
       const auto query=command.query.toUtf8();if(query.isEmpty()||query.size()>static_cast<qsizetype>(ui::MaximumMetasearchQueryBytes)||query.contains('\0')||QString::fromUtf8(query)!=command.query){throw Failure{{storage::ErrorCode::InvalidFormat,"Search must be bounded UTF8 text"}};}
       std::vector<search::SavedMetasearchSelector> selected;std::set<std::size_t> indices;
@@ -132,11 +136,16 @@ void SessionBridge::pollMetasearch(){
         const auto url=QUrl::fromEncoded(QByteArray::fromRawData(target.data(),static_cast<qsizetype>(target.size())),QUrl::StrictMode);
         const bool magnet=url.scheme()==QStringLiteral("magnet");
         const bool actualRawLink=v.rawTorrentLink&&!v.rawTorrentLink->empty();
+        const bool magnetRoute=magnet&&host_->metasearchMagnetRouteAvailable(
+            u.engine.i2p?engine::MagnetNetwork::I2p:engine::MagnetNetwork::Public);
+        const bool magnetSupported=magnetRoute&&(!u.engine.i2p||(actualRawLink&&v.rawTorrentLink==v.torrentLink
+            &&engine::inspectSourceBoundMagnet(*v.rawTorrentLink,host_->networkPolicy,engine::MagnetNetwork::I2p)));
         row.downloadable=actualRawLink&&!v.incomplete&&url.isValid()
             &&(((url.scheme()==QStringLiteral("http")||url.scheme()==QStringLiteral("https"))&&!url.host().isEmpty())
-                ||(magnet&&!u.engine.i2p));
-        row.downloadReason=magnet&&u.engine.i2p?tr("Magnet review over I2P is unavailable. Copy Link remains available.")
-            :magnet?tr("Review this magnet identity, destination and Public network before saving or resolving metadata.")
+                ||magnetSupported);
+        row.downloadReason=magnet&&!magnetRoute?tr("This magnet’s network provider is unavailable.")
+            :magnet&&!magnetSupported?tr("This I2P magnet must explicitly select I2P and use supported sources.")
+            :magnet?tr("Review this magnet’s identity, download folder and network before requesting metadata.")
             :!actualRawLink?tr("This result has no actual mapped download link; the reconstructed page URL cannot authorize intake.")
             :v.incomplete?tr("This engine result has an uncertain projection and cannot authorize a download.")
             :row.downloadable?QString{}:tr("This result has no supported HTTP(S) torrent link. Copy Link remains available.");
@@ -152,25 +161,28 @@ bool SessionBridge::metasearchDownload(ui::MetasearchDownloadCommand command){
   guiMetasearchDownload_=command;startingMetasearchDownload_=command.key;QPointer<SessionBridge> alive(this);
   const bool accepted=dispatch([this,command](std::stop_token stop){
     auto p=std::make_shared<ui::MetasearchDownloadPacket>();p->key=command.key;
-    try{checkpoint(stop);if(!host_||host_->columnLayoutSession!=command.key.query.session||command.key.request<=host_->metasearchLastRequest||!host_->metasearchCommand||host_->metasearchCommand->key!=command.key.query||host_->metasearchPacket.state!=ui::MetasearchState::Ready||!host_->rssFetchAllowed()||host_->privateOnly()||host_->coexistence()){throw Failure{{storage::ErrorCode::Conflict,"This search result is no longer available for review"}};}
+    try{checkpoint(stop);if(!host_||host_->columnLayoutSession!=command.key.query.session||command.key.request<=host_->metasearchLastRequest||!host_->metasearchCommand||host_->metasearchCommand->key!=command.key.query||host_->metasearchPacket.state!=ui::MetasearchState::Ready||!host_->rssFetchAllowed()){throw Failure{{storage::ErrorCode::Conflict,"This search result is no longer available for review"}};}
       host_->metasearchLastRequest=command.key.request;if(host_->metasearchProviderActive()||host_->rssFetch||host_->subscriptionAcquisition||(host_->subscriptions&&host_->subscriptions->active())){throw Failure{{storage::ErrorCode::Busy,"Another saved-source operation is active"}};}
       const auto row=std::ranges::find(host_->metasearchPacket.rows,command.key.result,&ui::MetasearchResultRow::key);
       if(row==host_->metasearchPacket.rows.end()){throw Failure{{storage::ErrorCode::Conflict,"This result is no longer in the actual completed search"}};}
       if(QUrl::fromEncoded(row->link.toUtf8(),QUrl::StrictMode).scheme()==QStringLiteral("magnet")){
-        if(!host_->engine||!host_->engine->managedAvailable()||storage::hasPendingOriginalCompaction(host_->lease)||storage::hasPendingTorrentIntake(host_->lease)){throw Failure{{storage::ErrorCode::Unsupported,"Public magnet metadata admission is unavailable until profile recovery and engine startup finish"}};}
+        if(storage::hasPendingOriginalCompaction(host_->lease)||storage::hasPendingTorrentIntake(host_->lease)){throw Failure{{storage::ErrorCode::Conflict,"Magnet admission requires profile recovery"}};}
         auto handle=ensureMetasearch().retainMagnetResult(host_->lease,host_->columnLayoutSession,{command.key.result.queryNonce,command.key.result.rowId},command.receiver->get_token());
-        if(!handle){throw Failure{{storage::ErrorCode::Unsupported,"This actual saved result cannot authorize a Public magnet review; its hash, route or source is unsupported or changed"}};}
+        if(!handle){throw Failure{{storage::ErrorCode::Unsupported,"This search result cannot authorize a magnet review"}};}
+        const auto network=handle->description().i2pSource?engine::MagnetNetwork::I2p:engine::MagnetNetwork::Public;
+        if(!host_->metasearchMagnetRouteAvailable(network)){throw Failure{{storage::ErrorCode::Unsupported,"The search magnet’s network provider is unavailable"}};}
         auto prepared=search::MetasearchMagnetAdmission::prepare(host_->lease,std::filesystem::canonical(host_->profile),host_->columnLayoutSession,*handle,host_->networkPolicy,command.receiver->get_token());
         if(!prepared){throw Failure{prepared.error()};}
-        take(host_->subscriptionTargetAvailable((*prepared)->hash()));
+        take(host_->metasearchMagnetTargetAvailable((*prepared)->hash(),network));
         const auto library=take(storage::readLibraryView(host_->lease));for(const auto& existing:library.items){if(existing.saved.hash&&*existing.saved.hash==(*prepared)->hash()){throw Failure{{storage::ErrorCode::Conflict,"This magnet is already in the library"}};}}
         if(host_->metasearchMagnetRevision==std::numeric_limits<quint64>::max()){throw Failure{{storage::ErrorCode::Conflict,"Magnet review identities are exhausted"}};}
-        const auto& review=(*prepared)->description();p->magnetReview=ui::MetasearchMagnetReview{++host_->metasearchMagnetRevision,text(review.identity),text(review.name),host_->metasearchName(metasearchKey(review.engine)),text(review.query)};
+        const auto& review=(*prepared)->description();p->magnetReview=ui::MetasearchMagnetReview{++host_->metasearchMagnetRevision,text(review.identity),text(review.name),host_->metasearchName(metasearchKey(review.engine)),text(review.query),metasearchMagnetNetwork(review.network)};
         host_->metasearchMagnetHandle.emplace(std::move(*handle));host_->metasearchMagnetAdmission=std::move(*prepared);host_->metasearchDownloadCommand=command;
-        p->state=ui::MetasearchDownloadState::MagnetReviewReady;p->message=tr("Review this Public magnet before any intent is saved or metadata request starts.");
+        p->state=ui::MetasearchDownloadState::MagnetReviewReady;p->message=tr("Review this magnet before requesting metadata.");
       }else{
       auto handle=ensureMetasearch().retainResult(host_->lease,host_->columnLayoutSession,{command.key.result.queryNonce,command.key.result.rowId});
       if(!handle){throw Failure{{storage::ErrorCode::Conflict,"The selected result or saved source changed, or its download route is unavailable"}};}
+      if(host_->i2pOptions&&!handle->description().i2pProxy){throw Failure{{storage::ErrorCode::Unsupported,"This search session requires an I2P result route"}};}
       const auto profile=std::filesystem::canonical(host_->profile);std::unique_ptr<search::MetasearchMetainfoFetch> fetch;
       if(metasearchMetainfoFactory_){fetch=metasearchMetainfoFactory_(host_->lease,profile,host_->columnLayoutSession,*handle,command.receiver->get_token());}
       else{auto opened=search::MetasearchMetainfoFetch::openOneShot(host_->lease,profile,host_->columnLayoutSession,*handle,command.receiver->get_token());if(opened){fetch=std::move(*opened);}}
