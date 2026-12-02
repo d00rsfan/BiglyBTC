@@ -499,6 +499,72 @@ void verifyArchiveScriptActions(ArchiveScriptTest test) {
       "Retain the script definition and retire the restored archive");
 }
 
+void verifyArchiveScriptPeerSources() {
+  struct Scenario {
+    std::string_view expression;
+    std::string_view expected;
+    std::string_view initial = "l7:Tracker3:DHTe";
+    int version = 1;
+    bool privateTorrent = false;
+    bool dhtBackup = true;
+    bool warning = false;
+  };
+  constexpr Scenario scenarios[] = {
+    {"AlL", "l7:Tracker8:Incoming9:HolePunche", "l7:Trackere", 1, true},
+    {"DHT,peerexchange,tracker,Plugin", "l12:PeerExchange7:Trackere", "l7:Trackere", 2, false, false},
+    {"-Tracker,%2BIncoming,unknown", "l3:DHT9:HolePunch8:Incominge", "l7:Tracker3:DHTe",
+        1, false, true, true},
+    {"-DHT,Tracker", "l7:Trackere", "l7:Tracker3:DHTe", 2, false, true, true},
+    {"-Incoming", "l7:Tracker12:PeerExchange9:HolePunche", "le"},
+    {"", "le"},
+  };
+  for (const auto& scenario : scenarios) {
+    QTemporaryDir area;
+    require(area.isValid(), "Create the isolated archive peer sources profile");
+    const auto root = std::filesystem::path(area.path().toStdU16String());
+    std::filesystem::create_directory(root / "active");
+    std::filesystem::create_directory(root / "dlarchive");
+    const auto torrent = std::string("d10:attributesd11:peersources") + std::string(scenario.initial)
+        + "17:peersourcesdeniedl6:Plugine7:versioni" + std::to_string(scenario.version)
+        + "ee18:azureus_propertiesd17:dht_backup_enable" + (scenario.dhtBackup ? "i1ee" : "i0ee")
+        + "4:infod6:lengthi7e4:name11:fixture.bin12:piece lengthi16384e6:pieces20:" + std::string(20, 'p')
+        + (scenario.privateTorrent ? "7:privatei1eee" : "ee");
+    const auto state = core::Document::parse(torrent);
+    require(state.has_value(), "Build the archived peer source state");
+    const auto hash = storage::digestOriginalTorrentIdentity(*state).value().originalKey;
+    const auto key = hash.bytes();
+    const auto identifier = encode({reinterpret_cast<const char*>(key.data()), key.size()});
+    write(root / "dlarchive" / (hash.hex() + ".dat"), torrent);
+    write(root / "downloads.config", "d9:downloadslee");
+    write(root / "biglybt.config", "d" + encode("Peer Source Selection Default.DHT") + "i0ee");
+    const auto row = "d8:save_dir" + encode(platform::pathToUtf8(root)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
+        + encode(platform::pathToUtf8(root / "fixture.torrent")) + "12:torrent_hash" + identifier + 'e';
+    write(root / "dlarchive.config", "d5:stubsld2:gm" + row + "4:hash" + identifier + "1:tl6:Scripteeee");
+    const auto script = std::string(R"(plugin("simpleapi,method=setpeersources&peersources=)")
+        + std::string(scenario.expression) + R"("))";
+    write(root / "tag.config", "d1:3d1:1d1:cd7:eos.scr" + encode(script)
+        + "5:pp.32i1ee1:n6:Script1:oleeee");
+
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value(), "Open the isolated archive peer sources profile");
+    const auto mode = storage::TagManagerStartupMode::capture(*lease);
+    require(mode.has_value(), "Capture archived peer source settings");
+    std::vector<storage::Error> warnings;
+    const auto restored = storage::restoreArchivedDownload(*lease, hash, {}, nullptr, &*mode, false, nullptr, &warnings);
+    if (!restored) { throw std::runtime_error(restored.error().message); }
+    require(warnings.size() == (scenario.warning ? 1u : 0u), "Report each failing peer source command once");
+    const auto active = core::Document::parse(read(root / "active" / (hash.hex() + ".dat")));
+    const auto* attributes = active ? active->find("attributes") : nullptr;
+    const auto* sources = attributes ? attributes->find("peersources") : nullptr;
+    const auto* denied = attributes ? attributes->find("peersourcesdenied") : nullptr;
+    const auto* version = attributes ? attributes->find("version") : nullptr;
+    require(sources && core::encodeValue(*sources) == scenario.expected,
+        "Restore peer source selection with the original permission rules and command order");
+    require(denied && core::encodeValue(*denied) == "l6:Plugine" && version && version->integer == 2,
+        "Preserve denied peer sources and upgrade an older saved selection");
+  }
+}
+
 enum class ArchiveTrackerTest { HostFirst, PublishFirst, Cascade, Private, Disabled, Existing, Recovery, Foreign };
 
 void verifyArchiveTrackerActions(ArchiveTrackerTest test) {
@@ -1361,6 +1427,7 @@ int main(int argc, char** argv) try {
       ArchiveScriptTest::ClearNetworks, ArchiveScriptTest::InvalidNetwork, ArchiveScriptTest::InvalidAttribute}) {
     verifyArchiveScriptActions(test);
   }
+  verifyArchiveScriptPeerSources();
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,
       ArchiveTrackerTest::Private, ArchiveTrackerTest::Disabled, ArchiveTrackerTest::Existing,
       ArchiveTrackerTest::Recovery, ArchiveTrackerTest::Foreign}) { verifyArchiveTrackerActions(test); }

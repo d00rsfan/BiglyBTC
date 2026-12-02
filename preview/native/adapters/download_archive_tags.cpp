@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "download_archive_tags.hpp"
 #include "download_archive.hpp"
+#include "encoded_document.hpp"
 #include "biglybtc/saved_download_tag_edits.hpp"
 #include "biglybtc/stock_tag_names.hpp"
 #include "state_file_io.hpp"
@@ -239,7 +240,12 @@ struct ScriptAttributeChanges {
   std::vector<std::string> names, values;
 };
 
-std::optional<std::variant<ScriptTagChange, ScriptNetworkChange, ScriptAttributeChanges>> simpleApiArchiveCommand(
+struct ScriptPeerSources {
+  std::string expression;
+};
+
+std::optional<std::variant<ScriptTagChange, ScriptNetworkChange, ScriptAttributeChanges, ScriptPeerSources>>
+simpleApiArchiveCommand(
     std::string_view command) {
   std::map<std::string, std::vector<std::string>> arguments;
   while (!command.empty()) {
@@ -275,12 +281,140 @@ std::optional<std::variant<ScriptTagChange, ScriptNetworkChange, ScriptAttribute
         ErrorCode::InvalidFormat, "Archived Simple API attribute command requires a value for each name");
     return ScriptAttributeChanges{std::move(names->second), std::move(values->second)};
   }
+  if (method == "setpeersources") {
+    auto value = arguments.find("peersources");
+    require(value != arguments.end(), ErrorCode::InvalidFormat,
+        "Archived Simple API peer source command has no source list");
+    return ScriptPeerSources{std::move(value->second.back())};
+  }
   const bool add = method == "addtag";
   require(add || method == "removetag", ErrorCode::Unsupported, "Archived Simple API method is unavailable");
   auto name = arguments.find("tag");
   if (add && name == arguments.end()) { name = arguments.find("category"); }
   require(name != arguments.end(), ErrorCode::InvalidFormat, "Archived Simple API tag command has no tag name");
   return ScriptTagChange{std::move(name->second.back()), add};
+}
+
+constexpr std::string_view OriginalPeerSources[] = {
+  "Tracker", "DHT", "PeerExchange", "Plugin", "Incoming", "HolePunch"
+};
+
+struct ArchivedPeerSourcePolicy {
+  ArchivePeerSources initial;
+  std::vector<std::string> denied;
+  bool privateTorrent = false;
+  bool dhtBackup = true;
+
+  bool permits(std::string_view name) const {
+    return (name != "DHT" || (!privateTorrent && dhtBackup)) &&
+        (name != "PeerExchange" || !privateTorrent) &&
+        std::ranges::find(denied, name) == denied.end();
+  }
+};
+
+std::vector<std::string> archivedPeerSourceList(const core::Node* attributes, std::string_view key) {
+  const auto* list = attributes ? attributes->find(key) : nullptr;
+  if (!list) { return {}; }
+  require(list->type == core::Node::Type::List, ErrorCode::InvalidFormat, "Invalid archived peer source list");
+  std::vector<std::string> names;
+  for (const auto& value : list->children) {
+    if (value.type == core::Node::Type::Bytes) { names.emplace_back(value.bytes); }
+  }
+  return names;
+}
+
+ArchivedPeerSourcePolicy archivedPeerSourcePolicy(const ProfileLease& lease, std::string_view archivedState) {
+  const auto state = EncodedDocument::parse(std::string(archivedState), compatibleConfigLimits());
+  require(state.has_value(), ErrorCode::InvalidFormat, "Cannot read archived state for peer sources");
+  const auto* attributes = state->document().find("attributes");
+  const auto* info = state->document().find("info");
+  const auto* properties = state->document().find("azureus_properties");
+  const auto* isPrivate = info ? info->find("private") : nullptr;
+  const auto* dhtBackup = properties ? properties->find("dht_backup_enable") : nullptr;
+  const auto* version = attributes ? attributes->find("version") : nullptr;
+  ArchivedPeerSourcePolicy policy;
+  policy.initial.enabled = archivedPeerSourceList(attributes, "peersources");
+  policy.denied = archivedPeerSourceList(attributes, "peersourcesdenied");
+  policy.privateTorrent = isPrivate && isPrivate->type == core::Node::Type::Integer &&
+      static_cast<std::uint32_t>(isPrivate->integer) != 0;
+  policy.dhtBackup = !dhtBackup || dhtBackup->type != core::Node::Type::Integer || dhtBackup->integer == 1;
+  policy.initial.upgradeVersion = !version || version->type != core::Node::Type::Integer ||
+      std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(version->integer)) < 2;
+  if (!policy.initial.upgradeVersion) { return policy; }
+
+  const auto config = ConfigFile::load(lease, "biglybt.config", compatibleConfigLimits());
+  if (!config && config.error().code != ErrorCode::Missing) { throw config.error(); }
+  require(!config || config->recoverySource() == RecoverySource::Primary, ErrorCode::Conflict,
+      "Resolve the saved peer source defaults before restoring archived options");
+  const auto defaultEnabled = [&](std::string_view name) {
+    const auto setting = "Peer Source Selection Default." + std::string(name);
+    const auto* value = config ? config->document().find(setting) : nullptr;
+    return !value || (value->type == core::Node::Type::Integer && value->integer != 0);
+  };
+  auto& enabled = policy.initial.enabled;
+  const bool hasKnownSource = std::ranges::any_of(OriginalPeerSources, [&](std::string_view name) {
+    return std::ranges::find(enabled, name) != enabled.end();
+  });
+  if (!hasKnownSource) {
+    enabled.clear();
+    for (const auto name : OriginalPeerSources) {
+      if (policy.permits(name) && defaultEnabled(name)) { enabled.emplace_back(name); }
+    }
+  } else if (policy.permits("HolePunch") && defaultEnabled("HolePunch") &&
+      std::ranges::find(enabled, "HolePunch") == enabled.end()) {
+    enabled.emplace_back("HolePunch");
+  }
+  return policy;
+}
+
+void applyScriptPeerSources(const ScriptPeerSources& change, const ArchivedPeerSourcePolicy& policy,
+    std::optional<ArchivePeerSources>& staged) {
+  auto expression = javaTrim(change.expression);
+  if (lowerAscii(expression) == "all") {
+    ArchivePeerSources replacement{{}, policy.initial.upgradeVersion};
+    for (const auto name : OriginalPeerSources) {
+      if (policy.permits(name)) { replacement.enabled.emplace_back(name); }
+    }
+    staged = std::move(replacement);
+    return;
+  }
+
+  while (expression.ends_with(',')) { expression.remove_suffix(1); }
+  bool toggled = false;
+  std::vector<std::string> replacement;
+  while (!expression.empty()) {
+    auto field = javaTrim(takeField(expression, ','));
+    const bool enable = field.starts_with('+');
+    const bool disable = field.starts_with('-');
+    if (enable || disable) { field.remove_prefix(1); }
+    const auto canonical = lowerAscii(field);
+    const auto source = std::ranges::find_if(OriginalPeerSources, [&](std::string_view name) {
+      return canonical == lowerAscii(name);
+    });
+    require(source != std::end(OriginalPeerSources), ErrorCode::InvalidFormat,
+        "Invalid source in archived Simple API peer source command");
+    if (enable || disable) {
+      toggled = true;
+      if (enable && !policy.permits(*source)) { continue; }
+      const auto& current = staged ? staged->enabled : policy.initial.enabled;
+      const auto at = std::ranges::find(current, *source);
+      if ((enable && at != current.end()) || (disable && at == current.end())) { continue; }
+      const auto index = at - current.begin();
+      if (!staged) { staged = policy.initial; }
+      if (enable) { staged->enabled.emplace_back(*source); }
+      else { staged->enabled.erase(staged->enabled.begin() + index); }
+    } else {
+      replacement.emplace_back(*source);
+    }
+  }
+  if (toggled) {
+    require(replacement.empty(), ErrorCode::InvalidFormat,
+        "Archived Simple API peer source command mixes replacement and toggles");
+    if (!staged && policy.initial.upgradeVersion) { staged = policy.initial; }
+  } else {
+    std::erase_if(replacement, [&](const auto& name) { return !policy.permits(name); });
+    staged = ArchivePeerSources{std::move(replacement), policy.initial.upgradeVersion};
+  }
 }
 
 template<class Integer>
@@ -352,7 +486,8 @@ ArchiveTagOptions readOptionsTemplate(const core::Node& record) {
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease& lease,
     const TagManagerStartupMode& mode, const core::TorrentHash& hash, std::span<const std::string> names,
-    std::int64_t addedSeconds, bool markRestored, std::optional<ArchiveTagLifecycle> lifecycle, std::stop_token stop) try {
+    std::string_view archivedState, std::int64_t addedSeconds, bool markRestored,
+    std::optional<ArchiveTagLifecycle> lifecycle, std::stop_token stop) try {
   require(mode.matches(lease), ErrorCode::Conflict, "Archive tag startup settings belong to another profile");
   if (!mode.enabled() || (names.empty() && !markRestored)) { return std::nullopt; }
   require(names.size() <= 4096 && addedSeconds > 0, ErrorCode::InvalidFormat, "Invalid archived manual tag list");
@@ -383,6 +518,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   std::vector<ArchiveTrackerAction> tracker;
   std::vector<Error> warnings;
   std::optional<bool> simpleApiEnabled;
+  std::optional<ArchivedPeerSourcePolicy> peerSourcePolicy;
   // Cyclic assignment and removal can keep re-adding the same member.
   std::size_t remainingActions = 32768;
   const auto readTags = [&] {
@@ -565,6 +701,11 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
           }
           if (const auto* attributes = std::get_if<ScriptAttributeChanges>(&*action)) {
             applyScriptAttributes(*attributes, options);
+            continue;
+          }
+          if (const auto* peerSources = std::get_if<ScriptPeerSources>(&*action)) {
+            if (!peerSourcePolicy) { peerSourcePolicy = archivedPeerSourcePolicy(lease, archivedState); }
+            applyScriptPeerSources(*peerSources, *peerSourcePolicy, options.peerSources);
             continue;
           }
           const auto& change = std::get<ScriptTagChange>(*action);

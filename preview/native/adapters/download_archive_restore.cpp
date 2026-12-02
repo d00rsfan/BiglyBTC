@@ -56,7 +56,8 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
           "Cannot apply the archived tag rate limit");
     }
   }
-  if (options.parameters.empty() && options.textAttributes.empty() && !options.networks && !options.lastCompleted) {
+  if (options.parameters.empty() && options.textAttributes.empty() && !options.networks &&
+      !options.peerSources && !options.lastCompleted) {
     return std::nullopt;
   }
 
@@ -72,14 +73,22 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
     require(attributes.replaceValue("parameters", parameters.serialize()).has_value(),
         ErrorCode::InvalidFormat, "Cannot save archived torrent parameters");
   }
-  if (options.networks) {
+  const auto writeList = [&](std::string_view key, const std::vector<std::string>& values) {
     std::string encoded = "l";
-    for (const auto& network : *options.networks) {
-      encoded += std::to_string(network.size()) + ':' + network;
+    for (const auto& value : values) {
+      encoded += std::to_string(value.size()) + ':' + value;
     }
     encoded += 'e';
-    require(attributes.replaceValue("networks", encoded).has_value(),
-        ErrorCode::InvalidFormat, "Cannot save archived torrent networks");
+    require(attributes.replaceValue(key, encoded).has_value(),
+        ErrorCode::InvalidFormat, "Cannot save archived download source selection");
+  };
+  if (options.networks) { writeList("networks", *options.networks); }
+  if (options.peerSources) {
+    writeList("peersources", options.peerSources->enabled);
+    if (options.peerSources->upgradeVersion) {
+      require(attributes.replaceValue("version", "i2e").has_value(), ErrorCode::InvalidFormat,
+          "Cannot save archived peer source version");
+    }
   }
   for (const auto& [key, value] : options.textAttributes) {
     require(attributes.replaceValue(key, std::to_string(value.size()) + ':' + value).has_value(),
@@ -430,7 +439,8 @@ std::expected<DownloadArchiveRestoreEdits, Error> prepareDownloadArchiveRestore(
       lifecycle = ArchiveTagLifecycle{source.saved.startup, source.saved.forceStart, std::nullopt};
     }
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    tags = take(prepareArchiveTagRestore(lease, *tagMode, hash, source.manualTags, seconds, markRestored, lifecycle, stop));
+    tags = take(prepareArchiveTagRestore(lease, *tagMode, hash, source.manualTags, *source.state.bytes,
+        seconds, markRestored, lifecycle, stop));
     if (tags && !tags->options.empty()) { stateAfter = applyArchiveTagOptions(source, tags->options); }
     if (tags && tags->lifecycle) {
       const auto& state = *tags->lifecycle;

@@ -10,15 +10,21 @@
 
 namespace biglybtc::storage::detail {
 
+struct ArchivePeerSources {
+  std::vector<std::string> enabled;
+  bool upgradeVersion = false;
+};
+
 struct ArchiveTagOptions {
   std::optional<std::int32_t> uploadRate, downloadRate;
   std::map<std::string, std::int64_t> parameters;
   std::map<std::string, std::string> textAttributes;
   std::optional<std::vector<std::string>> networks;
+  std::optional<ArchivePeerSources> peerSources;
   std::optional<std::int64_t> lastCompleted;
   bool empty() const {
     return !uploadRate && !downloadRate && parameters.empty() && textAttributes.empty() &&
-        !networks && !lastCompleted;
+        !networks && !peerSources && !lastCompleted;
   }
 };
 
@@ -41,6 +47,7 @@ struct ArchiveTagRestore {
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease&,
     const TagManagerStartupMode&, const core::TorrentHash&, std::span<const std::string> names,
-    std::int64_t addedSeconds, bool markRestored, std::optional<ArchiveTagLifecycle>, std::stop_token);
+    std::string_view archivedState, std::int64_t addedSeconds, bool markRestored,
+    std::optional<ArchiveTagLifecycle>, std::stop_token);
 
 } // namespace biglybtc::storage::detail
