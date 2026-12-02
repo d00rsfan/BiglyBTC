@@ -56,6 +56,11 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
           "Cannot apply the archived tag rate limit");
     }
   }
+  if (options.filePolicies) {
+    const auto policy = compat::encodeOriginalFilePolicy(*options.filePolicies, options.filePolicies->size());
+    require(policy && source.inventoryRow.replaceValue("file_priorities_c", *policy).has_value(),
+        ErrorCode::InvalidFormat, "Cannot apply archived file priorities");
+  }
   if (options.parameters.empty() && options.textAttributes.empty() && !options.networks &&
       !options.peerSources && !options.lastCompleted) {
     return std::nullopt;
@@ -440,7 +445,7 @@ std::expected<DownloadArchiveRestoreEdits, Error> prepareDownloadArchiveRestore(
     }
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     tags = take(prepareArchiveTagRestore(lease, *tagMode, hash, source.manualTags, *source.state.bytes,
-        seconds, markRestored, lifecycle, stop));
+        source.inventoryRow.root(), seconds, markRestored, lifecycle, stop));
     if (tags && !tags->options.empty()) { stateAfter = applyArchiveTagOptions(source, tags->options); }
     if (tags && tags->lifecycle) {
       const auto& state = *tags->lifecycle;

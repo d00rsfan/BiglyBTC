@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include "biglybtc/file_policy.hpp"
 #include "biglybtc/library.hpp"
 #include "library_commands.hpp"
 #include "profile.hpp"
@@ -22,9 +23,10 @@ struct ArchiveTagOptions {
   std::optional<std::vector<std::string>> networks;
   std::optional<ArchivePeerSources> peerSources;
   std::optional<std::int64_t> lastCompleted;
+  std::optional<std::vector<compat::FilePolicy>> filePolicies;
   bool empty() const {
     return !uploadRate && !downloadRate && parameters.empty() && textAttributes.empty() &&
-        !networks && !peerSources && !lastCompleted;
+        !networks && !peerSources && !lastCompleted && !filePolicies;
   }
 };
 
@@ -47,7 +49,8 @@ struct ArchiveTagRestore {
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease&,
     const TagManagerStartupMode&, const core::TorrentHash&, std::span<const std::string> names,
-    std::string_view archivedState, std::int64_t addedSeconds, bool markRestored,
+    std::string_view archivedState, const core::Node& archivedDownload,
+    std::int64_t addedSeconds, bool markRestored,
     std::optional<ArchiveTagLifecycle>, std::stop_token);
 
 } // namespace biglybtc::storage::detail

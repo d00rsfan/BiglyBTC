@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "download_archive_dialog.hpp"
 #include "download_archive.hpp"
+#include "biglybtc/file_policy.hpp"
 #include "encoded_document.hpp"
 #include "file_operations.hpp"
 #include "biglybtc/library.hpp"
@@ -562,6 +563,63 @@ void verifyArchiveScriptPeerSources() {
         "Restore peer source selection with the original permission rules and command order");
     require(denied && core::encodeValue(*denied) == "l6:Plugine" && version && version->integer == 2,
         "Preserve denied peer sources and upgrade an older saved selection");
+  }
+}
+
+void verifyArchiveScriptFilePriorities() {
+  struct Scenario {
+    std::string_view arguments;
+    compat::FilePolicy expected;
+    bool skipped = false;
+    bool warning = false;
+  };
+  constexpr Scenario scenarios[] = {
+    {"index=0&name=Priority&value=4", {false, 4}},
+    {"index=0&name=other&value=ignored&index=0&name=priority&value=-2", {false, -2}},
+    {"index=0&name=priority&value=-2147483648", {false, -2147483647}},
+    {"index=0&name=priority&value=4", {true, 0}, true},
+    {"index=0&name=priority&value=3&index=1&name=priority&value=0;method=setdownloadattribute&name=displayname&value=unexpected",
+        {false, 3}, false, true},
+  };
+  for (const auto& scenario : scenarios) {
+    QTemporaryDir area;
+    require(area.isValid(), "Create an isolated archive file-priority profile");
+    const std::filesystem::path root(area.path().toStdU16String());
+    std::filesystem::create_directory(root / "active");
+    std::filesystem::create_directory(root / "dlarchive");
+    const auto torrent = "d10:attributesde4:infod6:lengthi7e4:name11:fixture.bin12:piece lengthi16384e6:pieces20:"
+        + std::string(20, 'p') + "ee";
+    const auto state = core::Document::parse(torrent);
+    require(state.has_value(), "Build an archived file-priority state");
+    const auto hash = storage::digestOriginalTorrentIdentity(*state).value().originalKey;
+    const auto bytes = hash.bytes();
+    const auto key = encode({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+    write(root / "dlarchive" / (hash.hex() + ".dat"), torrent);
+    write(root / "downloads.config", "d9:downloadslee");
+    const auto row = "d15:file_priorities" + std::string(scenario.skipped ? "li0ee" : "li-1ee")
+        + "8:save_dir" + encode(platform::pathToUtf8(root)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
+        + encode(platform::pathToUtf8(root / "fixture.torrent")) + "12:torrent_hash" + key + 'e';
+    write(root / "dlarchive.config", "d5:stubsld2:gm" + row + "4:hash" + key + "1:tl6:Scripteeee");
+    const auto script = std::string(R"(plugin("simpleapi,method=setdownloadfileattribute&)")
+        + std::string(scenario.arguments) + R"("))";
+    write(root / "tag.config", "d1:3d1:1d1:cd7:eos.scr" + encode(script)
+        + "5:pp.32i1ee1:n6:Script1:oleeee");
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value(), "Open the isolated archive file-priority profile");
+    const auto mode = storage::TagManagerStartupMode::capture(*lease);
+    require(mode.has_value(), "Capture archived file-priority settings");
+    std::vector<storage::Error> warnings;
+    const auto restored = storage::restoreArchivedDownload(*lease, hash, {}, nullptr, &*mode, false, nullptr, &warnings);
+    if (!restored) { throw std::runtime_error(restored.error().message); }
+    require(warnings.size() == (scenario.warning ? 1u : 0u), "Report an invalid archived file index");
+    const auto inventory = core::Document::parse(read(root / "downloads.config"));
+    const auto* downloads = inventory ? inventory->find("downloads") : nullptr;
+    require(downloads && downloads->children.size() == 1, "Read the restored file-priority inventory");
+    const auto policies = compat::originalFilePolicy(downloads->children.front(), 1);
+    require(policies && policies->size() == 1 && policies->front() == scenario.expected,
+        "Restore the signed priority while preserving the file selection");
+    require(read(root / "active" / (hash.hex() + ".dat")) == torrent,
+        "Priority-only commands preserve the torrent state and abort later edits after an invalid index");
   }
 }
 
@@ -1428,6 +1486,7 @@ int main(int argc, char** argv) try {
     verifyArchiveScriptActions(test);
   }
   verifyArchiveScriptPeerSources();
+  verifyArchiveScriptFilePriorities();
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,
       ArchiveTrackerTest::Private, ArchiveTrackerTest::Disabled, ArchiveTrackerTest::Existing,
       ArchiveTrackerTest::Recovery, ArchiveTrackerTest::Foreign}) { verifyArchiveTrackerActions(test); }

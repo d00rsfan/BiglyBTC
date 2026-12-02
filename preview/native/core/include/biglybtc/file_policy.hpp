@@ -37,7 +37,8 @@ std::expected<std::vector<FilePolicy>, PolicyError> originalFilePolicy(
 
 // Original compressed policy encoding; validates signed round-trip and the seven
 // representable selected priority ranks. Padding is validated by the caller.
-std::expected<std::string, PolicyError> encodeOriginalFilePolicy(std::span<const FilePolicy>);
+std::expected<std::string, PolicyError> encodeOriginalFilePolicy(std::span<const FilePolicy>,
+    std::size_t maximumRanks = 7);
 
 // Preserve every distinct non-skipped priority ordering. More than seven ranks
 // cannot be represented by libtorrent without collapsing original distinctions.

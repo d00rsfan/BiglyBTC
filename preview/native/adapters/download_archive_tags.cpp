@@ -4,12 +4,14 @@
 #include "encoded_document.hpp"
 #include "biglybtc/saved_download_tag_edits.hpp"
 #include "biglybtc/stock_tag_names.hpp"
+#include "original_filename_policy.hpp"
 #include "state_file_io.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <charconv>
 #include <deque>
+#include <limits>
 #include <new>
 #include <set>
 #include <utility>
@@ -240,11 +242,15 @@ struct ScriptAttributeChanges {
   std::vector<std::string> names, values;
 };
 
+struct ScriptFileAttributes {
+  std::vector<std::string> indexes, names, values;
+};
+
 struct ScriptPeerSources {
   std::string expression;
 };
 
-std::optional<std::variant<ScriptTagChange, ScriptNetworkChange, ScriptAttributeChanges, ScriptPeerSources>>
+std::optional<std::variant<ScriptTagChange, ScriptNetworkChange, ScriptAttributeChanges, ScriptPeerSources, ScriptFileAttributes>>
 simpleApiArchiveCommand(
     std::string_view command) {
   std::map<std::string, std::vector<std::string>> arguments;
@@ -280,6 +286,15 @@ simpleApiArchiveCommand(
     require(names != arguments.end() && values != arguments.end() && names->second.size() == values->second.size(),
         ErrorCode::InvalidFormat, "Archived Simple API attribute command requires a value for each name");
     return ScriptAttributeChanges{std::move(names->second), std::move(values->second)};
+  }
+  if (method == "setdownloadfileattribute") {
+    auto indexes = arguments.find("index");
+    auto names = arguments.find("name");
+    auto values = arguments.find("value");
+    require(indexes != arguments.end() && names != arguments.end() && values != arguments.end() &&
+        names->second.size() == values->second.size() && names->second.size() == indexes->second.size(),
+        ErrorCode::InvalidFormat, "Archived file attribute command requires an index, name and value for each assignment");
+    return ScriptFileAttributes{std::move(indexes->second), std::move(names->second), std::move(values->second)};
   }
   if (method == "setpeersources") {
     auto value = arguments.find("peersources");
@@ -454,6 +469,39 @@ void applyScriptAttributes(const ScriptAttributeChanges& changes, ArchiveTagOpti
   }
 }
 
+std::vector<compat::FilePolicy> archiveFilePolicies(const ProfileLease& lease, std::string_view state,
+    const core::Node& savedDownload) {
+  const auto document = EncodedDocument::parse(std::string(state), compatibleConfigLimits());
+  require(document.has_value(), ErrorCode::InvalidFormat, "Cannot read archived metadata for file priorities");
+  const auto layout = readOriginalLayout(lease, document->document());
+  if (!layout) { throw layout.error(); }
+  auto policies = compat::originalFilePolicy(savedDownload, layout->files.size());
+  require(policies.has_value(), ErrorCode::InvalidFormat, "Cannot read archived file priorities");
+  return std::move(*policies);
+}
+
+void applyScriptFileAttributes(const ScriptFileAttributes& changes, const std::vector<compat::FilePolicy>& original,
+    std::optional<std::vector<compat::FilePolicy>>& staged) {
+  for (std::size_t i = 0; i < changes.indexes.size(); ++i) {
+    const auto number = scriptInteger<std::int32_t>(changes.indexes[i]);
+    const auto index = static_cast<std::size_t>(number);
+    require(number >= 0 && index < original.size(), ErrorCode::InvalidFormat,
+        "Archived file attribute index is outside the torrent's file list");
+    const auto name = lowerAscii(changes.names[i]);
+    if (name == "skipped" || name == "datapath") {
+      throw Error{ErrorCode::Unsupported, "Archived script changes to file selection or location are unavailable"};
+    }
+    if (name != "priority") { continue; }
+    auto priority = scriptInteger<std::int32_t>(changes.values[i]);
+    // Original stores MIN_VALUE as MIN_VALUE, which reopens as MIN_VALUE+1.
+    if (priority == std::numeric_limits<std::int32_t>::min()) { ++priority; }
+    const auto& current = (staged ? *staged : original)[index];
+    if (current.skipped || current.priority == priority) { continue; }
+    if (!staged) { staged = original; }
+    (*staged)[index].priority = priority;
+  }
+}
+
 ArchiveTagOptions readOptionsTemplate(const core::Node& record) {
   const auto* settings = record.find("c");
   const auto* values = settings ? settings->find("eos.ot") : nullptr;
@@ -486,7 +534,7 @@ ArchiveTagOptions readOptionsTemplate(const core::Node& record) {
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease& lease,
     const TagManagerStartupMode& mode, const core::TorrentHash& hash, std::span<const std::string> names,
-    std::string_view archivedState, std::int64_t addedSeconds, bool markRestored,
+    std::string_view archivedState, const core::Node& archivedDownload, std::int64_t addedSeconds, bool markRestored,
     std::optional<ArchiveTagLifecycle> lifecycle, std::stop_token stop) try {
   require(mode.matches(lease), ErrorCode::Conflict, "Archive tag startup settings belong to another profile");
   if (!mode.enabled() || (names.empty() && !markRestored)) { return std::nullopt; }
@@ -519,6 +567,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   std::vector<Error> warnings;
   std::optional<bool> simpleApiEnabled;
   std::optional<ArchivedPeerSourcePolicy> peerSourcePolicy;
+  std::optional<std::vector<compat::FilePolicy>> filePolicies;
   // Cyclic assignment and removal can keep re-adding the same member.
   std::size_t remainingActions = 32768;
   const auto readTags = [&] {
@@ -706,6 +755,11 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
           if (const auto* peerSources = std::get_if<ScriptPeerSources>(&*action)) {
             if (!peerSourcePolicy) { peerSourcePolicy = archivedPeerSourcePolicy(lease, archivedState); }
             applyScriptPeerSources(*peerSources, *peerSourcePolicy, options.peerSources);
+            continue;
+          }
+          if (const auto* attributes = std::get_if<ScriptFileAttributes>(&*action)) {
+            if (!filePolicies) { filePolicies = archiveFilePolicies(lease, archivedState, archivedDownload); }
+            applyScriptFileAttributes(*attributes, *filePolicies, options.filePolicies);
             continue;
           }
           const auto& change = std::get<ScriptTagChange>(*action);
