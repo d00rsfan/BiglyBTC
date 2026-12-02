@@ -186,13 +186,10 @@ std::expected<core::Document,Error> readPresenceRecord(std::string_view wire) {
   return std::move(*record);
 }
 
-std::expected<PresenceFields,Error> readPresenceFields(std::string_view wire) {
-  const auto record=readPresenceRecord(wire);
-  if (!record) { return std::unexpected(record.error()); }
-  const auto& fields=record->root();
+std::expected<PresenceFields,Error> readPresenceFields(const Node& fields) {
   const auto hash=bytes(fields,"h"),signature=bytes(fields,"s");
   const auto version=integer(fields,"v"),size=integer(fields,"z");
-  if (!hash||hash->size()!=Hash{}.size()||!signature||signature->empty()||signature->size()>64||
+  if (fields.find("x")||!hash||hash->size()!=Hash{}.size()||!signature||signature->empty()||signature->size()>64||
       !version||*version<=0||*version>MaxVersion||!size||*size<=0||*size>static_cast<std::int64_t>(MaxBytes)) {
     return std::unexpected(Error::Malformed);
   }
@@ -218,17 +215,14 @@ std::expected<std::string,Error> cryptMetainfo(const Hash& hash,std::string_view
   output.resize(static_cast<std::size_t>(length+tail));
   return output;
 }
-} // namespace
 
-std::expected<SingletonSubscriptionPublication,SubscriptionSeedError> readSingletonSubscriptionPublication(
-    const SubscriptionAssociationHint& association,std::string_view wire) try {
-  const auto record=readPresenceRecord(wire);
-  if (!record) { return std::unexpected(record.error()); }
-  const auto version=integer(record->root(),"v");
-  const auto* details=record->find("x");
+std::expected<SingletonSubscriptionPublication,Error> readSingletonSubscriptionFields(
+    const SubscriptionAssociationHint& association,const Node& record) {
+  const auto version=integer(record,"v");
+  const auto* details=record.find("x");
   if (!details) { return std::unexpected(Error::Ineligible); }
   if (!version||*version!=association.version||!association.version||association.version>MaxAssociationVersion
-      ||details->type!=Node::Type::Dictionary||record->find("h")||record->find("s")||record->find("z")) {
+      ||details->type!=Node::Type::Dictionary||record.find("h")||record.find("s")||record.find("z")) {
     return std::unexpected(Error::Malformed);
   }
   const auto unique=[](const Node& dictionary) {
@@ -240,7 +234,7 @@ std::expected<SingletonSubscriptionPublication,SubscriptionSeedError> readSingle
     }
     return true;
   };
-  if (!unique(record->root())||!unique(*details)) { return std::unexpected(Error::Malformed); }
+  if (!unique(record)||!unique(*details)) { return std::unexpected(Error::Malformed); }
   const auto key=bytes(*details,"key");
   const auto name=bytes(*details,"name");
   const auto interval=integer(*details,"ci");
@@ -256,6 +250,14 @@ std::expected<SingletonSubscriptionPublication,SubscriptionSeedError> readSingle
   if (!std::ranges::equal(std::span(*hash).first<10>(),association.shortId)) { return std::unexpected(Error::Malformed); }
   return SingletonSubscriptionPublication{std::string(*key),std::string(name.value_or("(Anonymous)")),
       static_cast<std::int32_t>(static_cast<std::uint32_t>(interval.value_or(-1))),anonymous.value_or(0)!=0,association.shortId};
+}
+} // namespace
+
+std::expected<SingletonSubscriptionPublication,SubscriptionSeedError> readSingletonSubscriptionPublication(
+    const SubscriptionAssociationHint& association,std::string_view wire) try {
+  const auto record=readPresenceRecord(wire);
+  if (!record) { return std::unexpected(record.error()); }
+  return readSingletonSubscriptionFields(association,record->root());
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
 
 std::expected<SignedSingletonSubscription,SubscriptionSeedError> signSingletonSubscription(
@@ -472,7 +474,9 @@ std::expected<SignedSubscriptionPresence,SubscriptionSeedError> verifySubscripti
       || !expectedVersion || expectedVersion>MaxVersion) {
     return std::unexpected(Error::Malformed);
   }
-  const auto fields=readPresenceFields(wire);
+  const auto record=readPresenceRecord(wire);
+  if (!record) { return std::unexpected(record.error()); }
+  const auto fields=readPresenceFields(record->root());
   if (!fields) { return std::unexpected(fields.error()); }
   if (fields->version!=expectedVersion) { return std::unexpected(Error::Malformed); }
   if (!verify(fields->hash,expectedPublicKey,fields->signature,expectedVersion,fields->size)) {
@@ -499,15 +503,31 @@ std::expected<Hash,SubscriptionSeedError> subscriptionBridgeDhtKey(
   } else if (applicationKey.starts_with(publication)) {
     auto suffix=applicationKey.substr(publication.size());
     if (suffix.size()<22||suffix[20]!=':'||!hex(suffix.substr(0,20))) { return std::unexpected(Error::Malformed); }
+    const auto id=suffix.substr(0,20);
     suffix.remove_prefix(21);
     std::uint32_t version=0;
     const auto parsed=std::from_chars(suffix.data(),suffix.data()+suffix.size(),version);
     if (parsed.ec!=std::errc{}||parsed.ptr!=suffix.data()+suffix.size()||suffix.starts_with('0')||version>MaxVersion) {
       return std::unexpected(Error::Malformed);
     }
-    const auto fields=readPresenceFields(wire);
-    if (!fields) { return std::unexpected(fields.error()); }
-    if (fields->version!=version) { return std::unexpected(Error::Malformed); }
+    const auto record=readPresenceRecord(wire);
+    if (!record) { return std::unexpected(record.error()); }
+    if (record->find("x")) {
+      if (version!=1) { return std::unexpected(Error::Malformed); }
+      const auto nibble=[](char ch) { return ch<='9'?ch-'0':ch-'A'+10; };
+      SubscriptionAssociationHint hint;
+      hint.version=version;
+      for (std::size_t i=0;i<hint.shortId.size();++i) {
+        hint.shortId[i]=static_cast<char>(nibble(id[2*i])*16+nibble(id[2*i+1]));
+      }
+      const auto singleton=readSingletonSubscriptionFields(hint,record->root());
+      if (!singleton) { return std::unexpected(singleton.error()); }
+      if (!singleton->anonymous) { return std::unexpected(Error::Ineligible); }
+    } else {
+      const auto fields=readPresenceFields(record->root());
+      if (!fields) { return std::unexpected(fields.error()); }
+      if (fields->version!=version) { return std::unexpected(Error::Malformed); }
+    }
   } else { return std::unexpected(Error::Ineligible); }
   const auto key=sha1(applicationKey);
   if (!key) { return std::unexpected(Error::Crypto); }
@@ -638,7 +658,9 @@ DiscoveredSubscriptionPublication::DiscoveredSubscriptionPublication(
 std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError> DiscoveredSubscriptionPublication::parse(
     const SubscriptionAssociationHint& association,std::string_view publication) try {
   if (!association.version||association.version>MaxAssociationVersion) { return std::unexpected(Error::Malformed); }
-  const auto fields=readPresenceFields(publication);
+  const auto record=readPresenceRecord(publication);
+  if (!record) { return std::unexpected(record.error()); }
+  const auto fields=readPresenceFields(record->root());
   if (!fields) { return std::unexpected(fields.error()); }
   if (fields->version!=association.version||std::ranges::all_of(fields->hash,[](char value){return value==0;})) {
     return std::unexpected(Error::Malformed);

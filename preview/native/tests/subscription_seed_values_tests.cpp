@@ -99,6 +99,14 @@ void checkSingletonSubscriptionPublications() {
     const auto publication=search::readSingletonSubscriptionPublication(hint,wire);
     require(publication&&*publication==search::SingletonSubscriptionPublication{fixture.url,fixture.name,fixture.interval,fixture.anonymous,hint.shortId},
         "Read the actual Java singleton publication, including compression, routing and schedule");
+    const auto applicationKey=std::string("subscription:publish:")+fixture.sid+":1";
+    const auto key=search::subscriptionBridgeDhtKey(applicationKey,wire);
+    const auto expectedKey=search::subscriptionPublicationDhtKey(hint);
+    require(fixture.anonymous ? (key&&expectedKey&&*key==*expectedKey) : !key,
+        "Relay only the original anonymous singleton under its exact application key");
+    require(!search::subscriptionBridgeDhtKey("subscription:publish:00000000000000000000:1",wire)&&
+        !search::subscriptionBridgeDhtKey(std::string("subscription:publish:")+fixture.sid+":2",wire),
+        "Reject singleton relay under a substituted identity or version");
     const auto local=search::signSingletonSubscription(*publication,R"({"engine_id":3137409906,"schedule":{"interval":17}})");
     require(local&&local->shortId==hint.shortId&&
         search::verifySingletonSubscription(hint.shortId,local->definition,local->privateKey,fixture.anonymous),

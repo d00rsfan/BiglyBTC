@@ -168,8 +168,9 @@ private slots:
   QVERIFY(publication&&*publication&&(**publication).metainfo.presence);
   const auto& presence=*(**publication).metainfo.presence;
   nodes::NodeId key{};
-  const auto sha1=QCryptographicHash::hash(QByteArray::fromStdString(presence.applicationKey),QCryptographicHash::Sha1);
-  std::copy_n(reinterpret_cast<const std::uint8_t*>(sha1.data()),key.size(),key.begin());
+  const auto sha1=QCryptographicHash::hash(QByteArray::fromStdString(presence.applicationKey),QCryptographicHash::Sha1).toStdString();
+  QCOMPARE(sha1.size(),key.size());
+  std::ranges::copy(sha1,key.begin());
   const auto hash=(**publication).metainfo.publicationHash;
   const auto associationKey=search::subscriptionAssociationDhtKey(*core::TorrentHash::parse(client.common));
   QVERIFY(associationKey);
@@ -226,7 +227,7 @@ private slots:
   QCOMPARE(body->find("s")->bytes,std::string_view(presence.signature));
   const auto replicated=[&] {
    Wall clock;
-   const auto stored=peer.database->read(sha1.toStdString(),contact(peer.endpoint()),24,0,clock);
+   const auto stored=peer.database->read(sha1,contact(peer.endpoint()),24,0,clock);
    return stored&&*stored&&std::ranges::any_of((**stored).values,[&](const auto& value) {
     return value.bytes==*actual;
    });
@@ -267,8 +268,9 @@ private slots:
   QVERIFY(privatePublication&&*privatePublication&&(**privatePublication).metainfo.presence);
   const auto& anonymousSeed=(**privatePublication).metainfo;
   const auto anonymousKey=QCryptographicHash::hash(QByteArray::fromStdString(anonymousSeed.presence->applicationKey),
-      QCryptographicHash::Sha1);
-  std::copy_n(reinterpret_cast<const std::uint8_t*>(anonymousKey.data()),key.size(),key.begin());
+      QCryptographicHash::Sha1).toStdString();
+  QCOMPARE(anonymousKey.size(),key.size());
+  std::ranges::copy(anonymousKey,key.begin());
   client.service->updateSubscriptionCatalog(std::span{&anonymousSeed.publicationHash,1},{},1000);
   QTest::qWait(2200);
   const auto notPublic=readPresence();
@@ -321,6 +323,22 @@ private slots:
   QTRY_VERIFY_WITH_TIMEOUT(relay(seed->presence->applicationKey,*version),2500);
   const std::string_view versionKey(seed->presence->dhtKey.data(),seed->presence->dhtKey.size());
   QTRY_VERIFY_WITH_TIMEOUT(contains(versionKey,*version),8000);
+
+  const std::string feed="http://singletontest.i2p/releases.rss";
+  const auto singletonId=QCryptographicHash::hash(QByteArray::fromStdString(feed),QCryptographicHash::Sha1).first(10);
+  const auto singletonKey="subscription:publish:"+singletonId.toHex().toUpper().toStdString()+":1";
+  lt::entry content;
+  content["v"]=1;
+  content["x"]["a"]=1;
+  content["x"]["key"]=feed;
+  content["x"]["name"]="Release feed";
+  const auto singletonWire=std::string(1,'\0')+bytes(content);
+  const auto singletonDigest=QCryptographicHash::hash(QByteArray::fromStdString(singletonKey),QCryptographicHash::Sha1);
+  content["x"]["a"]=0;
+  QVERIFY(!relay(singletonKey,std::string(1,'\0')+bytes(content)));
+  QVERIFY(relay(singletonKey,singletonWire));
+  QTRY_VERIFY_WITH_TIMEOUT(contains({singletonDigest.constData(),static_cast<std::size_t>(singletonDigest.size())},
+      singletonWire),8000);
 
   search::SubscriptionAssociationHint hint;
   hint.shortId.fill(0x43);
