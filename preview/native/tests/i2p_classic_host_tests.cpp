@@ -68,6 +68,7 @@ private slots:
     QTest::newRow("Public-and-I2P")<<QByteArray("l3:I2P6:Publice")<<false<<0;
     QTest::newRow("Public-singleton")<<QByteArray("l6:Publice")<<true<<0;
     QTest::newRow("Public-body")<<QByteArray("l6:Publice")<<false<<1;
+    QTest::newRow("Public-body-advertised-peer")<<QByteArray("l6:Publice")<<false<<2;
     QTest::newRow("Public-body-disabled")<<QByteArray("l6:Publice")<<false<<-1;
   }
   void findsPublicSubscriptionForStoppedTorrent() {
@@ -133,6 +134,7 @@ private slots:
     publicDht.serve(*area.lease,*seed,std::pair{area.hash,association},singletonWire);
     namespace lt=libtorrent;
     QTemporaryDir seeding;
+    QTcpServer metainfoOnly;
     std::unique_ptr<lt::session> seeder;
     if (bodyDownload>0) {
       QVERIFY(seeding.isValid());
@@ -144,7 +146,10 @@ private slots:
       }
       profile::write(std::filesystem::path(seeding.path().toStdU16String())/seed->fileName,body);
       lt::settings_pack network;
-      network.set_str(lt::settings_pack::listen_interfaces,"127.122.31.1:"+std::to_string(publicDht.port()));
+      const bool alternateBodyPeer=bodyDownload==2;
+      if (alternateBodyPeer) { QVERIFY(metainfoOnly.listen(QHostAddress("127.122.31.1"),publicDht.port())); }
+      network.set_str(lt::settings_pack::listen_interfaces,
+          "127.122.31.1:"+std::to_string(alternateBodyPeer?0:publicDht.port()));
       network.set_str(lt::settings_pack::outgoing_interfaces,"127.122.31.1");
       for (auto flag:{lt::settings_pack::enable_dht,lt::settings_pack::enable_lsd,lt::settings_pack::enable_upnp,
           lt::settings_pack::enable_natpmp}) { network.set_bool(flag,false); }
@@ -156,7 +161,11 @@ private slots:
       parameters.flags|=lt::torrent_flags::override_trackers|lt::torrent_flags::disable_dht|lt::torrent_flags::disable_pex;
       auto torrent=seeder->add_torrent(std::move(parameters),error);
       QVERIFY(!error&&torrent.is_valid());
-      QTRY_VERIFY_WITH_TIMEOUT(seeder->listen_port()==publicDht.port()&&torrent.status({}).is_seeding,7000);
+      QTRY_VERIFY_WITH_TIMEOUT(seeder->listen_port()&&torrent.status({}).is_seeding,7000);
+      if (alternateBodyPeer) {
+        QVERIFY(seeder->listen_port()!=publicDht.port());
+        QVERIFY(publicDht.advertiseBody(seeder->listen_port()));
+      } else { QCOMPARE(seeder->listen_port(),publicDht.port()); }
     }
     area.lease.reset();
     tcp.close();

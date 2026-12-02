@@ -267,7 +267,7 @@ public:
   bool refreshPublicSubscriptionSeeds(std::span<const SubscriptionSeedHash>, const SubscriptionSeedResolver&);
   std::expected<void,storage::Error> downloadPublicSubscription(const storage::ProfileLease&,
       const search::DiscoveredSubscriptionPublication&,std::string metainfo,const core::SharedUdpEndpoint& contributor,
-      std::stop_token,std::chrono::steady_clock::time_point deadline);
+      std::stop_token,std::chrono::steady_clock::time_point deadline,std::span<const AzureusPeer> peers = {});
   std::optional<std::expected<std::string,storage::Error>> takePublicSubscriptionPayload();
   void cancelPublicSubscriptionDownload();
   std::vector<core::TorrentHash> selectRestoredDownloads(std::vector<ExternalQueueRow>);

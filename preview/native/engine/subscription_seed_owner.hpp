@@ -64,12 +64,14 @@ class PublicSubscriptionDownload {
 public:
   using Clock=std::chrono::steady_clock;
   using Result=std::expected<std::string,storage::Error>;
+  struct Peer { libtorrent::tcp::endpoint endpoint; bool crypto; };
+  static constexpr std::size_t MaximumPeers=8;
   PublicSubscriptionDownload();
   ~PublicSubscriptionDownload();
   bool occupied() const noexcept { return bool(transfer_); }
   bool active() const noexcept;
   std::expected<void,storage::Error> start(libtorrent::session&,MetadataDiskPolicy&,const std::filesystem::path& slot,
-      const search::DiscoveredSubscriptionPublication&,std::string metainfo,libtorrent::tcp::endpoint peer,
+      const search::DiscoveredSubscriptionPublication&,std::string metainfo,std::vector<Peer>,
       std::stop_token,Clock::time_point deadline);
   void advance(libtorrent::session&,MetadataDiskPolicy&);
   void readPiece(libtorrent::session&,MetadataDiskPolicy&,const libtorrent::read_piece_alert&);

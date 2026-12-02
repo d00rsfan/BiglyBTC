@@ -3826,7 +3826,8 @@ bool PersistentSession::refreshPublicSubscriptionSeeds(std::span<const Subscript
 }
 std::expected<void,storage::Error> PersistentSession::downloadPublicSubscription(const storage::ProfileLease& lease,
     const search::DiscoveredSubscriptionPublication& publication,std::string metainfo,
-    const core::SharedUdpEndpoint& contributor,std::stop_token receiver,Clock::time_point deadline) try {
+    const core::SharedUdpEndpoint& contributor,std::stop_token receiver,Clock::time_point deadline,
+    std::span<const AzureusPeer> peers) try {
   using Code=storage::ErrorCode;
   if (!managedAvailable()||impl_->call||impl_->closingAdmission||impl_->tagRateProblem||!impl_->azureusEnabled||
       !impl_->session||!impl_->network||impl_->network->mode!=NetworkMode::Normal||!impl_->network->outgoingTcp||
@@ -3837,21 +3838,35 @@ std::expected<void,storage::Error> PersistentSession::downloadPublicSubscription
   if (!lease.valid()||!stamp||!impl_->profileBound||stamp->device!=impl_->profileDevice||stamp->inode!=impl_->profileInode) {
     return std::unexpected(storage::Error{Code::Conflict,"The Public subscription download profile changed"});
   }
-  lt::address address;
-  if (contributor.length==4) {
-    lt::address_v4::bytes_type bytes{};
-    std::copy_n(contributor.address.begin(),4,bytes.begin());
-    address=lt::address_v4(bytes);
-  } else if (contributor.length==16&&impl_->network->ipv6) {
-    lt::address_v6::bytes_type bytes{};
-    std::copy_n(contributor.address.begin(),16,bytes.begin());
-    address=lt::address_v6(bytes);
-  } else {
-    return std::unexpected(storage::Error{Code::Unsupported,"Subscription contributor address is unavailable on this binding"});
+  const auto endpointFor=[&](const core::SharedUdpEndpoint& peer)->std::optional<lt::tcp::endpoint> {
+    if (!peer.port) { return {}; }
+    lt::address address;
+    if (peer.length==4) {
+      lt::address_v4::bytes_type bytes{};
+      std::copy_n(peer.address.begin(),bytes.size(),bytes.begin());
+      address=lt::address_v4(bytes);
+    } else if (peer.length==16&&impl_->network->ipv6) {
+      lt::address_v6::bytes_type bytes{};
+      std::copy_n(peer.address.begin(),bytes.size(),bytes.begin());
+      address=lt::address_v6(bytes);
+    } else { return {}; }
+    if (impl_->azureusOwned?!address.is_loopback():
+        !core::azureusPublicAddress(std::span(peer.address).first(peer.length))) { return {}; }
+    return lt::tcp::endpoint(address,peer.port);
+  };
+  std::vector<detail::PublicSubscriptionDownload::Peer> candidates;
+  if (const auto initial=endpointFor(contributor)) { candidates.push_back({*initial,false}); }
+  for (const auto& peer:peers.first(std::min(peers.size(),MaximumAzureusPeerHints))) {
+    if (const auto endpoint=endpointFor(peer.tcp)) {
+      const auto existing=std::ranges::find(candidates,*endpoint,&detail::PublicSubscriptionDownload::Peer::endpoint);
+      if (existing!=candidates.end()) { existing->crypto|=peer.crypto; }
+      else if (candidates.size()<detail::PublicSubscriptionDownload::MaximumPeers) {
+        candidates.push_back({*endpoint,peer.crypto});
+      }
+    }
   }
-  if (impl_->azureusOwned?!address.is_loopback():
-      !core::azureusPublicAddress(std::span(contributor.address).first(contributor.length))) {
-    return std::unexpected(storage::Error{Code::Unsupported,"Subscription contributor is outside the Public route"});
+  if (candidates.empty()) {
+    return std::unexpected(storage::Error{Code::Unsupported,"Subscription peers are unavailable on this Public route"});
   }
   const auto profile=storage::detail::stateDirectoryPath(lease.directoryHandle());
   if (!profile||impl_->subscriptionDownloadSequence==UINT64_MAX) {
@@ -3859,7 +3874,7 @@ std::expected<void,storage::Error> PersistentSession::downloadPublicSubscription
   }
   const auto slot=*profile/(".BiglyBTC-subscription-download-"+std::to_string(++impl_->subscriptionDownloadSequence));
   auto started=impl_->subscriptionDownload.start(*impl_->session,*impl_->diskPolicy,slot,publication,std::move(metainfo),
-      lt::tcp::endpoint(address,contributor.port),receiver,deadline);
+      std::move(candidates),receiver,deadline);
   if (started) { impl_->refreshDormantListener(); }
   return started;
 } catch (...) {

@@ -24,6 +24,7 @@ namespace biglybtc::app {
 struct SubscriptionMetainfo {
  std::string bytes;
  core::SharedUdpEndpoint contributor;
+ std::vector<engine::AzureusPeer> peers;
 };
 using SubscriptionPublication=std::variant<search::DiscoveredSubscriptionPublication,search::SingletonSubscriptionPublication>;
 struct ChatViewTarget {std::uint64_t generation=0,epoch=0,view=0;};

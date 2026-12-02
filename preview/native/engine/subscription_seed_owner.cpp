@@ -7,6 +7,7 @@
 
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/peer_info.hpp>
+#include <libtorrent/pex_flags.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_status.hpp>
@@ -209,7 +210,7 @@ void SubscriptionSeedOwner::refresh(lt::session& session, MetadataDiskPolicy& di
 struct PublicSubscriptionDownload::Transfer {
   search::DiscoveredSubscriptionPublication publication;
   std::filesystem::path slot;
-  lt::tcp::endpoint peer;
+  std::vector<Peer> peers;
   std::stop_token receiver;
   Clock::time_point deadline,nextPeer{};
   PreparedSubscriptionTorrent prepared;
@@ -226,20 +227,22 @@ bool PublicSubscriptionDownload::active() const noexcept { return transfer_&&!tr
 
 std::expected<void,storage::Error> PublicSubscriptionDownload::start(lt::session& session,MetadataDiskPolicy& disks,
     const std::filesystem::path& slot,const search::DiscoveredSubscriptionPublication& publication,
-    std::string metainfo,lt::tcp::endpoint peer,std::stop_token receiver,Clock::time_point deadline) {
+    std::string metainfo,std::vector<Peer> peers,std::stop_token receiver,Clock::time_point deadline) {
   using Code=storage::ErrorCode;
   if (occupied()) { return std::unexpected(storage::Error{Code::Busy,"Another Public subscription download is in progress"}); }
   if (!receiver.stop_possible()||receiver.stop_requested()||Clock::now()>=deadline) {
     return std::unexpected(storage::Error{Code::Cancelled,"The subscription lookup was cancelled"});
   }
-  if (!peer.port()) { return std::unexpected(storage::Error{Code::InvalidFormat,"Missing subscription contributor port"}); }
+  if (peers.empty()||peers.size()>MaximumPeers) {
+    return std::unexpected(storage::Error{Code::InvalidFormat,"Invalid subscription peer count"});
+  }
   const auto validated=publication.validateMetainfo(std::move(metainfo));
   if (!validated) { return std::unexpected(storage::Error{Code::InvalidFormat,"Invalid discovered subscription metainfo"}); }
   const lt::sha1_hash identity(lt::span<const char>{publication.hash()});
   if (session.find_torrent(identity).is_valid()) {
     return std::unexpected(storage::Error{Code::Conflict,"The subscription torrent already has an owner"});
   }
-  auto candidate=std::make_unique<Transfer>(Transfer{publication,slot,peer,receiver,deadline,{}, {},{}, {},{},{}});
+  auto candidate=std::make_unique<Transfer>(Transfer{publication,slot,std::move(peers),receiver,deadline,{},{},{},{},{},{}});
   auto prepared=prepareSubscriptionUpgradeTorrent(identity,*validated,slot,disks);
   if (!prepared) { return std::unexpected(storage::Error{Code::Io,"Cannot reserve storage for the subscription definition"}); }
   candidate->prepared=std::move(*prepared);
@@ -293,7 +296,9 @@ void PublicSubscriptionDownload::advance(lt::session& session,MetadataDiskPolicy
     transfer.pieces.resize(static_cast<std::size_t>(metadata.num_pieces()));
     for (int index=0;index<metadata.num_pieces();++index) { transfer.handle.read_piece(lt::piece_index_t{index}); }
   } else if (now>=transfer.nextPeer) {
-    transfer.handle.connect_peer(transfer.peer,lt::peer_info::dht);
+    for (const auto& peer:transfer.peers) {
+      transfer.handle.connect_peer(peer.endpoint,lt::peer_info::dht,peer.crypto?lt::pex_encryption:lt::pex_flags_t{});
+    }
     transfer.nextPeer=now+5s;
   }
 }

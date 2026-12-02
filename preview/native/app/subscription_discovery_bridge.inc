@@ -342,7 +342,7 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
           const bool started=anonymous ?
               bool(host.i2p->downloadDiscoveredSubscription(job.associationRequest,*job.publication,std::move(verified.bytes))) :
               host.engine&&bool(host.engine->downloadPublicSubscription(host.lease,*job.publication,std::move(verified.bytes),
-                  verified.contributor,job.command.receiver->get_token(),job.deadline));
+                  verified.contributor,job.command.receiver->get_token(),job.deadline,verified.peers));
           if (started) {
             job.bodyRequested=true;
             job.stage=Stage::Body;

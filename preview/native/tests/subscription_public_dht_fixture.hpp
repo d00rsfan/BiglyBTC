@@ -41,8 +41,8 @@ public:
     auto router=services::azureus_router::RouterOwner::create(local.id);
     auto created=db::Owner::create();
     require(router&&created&&(*created)->bindLocal(local),"Initialize the Public publication store");
-    std::shared_ptr<db::Owner> database=std::move(*created);
-    require(actor_->serveDatabase(std::move(*router),database,[]{ return true; },
+    database_=std::move(*created);
+    require(actor_->serveDatabase(std::move(*router),database_,[]{ return true; },
         [](auto ready){ ready(true);return true; }).has_value(),"Serve real Azureus UDP queries");
     require(actor_->setLocalReadPreflight([this](std::string key,auto ready) {
       lookups.push_back(std::move(key));
@@ -53,19 +53,17 @@ public:
     const auto publication=encodeSubscriptionPresence(*seed.presence,123);
     publicationKey.assign(seed.presence->dhtKey.data(),seed.presence->dhtKey.size());
     metainfoKey.assign(seed.lookupKey.data(),seed.lookupKey.size());
-    struct Wall final:db::lifecycle::WallClock {
-      std::int64_t nowMilliseconds() noexcept override { return QDateTime::currentMSecsSinceEpoch(); }
-    } wall;
-    require(publication&&database->putLocal(publicationKey,*publication,1,wall)&&
-        database->putLocal(metainfoKey,"subscription seed contact",0,wall),"Publish only the fixture definition");
+    Wall wall;
+    require(publication&&database_->putLocal(publicationKey,*publication,1,wall)&&
+        database_->putLocal(metainfoKey,"subscription seed contact",0,wall),"Publish only the fixture definition");
     if (association) {
       const auto key=subscriptionAssociationDhtKey(association->first);
       const auto hint=encodeSubscriptionAssociationHint(association->second);
-      require(key&&hint&&database->putLocal({key->data(),key->size()},{hint->data(),hint->size()},1,wall),
+      require(key&&hint&&database_->putLocal({key->data(),key->size()},{hint->data(),hint->size()},1,wall),
           "Publish the selected torrent's association");
       if (singleton) {
         const auto publicationKey=subscriptionPublicationDhtKey(association->second);
-        require(publicationKey&&database->putLocal({publicationKey->data(),publicationKey->size()},*singleton,1,wall),
+        require(publicationKey&&database_->putLocal({publicationKey->data(),publicationKey->size()},*singleton,1,wall),
             "Publish the singleton under the selected subscription key");
       }
     }
@@ -88,12 +86,23 @@ public:
 
   quint16 port() const { return actor_->endpoint().port; }
 
+  bool advertiseBody(quint16 tcpPort) {
+    namespace db=services::azureus_db_runtime;
+    Wall wall;
+    return bool(database_->putLocal(metainfoKey,engine::encodeAzureusPeer(tcpPort,port(),port(),false),
+        1,wall,db::LocalPublicationFlags::Seeding));
+  }
+
   std::string publicationKey,metainfoKey;
   std::vector<std::string> lookups;
   QString failure;
   unsigned reads=0;
 
 private:
+  struct Wall final:services::azureus_db_runtime::lifecycle::WallClock {
+    std::int64_t nowMilliseconds() noexcept override { return QDateTime::currentMSecsSinceEpoch(); }
+  };
+  std::shared_ptr<services::azureus_db_runtime::Owner> database_;
   std::unique_ptr<services::azureus_udp::OwnedPingTransport> actor_;
 };
 

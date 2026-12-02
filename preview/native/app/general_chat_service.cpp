@@ -556,6 +556,7 @@ class Owner final:public QObject {
   bool needsPump=true;
   bool readingMetainfo=false;
   std::deque<nodes::Contact> contributors;
+  std::vector<engine::AzureusPeer> peers;
   std::optional<udp::Ticket> transfer;
  };
  std::shared_ptr<SubscriptionLookup> subscriptionLookup_;

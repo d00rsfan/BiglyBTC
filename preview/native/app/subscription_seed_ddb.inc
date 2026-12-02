@@ -283,6 +283,12 @@ void Owner::collectSubscriptionContributors(SubscriptionLookup& job) const {
   if (std::ranges::find(job.contributors,contributor.address,&nodes::Contact::address)==job.contributors.end()) {
    job.contributors.push_back(contributor);
   }
+  if (job.peers.size()<engine::MaximumAzureusPeerHints) {
+   const auto advertised=engine::decodeAzureusPeer(value.value.bytes,value.value.flags,endpoint(peer),owned_);
+   if (advertised&&std::ranges::find(job.peers,advertised->tcp,&engine::AzureusPeer::tcp)==job.peers.end()) {
+    job.peers.push_back(*advertised);
+   }
+  }
  }
 }
 
@@ -304,7 +310,7 @@ void Owner::readSubscriptionMetainfo(const std::shared_ptr<SubscriptionLookup>& 
     const auto& publication=std::get<search::DiscoveredSubscriptionPublication>(job->request->input);
     auto metainfo=publication.openMetainfo(*completed);
     if (metainfo) {
-     finishSubscriptionLookup(job,SubscriptionMetainfo{std::move(*metainfo),endpoint(peer)});
+     finishSubscriptionLookup(job,SubscriptionMetainfo{std::move(*metainfo),endpoint(peer),std::move(job->peers)});
      return;
     }
    }
