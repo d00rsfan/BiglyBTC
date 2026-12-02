@@ -38,6 +38,7 @@ struct SubscriptionSeedPublication {
   std::string wire;
   std::int32_t version=0;
   std::string applicationKey{};
+  std::string publicKey{};
   bool operator==(const SubscriptionSeedPublication&) const=default;
 };
 

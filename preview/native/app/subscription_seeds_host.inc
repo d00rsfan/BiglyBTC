@@ -90,7 +90,7 @@
         auto wire=search::encodeSubscriptionPresence(presence,nonce);
         if (wire) {
           source.presence=engine::SubscriptionSeedPublication{presence.dhtKey,std::move(*wire),
-              static_cast<std::int32_t>(presence.version),presence.applicationKey};
+              static_cast<std::int32_t>(presence.version),presence.applicationKey,std::move(checked.publicKey)};
           for (auto& record:checked.associations) {
             source.associations.push_back({record.dhtKey,{record.value.begin(),record.value.end()},
                 static_cast<std::int32_t>(presence.version),std::move(record.applicationKey)});

@@ -121,6 +121,7 @@ struct Bridge::Impl {
   std::unique_ptr<dht::Actor> discovery;std::vector<Discovery> discoveries;
   std::optional<std::uint64_t> discoveryAdmission;std::uint64_t discoveryOperation=0;
   std::optional<dht::Id> publishingVersion;
+  bool versionStoring=false,versionPrecious=false;
   struct UpgradeSource {
     std::shared_ptr<SubscriptionSource> subscription;
     std::shared_ptr<const engine::SubscriptionSeedUpgradeProbe> definition;
@@ -609,7 +610,9 @@ struct Bridge::Impl {
             currentPublication(associationPublication->source)) {
           return dhtValue(*associationPublication->source.record);
         }
-        return readSubscriptionPresence(key);
+        auto presence=readSubscriptionPresence(key);
+        if (presence&&publishingVersion==key&&versionStoring&&versionPrecious) { presence->flags|=0x0020; }
+        return presence;
       })) {
         retryPublisher();return;
       }
@@ -718,11 +721,34 @@ struct Bridge::Impl {
       }
       else if (publishingVersion) {
         const auto value=publisher.actor->observation();
-        if(value.operation!=discoveryOperation||value.target!=*publishingVersion||now>=job->end
-            ||value.phase!=dht::Phase::Running) {
-          if (value.phase==dht::Phase::Running) { publisher.actor->cancel(discoveryOperation); }
-          job->nextPresence=now+(value.announced?std::chrono::minutes(10):std::chrono::minutes(1));
-          beginMixedRelay({job->admission,{},subscriptionPresence(*job)},*publishingVersion,now);
+        if (value.operation!=discoveryOperation||value.target!=*publishingVersion||now>=job->end) {
+          job->nextPresence=now+std::chrono::minutes(1);
+          cancelDiscoveryOperation();
+        } else if (value.phase!=dht::Phase::Running) {
+          const auto presence=subscriptionPresence(*job);
+          if (!versionStoring&&presence&&(value.phase==dht::Phase::Complete||value.phase==dht::Phase::TimedOut)) {
+            const auto hits=std::ranges::count_if(value.azureusValues,[&](const auto& entry) {
+              const std::string_view wire(reinterpret_cast<const char*>(entry.bytes.data()),entry.bytes.size());
+              return presence->publicKey.empty()?search::canDecodeSubscriptionPresence(wire):
+                  bool(search::verifySubscriptionPresence(wire,presence->publicKey,static_cast<std::uint32_t>(presence->version)));
+            });
+            if (value.azureusDiversified||hits>=10) {
+              job->nextPresence=now+std::chrono::minutes(10);
+              finishDiscovery();
+              return;
+            }
+            versionStoring=true;
+            versionPrecious=hits<3;
+            const auto store=publisher.actor->publishAzureusValue(*publishingVersion,{12,0},120000);
+            if (store) {
+              discoveryOperation=*store;
+              job->end=now+std::chrono::seconds(150);
+              return;
+            }
+            versionStoring=false;
+          }
+          job->nextPresence=now+(versionStoring&&value.announced?std::chrono::minutes(10):std::chrono::minutes(1));
+          if (versionStoring&&value.announced) { beginMixedRelay({job->admission,{},presence},*publishingVersion,now); }
           finishDiscovery();
         }
       }
@@ -765,10 +791,10 @@ struct Bridge::Impl {
           job->nextPresence=now+(starting?std::chrono::seconds(1):std::chrono::seconds(30));
           return;
         }
-        auto operation=publish?publisher.actor->publishAzureusValue(*job->versionKey,{12,0},120000)
+        auto operation=publish?publisher.actor->lookupAzureusValues(*job->versionKey,{24,0,true},120000)
             :discovery->announceSelf(job->wire,job->seeding,120000);
         if(operation){
-          if (publish) { publishingVersion=job->versionKey; }
+          if (publish) { publishingVersion=job->versionKey;versionStoring=false;versionPrecious=false; }
           discoveryAdmission=job->admission;discoveryOperation=*operation;job->end=now+std::chrono::seconds(150);job->delivered.clear();
         } else {
           (publish?job->nextPresence:job->next)=now+std::chrono::seconds(30);

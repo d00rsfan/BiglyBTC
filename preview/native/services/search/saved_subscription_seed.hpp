@@ -38,6 +38,7 @@ struct PreparedSubscriptionSeed {
   bool ddbTransferAllowed=false;
   std::optional<SavedSubscriptionUpgradeProbe> upgrade{};
   std::vector<SavedSubscriptionAssociationPublication> associations{};
+  std::string publicKey{};
 };
 
 struct SavedSubscriptionSeedCandidate {

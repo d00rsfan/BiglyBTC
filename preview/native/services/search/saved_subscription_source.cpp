@@ -729,7 +729,7 @@ std::expected<std::optional<PreparedSubscriptionSeed>,SavedRssSourceError> resol
   if(!*checked) { return std::optional<PreparedSubscriptionSeed>{}; }
   return std::optional{PreparedSubscriptionSeed{
       std::move((**checked).metainfo),std::move(directory),std::move(directoryHandle),ddbTransferAllowed,
-      std::move(upgrade),std::move(associations)}};
+      std::move(upgrade),std::move(associations),std::move((**checked).publicKey)}};
 }
 
 struct SavedSubscriptionSourceSnapshot::Impl {

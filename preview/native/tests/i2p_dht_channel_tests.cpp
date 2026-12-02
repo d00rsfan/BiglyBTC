@@ -101,7 +101,7 @@ class DhtChannelTests final:public QObject {
         auto wire=search::encodeSubscriptionPresence(presence,-315);
         if (wire) {
           result.presence=engine::SubscriptionSeedPublication{presence.dhtKey,std::move(*wire),
-              static_cast<std::int32_t>(presence.version),presence.applicationKey};
+              static_cast<std::int32_t>(presence.version),presence.applicationKey,std::move(checked.publicKey)};
           for (auto& association:checked.associations) {
             result.associations.push_back({association.dhtKey,{association.value.begin(),association.value.end()},
                 static_cast<std::int32_t>(presence.version),std::move(association.applicationKey)});
@@ -674,6 +674,9 @@ private slots:
     QTest::newRow("suppress-repeated-association") << false << false << false << 6;
     QTest::newRow("publish-without-lightweight-seeding") << false << false << false << 7;
     QTest::newRow("publish-singleton-and-relay") << false << false << false << 8;
+    QTest::newRow("three-existing-versions") << false << false << false << 9;
+    QTest::newRow("ten-existing-versions") << false << false << false << 10;
+    QTest::newRow("invalid-existing-versions") << false << false << false << 11;
   }
   void actualSignedPrivateSeed() {
     QFETCH(bool,withdraw);
@@ -717,7 +720,7 @@ private slots:
     }
     const auto hash=original::core::TorrentHash::parse(key);
     QVERIFY(hash&&registry);
-    if (publication>=5) {
+    if (publication>=5&&publication<=8) {
       const auto* rows=registry->find("subs");
       QVERIFY(rows&&rows->children.size()==1);
       auto associated=original::core::Document::parse(original::core::encodeValue(rows->children.front()).value());
@@ -742,7 +745,7 @@ private slots:
     QVERIFY(mixedRemote);
     const auto mixedContact=seedContact(*mixedRemote);
     QVERIFY(mixedContact);
-    registerSeedOwner(router,**owner,*contact,publication>=3?&*mixedContact:nullptr);
+    registerSeedOwner(router,**owner,*contact,publication>=3&&publication<=8?&*mixedContact:nullptr);
     QVERIFY(router.registeredDestination&&router.registeredDestination->hash!=mixedContact->hash);
     QVERIFY(!(*owner)->subscriptionSeedLoaded(*hash));
     std::optional<d::Message> query;
@@ -859,7 +862,7 @@ private slots:
           const auto decoded=d::decode(signedData->payload);
           return decoded?std::optional(*decoded):std::nullopt;
         };
-        if (publication>=5&&!singleton) {
+        if (publication>=5&&publication<=8&&!singleton) {
           // Leave the primary session's association upgrade lookup pending
           // while the transient session publishes both of its own records.
           QTRY_VERIFY_WITH_TIMEOUT(router.next(),5000);
@@ -873,21 +876,46 @@ private slots:
           QVERIFY(probe&&probe->method==d::Method::AzureusFindValue);
         }
         QTRY_VERIFY_WITH_TIMEOUT(publisher.next(),5000);
-        const auto find=takeSigned(*contact);
-        QVERIFY(find&&find->azureus&&find->method==d::Method::AzureusFindValue);
-        const auto* requested=std::get_if<d::AzureusFindValue>(&find->azureus->payload);
-        QVERIFY(requested&&requested->maximum==12&&requested->flags==0);
+        const auto probe=takeSigned(*contact);
+        QVERIFY(probe&&probe->azureus&&probe->method==d::Method::AzureusFindValue);
+        const auto* requested=std::get_if<d::AzureusFindValue>(&probe->azureus->payload);
+        QVERIFY(requested&&requested->maximum==24&&requested->flags==0);
         if (query) { QVERIFY(requested->key!=query->target); }
         if (publication==2) { replaceSubscriptionRows(*profile.lease,"le"); }
-        ack.transaction=find->transaction;
+        ack.transaction=probe->transaction;
         ack.method=d::Method::AzureusFindValue;
         ack.token={1,9,0xff,2,5,7,8,3};
         ack.azureus=d::AzureusMessage{71,0,std::vector<d::AzureusContact>{}};
-        replyToSeed(publisher,23,ack,publisherPort);
-        if (publication==2) {
+        if (publication>=9) {
+          const auto seed=search::makeSubscriptionSeed(registry->find("subs")->children.front(),body,1000);
+          QVERIFY(seed&&seed->presence);
+          auto checked=*seed->presence;
+          if (publication==11) { checked.signature.back()^=0x01; }
+          d::AzureusValueHit hits;
+          for (int index=0;index<(publication==9?3:10);++index) {
+            const auto wire=search::encodeSubscriptionPresence(checked,index);
+            QVERIFY(wire);
+            d::AzureusValue value;
+            value.version=1;
+            value.flags=16;
+            value.bytes.assign(wire->begin(),wire->end());
+            hits.values.push_back(std::move(value));
+          }
+          ack.azureus->payload=std::move(hits);
+        }
+        replyToSeed(publisher,22,ack,publisherPort);
+        if (publication==2||publication==10) {
           QTest::qWait(1200);
           QVERIFY(!publisher.next());
         } else {
+          QTRY_VERIFY_WITH_TIMEOUT(publisher.next(),5000);
+          const auto find=takeSigned(*contact);
+          QVERIFY(find&&find->azureus&&find->method==d::Method::AzureusFindValue);
+          const auto* target=std::get_if<d::AzureusFindValue>(&find->azureus->payload);
+          QVERIFY(target&&target->maximum==12&&target->flags==0&&target->key==requested->key);
+          ack.transaction=find->transaction;
+          ack.azureus->payload=std::vector<d::AzureusContact>{};
+          replyToSeed(publisher,23,ack,publisherPort);
           QTRY_VERIFY_WITH_TIMEOUT(publisher.next(),5000);
           const auto store=takeSigned(*contact);
           QVERIFY(store&&store->method==d::Method::AzureusStore&&store->azureus&&store->token==ack.token);
@@ -896,7 +924,7 @@ private slots:
           const auto& entry=records->entries.front();
           QVERIFY(entry.key==requested->key&&entry.values.size()==1);
           const auto& value=entry.values.front();
-          QVERIFY(!value.origin&&value.flags==16);
+          QVERIFY(!value.origin&&value.flags==(publication==9?16:48));
           const auto saved=original::core::Document::parse(std::string(source->find("config")->bytes));
           QVERIFY(saved&&saved->find("subs")&&saved->find("subs")->children.size()==1);
           const auto* publicKey=saved->find("subs")->children.front().find("public_key");
@@ -932,7 +960,8 @@ private slots:
           const auto relayToMixed=[&](const d::Id& dhtKey,const i2p::Bytes& wire,
               std::string_view applicationKey,bool withdrawMapping,std::uint32_t replyId) {
             publisherPort=0;
-            QTRY_VERIFY_WITH_TIMEOUT(publisher.next(),5000);
+            QTRY_VERIFY2_WITH_TIMEOUT(publisher.next(),QByteArray(reinterpret_cast<const char*>(dhtKey.data()),
+                static_cast<qsizetype>(dhtKey.size())).toHex().constData(),6000);
             const auto mixedFind=takeSigned(*mixedContact);
             QVERIFY(mixedFind&&mixedFind->method==d::Method::AzureusFindValue&&mixedFind->azureus);
             const auto* requestedMixed=std::get_if<d::AzureusFindValue>(&mixedFind->azureus->payload);
@@ -986,11 +1015,11 @@ private slots:
               inbound(publisher,replyId+2,*datagram,true);
             }
           };
-          if (publication>=3) {
+          if (publication>=3&&publication<=8) {
             relayToMixed(entry.key,value.bytes,applicationKey,publication==4,25);
             if (QTest::currentTestFailed()) { return; }
           }
-          if (publication>=5) {
+          if (publication>=5&&publication<=8) {
             const auto expectedKey=biglybtc::search::subscriptionAssociationKey(profile.hash);
             QVERIFY(expectedKey);
             d::Id associationKey;
