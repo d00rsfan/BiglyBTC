@@ -46,6 +46,7 @@ constexpr std::string_view TagMoveJournalPrefix = "d6:schema27:BiglyBTC.ArchiveT
 constexpr std::string_view MetainfoTagMoveJournalPrefix = "d6:schema27:BiglyBTC.ArchiveTagMoves.V2";
 constexpr std::string_view FileActionJournalPrefix = "d6:schema27:BiglyBTC.ArchiveTagMoves.V3";
 constexpr std::string_view FilePathJournalPrefix = "d6:schema27:BiglyBTC.ArchiveTagMoves.V4";
+constexpr std::string_view MetainfoRenameJournalPrefix = "d6:schema27:BiglyBTC.ArchiveTagMoves.V5";
 
 void require(bool condition, ErrorCode code, const char* message) {
   if (!condition) { throw Error{code, message}; }
@@ -151,6 +152,10 @@ bool hasFilePathActions(const std::vector<ArchivePostRestoreAction>& moves) {
   return std::ranges::any_of(moves, [](const auto& step) { return std::holds_alternative<ArchiveFilePathAction>(step); });
 }
 
+bool hasMetainfoRenames(const std::vector<ArchivePostRestoreAction>& moves) {
+  return std::ranges::any_of(moves, [](const auto& step) { return std::holds_alternative<ArchiveMetainfoRename>(step); });
+}
+
 std::string encodeTagMoves(const std::vector<ArchivePostRestoreAction>& moves) {
   std::string out = "l";
   for (const auto& step : moves) {
@@ -160,6 +165,10 @@ std::string encodeTagMoves(const std::vector<ArchivePostRestoreAction>& moves) {
     }
     if (const auto* file = std::get_if<ArchiveFilePathAction>(&step)) {
       out += "d11:destination" + bytes(file->destination) + "5:indexi" + std::to_string(file->index) + "ee";
+      continue;
+    }
+    if (const auto* rename=std::get_if<ArchiveMetainfoRename>(&step)) {
+      out+="d12:metainfoName"+bytes(rename->stem)+'e';
       continue;
     }
     const auto& file = std::get<ArchiveFileAction>(step);
@@ -177,6 +186,12 @@ std::vector<ArchivePostRestoreAction> decodeTagMoves(const Node& root) {
   std::vector<ArchivePostRestoreAction> steps;
   steps.reserve(moves->children.size());
   for (const auto& move : moves->children) {
+    if (const auto* name=move.find("metainfoName")) {
+      require(move.children.size()==2&&name->type==Node::Type::Bytes&&!name->bytes.empty()&&name->bytes.size()<=255,
+          ErrorCode::InvalidFormat,"Invalid archive metainfo name");
+      steps.emplace_back(ArchiveMetainfoRename{std::string(name->bytes)});
+      continue;
+    }
     if (const auto* index = move.find("index")) {
       require(index->type == Node::Type::Integer && index->integer >= 0 && index->integer < 100000,
           ErrorCode::InvalidFormat, "Invalid archive file action index");
@@ -209,7 +224,8 @@ std::vector<ArchivePostRestoreAction> decodeTagMoves(const Node& root) {
 
 std::string encodeTagMoveJournal(const TagMoveJournal& plan) {
   const auto hash = plan.hash.bytes();
-  const auto prefix = hasFilePathActions(plan.steps) ? FilePathJournalPrefix : hasFileActions(plan.steps) ? FileActionJournalPrefix :
+  const auto prefix = hasMetainfoRenames(plan.steps) ? MetainfoRenameJournalPrefix :
+      hasFilePathActions(plan.steps) ? FilePathJournalPrefix : hasFileActions(plan.steps) ? FileActionJournalPrefix :
       hasMetainfoMoves(plan.steps) ? MetainfoTagMoveJournalPrefix : TagMoveJournalPrefix;
   return std::string(prefix) + "4:hash" + bytes({reinterpret_cast<const char*>(hash.data()), hash.size()})
       + "4:nexti" + std::to_string(plan.next) + "e7:profile" + bytes(plan.profileId)
@@ -312,6 +328,7 @@ std::string encode(const Plan& plan) {
   }
   if (plan.metainfo) { return out+(plan.metainfo->configuredDirectory?"7:versioni6ee":"7:versioni5ee"); }
   if (plan.operation == Operation::Discard) { return out + "7:versioni4ee"; }
+  if (hasMetainfoRenames(plan.tagMoves)) { return out + "7:versioni17ee"; }
   if (hasFilePathActions(plan.tagMoves)) { return out + "7:versioni16ee"; }
   if (hasFileActions(plan.tagMoves)) { return out + "7:versioni15ee"; }
   if (plan.categories) { return out + "7:versioni14ee"; }
@@ -361,7 +378,7 @@ Plan decode(const std::string& encoded) {
   require(document.has_value(), ErrorCode::InvalidFormat, "Archive restore journal is incomplete or unreadable");
   const auto& root = document->root();
   const auto* version = root.find("version");
-  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 16, ErrorCode::Unsupported,
+  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 17, ErrorCode::Unsupported,
       "Unknown archive restore journal version");
   const auto hash = core::TorrentHash::parse(value(root, "hash"));
   require(hash && hash->bytes().size() == 20, ErrorCode::InvalidFormat, "Invalid restore journal torrent identity");
@@ -1300,6 +1317,11 @@ std::optional<Error> runArchiveTagMove(const ProfileLease& lease, const TagMoveJ
       runArchiveFilePathAction(lease, moves.hash, *file);
       return std::nullopt;
     }
+    if (const auto* rename=std::get_if<ArchiveMetainfoRename>(&action)) {
+      require(!hasPendingFileOperation(lease)&&!hasPendingOriginalCompaction(lease),ErrorCode::Conflict,
+          "An unrelated payload operation conflicts with the archive metainfo rename");
+      return runMetainfoMove(lease,moves.hash,{},observer,MetainfoRenameIntent{rename->stem,moves.next});
+    }
     const auto& step = std::get<ArchiveTagMove>(action);
     require(!hasPendingOriginalCompaction(lease), ErrorCode::Conflict, "A storage conversion conflicts with the archive tag move");
     const auto& destination = step.directory;
@@ -1349,6 +1371,7 @@ void finishTagMoves(const ProfileLease& lease, TagMoveJournal moves, DownloadArc
   const auto root = lease.directoryHandle();
   require(stampId(take(stateStamp(root))) == moves.profileId, ErrorCode::Conflict, "Archive tag moves belong to another profile");
   auto encoded = encodeTagMoveJournal(moves);
+  retireCompletedMetainfoRename(lease,moves);
   while (moves.next < moves.steps.size()) {
     auto before = capture(root, Journal);
     require(before.bytes == encoded, ErrorCode::Conflict, "Archive tag move journal changed");
@@ -1358,6 +1381,7 @@ void finishTagMoves(const ProfileLease& lease, TagMoveJournal moves, DownloadArc
     ++moves.next;
     encoded = encodeTagMoveJournal(moves);
     publish(root, Journal, JournalTemp, encoded, std::move(before));
+    retireCompletedMetainfoRename(lease,moves,observer);
   }
   const auto completed = capture(root, Journal);
   require(completed.bytes == encoded && completed.stamp && !hasPendingFileOperation(lease) && !hasPendingMetainfoMove(root) &&
@@ -1552,7 +1576,8 @@ std::expected<bool, Error> recoverArchiveRestore(const ProfileLease& lease,const
   const auto encoded = journal.bytes.value_or(temporary.bytes.value_or(std::string{}));
   const auto profileId = stampId(take(stateStamp(root)));
   if (encoded.starts_with(TagMoveJournalPrefix) || encoded.starts_with(MetainfoTagMoveJournalPrefix) ||
-      encoded.starts_with(FileActionJournalPrefix) || encoded.starts_with(FilePathJournalPrefix)) {
+      encoded.starts_with(FileActionJournalPrefix)||encoded.starts_with(FilePathJournalPrefix)||
+      encoded.starts_with(MetainfoRenameJournalPrefix)) {
     require(journal.bytes.has_value(), ErrorCode::Conflict, "Archive tag move journal has no published predecessor");
     require(!take(stateStampAt(root, TrackerTemp)), ErrorCode::Conflict, "Unexpected tracker staging file during archive tag moves");
     require(!take(stateStampAt(root, CategoriesTemp)), ErrorCode::Conflict, "Unexpected category staging file during archive tag moves");
@@ -1560,9 +1585,14 @@ std::expected<bool, Error> recoverArchiveRestore(const ProfileLease& lease,const
     require(moves.profileId == profileId, ErrorCode::Conflict, "Archive tag moves belong to another profile");
     if (temporary.bytes) {
       if (*temporary.bytes != encoded) {
-        require(moves.next < moves.steps.size() && !hasPendingFileOperation(lease) && !hasPendingMetainfoMove(root) &&
-            !hasPendingOriginalCompaction(lease), ErrorCode::Conflict,
+        require(moves.next<moves.steps.size()&&!hasPendingFileOperation(lease)&&!hasPendingOriginalCompaction(lease),
+            ErrorCode::Conflict,
             "Unexpected archive tag move checkpoint");
+        if (hasPendingMetainfoMove(root)) {
+          const auto rename=pendingMetainfoRename(root,moves,moves.next);
+          require(rename.has_value(),ErrorCode::Conflict,"An unrelated metainfo journal conflicts with the tag checkpoint");
+          verifyMetainfoRename(lease,loadMetainfoMove(root,moves.hash,{},rename));
+        }
         ++moves.next;
       }
       auto next = encodeTagMoveJournal(moves);

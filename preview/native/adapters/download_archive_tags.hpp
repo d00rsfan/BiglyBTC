@@ -49,7 +49,11 @@ struct ArchiveFilePathAction {
   std::string destination;
 };
 
-using ArchivePostRestoreAction = std::variant<ArchiveTagMove, ArchiveFileAction, ArchiveFilePathAction>;
+struct ArchiveMetainfoRename {
+  std::string stem;
+};
+
+using ArchivePostRestoreAction = std::variant<ArchiveTagMove, ArchiveFileAction, ArchiveFilePathAction, ArchiveMetainfoRename>;
 inline constexpr std::size_t MaximumArchivePostRestoreActions = 4096;
 
 enum class ArchiveTrackerAction { Host, Publish };

@@ -4,13 +4,26 @@ struct MetainfoMoveFile {
   std::string sourceId, digest, stagedId;
 };
 
+struct MetainfoRenameIntent {
+  std::string stem;
+  std::size_t step;
+  bool operator==(const MetainfoRenameIntent&) const = default;
+};
+
 struct MetainfoMove {
   core::TorrentHash hash;
   fs::path source, target;
   std::string sourceDirectoryId, targetDirectoryId, originalRow;
   MetainfoMoveFile primary;
   std::optional<MetainfoMoveFile> backup;
+  std::optional<MetainfoRenameIntent> rename;
 };
+
+fs::path archiveMetainfoName(std::string_view stem,unsigned suffix) {
+  auto leaf=platform::pathFromUtf8(std::string(stem)+(suffix?"("+std::to_string(suffix)+")":std::string{})+".torrent");
+  validateMetainfoLeaf(leaf);
+  return leaf;
+}
 
 bool hasPendingMetainfoMove(StateHandle root) {
   return take(stateStampAt(root, MetainfoJournal)).has_value() ||
@@ -24,7 +37,9 @@ std::string encodeMetainfoMove(const MetainfoMove& move) {
   const auto hash = move.hash.bytes();
   return std::string("d") + (move.backup ? "6:backup" + file(*move.backup) : std::string{})
       + "4:hash" + bytes({reinterpret_cast<const char*>(hash.data()), hash.size()})
-      + "7:primary" + file(move.primary) + "3:row" + bytes(move.originalRow)
+      + "7:primary" + file(move.primary)
+      + (move.rename?"6:renamed4:name"+bytes(move.rename->stem)+"4:stepi"+std::to_string(move.rename->step)+"ee":std::string{})
+      + "3:row" + bytes(move.originalRow)
       + "6:source" + bytes(platform::pathToUtf8(move.source)) + "9:sourceDir" + bytes(move.sourceDirectoryId)
       + "6:target" + bytes(platform::pathToUtf8(move.target)) + "9:targetDir" + bytes(move.targetDirectoryId) + 'e';
 }
@@ -44,15 +59,30 @@ MetainfoMove decodeMetainfoMove(const std::string& encoded) {
     return result;
   };
   MetainfoMove move{*hash, platform::pathFromUtf8(value(root, "source")), platform::pathFromUtf8(value(root, "target")),
-      std::string(value(root, "sourceDir")), std::string(value(root, "targetDir")), std::string(value(root, "row")), file(*primary), {}};
+      std::string(value(root, "sourceDir")), std::string(value(root, "targetDir")), std::string(value(root, "row")), file(*primary), {},{}};
   if (const auto* backup = root.find("backup")) { move.backup = file(*backup); }
   fileop::pathShape(move.source);
   fileop::pathShape(move.target);
   validateMetainfoLeaf(move.source.filename());
+  validateMetainfoLeaf(move.target.filename());
+  bool selectedTarget=move.source.filename()==move.target.filename()&&move.source.parent_path()!=move.target.parent_path();
+  if (const auto* rename=root.find("rename")) {
+    const auto stem=value(*rename,"name");
+    const auto* step=rename->find("step");
+    require(!stem.empty()&&stem.size()<=255&&step&&step->type==Node::Type::Integer&&step->integer>=0&&
+        static_cast<std::uint64_t>(step->integer)<MaximumArchivePostRestoreActions,ErrorCode::InvalidFormat,
+        "Invalid metainfo rename scope");
+    move.rename=MetainfoRenameIntent{std::string(stem),static_cast<std::size_t>(step->integer)};
+    selectedTarget=false;
+    for (unsigned suffix=0;suffix<10;++suffix) {
+      if (archiveMetainfoName(stem,suffix)==move.target.filename()) { selectedTarget=true;break; }
+    }
+    selectedTarget=selectedTarget&&move.source.parent_path()==move.target.parent_path()&&move.source.filename()!=move.target.filename();
+  }
   const auto row = core::Document::parse(move.originalRow, compatibleConfigLimits());
   require(row && platform::pathFromUtf8(value(row->root(), "torrent")) == move.source &&
       core::TorrentHash::parse(value(row->root(), "torrent_hash")) == hash &&
-      move.source.filename() == move.target.filename() && move.source.parent_path() != move.target.parent_path() &&
+      selectedTarget &&
       !move.sourceDirectoryId.empty() && !move.targetDirectoryId.empty() && encodeMetainfoMove(move) == encoded,
       ErrorCode::InvalidFormat, "Archive metainfo move journal changed its source or destination");
   return move;
@@ -107,13 +137,14 @@ void saveMetainfoMove(StateHandle root, const MetainfoMove& move, std::optional<
   publish(root, MetainfoJournal, MetainfoJournalTemp, encodeMetainfoMove(move), std::move(old));
 }
 
-MetainfoMove loadMetainfoMove(StateHandle root, const core::TorrentHash& hash, const fs::path& target) {
+MetainfoMove loadMetainfoMove(StateHandle root, const core::TorrentHash& hash, const fs::path& directory,
+    const std::optional<MetainfoRenameIntent>& rename={}) {
   auto current = capture(root, MetainfoJournal);
   auto pending = capture(root, MetainfoJournalTemp);
   require(current.bytes || pending.bytes, ErrorCode::Conflict, "The metainfo move has no journal");
   const auto& encoded = pending.bytes ? *pending.bytes : *current.bytes;
   auto move = decodeMetainfoMove(encoded);
-  require(move.hash == hash && move.target.parent_path() == target, ErrorCode::Conflict,
+  require(move.hash == hash&&move.rename==rename&&(rename||move.target.parent_path()==directory),ErrorCode::Conflict,
       "The metainfo move does not belong to the current restore step");
   if (pending.bytes) {
     auto previous = move;
@@ -141,28 +172,96 @@ void verifyMetainfoMoveFile(const ProfileFileSnapshot& snapshot, std::string_vie
       ErrorCode::Conflict, "The source, destination, or saved metainfo copy changed");
 }
 
+void retireMetainfoMoveJournal(StateHandle root,const MetainfoMove& move) {
+  auto completed=capture(root,MetainfoJournal);
+  require(completed.stamp&&completed.bytes==encodeMetainfoMove(move),ErrorCode::Conflict,"The metainfo move journal changed");
+  completed.releaseWitness();
+  take(retireStateFile(root,MetainfoJournal,*completed.stamp));
+  take(syncStateDirectory(root));
+}
+
+std::optional<MetainfoRenameIntent> pendingMetainfoRename(StateHandle root,const TagMoveJournal& moves,std::size_t index) {
+  const auto* action=std::get_if<ArchiveMetainfoRename>(&moves.steps.at(index));
+  if (!action||!hasPendingMetainfoMove(root)) { return {}; }
+  const auto pending=capture(root,MetainfoJournalTemp);
+  const auto current=pending.bytes?ProfileFileSnapshot{}:capture(root,MetainfoJournal);
+  const auto& encoded=pending.bytes?pending.bytes:current.bytes;
+  if (!encoded) { return {}; }
+  const auto move=decodeMetainfoMove(*encoded);
+  const MetainfoRenameIntent expected{action->stem,index};
+  return move.hash==moves.hash&&move.rename==expected?std::optional{expected}:std::nullopt;
+}
+
+void verifyMetainfoRename(const ProfileLease& lease,const MetainfoMove& move) {
+  validateMetainfoMovePaths(lease,move);
+  const auto root=lease.directoryHandle();
+  const auto inventory=readMetainfoMoveInventory(root,move.hash);
+  auto row=core::Document::parse(move.originalRow,compatibleConfigLimits());
+  require(row&&row->replaceValue("torrent",bytes(platform::pathToUtf8(move.target)))&&row->serialize()==inventory.selected,
+      ErrorCode::Conflict,"The renamed torrent inventory was not committed");
+  const auto path=move.source.parent_path();
+  const auto directory=fileop::directory(path);
+  const auto stamp=take(stateStamp(directory.get()));
+  require(stamp.owned&&stampId(stamp)==move.sourceDirectoryId&&stampId(stamp)==move.targetDirectoryId,ErrorCode::Conflict,
+      "The renamed metainfo directory was replaced");
+  const auto verify=[&](const MetainfoMoveFile& file,const fs::path& oldName,const fs::path& newName) {
+    const auto target=capture(directory.get(),newName);
+    verifyMetainfoMoveFile(target,file.stagedId.empty()?file.sourceId:file.stagedId,file.digest);
+    const auto previous=take(stateStampAt(directory.get(),oldName));
+    require(!previous||fileop::isOwnedPayloadAlias(path/oldName,previous,path/newName,target.stamp),ErrorCode::Conflict,
+        "The previous metainfo name was occupied again");
+  };
+  verify(move.primary,move.source.filename(),move.target.filename());
+  if (move.backup) { verify(*move.backup,metainfoBackup(move.source.filename()),metainfoBackup(move.target.filename())); }
+}
+
+void retireCompletedMetainfoRename(const ProfileLease& lease,const TagMoveJournal& moves,
+    DownloadArchiveRestoreObserver observer=nullptr) {
+  const auto root=lease.directoryHandle();
+  if (moves.next==0) { return; }
+  const auto rename=pendingMetainfoRename(root,moves,moves.next-1);
+  if (!rename) { return; }
+  const auto move=loadMetainfoMove(root,moves.hash,{},rename);
+  verifyMetainfoRename(lease,move);
+  if (observer) { observer(DownloadArchiveRestoreStage::TagMetainfoRenameCheckpointed); }
+  retireMetainfoMoveJournal(root,move);
+}
+
 void publishMovedMetainfo(StateHandle root, StateHandle from, StateHandle to, MetainfoMove& move,
-    MetainfoMoveFile& file, const fs::path& leaf, bool backup) {
+    MetainfoMoveFile& file, const fs::path& original, const fs::path& leaf, bool backup) {
   const auto scratch = metainfoScratch(move, backup);
-  const auto destination = capture(to, leaf);
+  auto destination = capture(to, leaf);
   if (destination.stamp) {
     verifyMetainfoMoveFile(destination, file.stagedId.empty() ? file.sourceId : file.stagedId, file.digest);
     require(!take(stateStampAt(to, scratch)), ErrorCode::Conflict, "Unexpected extra metainfo copy");
-    return;
+    auto source=move.rename?capture(from,original):ProfileFileSnapshot{};
+    if (fileop::isOwnedPayloadAlias(move.source.parent_path()/original,source.stamp,
+        move.target.parent_path()/leaf,destination.stamp)) {
+      verifyMetainfoMoveFile(source,file.sourceId,file.digest);
+      source.releaseWitness();
+      destination.releaseWitness();
+      if (file.stagedId.empty()) {
+        const auto before=encodeMetainfoMove(move);
+        file.stagedId=file.sourceId;
+        saveMetainfoMove(root,move,before);
+      }
+      fileop::renamePayload(from,original,*source.stamp,to,scratch);
+    } else { return; }
   }
-  auto source = capture(from, leaf);
-  verifyMetainfoMoveFile(source, file.sourceId, file.digest);
-  source.releaseWitness();
-  if (file.stagedId.empty()) {
+  if (!take(stateStampAt(to,scratch))) {
+    auto source=capture(from,original);
+    verifyMetainfoMoveFile(source,file.sourceId,file.digest);
+    source.releaseWitness();
+    require(file.stagedId.empty(),ErrorCode::Conflict,"Recorded metainfo scratch is missing");
     require(!take(stateStampAt(to, scratch)), ErrorCode::Conflict, "Unrecorded archive metainfo copy requires review");
     if (source.stamp->device == take(stateStamp(to)).device) {
-      auto renamed = moveStateFileNoReplace(from, leaf, to, leaf, *source.stamp);
+      auto renamed = moveStateFileNoReplace(from, original, to, leaf, *source.stamp);
       if (renamed) {
         take(syncStateDirectory(to));
         take(syncStateDirectory(from));
         return;
       }
-      verifyMetainfoMoveFile(capture(from, leaf), file.sourceId, file.digest);
+      verifyMetainfoMoveFile(capture(from, original), file.sourceId, file.digest);
       require(!take(stateStampAt(to, leaf)), renamed.error().code, "The archive metainfo destination changed");
     }
     const auto before = encodeMetainfoMove(move);
@@ -173,6 +272,7 @@ void publishMovedMetainfo(StateHandle root, StateHandle from, StateHandle to, Me
     saveMetainfoMove(root, move, before);
   }
   auto staged = capture(to, scratch);
+  require(!file.stagedId.empty(),ErrorCode::Conflict,"Unrecorded archive metainfo copy requires review");
   verifyMetainfoMoveFile(staged, file.stagedId, file.digest);
   staged.releaseWitness();
   take(publishStateFile(to, scratch, leaf, InvalidStateHandle, false, &*staged.stamp));
@@ -186,7 +286,7 @@ void finishMetainfoMove(const ProfileLease& lease, MetainfoMove move, DownloadAr
   const auto fromStamp = take(stateStamp(from.get()));
   const auto toStamp = take(stateStamp(to.get()));
   require(fromStamp.owned && toStamp.owned && stampId(fromStamp) == move.sourceDirectoryId &&
-      stampId(toStamp) == move.targetDirectoryId && !sameStateIdentity(fromStamp, toStamp), ErrorCode::Conflict,
+      stampId(toStamp) == move.targetDirectoryId && sameStateIdentity(fromStamp,toStamp)==move.rename.has_value(),ErrorCode::Conflict,
       "An archive metainfo move directory changed");
 
   validateMetainfoMovePaths(lease, move);
@@ -198,10 +298,12 @@ void finishMetainfoMove(const ProfileLease& lease, MetainfoMove move, DownloadAr
   require(inventory.selected == move.originalRow || inventory.selected == after, ErrorCode::Conflict,
       "The restored torrent row changed during the metainfo move");
 
-  const auto leaf = move.source.filename();
-  const auto backup = metainfoBackup(leaf);
-  publishMovedMetainfo(root, from.get(), to.get(), move, move.primary, leaf, false);
-  if (move.backup) { publishMovedMetainfo(root, from.get(), to.get(), move, *move.backup, backup, true); }
+  const auto original=move.source.filename();
+  const auto leaf=move.target.filename();
+  const auto originalBackup=metainfoBackup(original);
+  const auto backup=metainfoBackup(leaf);
+  publishMovedMetainfo(root,from.get(),to.get(),move,move.primary,original,leaf,false);
+  if (move.backup) { publishMovedMetainfo(root,from.get(),to.get(),move,*move.backup,originalBackup,backup,true); }
   take(syncStateDirectory(from.get()));
   take(syncStateDirectory(to.get()));
   if (observer) { observer(DownloadArchiveRestoreStage::TagMetainfoPublished); }
@@ -218,46 +320,55 @@ void finishMetainfoMove(const ProfileLease& lease, MetainfoMove move, DownloadAr
           "Cannot save the restored metainfo path");
     }
   }
-  publish(root, Inventory, InventoryTemp, inventory.document.serialize(), std::move(inventory.file));
+  publish(root,Inventory,InventoryTemp,inventory.document.serialize(),std::move(inventory.file));
   if (observer) { observer(DownloadArchiveRestoreStage::TagMetainfoInventoryPublished); }
 
-  const auto retire = [&](const MetainfoMoveFile& file, const fs::path& name) {
-    verifyMetainfoMoveFile(capture(to.get(), name), file.stagedId.empty() ? file.sourceId : file.stagedId, file.digest);
-    auto original = capture(from.get(), name);
-    if (original.stamp) {
+  const auto retire=[&](const MetainfoMoveFile& file,const fs::path& oldName,const fs::path& newName) {
+    const auto target=capture(to.get(),newName);
+    verifyMetainfoMoveFile(target,file.stagedId.empty()?file.sourceId:file.stagedId,file.digest);
+    auto source=capture(from.get(),oldName);
+    if (source.stamp&&!fileop::isOwnedPayloadAlias(move.source.parent_path()/oldName,source.stamp,
+        move.target.parent_path()/newName,target.stamp)) {
       require(!file.stagedId.empty(), ErrorCode::Conflict, "The original metainfo was replaced after rename");
-      verifyMetainfoMoveFile(original, file.sourceId, file.digest);
-      original.releaseWitness();
-      take(retireStateFile(from.get(), name, *original.stamp));
+      verifyMetainfoMoveFile(source,file.sourceId,file.digest);
+      source.releaseWitness();
+      take(retireStateFile(from.get(),oldName,*source.stamp));
     }
   };
-  retire(move.primary, leaf);
-  if (move.backup) { retire(*move.backup, backup); }
+  retire(move.primary,original,leaf);
+  if (move.backup) { retire(*move.backup,originalBackup,backup); }
   take(syncStateDirectory(from.get()));
-  auto completed = capture(root, MetainfoJournal);
-  require(completed.stamp && completed.bytes == encodeMetainfoMove(move), ErrorCode::Conflict, "The metainfo move journal changed");
-  completed.releaseWitness();
-  take(retireStateFile(root, MetainfoJournal, *completed.stamp));
-  take(syncStateDirectory(root));
+  if (move.rename) { return; }
+  retireMetainfoMoveJournal(root,move);
 }
 
-std::optional<Error> runMetainfoMove(const ProfileLease& lease, const core::TorrentHash& hash, const fs::path& directory,
-    DownloadArchiveRestoreObserver observer) {
+std::optional<Error> runMetainfoMove(const ProfileLease& lease,const core::TorrentHash& hash,const fs::path& selectedDirectory,
+    DownloadArchiveRestoreObserver observer,std::optional<MetainfoRenameIntent> rename={}) {
   const auto root = lease.directoryHandle();
   if (hasPendingMetainfoMove(root)) {
-    finishMetainfoMove(lease, loadMetainfoMove(root, hash, directory), observer);
+    finishMetainfoMove(lease,loadMetainfoMove(root,hash,selectedDirectory,rename),observer);
     return {};
   }
   auto inventory = readMetainfoMoveInventory(root, hash);
   const auto source = platform::pathFromUtf8(inventory.row.torrentFile);
   fileop::pathShape(source);
   validateMetainfoLeaf(source.filename());
-  const auto target = directory / source.filename();
-  if (sameMetainfoPath(source, target)) { return {}; }
+  const auto directory=rename?source.parent_path():selectedDirectory;
+  auto target=directory/source.filename();
+  if (!rename&&sameMetainfoPath(source,target)) { return {}; }
   auto from = fileop::directory(source.parent_path(), false, true);
   if (from.get() == InvalidStateHandle) { return {}; }
   auto primary = capture(from.get(), source.filename());
   if (!primary.stamp) { return {}; }
+  if (rename) {
+    bool available=false;
+    for (unsigned suffix=0;suffix<10;++suffix) {
+      target=directory/archiveMetainfoName(rename->stem,suffix);
+      const auto occupied=take(stateStampAt(from.get(),target.filename()));
+      if (!occupied||fileop::isOwnedPayloadAlias(source,primary.stamp,target,occupied)) { available=true;break; }
+    }
+    require(available,ErrorCode::Conflict,"No available original torrent filename");
+  }
 
   const auto active = openDirectory(root, "active");
   const auto saved = capture(active.get(), hash.hex() + ".dat");
@@ -276,18 +387,21 @@ std::optional<Error> runMetainfoMove(const ProfileLease& lease, const core::Torr
   };
   const auto fromStamp = take(stateStamp(from.get()));
   require(fromStamp.owned, ErrorCode::UnsafePath, "The original metainfo directory is unowned");
-  MetainfoMove move{hash, source, target, stampId(fromStamp), {}, inventory.selected, file(primary), {}};
+  MetainfoMove move{hash,source,target,stampId(fromStamp),{},inventory.selected,file(primary),{},rename};
   validateMetainfoMovePaths(lease, move);
   auto to = fileop::directory(directory, true);
   const auto toStamp = take(stateStamp(to.get()));
-  require(toStamp.owned && !sameStateIdentity(fromStamp, toStamp) && !take(stateStampAt(to.get(), target.filename())),
+  const auto existing=take(stateStampAt(to.get(),target.filename()));
+  require(toStamp.owned&&sameStateIdentity(fromStamp,toStamp)==rename.has_value()&&
+      (!existing||fileop::isOwnedPayloadAlias(source,primary.stamp,target,existing)),
       ErrorCode::Conflict, "The archive metainfo destination is occupied or unsafe");
   move.targetDirectoryId = stampId(toStamp);
   std::optional<Error> warning;
   try {
     const auto backup = capture(from.get(), metainfoBackup(source.filename()));
     if (backup.stamp) {
-      require(!take(stateStampAt(to.get(), metainfoBackup(target.filename()))), ErrorCode::Conflict,
+      const auto current=take(stateStampAt(to.get(),metainfoBackup(target.filename())));
+      require(!current||fileop::isOwnedPayloadAlias(metainfoBackup(source),backup.stamp,metainfoBackup(target),current),ErrorCode::Conflict,
           "The metainfo backup destination is occupied");
       move.backup = file(backup);
     }

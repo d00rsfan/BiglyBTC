@@ -1247,7 +1247,8 @@ void verifyArchiveTagMoves(TagMoveTest test) {
       "Keep the template rates through every archive tag move");
 }
 
-enum class MetainfoMoveTest { Only, Both, InterruptedFiles, InterruptedRow, Occupied, OccupiedBackup, Missing };
+enum class MetainfoMoveTest { Only, Both, InterruptedFiles, InterruptedRow, Occupied, OccupiedBackup, Missing,
+    RenameCollision, RenameInterrupted, RenameCheckpointed, RenameCase };
 
 void verifyArchiveMetainfoMove(MetainfoMoveTest test, const std::filesystem::path& external = {}) {
   QTemporaryDir work;
@@ -1256,7 +1257,10 @@ void verifyArchiveMetainfoMove(MetainfoMoveTest test, const std::filesystem::pat
   const auto profile = base / "profile";
   const auto data = base / "data";
   const auto metadata = profile / "torrents";
-  const auto target = external.empty() ? base / "destination" : external / "destination";
+  const bool renameCase=test==MetainfoMoveTest::RenameCase;
+  const bool rename=test==MetainfoMoveTest::RenameCollision||test==MetainfoMoveTest::RenameInterrupted||
+      test==MetainfoMoveTest::RenameCheckpointed||renameCase;
+  const auto target=rename?metadata:external.empty()?base/"destination":external/"destination";
   for (const auto& directory : {profile / "active", profile / "dlarchive", metadata, data}) {
     std::filesystem::create_directories(directory);
   }
@@ -1271,8 +1275,10 @@ void verifyArchiveMetainfoMove(MetainfoMoveTest test, const std::filesystem::pat
   const auto identifier = encode({reinterpret_cast<const char*>(digest.data()), digest.size()});
   const auto old = metadata / "saved.torrent";
   const auto oldBackup = metadata / "saved.torrent.bak";
-  const auto moved = target / "saved.torrent";
-  const auto movedBackup = target / "saved.torrent.bak";
+  const auto renamed=renameCase?std::filesystem::path("SAVED.torrent"):
+      std::filesystem::path(test==MetainfoMoveTest::RenameCollision?u"\u0444(2).torrent":u"\u0444.torrent");
+  const auto moved=target/(rename?renamed:std::filesystem::path("saved.torrent"));
+  const auto movedBackup=platform::pathFromUtf8(platform::pathToUtf8(moved)+".bak");
   write(data / "fixture.bin", "payload");
   if (test != MetainfoMoveTest::Missing) { write(old, torrent); }
   write(oldBackup, backup);
@@ -1280,23 +1286,36 @@ void verifyArchiveMetainfoMove(MetainfoMoveTest test, const std::filesystem::pat
     std::filesystem::create_directories(target);
     write(test == MetainfoMoveTest::Occupied ? moved : movedBackup, torrent);
   }
+  if (test==MetainfoMoveTest::RenameCollision) {
+    write(metadata/std::filesystem::path(u"\u0444.torrent"),"first occupant");
+    write(metadata/std::filesystem::path(u"\u0444(1).torrent"),"second occupant");
+  }
   write(profile / "dlarchive" / (hash.hex() + ".dat"), state);
   const auto row = "d8:save_dir" + encode(platform::pathToUtf8(data)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
       + encode(platform::pathToUtf8(old)) + "12:torrent_hash" + identifier + 'e';
   write(profile / "dlarchive.config", "d5:stubsld2:gm" + row + "4:hash" + identifier + "1:l"
       + encode(platform::pathToUtf8(data / "fixture.bin")) + "1:tl4:Moveeeee");
   write(profile / "downloads.config", "d9:downloadslee");
-  write(profile / "tag.config", "d1:3d1:1d1:cd7:fl.init" + encode(platform::pathToUtf8(target)) + "9:fl.init.oi"
-      + (test == MetainfoMoveTest::Both ? "3e" : "2e") + "7:pp.1024i1ee1:n4:Move1:oleeee");
+  if (rename) {
+    const auto script=std::string("plugin(\"simpleapi,method=setdownloadattribute&name=torrentname&value=")
+        +(renameCase?"SAVED":"%D1%84")+"\")";
+    write(profile/"tag.config","d1:3d1:1d1:cd7:eos.scr"+encode(script)+"5:pp.32i1ee1:n4:Move1:oleeee");
+  } else {
+    write(profile / "tag.config", "d1:3d1:1d1:cd7:fl.init" + encode(platform::pathToUtf8(target)) + "9:fl.init.oi"
+        + (test == MetainfoMoveTest::Both ? "3e" : "2e") + "7:pp.1024i1ee1:n4:Move1:oleeee");
+  }
 
-  const bool interrupted = test == MetainfoMoveTest::InterruptedFiles || test == MetainfoMoveTest::InterruptedRow;
+  const bool interrupted=test==MetainfoMoveTest::InterruptedFiles||test==MetainfoMoveTest::InterruptedRow||
+      test==MetainfoMoveTest::RenameInterrupted||test==MetainfoMoveTest::RenameCheckpointed;
   {
     auto lease = storage::ProfileLease::acquire(profile);
     require(lease.has_value(), "Open the archive metainfo move profile");
     const auto tags = storage::TagManagerStartupMode::capture(*lease);
     require(tags.has_value(), "Read original metainfo tag settings");
-    interruptAfter = test == MetainfoMoveTest::InterruptedFiles ? storage::DownloadArchiveRestoreStage::TagMetainfoPublished
-        : storage::DownloadArchiveRestoreStage::TagMetainfoInventoryPublished;
+    interruptAfter=test==MetainfoMoveTest::InterruptedFiles||test==MetainfoMoveTest::RenameInterrupted?
+        storage::DownloadArchiveRestoreStage::TagMetainfoPublished:
+        test==MetainfoMoveTest::RenameCheckpointed?storage::DownloadArchiveRestoreStage::TagMetainfoRenameCheckpointed:
+        storage::DownloadArchiveRestoreStage::TagMetainfoInventoryPublished;
     std::vector<storage::Error> warnings;
     const auto outcome = storage::restoreArchivedDownload(*lease, hash, {}, interrupted ? interruptRestore : nullptr,
         &*tags, false, nullptr, &warnings);
@@ -1333,13 +1352,24 @@ void verifyArchiveMetainfoMove(MetainfoMoveTest test, const std::filesystem::pat
       && platform::pathFromUtf8(saved.saveDirectory) == std::filesystem::path(movedData ? target : data).make_preferred(),
       "Publish the correct torrent and payload paths");
   require(read((movedData ? target : data) / "fixture.bin") == "payload", "Preserve the torrent payload bytes");
-  if (movedPrimary) { require(read(moved) == torrent && !std::filesystem::exists(old), "Relocate the exact primary metainfo bytes"); }
+  const auto exactName=[](const std::filesystem::path& path) {
+    return std::ranges::any_of(std::filesystem::directory_iterator(path.parent_path()),[&](const auto& entry) {
+      return entry.path().filename()==path.filename();
+    });
+  };
+  if (movedPrimary) {
+    require(read(moved)==torrent&&exactName(moved)&&!exactName(old),"Relocate the exact primary metainfo bytes");
+  }
   if (test == MetainfoMoveTest::Occupied) { require(read(moved) == torrent && read(old) == torrent, "Leave the occupied primary and source files in place"); }
   if (movedPrimary && test != MetainfoMoveTest::OccupiedBackup) {
-    require(read(movedBackup) == backup && !std::filesystem::exists(oldBackup), "Relocate the exact companion backup bytes");
+    require(read(movedBackup)==backup&&exactName(movedBackup)&&!exactName(oldBackup),"Relocate the exact companion backup bytes");
   } else { require(read(oldBackup) == backup, "Preserve the original backup when it cannot move"); }
   if (test == MetainfoMoveTest::OccupiedBackup) { require(read(movedBackup) == torrent, "Keep the occupied backup untouched"); }
   if (test == MetainfoMoveTest::Missing) { require(!std::filesystem::exists(target), "A missing .torrent does not create a move destination"); }
+  if (test==MetainfoMoveTest::RenameCollision) {
+    require(read(metadata/std::filesystem::path(u"\u0444.torrent"))=="first occupant"&&
+        read(metadata/std::filesystem::path(u"\u0444(1).torrent"))=="second occupant","Keep both occupied torrent names intact");
+  }
 }
 
 void verifyArchiveOptionTemplates(std::optional<storage::DownloadArchiveRestoreStage> interruption, bool gzip) {
@@ -1940,7 +1970,8 @@ int main(int argc, char** argv) try {
       TagMoveTest::Relocation, TagMoveTest::ForeignRelocation}) { verifyArchiveTagMoves(test); }
   for (const auto test : {MetainfoMoveTest::Only, MetainfoMoveTest::Both, MetainfoMoveTest::InterruptedFiles,
       MetainfoMoveTest::InterruptedRow, MetainfoMoveTest::Occupied, MetainfoMoveTest::OccupiedBackup,
-      MetainfoMoveTest::Missing}) { verifyArchiveMetainfoMove(test); }
+      MetainfoMoveTest::Missing, MetainfoMoveTest::RenameCollision, MetainfoMoveTest::RenameInterrupted,
+      MetainfoMoveTest::RenameCheckpointed, MetainfoMoveTest::RenameCase}) { verifyArchiveMetainfoMove(test); }
 #ifdef __linux__
   QTemporaryDir metainfoMount(QStringLiteral("/dev/shm/biglybtc-metainfo-XXXXXX"));
   if (metainfoMount.isValid()) {

@@ -24,7 +24,7 @@ std::string archiveRestoredTagName(const TagManagerStartupMode&);
 
 enum class DownloadArchiveRestoreStage { JournalSynced, StatePublished, InventoryPublished, CatalogPublished, TagsPublished,
   TagMovesReady, TagMoveCompleted, TagMetainfoPublished, TagMetainfoInventoryPublished, TrackerPublished,
-  CategoriesPublished };
+  CategoriesPublished, TagMetainfoRenameCheckpointed };
 using DownloadArchiveRestoreObserver = void (*)(DownloadArchiveRestoreStage);
 
 struct ArchiveLifecycleStart {

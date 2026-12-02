@@ -515,7 +515,8 @@ std::pair<std::string,bool> scriptPluginAnnounce(const ProfileLease& lease, std:
 }
 
 void applyScriptAttributes(const ProfileLease& lease, std::string_view archivedState,
-    const ScriptAttributeChanges& changes, ArchiveTagOptions& options) {
+    const ScriptAttributeChanges& changes, ArchiveTagOptions& options,
+    std::vector<ArchivePostRestoreAction>& actions) {
   for (std::size_t index = 0; index < changes.names.size(); ++index) {
     const auto name = lowerAscii(changes.names[index]);
     const auto& value = changes.values[index];
@@ -533,6 +534,19 @@ void applyScriptAttributes(const ProfileLease& lease, std::string_view archivedS
     } else if (name == "pluginoption") {
       auto [plugin,enable]=scriptPluginAnnounce(lease,archivedState,value);
       options.pluginAnnounces.insert_or_assign(std::move(plugin),enable);
+    } else if (name == "torrentname") {
+#ifdef _WIN32
+      constexpr char pathListSeparator=';';
+#else
+      constexpr char pathListSeparator=':';
+#endif
+      require(!value.contains(pathListSeparator),ErrorCode::UnsafePath,"The archived torrent name contains a path separator");
+      const auto conversion=readOriginalFilenameConversions(lease);
+      if (!conversion) { throw conversion.error(); }
+      auto stem=compat::originalFilenameComponent(value,*conversion);
+      require(stem.has_value(),ErrorCode::UnsafePath,"The original torrent name is unsafe");
+      require(actions.size()<MaximumArchivePostRestoreActions,ErrorCode::InvalidFormat,"Too many archive tag actions");
+      actions.emplace_back(ArchiveMetainfoRename{std::move(*stem)});
     } else {
       throw Error{ErrorCode::Unsupported, "Archived Simple API download attribute is unavailable"};
     }
@@ -858,7 +872,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
             continue;
           }
           if (const auto* attributes = std::get_if<ScriptAttributeChanges>(&*action)) {
-            applyScriptAttributes(lease, archivedState, *attributes, options);
+            applyScriptAttributes(lease, archivedState, *attributes, options, actions);
             continue;
           }
           if (const auto* peerSources = std::get_if<ScriptPeerSources>(&*action)) {
