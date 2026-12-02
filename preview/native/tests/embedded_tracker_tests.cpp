@@ -110,12 +110,25 @@ class EmbeddedTrackerTests final:public QObject {
 private slots:
  void archivePublishThenHostKeepsPublishAndOffersTheOwnedAnnounce_data() {
   QTest::addColumn<bool>("addAnnounce");
-  QTest::newRow("owned-announce") << true;
-  QTest::newRow("saved-setting-disabled") << false;
+  QTest::addColumn<bool>("savedPublish");
+  QTest::newRow("owned-announce") << true << false;
+  QTest::newRow("saved-setting-disabled") << false << false;
+  QTest::newRow("existing-publish") << true << true;
+  QTest::newRow("existing-publish-setting-disabled") << false << true;
  }
  void archivePublishThenHostKeepsPublishAndOffersTheOwnedAnnounce() {
   QFETCH(bool,addAnnounce);
+  QFETCH(bool,savedPublish);
   Profile area(false);
+  const auto hashValue=b(QByteArray::fromStdString(area.hash));
+  QByteArray savedTracker;
+  if(savedPublish){
+    const auto row=[](const QByteArray& hash) {
+      return dict({{"hash",hash},{"passive","i0e"},{"persistent","i1e"},{"status","i3e"}});
+    };
+    savedTracker=dict({{"torrents","l"+row(hashValue)+row(b(QByteArray(20,'q')))+"e"}});
+    write(area.path+"/tracker.config",savedTracker);
+  }
   auto owner=service(area);
   QVERIFY(owner->configure(*area.lease,501,{"127.0.0.1",0},{}));
   auto settings=storage::ConfigFile::load(*area.lease,"biglybt.config");
@@ -124,7 +137,6 @@ private slots:
 
   const auto hash=core::TorrentHash::parse(area.hash);
   QVERIFY(hash);
-  const auto hashValue=b(QByteArray::fromStdString(area.hash));
   QVERIFY(QDir().mkpath(area.path+"/active")&&QDir().mkpath(area.path+"/dlarchive"));
   auto state=document(bytes(area.metadataFile));
   QVERIFY(state.replaceValue("attributes","d8:networksl6:Publicee"));
@@ -133,7 +145,7 @@ private slots:
   write(area.path+"/downloads.config","d9:downloadslee");
   const auto row=dict({{"save_dir",b(area.root.path().toUtf8())},{"save_file",b("owned.bin")},{"state","i70e"},
       {"torrent",b(area.metadataFile.toUtf8())},{"torrent_hash",hashValue}});
-  const auto stub=dict({{"gm",row},{"hash",hashValue},{"t","l7:Publish4:Hoste"}});
+  const auto stub=dict({{"gm",row},{"hash",hashValue},{"t",savedPublish?"l4:Hoste":"l7:Publish4:Hoste"}});
   write(area.path+"/dlarchive.config",dict({{"stubs","l"+stub+"e"}}));
   write(area.path+"/tag.config","d1:3d1:1d1:cd7:pp.8192i1ee1:n7:Publish1:olee"
       "1:2d1:cd7:pp.4096i1ee1:n4:Host1:oleeee");
@@ -144,10 +156,18 @@ private slots:
   const auto restored=storage::restoreArchivedDownload(*area.lease,*hash,{},nullptr,&*mode,false,nullptr,nullptr,&receipt);
   QVERIFY2(restored,restored ? "" : restored.error().message.c_str());
   QVERIFY(receipt&&receipt->addAnnounceAfterPublish);
+  if(savedPublish){
+    QCOMPARE(receipt->before,receipt->after);
+    QCOMPARE(bytes(area.path+"/tracker.config"),savedTracker);
+    auto invalid=*receipt;
+    invalid.addAnnounceAfterPublish=false;
+    QVERIFY(!owner->acceptArchiveTrackerChange(*area.lease,501,*hash,invalid,{}));
+  }
   const auto accepted=owner->acceptArchiveTrackerChange(*area.lease,501,*hash,*receipt,{});
   QVERIFY2(accepted,accepted ? "" : accepted.error().message.c_str());
   const auto catalog=owner->catalog(*area.lease,501);
-  QVERIFY(catalog&&catalog->rows.size()==1&&catalog->rows.front().published&&!catalog->rows.front().serving);
+  QVERIFY(catalog&&catalog->rows.size()==(savedPublish?2U:1U));
+  QVERIFY(catalog->rows.front().published&&!catalog->rows.front().serving);
   QCOMPARE(catalog->listener.running,addAnnounce);
   const auto url=owner->libraryHostAnnounce(*area.lease,501,*hash);
   QVERIFY(url&&url->has_value()==addAnnounce);

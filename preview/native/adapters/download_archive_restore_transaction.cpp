@@ -465,7 +465,7 @@ void verifyImage(const ProfileFileSnapshot& current, const Image& image) {
 }
 
 std::optional<Image> prepareTrackerImage(const ProfileLease& lease, const core::TorrentHash& hash,
-    ArchiveTrackerAction action, std::optional<ArchiveTrackerChange>& result) {
+    ArchiveTrackerAction action, bool hostRequestedOnPublic, std::optional<ArchiveTrackerChange>& result) {
   const auto root = lease.directoryHandle();
   require(!take(stateStampAt(root, "tracker.config.saving")), ErrorCode::Conflict, "Resolve the saved tracker recovery first");
   const auto current = capture(root, TrackerConfiguration);
@@ -480,6 +480,11 @@ std::optional<Image> prepareTrackerImage(const ProfileLease& lease, const core::
   const auto selected = std::ranges::find_if(saved->records, [&](const auto& row) { return row.hash == rawHash; });
   if (selected != saved->records.end()) {
     require(!selected->duplicateIdentity, ErrorCode::Conflict, "Ambiguous saved tracker identity");
+    // The Host action may update the live announce list even when a Publish row already exists.
+    if (hostRequestedOnPublic && selected->status == 3 && selected->persistent == true && selected->passive == false) {
+      const auto& original = current.bytes.value();
+      result.emplace(ArchiveTrackerChange{original, original, true});
+    }
     return {};
   }
   std::string rows = "l";
@@ -496,7 +501,8 @@ std::optional<Image> prepareTrackerImage(const ProfileLease& lease, const core::
   auto after = document->serialize();
   require(after.size() <= core::Limits{}.inputBytes, ErrorCode::Unsupported, "Saved tracker configuration exceeds its size limit");
   auto image = Image{digest(current.bytes), std::move(after)};
-  result.emplace(ArchiveTrackerChange{current.bytes.value_or(std::string{}), image.after});
+  result.emplace(ArchiveTrackerChange{current.bytes.value_or(std::string{}), image.after,
+      action == ArchiveTrackerAction::Publish && hostRequestedOnPublic});
   return image;
 }
 
@@ -1274,11 +1280,7 @@ std::expected<void, Error> restoreArchivedDownload(const ProfileLease& lease, co
     for (const auto action : tagEdit->tracker) {
       if (action == ArchiveTrackerAction::Host && !canHost) { continue; }
       try {
-        plan.tracker = prepareTrackerImage(lease, hash, action, tracker);
-        if (tracker && action == ArchiveTrackerAction::Publish) {
-          // Java inserts the tracker tier during Host even if Publish already owns the row.
-          tracker->addAnnounceAfterPublish = canHost;
-        }
+        plan.tracker = prepareTrackerImage(lease, hash, action, canHost, tracker);
       } catch (const Error& error) {
         if (tagWarnings) { tagWarnings->push_back(error); }
       }

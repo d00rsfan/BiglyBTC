@@ -29,6 +29,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -517,10 +518,59 @@ struct EmbeddedTrackerService::Impl {
     writeRow(row.sourceIndex, value.serialize(), stop);
   }
   void checkpoint(){if(needsReview||!saved){return;}auto gate=take(lease->sourceAccess());auto before=config(*lease,"tracker.config");require(before&&before->document().originalBytes()==trackerBytes,Code::Conflict,"Tracker checkpoint source changed");auto document=doc(trackerBytes);const auto* list=document.find("torrents");if(!list){return;}std::string rows="l";bool changed=false;for(const auto& record:list->children){auto value=doc(raw(document,record));const auto* hash=value.find("hash");const auto found=hash&&hash->type==Node::Type::Bytes?torrents.find(std::string(hash->bytes)):torrents.end();if(found!=torrents.end()){const auto after=statsEncoded(value.find("stats"),value,found->second.stats);const auto previous=value.find("stats");if(!previous||raw(value,*previous)!=after){put(value,"stats",after);changed=true;}}rows+=value.serialize();}rows+='e';if(!changed){return;}put(document,"torrents",rows);saveFile(*lease,"tracker.config",before,std::move(document));trackerBytes=before->document().originalBytes();saved=take(core::readSavedHosting(before->document()).transform_error([](auto){return Error{Code::InvalidFormat,"Cannot project tracker checkpoint"};}));sourceKind=storage::RecoverySource::Primary;++generation;}
-  TrackerCatalog view(){TrackerCatalog out;out.generation=generation;out.saved=saved;out.sourceKind=sourceKind;out.needsReview=needsReview;out.failure=failure;try{const auto savedPolicy=policy(*lease,false);const TrackerEndpointReview configured{savedPolicy.endpoint.numericBind,savedPolicy.primaryPort()};const QHostAddress address(QString::fromStdString(configured.numericBind));if(concreteTrackerAddress(address)&&(configured.port||address.isLoopback())){out.configuredEndpoint=configured;}}catch(...){out.configuredEndpoint.reset();}out.listener.running=bool(network)&&endpoint&&endpoint->active;out.listener.joined=!network;out.listener.completedRequests=completedRequests;out.listener.acceptedConnections=retiredConnections;if(network){out.listener.acceptedConnections+=network->box->connections;}if(out.listener.running){out.listener.endpoint=endpoint->description;}if(saved){for(const auto& row:saved->records){TrackerRuntimeRow r;r.key={generation,row.sourceIndex};r.reason="Saved record requires current owned metainfo";if(mode==TrackerServiceMode::Preview){r.reason="Read-only preview: saved record only; no metadata path inspection";}else if(sourceKind!=storage::RecoverySource::Primary){r.reason="Resolve tracker source recovery first";}else if(row.status==3){
-      r.published=row.hash&&row.hash->size()==20&&!row.duplicateIdentity&&row.persistent==true&&row.passive==false;
-      r.reason=r.published?"Waiting for a remote tracker scrape":"Invalid saved Publish record";
-    }else if(row.hash&&row.hash->size()==20&&!row.duplicateIdentity&&row.persistent.value_or(false)){try{(void)authenticate(row);r.eligible=true;r.reason.clear();}catch(const Failure& e){r.reason=e.error.message;}const auto t=torrents.find(*row.hash);r.registered=t!=torrents.end();r.serving=r.registered&&t->second.serving&&out.listener.running;if(r.registered){r.runtime=t->second.stats;}}out.rows.push_back(std::move(r));}}return out;}
+  TrackerCatalog view() {
+    TrackerCatalog out;
+    out.generation = generation;
+    out.saved = saved;
+    out.sourceKind = sourceKind;
+    out.needsReview = needsReview;
+    out.failure = failure;
+    try {
+      const auto savedPolicy = policy(*lease, false);
+      const TrackerEndpointReview configured{savedPolicy.endpoint.numericBind, savedPolicy.primaryPort()};
+      const QHostAddress address(QString::fromStdString(configured.numericBind));
+      if (concreteTrackerAddress(address) && (configured.port || address.isLoopback())) {
+        out.configuredEndpoint = configured;
+      }
+    } catch (...) { out.configuredEndpoint.reset(); }
+
+    out.listener.running = network && endpoint && endpoint->active;
+    out.listener.joined = !network;
+    out.listener.completedRequests = completedRequests;
+    out.listener.acceptedConnections = retiredConnections;
+    if (network) { out.listener.acceptedConnections += network->box->connections; }
+    if (out.listener.running) { out.listener.endpoint = endpoint->description; }
+    if (!saved) { return out; }
+
+    for (const auto& row : saved->records) {
+      TrackerRuntimeRow runtime;
+      runtime.key = {generation, row.sourceIndex};
+      runtime.reason = "Saved record requires current owned metainfo";
+      if (mode == TrackerServiceMode::Preview) {
+        runtime.reason = "Read-only preview: saved record only; no metadata path inspection";
+      } else if (sourceKind != storage::RecoverySource::Primary) {
+        runtime.reason = "Resolve tracker source recovery first";
+      } else if (row.status == 3) {
+        runtime.published = row.hash && row.hash->size() == 20 && !row.duplicateIdentity
+            && row.persistent == true && row.passive == false;
+        runtime.reason = runtime.published ? "Waiting for a remote tracker scrape" : "Invalid saved Publish record";
+      } else if (row.hash && row.hash->size() == 20 && !row.duplicateIdentity && row.persistent.value_or(false)) {
+        try {
+          static_cast<void>(authenticate(row));
+          runtime.eligible = true;
+          runtime.reason.clear();
+        } catch (const Failure& error) {
+          runtime.reason = error.error.message;
+        }
+        const auto torrent = torrents.find(*row.hash);
+        runtime.registered = torrent != torrents.end();
+        runtime.serving = runtime.registered && torrent->second.serving && out.listener.running;
+        if (runtime.registered) { runtime.runtime = torrent->second.stats; }
+      }
+      out.rows.push_back(std::move(runtime));
+    }
+    return out;
+  }
 };
 EmbeddedTrackerService::EmbeddedTrackerService(std::unique_ptr<Impl> value)noexcept:impl_(std::move(value)){}
 EmbeddedTrackerService::~EmbeddedTrackerService(){(void)close();}
@@ -614,6 +664,8 @@ std::expected<void, Error> EmbeddedTrackerService::acceptArchiveTrackerChange(co
     std::stop_token stop) try {
   impl_->guard(lease, session, true);
   stopped(stop);
+  const auto key = hashBytes(hash);
+  std::size_t rowIndex;
   {
     auto gate = take(lease.sourceAccess());
     noSaving(lease, "tracker.config");
@@ -622,14 +674,23 @@ std::expected<void, Error> EmbeddedTrackerService::acceptArchiveTrackerChange(co
         && current.snapshot->source->originalBytes() == change.after && !current.snapshot->records.empty()
         && (impl_->trackerBytes == change.before || impl_->trackerBytes == change.after),
         Code::Conflict, "Archive tracker records changed before acceptance");
-    const auto& row = current.snapshot->records.back();
-    require(row.hash == hashBytes(hash) && row.persistent == true && row.passive == false && !row.duplicateIdentity
-        && (row.status == 2 || row.status == 3), Code::Conflict, "The archive did not add this tracker record");
-    auto before = doc(change.before.empty() ? "de" : change.before);
-    const auto* output = current.snapshot->source->find("torrents");
-    require(output && row.sourceIndex + 1 == output->children.size(), Code::Conflict, "The archive tracker row is out of order");
-    put(before, "torrents", rowChange(before, row.sourceIndex, raw(*current.snapshot->source, output->children.back())));
-    require(before.serialize() == change.after, Code::Conflict, "Archive tracker receipt does not preserve the previous records");
+    const auto& records = current.snapshot->records;
+    const auto unchanged = change.before == change.after;
+    const auto selected = unchanged ? std::ranges::find_if(records, [&](const auto& row) { return row.hash == key; })
+                                    : std::prev(records.end());
+    require(selected != records.end() && selected->hash == key && selected->persistent == true
+        && selected->passive == false && !selected->duplicateIdentity && (selected->status == 3
+            || (!unchanged && selected->status == 2)), Code::Conflict, "The archive tracker receipt does not match the saved row");
+    rowIndex = selected->sourceIndex;
+    if (unchanged) {
+      require(change.addAnnounceAfterPublish, Code::Conflict, "The existing Publish row needs a restored Host action");
+    } else {
+      auto before = doc(change.before.empty() ? "de" : change.before);
+      const auto* output = current.snapshot->source->find("torrents");
+      require(output && rowIndex + 1 == output->children.size(), Code::Conflict, "The archive tracker row is out of order");
+      put(before, "torrents", rowChange(before, rowIndex, raw(*current.snapshot->source, output->children.back())));
+      require(before.serialize() == change.after, Code::Conflict, "Archive tracker receipt does not preserve the previous records");
+    }
     if (impl_->trackerBytes != change.after) {
       require(impl_->generation < std::numeric_limits<std::uint64_t>::max(), Code::Conflict, "Tracker generations exhausted");
       ++impl_->generation;
@@ -638,14 +699,13 @@ std::expected<void, Error> EmbeddedTrackerService::acceptArchiveTrackerChange(co
       impl_->sourceKind = current.recoverySource;
     }
   }
-  const auto& row = impl_->saved->records.back();
+  const auto& row = impl_->saved->records.at(rowIndex);
   if (row.status == 3) {
     if (!change.addAnnounceAfterPublish) { return {}; }
     const auto settings = config(lease, "biglybt.config");
     if (!settings || !flag(settings->document().root(), "Tracker Host Add Our Announce URLs", true)) { return {}; }
     auto witness = impl_->authenticate(row);
     if (witness.library->decentralized) { return {}; }
-    const auto key = *row.hash;
     require(impl_->publishedAnnounces.size() < 128 || impl_->publishedAnnounces.contains(key),
         Code::Unsupported, "Owned tracker announce selection bound reached");
     if (impl_->network) { take(endpoint(lease, session)); }
