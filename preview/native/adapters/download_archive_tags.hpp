@@ -24,9 +24,10 @@ struct ArchiveTagOptions {
   std::optional<ArchivePeerSources> peerSources;
   std::optional<std::int64_t> lastCompleted;
   std::optional<std::vector<compat::FilePolicy>> filePolicies;
+  std::optional<std::string> category; // An empty value selects Uncategorized.
   bool empty() const {
     return !uploadRate && !downloadRate && parameters.empty() && textAttributes.empty() &&
-        !networks && !peerSources && !lastCompleted && !filePolicies;
+        !networks && !peerSources && !lastCompleted && !filePolicies && !category;
   }
 };
 
@@ -37,6 +38,11 @@ struct ArchiveTagMove {
 
 enum class ArchiveTrackerAction { Host, Publish };
 
+struct ArchiveCategoryEdit {
+  std::optional<std::string> before;
+  std::string after;
+};
+
 struct ArchiveTagRestore {
   std::optional<ConfigFile> original;
   std::string after;
@@ -45,6 +51,7 @@ struct ArchiveTagRestore {
   std::vector<ArchiveTagMove> moves;
   std::vector<ArchiveTrackerAction> tracker;
   std::vector<Error> warnings;
+  std::optional<ArchiveCategoryEdit> categories;
 };
 
 std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(const ProfileLease&,

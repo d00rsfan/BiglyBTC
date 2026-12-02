@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "download_archive_tags.hpp"
+#include "category_store.hpp"
 #include "download_archive.hpp"
 #include "encoded_document.hpp"
 #include "biglybtc/saved_download_tag_edits.hpp"
@@ -234,6 +235,10 @@ struct ScriptTagChange {
   bool add;
 };
 
+struct ScriptCategoryChange {
+  std::string name;
+};
+
 struct ScriptNetworkChange {
   std::vector<std::string> networks;
 };
@@ -250,7 +255,8 @@ struct ScriptPeerSources {
   std::string expression;
 };
 
-std::optional<std::variant<ScriptTagChange, ScriptNetworkChange, ScriptAttributeChanges, ScriptPeerSources, ScriptFileAttributes>>
+std::optional<std::variant<ScriptTagChange, ScriptCategoryChange, ScriptNetworkChange, ScriptAttributeChanges,
+    ScriptPeerSources, ScriptFileAttributes>>
 simpleApiArchiveCommand(
     std::string_view command) {
   std::map<std::string, std::vector<std::string>> arguments;
@@ -302,12 +308,26 @@ simpleApiArchiveCommand(
         "Archived Simple API peer source command has no source list");
     return ScriptPeerSources{std::move(value->second.back())};
   }
+  const bool category = method == "addcategory" || method == "setcategory";
   const bool add = method == "addtag";
-  require(add || method == "removetag", ErrorCode::Unsupported, "Archived Simple API method is unavailable");
+  require(category || add || method == "removetag", ErrorCode::Unsupported, "Archived Simple API method is unavailable");
   auto name = arguments.find("tag");
-  if (add && name == arguments.end()) { name = arguments.find("category"); }
+  if ((add || category) && name == arguments.end()) { name = arguments.find("category"); }
   require(name != arguments.end(), ErrorCode::InvalidFormat, "Archived Simple API tag command has no tag name");
+  if (category) { return ScriptCategoryChange{std::move(name->second.back())}; }
   return ScriptTagChange{std::move(name->second.back()), add};
+}
+
+ArchiveCategoryEdit readArchiveCategories(const ProfileLease& lease, std::stop_token stop) {
+  require(!hasPendingCategoryDeletion(lease), ErrorCode::Conflict, "Resolve saved category recovery before restoring a category");
+  const auto store = CategoryStore::open(lease, stop);
+  if (!store) { throw store.error(); }
+  const auto snapshot = (*store)->snapshot();
+  if (!snapshot) { throw snapshot.error(); }
+  require(snapshot->writable() && snapshot->categories(), ErrorCode::Conflict,
+      "Resolve saved category definitions before restoring a category");
+  const auto& source = snapshot->categories()->source->originalBytes();
+  return {snapshot->missing() ? std::optional<std::string>{} : std::optional{source}, source};
 }
 
 constexpr std::string_view OriginalPeerSources[] = {
@@ -568,6 +588,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   std::optional<bool> simpleApiEnabled;
   std::optional<ArchivedPeerSourcePolicy> peerSourcePolicy;
   std::optional<std::vector<compat::FilePolicy>> filePolicies;
+  std::optional<ArchiveCategoryEdit> categories;
   // Cyclic assignment and removal can keep re-adding the same member.
   std::size_t remainingActions = 32768;
   const auto readTags = [&] {
@@ -762,6 +783,22 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
             applyScriptFileAttributes(*attributes, *filePolicies, options.filePolicies);
             continue;
           }
+          if (const auto* choice = std::get_if<ScriptCategoryChange>(&*action)) {
+            if (!categories) { categories = readArchiveCategories(lease, stop); }
+            if (!choice->name.empty()) {
+              auto edit = core::editSavedCategories(categories->after, core::SavedCategoryCreate{choice->name});
+              require(edit.has_value(), ErrorCode::InvalidFormat, "Cannot create the category requested by an archived script");
+              if (edit->changed) { categories->after = edit->value.source->originalBytes(); }
+            } else if (!options.category) {
+              const auto source = EncodedDocument::parse(std::string(archivedState), compatibleConfigLimits());
+              require(source.has_value(), ErrorCode::InvalidFormat, "Cannot inspect the archived category assignment");
+              const auto assigned = core::readSavedCategoryAssignment(categories->after, source->document().originalBytes());
+              require(assigned.has_value(), ErrorCode::InvalidFormat, "Cannot inspect the archived category assignment");
+              if (!assigned->resolved) { continue; }
+            }
+            options.category = choice->name;
+            continue;
+          }
           const auto& change = std::get<ScriptTagChange>(*action);
           const auto parsed = readTags();
           const auto tag = tagByName(parsed, change.name);
@@ -785,11 +822,14 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
     if (found != parsed.tags.end()) { applyMembership(parsed, *found, action.add, false); }
   }
   if (lifecycle == initialLifecycle) { lifecycle.reset(); }
+  if (categories && (!options.category || options.category->empty()) &&
+      categories->after == categories->before.value_or("de")) { categories.reset(); }
   if (current == original && !lifecycle && options.empty() && moves.empty() && tracker.empty() && warnings.empty()) {
     return std::nullopt;
   }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
-      std::move(current), lifecycle, std::move(options), std::move(moves), std::move(tracker), std::move(warnings)};
+      std::move(current), lifecycle, std::move(options), std::move(moves), std::move(tracker), std::move(warnings),
+      std::move(categories)};
 } catch (const Error& error) {
   return std::unexpected(error);
 } catch (const std::bad_alloc&) {

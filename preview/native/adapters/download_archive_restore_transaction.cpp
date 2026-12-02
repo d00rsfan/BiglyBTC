@@ -2,6 +2,7 @@
 #include "download_archive_restore.hpp"
 #include "download_archive_payload.hpp"
 #include "download_archive_tags.hpp"
+#include "category_store.hpp"
 #include "encoded_document.hpp"
 #include "file_operation_digest.hpp"
 #include "file_operation_io.hpp"
@@ -32,6 +33,7 @@ constexpr char CacheBackupTemp[] = "BiglyBTC.archive-restore.cache-backup";
 constexpr char Inventory[] = "downloads.config";
 constexpr char TagsConfiguration[] = "tag.config";
 constexpr char TrackerConfiguration[] = "tracker.config";
+constexpr char CategoriesConfiguration[] = "categories.config";
 constexpr std::size_t MaximumAssets = 1024;
 constexpr std::size_t MaximumDepth = 24;
 constexpr std::size_t MaximumTagMoves = 4096;
@@ -117,6 +119,7 @@ struct Plan {
   std::optional<PayloadRemoval> payload{};
   std::vector<ArchiveTagMove> tagMoves{};
   std::optional<Image> tracker{};
+  std::optional<Image> categories{};
 };
 
 struct TagMoveJournal {
@@ -220,8 +223,9 @@ std::string encode(const Plan& plan) {
     for (const auto& [leaf, files] : plan.cache) { out += bytes(leaf) + image(files); }
     out += 'e';
   }
-  out += "7:catalog" + image(plan.catalog) + "4:hash"
-      + bytes({reinterpret_cast<const char*>(hash.data()), hash.size()});
+  out += "7:catalog" + image(plan.catalog);
+  if (plan.categories) { out += "10:categories" + image(*plan.categories); }
+  out += "4:hash" + bytes({reinterpret_cast<const char*>(hash.data()), hash.size()});
   if (plan.operation != Operation::Discard) { out += "9:inventory" + image(plan.inventory); }
   out += "7:profile" + bytes(plan.profileId) + "5:state" + asset(plan.state);
   if (!plan.sourceStateDigest.empty()) { out += "11:stateDigest" + bytes(plan.sourceStateDigest); }
@@ -258,6 +262,7 @@ std::string encode(const Plan& plan) {
   }
   if (plan.metainfo) { return out+(plan.metainfo->configuredDirectory?"7:versioni6ee":"7:versioni5ee"); }
   if (plan.operation == Operation::Discard) { return out + "7:versioni4ee"; }
+  if (plan.categories) { return out + "7:versioni14ee"; }
   if (plan.tracker) { return out + "7:versioni13ee"; }
   if (!plan.tagMoves.empty()) { return out + (hasMetainfoMoves(plan.tagMoves) ? "7:versioni12ee" : "7:versioni11ee"); }
   if (plan.operation == Operation::Restore && !plan.sourceStateDigest.empty()) { return out + "7:versioni10ee"; }
@@ -304,7 +309,7 @@ Plan decode(const std::string& encoded) {
   require(document.has_value(), ErrorCode::InvalidFormat, "Archive restore journal is incomplete or unreadable");
   const auto& root = document->root();
   const auto* version = root.find("version");
-  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 13, ErrorCode::Unsupported,
+  require(version && version->type == Node::Type::Integer && version->integer >= 1 && version->integer <= 14, ErrorCode::Unsupported,
       "Unknown archive restore journal version");
   const auto hash = core::TorrentHash::parse(value(root, "hash"));
   require(hash && hash->bytes().size() == 20, ErrorCode::InvalidFormat, "Invalid restore journal torrent identity");
@@ -317,9 +322,12 @@ Plan decode(const std::string& encoded) {
   const auto* state = root.find("state");
   require(tree && tree->type == Node::Type::List && tree->children.size() <= MaximumAssets && state,
       ErrorCode::InvalidFormat, "Invalid archive restore state manifest");
-  const bool restoreWithTracker = version->integer == 13;
-  const bool restoreWithMoves = version->integer == 11 || version->integer == 12 || (restoreWithTracker && root.find("tagMoves"));
-  const bool restoreWithStateEdit = version->integer == 10 || ((restoreWithMoves || restoreWithTracker) && root.find("stateDigest"));
+  const bool restoreWithCategories = version->integer == 14;
+  const bool restoreWithTracker = version->integer == 13 || (restoreWithCategories && root.find("tracker"));
+  const bool restoreWithMoves = version->integer == 11 || version->integer == 12 ||
+      ((restoreWithTracker || restoreWithCategories) && root.find("tagMoves"));
+  const bool restoreWithStateEdit = version->integer == 10 ||
+      ((restoreWithMoves || restoreWithTracker || restoreWithCategories) && root.find("stateDigest"));
   const auto operation = version->integer >= 4 && version->integer <= 9 ? Operation::Discard
       : version->integer == 2 ? Operation::Export : Operation::Restore;
   const bool discard = operation == Operation::Discard;
@@ -347,10 +355,15 @@ Plan decode(const std::string& encoded) {
       if (cache->find(leaf)) { plan.cache.emplace(leaf, image(*cache, leaf)); }
     }
   }
-  if (version->integer == 3 || restoreWithStateEdit || restoreWithMoves || restoreWithTracker) {
+  if (version->integer == 3 || restoreWithStateEdit || restoreWithMoves || restoreWithTracker || restoreWithCategories) {
     plan.tags = image(root, "tags");
     const auto savedTags = core::readSavedDownloadTags(plan.tags->after);
     require(savedTags && savedTags->issues.empty(), ErrorCode::InvalidFormat, "Invalid archived tag postimage");
+  }
+  if (restoreWithCategories) {
+    plan.categories = image(root, "categories");
+    require(core::readSavedCategories(plan.categories->after).has_value(), ErrorCode::InvalidFormat,
+        "Invalid archived category definitions");
   }
   if (restoreWithMoves) { plan.tagMoves = decodeTagMoves(root); }
   if (restoreWithTracker) {
@@ -898,6 +911,19 @@ void apply(const ProfileLease& lease, const Plan& plan, DownloadArchiveRestoreOb
     verifyImage(tags, *plan.tags);
     require(!lastPublished || tags.bytes == plan.tags->after, ErrorCode::Conflict, "Archived torrent disappeared before tag restoration");
   }
+  if (plan.categories) {
+    require(!hasPendingCategoryDeletion(lease) && !take(stateStampAt(root, "categories.config.new"))
+        && !take(stateStampAt(root, "categories.config.saving")), ErrorCode::Conflict,
+        "Original category recovery appeared during archive restore");
+    const auto categories = capture(root, CategoriesConfiguration);
+    require(categories.bytes || !take(stateStampAt(root, "categories.config.bak")), ErrorCode::Conflict,
+        "Category definitions require backup recovery");
+    verifyImage(categories, *plan.categories);
+    const bool originallyPublished = plan.categories->beforeDigest == fileop::digest(plan.categories->after);
+    require((!lastPublished || categories.bytes == plan.categories->after) &&
+        (categories.bytes != plan.categories->after || firstPublished || originallyPublished), ErrorCode::Conflict,
+        "Archive categories were published out of order");
+  }
   if (plan.tracker) {
     require(!take(stateStampAt(root, "tracker.config.saving")), ErrorCode::Conflict, "Original tracker configuration recovery appeared");
     const auto tracker = capture(root, TrackerConfiguration);
@@ -949,6 +975,12 @@ void apply(const ProfileLease& lease, const Plan& plan, DownloadArchiveRestoreOb
       publish(root, TagsConfiguration, TagsTemp, plan.tags->after, std::move(current));
       if (observer) { observer(DownloadArchiveRestoreStage::TagsPublished); }
     }
+    if (plan.categories) {
+      auto current = capture(root, CategoriesConfiguration);
+      verifyImage(current, *plan.categories);
+      publish(root, CategoriesConfiguration, CategoriesTemp, plan.categories->after, std::move(current));
+      if (observer) { observer(DownloadArchiveRestoreStage::CategoriesPublished); }
+    }
     if (plan.tracker) {
       auto current = capture(root, TrackerConfiguration);
       verifyImage(current, *plan.tracker);
@@ -965,6 +997,10 @@ void apply(const ProfileLease& lease, const Plan& plan, DownloadArchiveRestoreOb
   if (plan.tags) {
     require(capture(root, TagsConfiguration).bytes == plan.tags->after, ErrorCode::Conflict,
         "Restored manual tags changed before retiring archived state");
+  }
+  if (plan.categories) {
+    require(capture(root, CategoriesConfiguration).bytes == plan.categories->after, ErrorCode::Conflict,
+        "Restored categories changed before retiring archived state");
   }
   if (plan.tracker) {
     require(capture(root, TrackerConfiguration).bytes == plan.tracker->after, ErrorCode::Conflict,
@@ -1187,6 +1223,8 @@ void finish(const ProfileLease& lease, const Plan& plan, const std::string& enco
   require(!hasPendingMetainfoMove(root), ErrorCode::Conflict, "An unrelated metainfo move conflicts with the archive operation");
   require(plan.tracker || !take(stateStampAt(root, TrackerTemp)), ErrorCode::Conflict,
       "An unrelated tracker staging file conflicts with the archive operation");
+  require(plan.categories || !take(stateStampAt(root, CategoriesTemp)), ErrorCode::Conflict,
+      "An unrelated category staging file conflicts with the archive operation");
   if (!plan.tagMoves.empty()) {
     require(!hasPendingFileOperation(lease), ErrorCode::Conflict, "An unrelated file operation conflicts with archive restoration");
   }
@@ -1264,6 +1302,9 @@ std::expected<void, Error> restoreArchivedDownload(const ProfileLease& lease, co
     if (tagWarnings) { *tagWarnings = std::move(tagEdit->warnings); }
     plan.tags = Image{tagEdit->original ? fileop::digest(tagEdit->original->document().originalBytes()) : std::string{},
         std::move(tagEdit->after)};
+    if (tagEdit->categories) {
+      plan.categories = Image{digest(tagEdit->categories->before), std::move(tagEdit->categories->after)};
+    }
     plan.tagMoves = std::move(tagEdit->moves);
     const bool hostRequested = std::ranges::find(tagEdit->tracker, ArchiveTrackerAction::Host) != tagEdit->tracker.end();
     const auto canHost = [&] {
@@ -1360,6 +1401,7 @@ std::expected<bool, Error> recoverArchiveRestore(const ProfileLease& lease,const
   if (encoded.starts_with(TagMoveJournalPrefix) || encoded.starts_with(MetainfoTagMoveJournalPrefix)) {
     require(journal.bytes.has_value(), ErrorCode::Conflict, "Archive tag move journal has no published predecessor");
     require(!take(stateStampAt(root, TrackerTemp)), ErrorCode::Conflict, "Unexpected tracker staging file during archive tag moves");
+    require(!take(stateStampAt(root, CategoriesTemp)), ErrorCode::Conflict, "Unexpected category staging file during archive tag moves");
     auto moves = decodeTagMoveJournal(encoded);
     require(moves.profileId == profileId, ErrorCode::Conflict, "Archive tag moves belong to another profile");
     if (temporary.bytes) {

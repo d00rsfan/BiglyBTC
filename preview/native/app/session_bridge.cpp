@@ -4251,6 +4251,15 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
         problems.push_back(tr("Saved tag view could not be refreshed. %1").arg(text(failure.error.message)));
       }
     }
+    if (!restoredHashes.empty() && !owner.fileRecoveryRequired && owner.categorySnapshot.valid()
+        && !owner.categorySnapshot.matchesDefinitionSource(owner.lease)) {
+      owner.invalidateCategoryCaches();
+      try {
+        owner.reloadCategories({});
+      } catch (const Failure& failure) {
+        problems.push_back(tr("Saved categories could not be refreshed. %1").arg(text(failure.error.message)));
+      }
+    }
     if (!owner.fileRecoveryRequired) {
       for (const auto& [hash, start] : lifecycleStarts) {
         const auto result = owner.startSaved(hash, start.forceStart, start.queued);

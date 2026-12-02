@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "download_archive_dialog.hpp"
 #include "download_archive.hpp"
+#include "biglybtc/saved_categories.hpp"
 #include "biglybtc/file_policy.hpp"
 #include "encoded_document.hpp"
 #include "file_operations.hpp"
@@ -620,6 +621,84 @@ void verifyArchiveScriptFilePriorities() {
         "Restore the signed priority while preserving the file selection");
     require(read(root / "active" / (hash.hex() + ".dat")) == torrent,
         "Priority-only commands preserve the torrent state and abort later edits after an invalid index");
+  }
+}
+
+enum class ArchiveCategoryTest { Create, Existing, Clear, Recover, Foreign };
+
+void verifyArchiveCategoryScript(ArchiveCategoryTest test) {
+  QTemporaryDir area;
+  require(area.isValid(), "Create the isolated archive category profile");
+  const std::filesystem::path root(area.path().toStdU16String());
+  std::filesystem::create_directory(root / "active");
+  std::filesystem::create_directory(root / "dlarchive");
+  const auto state = "d10:attributesd8:category4:Kepte4:infod6:lengthi7e4:name11:fixture.bin12:piece lengthi16384e6:pieces20:"
+      + std::string(20, 'p') + "ee";
+  const auto document = core::Document::parse(state);
+  require(document.has_value(), "Parse the archive category test torrent");
+  const auto hash = storage::digestOriginalTorrentIdentity(*document).value().originalKey;
+  const auto key = hash.bytes();
+  const auto identifier = encode({reinterpret_cast<const char*>(key.data()), key.size()});
+  const auto source = root / "dlarchive" / (hash.hex() + ".dat");
+  const auto destination = root / "active" / (hash.hex() + ".dat");
+  const auto definitions = root / "categories.config";
+  const std::string before = "d10:categoriesld4:attrde4:name4:Keptee7:unknown3:rawe";
+  write(source, state);
+  write(root / "downloads.config", "d9:downloadslee");
+  write(definitions, before);
+  const auto row = "d8:save_dir" + encode(platform::pathToUtf8(root)) + "9:save_file11:fixture.bin5:statei70e7:torrent"
+      + encode(platform::pathToUtf8(root / "fixture.torrent")) + "12:torrent_hash" + identifier + 'e';
+  write(root / "dlarchive.config", "d5:stubsld2:gm" + row + "4:hash" + identifier + "1:tl6:Scripteeee");
+  const auto command = test == ArchiveCategoryTest::Existing ? "method=setcategory&category=Kept"
+      : test == ArchiveCategoryTest::Clear ? "method=setcategory&category="
+      : "method=addcategory&category=Added+first;method=setcategory&tag=Picked";
+  write(root / "tag.config", "d1:3d1:1d1:cd7:eos.scr" + encode("plugin(simpleapi," + std::string(command) + ')')
+      + "5:pp.32i1ee1:n6:Script1:oleeee");
+  const bool interrupted = test == ArchiveCategoryTest::Recover || test == ArchiveCategoryTest::Foreign;
+  interruptAfter = test == ArchiveCategoryTest::Foreign ? storage::DownloadArchiveRestoreStage::InventoryPublished
+      : storage::DownloadArchiveRestoreStage::CategoriesPublished;
+  {
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value(), "Open the isolated category profile");
+    const auto mode = storage::TagManagerStartupMode::capture(*lease);
+    require(mode.has_value(), "Capture the category script startup mode");
+    std::vector<storage::Error> warnings;
+    const auto result = storage::restoreArchivedDownload(*lease, hash, {}, interrupted ? interruptRestore : nullptr,
+        &*mode, false, nullptr, &warnings);
+    if (!result && !interrupted) { throw std::runtime_error(result.error().message); }
+    require(warnings.empty() && result.has_value() != interrupted, "Restore executes the category script once");
+    require(storage::hasPendingArchiveRestore(*lease) == interrupted, "Track the category change in the archive journal");
+  }
+  if (interrupted) {
+    auto lease = storage::ProfileLease::acquire(root);
+    require(lease.has_value(), "Reopen the interrupted category profile");
+    if (test == ArchiveCategoryTest::Foreign) {
+      const std::string foreign = "d7:unknown7:foreigne";
+      write(definitions, foreign);
+      require(!storage::recoverArchiveRestore(*lease) && read(definitions) == foreign && std::filesystem::exists(source),
+          "Preserve unrelated category definitions and the archived source after interrupted restore");
+      return;
+    }
+    const auto published = read(definitions);
+    require(storage::recoverArchiveRestore(*lease) == true && read(definitions) == published,
+        "A replay preserves already published category definitions");
+  }
+  require(!std::filesystem::exists(source), "Restored category is visible before retiring the archive source");
+  const auto saved = core::readSavedCategories(read(definitions));
+  require(saved && saved->source->find("unknown")->bytes == "raw", "Preserve unrelated category fields");
+  const auto assignment = core::readSavedCategoryAssignment(read(definitions), read(destination));
+  require(assignment.has_value(), "Read the real restored category assignment");
+  if (test == ArchiveCategoryTest::Clear || test == ArchiveCategoryTest::Existing) {
+    require(read(definitions) == before && (test == ArchiveCategoryTest::Clear ? !assignment->declaredName
+        : assignment->resolved && assignment->declaredName == "Kept"), "Use or clear the existing category definition");
+  } else {
+    std::vector<std::string> names;
+    for (const auto& category : saved->categories) {
+      if (category.kind == core::SavedCategoryKind::User) { names.push_back(category.name); }
+    }
+    require(names == std::vector<std::string>{"Kept", "Added first", "Picked"},
+        "Create both categories in script order");
+    require(assignment->resolved && assignment->declaredName == "Picked", "Assign the final category");
   }
 }
 
@@ -1491,6 +1570,8 @@ int main(int argc, char** argv) try {
   }
   verifyArchiveScriptPeerSources();
   verifyArchiveScriptFilePriorities();
+  for (const auto test : {ArchiveCategoryTest::Create, ArchiveCategoryTest::Existing, ArchiveCategoryTest::Clear,
+      ArchiveCategoryTest::Recover, ArchiveCategoryTest::Foreign}) { verifyArchiveCategoryScript(test); }
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,
       ArchiveTrackerTest::Private, ArchiveTrackerTest::Disabled, ArchiveTrackerTest::Existing,
       ArchiveTrackerTest::Recovery, ArchiveTrackerTest::Foreign}) { verifyArchiveTrackerActions(test); }

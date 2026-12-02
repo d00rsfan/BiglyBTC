@@ -482,7 +482,8 @@ private slots:
         + "7:passivei0e10:persistenti1e6:statusi1eeee"));
    }
    const auto actions = hostTorrent ? (startHostAfterAdmission ? "" : "7:pp.4096i1e7:pp.8192i1e")
-       : "7:eos.scr" + b("plugin(simpleapi,method=addtag&tag=From+archive)") + "5:pp.32i1e";
+       : "7:eos.scr" + b("plugin(simpleapi,method=addtag&tag=From+archive;method=setcategory&category=Restored+category)")
+           + "5:pp.32i1e";
    test::write(area.path+"/tag.config", QByteArray::fromStdString("d1:3d1:1d1:cd" + actions + "4:pp.8i1ee1:n5:Force1:oleeee"));
   }
   app::SessionBridge bridge;
@@ -492,10 +493,22 @@ private slots:
   QSignalSpy closed(&bridge,&app::SessionBridge::sessionClosed);
   QSignalSpy catalogs(&bridge,&app::SessionBridge::publicationCatalogReady);
   QSignalSpy publications(&bridge,&app::SessionBridge::publicationReady);
+  QSignalSpy categories(&bridge,&app::SessionBridge::categoryCommandFinished);
   QVERIFY(bridge.openNormal(area.path.toStdString()));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
   const auto hash=QString::fromStdString(archivedHash->hex());
   const auto session = sessions.first().first().toULongLong();
+  quint64 previousCategoryGeneration = 0;
+  if (!hostTorrent) {
+   ui::CategoryCommand read;
+   read.session = session;
+   read.request = 1;
+   QVERIFY(bridge.categoryCommand(read));
+   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && categories.size() == 1, 10000);
+   const auto catalog = qvariant_cast<ui::CategoryCommandPresentation>(categories.first().first());
+   QVERIFY(catalog && catalog->status == ui::CategoryCommandStatus::Loaded);
+   previousCategoryGeneration = catalog->generation;
+  }
   QTcpSocket retainedConnection;
   if (listenerRunning) {
    QVERIFY(bridge.publicationCatalog({session, 1, 1, ui::PublicationKind::Tracker}));
@@ -533,6 +546,24 @@ private slots:
    const auto tags = core::readSavedDownloadTags(test::read(area.path + "/tag.config").toStdString());
    QVERIFY(tags && std::ranges::any_of(tags->tags, [&](const auto& tag) {
     return tag.rawName == "From archive" && tag.uniqueHashes == std::vector{*archivedHash};
+   }));
+   const auto state = core::Document::parse(test::read(area.path + "/active/" + hash + ".dat").toStdString());
+   QVERIFY(state && state->find("attributes") && state->find("attributes")->find("category"));
+   QCOMPARE(state->find("attributes")->find("category")->bytes, std::string_view("Restored category"));
+   const auto current = qvariant_cast<ui::Presentation>(library.last().first());
+   QVERIFY(current);
+   ui::CategoryCommand stale;
+   stale.session = session;
+   stale.request = 2;
+   stale.generation = previousCategoryGeneration;
+   stale.kind = ui::CategoryCommandKind::Assign;
+   stale.target = {hash, current->revision};
+   QVERIFY(bridge.categoryCommand(stale));
+   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && categories.size() == 2, 10000);
+   const auto catalog = qvariant_cast<ui::CategoryCommandPresentation>(categories.last().first());
+   QVERIFY(catalog && catalog->status == ui::CategoryCommandStatus::Rejected && catalog->categories);
+   QVERIFY(std::ranges::any_of(catalog->categories->categories, [](const auto& category) {
+    return category.name == "Restored category";
    }));
   }
   const auto binaryHash = QByteArray::fromHex(hash.toUtf8());

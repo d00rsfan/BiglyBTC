@@ -62,7 +62,7 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
         ErrorCode::InvalidFormat, "Cannot apply archived file priorities");
   }
   if (options.parameters.empty() && options.textAttributes.empty() && !options.networks &&
-      !options.peerSources && !options.lastCompleted) {
+      !options.peerSources && !options.lastCompleted && !options.category) {
     return std::nullopt;
   }
 
@@ -102,6 +102,12 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
   if (options.lastCompleted) {
     require(attributes.replaceValue("complt", integer(*options.lastCompleted)).has_value(),
         ErrorCode::InvalidFormat, "Cannot save archived torrent completion time");
+  }
+  if (options.category) {
+    const auto& name = *options.category;
+    const auto edited = name.empty() ? attributes.eraseValue("category").has_value()
+        : attributes.replaceValue("category", std::to_string(name.size()) + ':' + name).has_value();
+    require(edited, ErrorCode::InvalidFormat, "Cannot save the archived download category");
   }
   require(state->replaceValue("attributes", attributes.serialize()).has_value(), ErrorCode::InvalidFormat,
       "Cannot save archived torrent options");
