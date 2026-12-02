@@ -4,6 +4,7 @@
 #include "biglybtc/library.hpp"
 
 #include <openssl/core_names.h>
+#include <openssl/bn.h>
 #include <openssl/evp.h>
 #include <openssl/param_build.h>
 #include <zlib.h>
@@ -76,6 +77,14 @@ Node sorted(const Node& source,bool omitAzVersion=false) {
 std::string byteString(std::string_view value) { return std::to_string(value.size())+":"+std::string(value); }
 std::string intValue(std::int64_t value) { return "i"+std::to_string(value)+"e"; }
 
+std::string signatureInput(const Hash& hash,std::uint32_t version,std::uint32_t size) {
+  std::string input(hashBytes(hash));
+  for (const auto value:{version,size}) {
+    for (int shift=24;shift>=0;shift-=8) { input.push_back(static_cast<char>((value>>shift)&255)); }
+  }
+  return input;
+}
+
 bool verify(const Hash& hash,std::string_view pub,std::string_view sig,std::uint32_t version,std::uint32_t size) {
   Owned<OSSL_PARAM_BLD,OSSL_PARAM_BLD_free> builder(OSSL_PARAM_BLD_new(),OSSL_PARAM_BLD_free);
   Owned<EVP_PKEY_CTX,EVP_PKEY_CTX_free> import(EVP_PKEY_CTX_new_from_name(nullptr,"EC",nullptr),EVP_PKEY_CTX_free);
@@ -89,10 +98,7 @@ bool verify(const Hash& hash,std::string_view pub,std::string_view sig,std::uint
   if(loaded!=1||!key) { return false; }
   Owned<EVP_MD_CTX,EVP_MD_CTX_free> digest(EVP_MD_CTX_new(),EVP_MD_CTX_free);
   if(!digest||EVP_DigestVerifyInit(digest.get(),nullptr,EVP_sha1(),nullptr,key.get())!=1) { return false; }
-  std::string signedValue(hashBytes(hash));
-  for(const auto value:{version,size}){
-    for(int shift=24;shift>=0;shift-=8){signedValue.push_back(static_cast<char>((value>>shift)&255));}
-  }
+  const auto signedValue=signatureInput(hash,version,size);
   return EVP_DigestVerify(digest.get(),reinterpret_cast<const unsigned char*>(sig.data()),sig.size(),
       reinterpret_cast<const unsigned char*>(signedValue.data()),signedValue.size())==1;
 }
@@ -172,11 +178,17 @@ struct PresenceFields {
   std::uint32_t version,size;
 };
 
-std::expected<PresenceFields,Error> readPresenceFields(std::string_view wire) {
+std::expected<core::Document,Error> readPresenceRecord(std::string_view wire) {
   auto body=presenceBody(wire);
   if (!body) { return std::unexpected(body.error()); }
-  const auto record=core::Document::parse(std::move(*body),{MaxPresenceBody,MaxPresenceBody,32,4});
+  auto record=core::Document::parse(std::move(*body),{MaxPresenceBody,MaxPresenceBody,32,4});
   if (!record||record->root().type!=Node::Type::Dictionary) { return std::unexpected(Error::Malformed); }
+  return std::move(*record);
+}
+
+std::expected<PresenceFields,Error> readPresenceFields(std::string_view wire) {
+  const auto record=readPresenceRecord(wire);
+  if (!record) { return std::unexpected(record.error()); }
   const auto& fields=record->root();
   const auto hash=bytes(fields,"h"),signature=bytes(fields,"s");
   const auto version=integer(fields,"v"),size=integer(fields,"z");
@@ -207,6 +219,139 @@ std::expected<std::string,Error> cryptMetainfo(const Hash& hash,std::string_view
   return output;
 }
 } // namespace
+
+std::expected<SingletonSubscriptionPublication,SubscriptionSeedError> readSingletonSubscriptionPublication(
+    const SubscriptionAssociationHint& association,std::string_view wire) try {
+  const auto record=readPresenceRecord(wire);
+  if (!record) { return std::unexpected(record.error()); }
+  const auto version=integer(record->root(),"v");
+  const auto* details=record->find("x");
+  if (!details) { return std::unexpected(Error::Ineligible); }
+  if (!version||*version!=association.version||!association.version||association.version>MaxAssociationVersion
+      ||details->type!=Node::Type::Dictionary||record->find("h")||record->find("s")||record->find("z")) {
+    return std::unexpected(Error::Malformed);
+  }
+  const auto unique=[](const Node& dictionary) {
+    std::vector<std::string_view> fields;
+    for (std::size_t i=0;i<dictionary.children.size();i+=2) {
+      const auto field=dictionary.children[i].bytes;
+      if (std::ranges::find(fields,field)!=fields.end()) { return false; }
+      fields.push_back(field);
+    }
+    return true;
+  };
+  if (!unique(record->root())||!unique(*details)) { return std::unexpected(Error::Malformed); }
+  const auto key=bytes(*details,"key");
+  const auto name=bytes(*details,"name");
+  const auto interval=integer(*details,"ci");
+  const auto anonymous=integer(*details,"a");
+  if (!key||key->empty()||!key->contains(':')||key->find_first_of(std::string_view("\0\r\n",3))!=key->npos
+      ||(details->find("name")&&(!name||name->size()>256))||(details->find("ci")&&!interval)
+      ||(details->find("a")&&!anonymous)) {
+    return std::unexpected(Error::Malformed);
+  }
+  // The original singleton SID derives from the exact saved URL bytes.
+  const auto hash=sha1(*key);
+  if (!hash) { return std::unexpected(Error::Crypto); }
+  if (!std::ranges::equal(std::span(*hash).first<10>(),association.shortId)) { return std::unexpected(Error::Malformed); }
+  return SingletonSubscriptionPublication{std::string(*key),std::string(name.value_or("(Anonymous)")),
+      static_cast<std::int32_t>(static_cast<std::uint32_t>(interval.value_or(-1))),anonymous.value_or(0)!=0,association.shortId};
+} catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
+
+std::expected<SignedSingletonSubscription,SubscriptionSeedError> signSingletonSubscription(
+    const SingletonSubscriptionPublication& source,std::string_view engineJson) try {
+  if (source.url.empty()||source.name.size()>256||engineJson.empty()||engineJson.size()>MaxBytes/2) {
+    return std::unexpected(Error::Malformed);
+  }
+  const auto urlHash=sha1(source.url);
+  Owned<EVP_PKEY,EVP_PKEY_free> key(EVP_PKEY_Q_keygen(nullptr,nullptr,"EC","prime192v2"),EVP_PKEY_free);
+  if (!urlHash||!key) { return std::unexpected(Error::Crypto); }
+  if (!std::ranges::equal(std::span(*urlHash).first<10>(),source.shortId)) { return std::unexpected(Error::Malformed); }
+  std::array<char,49> publicKey{};
+  std::size_t publicSize=0;
+  BIGNUM* rawPrivate=nullptr;
+  if (EVP_PKEY_get_octet_string_param(key.get(),OSSL_PKEY_PARAM_PUB_KEY,
+          reinterpret_cast<unsigned char*>(publicKey.data()),publicKey.size(),&publicSize)!=1||
+      publicSize!=publicKey.size()||EVP_PKEY_get_bn_param(key.get(),OSSL_PKEY_PARAM_PRIV_KEY,&rawPrivate)!=1) {
+    return std::unexpected(Error::Crypto);
+  }
+  Owned<BIGNUM,BN_clear_free> privatePart(rawPrivate,BN_clear_free);
+  const auto privateSize=BN_num_bytes(privatePart.get());
+  std::string privateKey(static_cast<std::size_t>(privateSize)+1,'\0');
+  if (!privateSize||privateSize>24||BN_bn2binpad(privatePart.get(),
+          reinterpret_cast<unsigned char*>(privateKey.data()),static_cast<int>(privateKey.size()))!=privateSize+1) {
+    return std::unexpected(Error::Crypto);
+  }
+  // Java stores the private scalar as a positive BigInteger.toByteArray().
+  if (!(static_cast<unsigned char>(privateKey[1])&0x80)) { privateKey.erase(0,1); }
+  auto singleton=std::string("d");
+  if (source.anonymous) { singleton+="1:ai1e"; }
+  if (source.checkIntervalMinutes!=-1) { singleton+="2:ci"+intValue(source.checkIntervalMinutes); }
+  singleton+="3:key"+byteString(source.url)+"4:name"+byteString(source.name)+'e';
+  const auto details="d10:az_versioni1e12:is_anonymous"+intValue(source.anonymous?1:0)+"9:is_publici1e4:json"+byteString(engineJson)
+      +"4:name"+byteString(source.name)+"10:public_key"+byteString({publicKey.data(),publicKey.size()})
+      +"11:sin_details"+singleton+"7:versioni1ee";
+  const auto hash=sha1(details);
+  Owned<EVP_MD_CTX,EVP_MD_CTX_free> digest(EVP_MD_CTX_new(),EVP_MD_CTX_free);
+  if (!hash||!digest||EVP_DigestSignInit(digest.get(),nullptr,EVP_sha1(),nullptr,key.get())!=1) {
+    return std::unexpected(Error::Crypto);
+  }
+  const auto size=static_cast<std::uint32_t>(details.size());
+  const auto input=signatureInput(*hash,1,size);
+  std::array<unsigned char,64> signature{};
+  std::size_t signatureSize=signature.size();
+  if (EVP_DigestSign(digest.get(),signature.data(),&signatureSize,
+          reinterpret_cast<const unsigned char*>(input.data()),input.size())!=1||!signatureSize) {
+    return std::unexpected(Error::Crypto);
+  }
+  const auto signatureBytes=std::string_view(reinterpret_cast<const char*>(signature.data()),signatureSize);
+  SignedSingletonSubscription result{{},"d4:vuzed10:componentsld7:contentd7:details"+details+"4:hash"+
+      byteString(hashBytes(*hash))+"3:sig"+byteString(signatureBytes)+"4:size"+intValue(size)+"e4:typei16eeeee",std::move(privateKey)};
+  std::ranges::copy(std::span(*urlHash).first<10>(),result.shortId.begin());
+  return result;
+} catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
+
+std::expected<std::string,SubscriptionSeedError> verifySingletonSubscription(const std::array<char,10>& shortId,
+    std::string_view definition,std::string_view privateKey,bool anonymous) try {
+  if (privateKey.empty()||privateKey.size()>25||(static_cast<unsigned char>(privateKey.front())&0x80)) {
+    return std::unexpected(Error::Malformed);
+  }
+  const auto document=core::Document::parse(std::string(definition),{MaxBytes,MaxBytes,4096,32});
+  const auto* content=document?subscriptionBodyContent(*document):nullptr;
+  const auto* details=content?content->find("details"):nullptr;
+  const auto* singleton=details?details->find("sin_details"):nullptr;
+  if (!singleton||singleton->type!=Node::Type::Dictionary||integer(*details,"version")!=1||
+      integer(*details,"is_anonymous")!=int(anonymous)||integer(*details,"is_public")!=1||
+      bool(integer(*singleton,"a").value_or(0))!=anonymous) { return std::unexpected(Error::Malformed); }
+  const auto key=bytes(*singleton,"key"),publicKey=bytes(*details,"public_key"),signature=bytes(*content,"sig");
+  const auto hash=bytes(*content,"hash");
+  const auto size=integer(*content,"size");
+  if (!key||!publicKey||publicKey->size()!=49||!hash||hash->size()!=20||!signature||signature->empty()||signature->size()>64
+      ||!size||*size<=0||*size>static_cast<std::int64_t>(MaxBytes)) { return std::unexpected(Error::Malformed); }
+  const auto identity=sha1(*key);
+  const auto signedHash=signedDetailsHash(*details,*hash,static_cast<std::size_t>(*size));
+  if (!identity||!std::ranges::equal(std::span(*identity).first<10>(),shortId)||!signedHash||
+      !verify(*signedHash,*publicKey,*signature,1,static_cast<std::uint32_t>(*size))) {
+    return std::unexpected(Error::Signature);
+  }
+  Owned<BIGNUM,BN_clear_free> scalar(BN_bin2bn(reinterpret_cast<const unsigned char*>(privateKey.data()),
+      static_cast<int>(privateKey.size()),nullptr),BN_clear_free);
+  Owned<OSSL_PARAM_BLD,OSSL_PARAM_BLD_free> builder(OSSL_PARAM_BLD_new(),OSSL_PARAM_BLD_free);
+  Owned<EVP_PKEY_CTX,EVP_PKEY_CTX_free> importer(EVP_PKEY_CTX_new_from_name(nullptr,"EC",nullptr),EVP_PKEY_CTX_free);
+  if (!scalar||!builder||!importer||!OSSL_PARAM_BLD_push_utf8_string(builder.get(),OSSL_PKEY_PARAM_GROUP_NAME,"prime192v2",0)
+      ||!OSSL_PARAM_BLD_push_BN(builder.get(),OSSL_PKEY_PARAM_PRIV_KEY,scalar.get())||
+      !OSSL_PARAM_BLD_push_octet_string(builder.get(),OSSL_PKEY_PARAM_PUB_KEY,publicKey->data(),publicKey->size())) {
+    return std::unexpected(Error::Crypto);
+  }
+  Owned<OSSL_PARAM,OSSL_PARAM_free> params(OSSL_PARAM_BLD_to_param(builder.get()),OSSL_PARAM_free);
+  EVP_PKEY* raw=nullptr;
+  if (!params||EVP_PKEY_fromdata_init(importer.get())!=1||
+      EVP_PKEY_fromdata(importer.get(),&raw,EVP_PKEY_KEYPAIR,params.get())!=1) { return std::unexpected(Error::Crypto); }
+  Owned<EVP_PKEY,EVP_PKEY_free> pair(raw,EVP_PKEY_free);
+  Owned<EVP_PKEY_CTX,EVP_PKEY_CTX_free> check(EVP_PKEY_CTX_new_from_pkey(nullptr,pair.get(),nullptr),EVP_PKEY_CTX_free);
+  if (!check||EVP_PKEY_pairwise_check(check.get())!=1) { return std::unexpected(Error::Signature); }
+  return std::string(*publicKey);
+} catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
 
 std::expected<SubscriptionAssociationKey,SubscriptionSeedError> subscriptionAssociationKey(
     const core::TorrentHash& torrent) try {

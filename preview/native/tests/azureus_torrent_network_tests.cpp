@@ -308,7 +308,7 @@ private slots:
   const auto requested=client.chats->findSubscriptionPublication(*client.lease,hint);
   QVERIFY(requested&&*requested!=*cancelled);
   QVERIFY(!client.chats->takeSubscriptionPublications(*client.lease,*cancelled));
-  std::expected<std::optional<std::vector<search::DiscoveredSubscriptionPublication>>,storage::Error> result;
+  std::expected<std::optional<std::vector<app::SubscriptionPublication>>,storage::Error> result;
   const auto complete=[&] {
    if (!result||result->has_value()) { return true; }
    client.pump();
@@ -318,7 +318,9 @@ private slots:
   QTRY_VERIFY_WITH_TIMEOUT(complete(),15000);
   QVERIFY2(result,result?"":result.error().message.c_str());
   QVERIFY(*result&&(**result).size()==1);
-  const auto& match=(**result).front();
+  const auto* definition=std::get_if<search::DiscoveredSubscriptionPublication>(&(**result).front());
+  QVERIFY(definition);
+  const auto& match=*definition;
   QCOMPARE(match.hash(),seed->publicationHash);
   QCOMPARE(match.signedSize(),seed->presence->signedSize);
   QVERIFY(match.verifyPayload(payload,true));

@@ -6,6 +6,7 @@
 #include "subscription_values.hpp"
 #include "subscription_seed_values.hpp"
 #include "subscription_upgrade_values.hpp"
+#include "state_file_io.hpp"
 
 #include <QByteArray>
 #include <QJsonArray>
@@ -26,6 +27,9 @@ using Network=search::SubscriptionSeedNetwork;
 void require(bool pass,const char* message) {
   if(!pass) { throw std::runtime_error(message); }
 }
+
+std::string read(const std::filesystem::path&);
+void write(const std::filesystem::path&,std::string_view);
 
 void checkSubscriptionAssociationHints() {
   // Original publishAssociation and DHTControlImpl.encodeKey, with generated
@@ -64,6 +68,104 @@ void checkSubscriptionAssociationHints() {
   require(!search::decodeSubscriptionAssociationHint(std::string(14,'\0'))&&
       !search::decodeSubscriptionAssociationHint(std::string(13,'\1'))&&
       !search::decodeSubscriptionAssociationHint(std::string(15,'\1')),"Ignore unusable association hints");
+}
+
+void checkSingletonSubscriptionPublications() {
+  struct Fixture {
+    const char* sid;
+    const char* wire;
+    std::string url, name;
+    std::int32_t interval;
+    bool anonymous;
+  };
+  const Fixture fixtures[]{
+    {"F54826D28324849F136D",
+        "0064313A216932303865313A76693165313A7864333A6B657934333A68747470733A2F2F66656564732E6578616D706C652E696E"
+        "76616C69642F72656C65617365732E61746F6D343A6E616D6531323A52656C6561736520666565646565",
+        "https://feeds.example.invalid/releases.atom","Release feed",-1,false},
+    {"CE41DFC5BD394C25349F",
+        "011F8B08000000000000FF9D86511243401005AF2217B0994185F7E7281B5ECA54588AA5B87D1C81F44777B78287E9B3A4603339"
+        "BDB7027F9EA2319317337C7988E6E8629CE09CFF83F49D696A3AB9993DFDC2DBC911FCC0A2421DC6700CE3BA241FDBE33AF37AC81F74ABEDBFEC000000",
+        "http://"+std::string(52,'a')+".b32.i2p/releasereleasereleasereleasereleasereleasereleaserelease",
+        "Anonymous fixturefixturefixturefixturefixturefixturefixture",17,true},
+  };
+  for (const auto& fixture:fixtures) {
+    search::SubscriptionAssociationHint hint{};
+    hint.version=1;
+    const auto sid=QByteArray::fromHex(fixture.sid);
+    require(sid.size()==10,"Decode the original singleton URL identity");
+    std::ranges::copy(sid,hint.shortId.begin());
+    const auto wire=QByteArray::fromHex(fixture.wire).toStdString();
+    const auto publication=search::readSingletonSubscriptionPublication(hint,wire);
+    require(publication&&*publication==search::SingletonSubscriptionPublication{fixture.url,fixture.name,fixture.interval,fixture.anonymous,hint.shortId},
+        "Read the actual Java singleton publication, including compression, routing and schedule");
+    const auto local=search::signSingletonSubscription(*publication,R"({"engine_id":3137409906,"schedule":{"interval":17}})");
+    require(local&&local->shortId==hint.shortId&&
+        search::verifySingletonSubscription(hint.shortId,local->definition,local->privateKey,fixture.anonymous),
+        "Create a locally signed definition with the original URL identity");
+    auto wrongKey=local->privateKey;
+    wrongKey.back()^=1;
+    require(!search::verifySingletonSubscription(hint.shortId,local->definition,wrongKey,fixture.anonymous)&&
+        !search::verifySingletonSubscription(hint.shortId,local->definition,local->privateKey,!fixture.anonymous),
+        "Reject an unrelated private key or the wrong saved route");
+    QTemporaryDir temporary;
+    require(temporary.isValid(),"Open an isolated singleton profile");
+    const auto root=std::filesystem::path(temporary.path().toStdU16String());
+    const auto lease=storage::ProfileLease::acquire(root);
+    require(lease&&search::installSingletonSubscription(*lease,*publication),"Install the original singleton descriptor");
+    const auto saved=read(root/"subscriptions.config");
+    const auto index=search::parseSubscriptionIndex(saved);
+    require(index&&index->rows.size()==1&&!index->rows.front().subscribed,"Discover without subscribing");
+    const auto& selected=index->rows.front();
+    require(selected.anonymous==fixture.anonymous&&selected.selected.singletonKey==fixture.url,
+        "Persist the exact original singleton key and route");
+    const auto body=read(root/"subs"/(std::string(fixture.sid)+".biglybt"));
+    const auto definition=search::parseSubscriptionDefinition(body,selected,nullptr);
+    const auto* rss=definition&&definition->engine?definition->engine->find("web.search_url_format"):nullptr;
+    require(definition&&definition->embedded&&definition->intervalMinutes==fixture.interval&&rss&&rss->bytes==fixture.url,
+        "Resolve the installed RSS URL and schedule through the regular subscription reader");
+    require(search::installSingletonSubscription(*lease,*publication)&&read(root/"subscriptions.config")==saved,
+        "Repeated discovery keeps the same definition and local key");
+    QTemporaryDir interrupted;
+    require(interrupted.isValid(),"Open a separate interrupted singleton profile");
+    const auto recoveryRoot=std::filesystem::path(interrupted.path().toStdU16String());
+    const auto recovery=storage::ProfileLease::acquire(recoveryRoot);
+    require(recovery&&std::filesystem::create_directory(recoveryRoot/"subs"),"Open the singleton recovery directory");
+    const auto directory=storage::detail::stateStampAt(recovery->directoryHandle(),"subs");
+    require(directory&&*directory,"Read the interrupted singleton directory identity");
+    const auto* entries=index->source->find("subs");
+    require(entries&&entries->children.size()==1,"Read the persisted singleton transaction fields");
+    const auto& savedRow=entries->children.front();
+    const auto bytes=[](std::string_view value) { return std::to_string(value.size())+':'+std::string(value); };
+    const auto sourceValue=[&](std::string_view key) {
+      const auto* value=savedRow.find(key);
+      require(value!=nullptr,"Read the singleton recovery field");
+      return core::encodeValue(*value).value();
+    };
+    const std::map<std::string,std::string> fields{{"added",sourceValue("add_time")},{"anonymous",sourceValue("is_anonymous")},
+        {"configuration","i0e"},{"configuration_backup","i0e"},{"definition",bytes(body)},
+        {"directory",bytes(std::to_string((**directory).device)+':'+std::to_string((**directory).inode))},
+        {"private_key",sourceValue("private_key")},{"random",sourceValue("rand")},
+        {"schema",bytes("BiglyBTC.Subscription.Discovery.V4")},{"short_id",bytes(selected.selected.shortId)}};
+    std::string journal="d";
+    for (const auto& [key,value]:fields) { journal+=bytes(key)+value; }
+    journal+='e';
+    write(recoveryRoot/"subs"/(std::string(fixture.sid)+".biglybt"),body);
+    write(recoveryRoot/".subscriptions-native-upgrade",journal);
+    require(search::recoverI2pSubscriptionUpgrade(*recovery).has_value()&&
+        !search::hasPendingI2pSubscriptionUpgrade(*recovery)&&read(recoveryRoot/"subscriptions.config")==saved,
+        "Restore the catalogue and local signature after interruption at body publication");
+    require(search::subscribeDiscoveredSubscription(*lease,selected.selected,fixture.anonymous).has_value(),
+        "Subscribe through the shared catalogue");
+    const auto subscribed=search::parseSubscriptionIndex(read(root/"subscriptions.config"));
+    require(subscribed&&subscribed->rows.front().subscribed,"Keep the explicit subscription choice");
+    require(!search::DiscoveredSubscriptionPublication::parse(hint,wire),"Singleton descriptors cannot authorize a signed torrent body");
+    ++hint.version;
+    require(!search::readSingletonSubscriptionPublication(hint,wire),"Bind the singleton to the version requested");
+    --hint.version;
+    hint.shortId.front()^=1;
+    require(!search::readSingletonSubscriptionPublication(hint,wire),"Reject a singleton for a substituted URL");
+  }
 }
 
 std::string_view field(const core::Node& value,std::string_view name) {
@@ -787,6 +889,7 @@ void checkUpgradeJournal(const std::filesystem::path& fixtureDirectory) {
 int main(int argc,char** argv) try {
   if(argc!=2) { return 2; }
   checkSubscriptionAssociationHints();
+  checkSingletonSubscriptionPublications();
   std::ifstream file(argv[1],std::ios::binary);
   require(bool(file),"Java fixture input");
   const auto fixture=core::Document::parse({std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>()});

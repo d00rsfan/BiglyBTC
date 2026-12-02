@@ -15,6 +15,9 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QHostAddress>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRegularExpression>
 #include <QRandomGenerator>
 #include <QUrl>
@@ -26,6 +29,7 @@
 #include <map>
 #include <new>
 #include <set>
+#include <variant>
 #include <thread>
 
 namespace biglybtc::search {
@@ -323,10 +327,9 @@ std::expected<void,E> rememberI2pSubscriptionUpgrade(const storage::ProfileLease
 
 namespace {
 std::expected<void,E> writeDiscoveredSubscription(const storage::ProfileLease& lease,
-    const DiscoveredSubscriptionPublication& publication,std::string definition,
+    const storage::ProfileSourceAccess& access,DiscoveryPublication publication,std::string definition,
     std::optional<std::int32_t> platformPopularity,bool anonymous) try {
-  const auto access=lease.sourceAccess(true);
-  if (!access||!lease.authorizesMutation(*access)) { return std::unexpected(E::Lease); }
+  if (!lease.authorizesMutation(access)) { return std::unexpected(E::Lease); }
   const auto root=lease.directoryHandle();
   if (subscriptionSeedWritePending(root)||!storage::requireNoPendingSubscriptionAcquisition(lease)) {
     return std::unexpected(E::SourceChanged);
@@ -335,7 +338,7 @@ std::expected<void,E> writeDiscoveredSubscription(const storage::ProfileLease& l
   const auto primary=named(root,"subscriptions.config",MetaBytes);
   auto backup=named(root,"subscriptions.config.bak",MetaBytes);
   if (!primary||!backup||(!primary->present&&backup->present)) { return std::unexpected(E::SourceChanged); }
-  DiscoveryIntent intent{publication,std::move(definition),
+  DiscoveryIntent intent{std::move(publication),std::move(definition),
       primary->present?std::optional{primary->bytes}:std::nullopt,fileDigest(*backup),{},
       std::max<std::int64_t>(0,QDateTime::currentMSecsSinceEpoch()),
       std::bit_cast<std::int32_t>(QRandomGenerator::system()->generate()),platformPopularity,anonymous};
@@ -366,19 +369,89 @@ std::expected<void,E> writeDiscoveredSubscription(const storage::ProfileLease& l
   if (!journal) { return std::unexpected(journal.error()); }
   return recoverDiscovery(lease,intent,*journal);
 } catch (const std::bad_alloc&) { return std::unexpected(E::Memory); }
+
+std::expected<std::string,E> singletonEngineJson(const storage::ProfileLease& lease,
+    const SingletonSubscriptionPublication& source) {
+  const auto url=QUrl(QString::fromUtf8(source.url),QUrl::StrictMode);
+  if (!url.isValid()||url.host().isEmpty()||!url.userInfo().isEmpty()||
+      (url.scheme()!=QStringLiteral("https")&&url.scheme()!=QStringLiteral("http"))) {
+    return std::unexpected(E::Unsupported);
+  }
+  const auto host=url.host().toLower();
+  if ((!source.anonymous&&host.endsWith(QStringLiteral(".i2p")))||host.endsWith(QStringLiteral(".onion"))) {
+    return std::unexpected(E::Unsupported);
+  }
+  const auto file=named(lease.directoryHandle(),"metasearch.config",MetaBytes);
+  if (!file) { return std::unexpected(file.error()); }
+  std::optional<core::Document> catalog;
+  const core::Node* entries=nullptr;
+  if (file->present) {
+    auto decoded=core::Document::parse(file->bytes,ConfigLimits);
+    if (!decoded) { return std::unexpected(E::Malformed); }
+    catalog.emplace(std::move(*decoded));
+    entries=catalog->find("engines");
+    if (!entries||entries->type!=core::Node::Type::List) { return std::unexpected(E::Malformed); }
+  }
+  auto* random=QRandomGenerator::system();
+  std::optional<qint64> engineId;
+  for (int attempt=0;attempt<64;++attempt) {
+    const auto id=qint64{INT32_MAX}+random->bounded(static_cast<quint32>(INT32_MAX));
+    if (!entries||std::ranges::none_of(entries->children,[&](const auto& row) {
+          return integer(row,"id",id,id,-1);
+        })) {
+      engineId=id;
+      break;
+    }
+  }
+  if (!engineId) { return std::unexpected(E::Ambiguous); }
+  std::string uid(10,'\0');
+  for (auto& byte:uid) { byte=static_cast<char>(random->bounded(256)); }
+  const auto engine=bDictionary({{"az_version","i5e"},{"id",bInteger(*engineId)},{"l1_map","le"},{"l2_map","le"},
+      {"last_updated",bInteger(QDateTime::currentMSecsSinceEpoch())},{"name",bString(source.name)},
+      {"pref_count","3:0.0"},{"rank_bias","3:1.0"},{"select_rec","i1e"},{"selected","i0e"},{"source","i3e"},
+      {"type","i4e"},{"uid",bString(uid)},{"update_url_check_secs","i0e"},{"version","i1e"},
+      {"web.auth_method","11:transparent"},{"web.auto_date","i0e"},{"web.date_format",bString("EEE, d MMM yyyy HH:mm:ss Z")},
+      {"web.maps","le"},{"web.needs_auth","i0e"},{"web.required_cookies","le"},
+      {"web.search_url_format",bString(source.url)},{"web.time_zone","3:GMT"}});
+  QJsonArray days;
+  for (int day=1;day<=7;++day) { days.append(QString::number(day)); }
+  const QJsonObject schedule{{QStringLiteral("interval"),source.checkIntervalMinutes},{QStringLiteral("days"),days}};
+  const QJsonObject embedded{{QString::number(*engineId),QJsonObject{{QStringLiteral("content"),
+      QString::fromLatin1(QByteArray::fromStdString(engine).toBase64())}}}};
+  const QJsonObject json{{QStringLiteral("engine_id"),*engineId},{QStringLiteral("search_term"),QString{}},
+      {QStringLiteral("filters"),QJsonObject{}},{QStringLiteral("options"),QJsonObject{}},
+      {QStringLiteral("schedule"),schedule},{QStringLiteral("engines"),embedded}};
+  return QJsonDocument(json).toJson(QJsonDocument::Compact).toStdString();
+}
 } // namespace
 
 std::expected<void,E> installDiscoveredI2pSubscription(const storage::ProfileLease& lease,
     const DiscoveredSubscriptionPublication& publication,std::string definition) {
-  return writeDiscoveredSubscription(lease,publication,std::move(definition),std::nullopt,true);
+  const auto access=lease.sourceAccess(true);
+  if (!access) { return std::unexpected(E::Lease); }
+  return writeDiscoveredSubscription(lease,*access,publication,std::move(definition),std::nullopt,true);
 }
 
 std::expected<void,E> installPlatformSubscription(const storage::ProfileLease& lease,
     const std::array<char,10>& shortId,std::string_view reply,bool anonymous) {
   auto entry=parseSubscriptionPlatformReply(shortId,reply,anonymous);
   if (!entry) { return std::unexpected(entry.error()); }
-  return writeDiscoveredSubscription(lease,entry->publication,std::move(entry->definition),entry->popularity,anonymous);
+  const auto access=lease.sourceAccess(true);
+  if (!access) { return std::unexpected(E::Lease); }
+  return writeDiscoveredSubscription(lease,*access,entry->publication,std::move(entry->definition),entry->popularity,anonymous);
 }
+
+std::expected<void,E> installSingletonSubscription(const storage::ProfileLease& lease,
+    const SingletonSubscriptionPublication& publication) try {
+  const auto access=lease.sourceAccess(true);
+  if (!access||!lease.authorizesMutation(*access)) { return std::unexpected(E::Lease); }
+  const auto engine=singletonEngineJson(lease,publication);
+  if (!engine) { return std::unexpected(engine.error()); }
+  auto signedDefinition=signSingletonSubscription(publication,*engine);
+  if (!signedDefinition) { return std::unexpected(E::Malformed); }
+  return writeDiscoveredSubscription(lease,*access,LocalSingletonIdentity{signedDefinition->shortId,std::move(signedDefinition->privateKey)},
+      std::move(signedDefinition->definition),std::nullopt,publication.anonymous);
+} catch (const std::bad_alloc&) { return std::unexpected(E::Memory); }
 
 std::expected<void,E> subscribeDiscoveredSubscription(const storage::ProfileLease& lease,
     const SavedSubscriptionSelector& selected,bool anonymous) try {
@@ -395,7 +468,7 @@ std::expected<void,E> subscribeDiscoveredSubscription(const storage::ProfileLeas
   const auto index=parseSubscriptionIndex(configuration->document().originalBytes());
   if (!index||selected.sourceIndex>=index->rows.size()) { return std::unexpected(E::Ambiguous); }
   const auto& row=index->rows[selected.sourceIndex];
-  if (row.selected!=selected||row.anonymous!=anonymous||selected.singletonKey||
+  if (row.selected!=selected||row.anonymous!=anonymous||
       (row.issue&&*row.issue!=SubscriptionValueError::Unsupported)) { return std::unexpected(E::Ambiguous); }
   if (row.subscribed) { return {}; }
 
@@ -411,9 +484,20 @@ std::expected<void,E> subscribeDiscoveredSubscription(const storage::ProfileLeas
   if (!subs) { return std::unexpected(subs.error()); }
   const auto body=named(subs->get(),leaf,MetaBytes);
   if (!body||!body->present) { return std::unexpected(E::SourceChanged); }
-  const auto seed=makeSubscriptionSeed(changed->root(),body->bytes,0);
+  const auto validDefinition=[&] {
+    if (!selected.singletonKey) {
+      const auto seed=makeSubscriptionSeed(changed->root(),body->bytes,0);
+      return seed&&seed->anonymous==anonymous&&seed->presence.has_value();
+    }
+    std::array<char,10> shortId;
+    const auto* privateKey=changed->find("private_key");
+    if (selected.shortId.size()!=shortId.size()||!bytes(privateKey,25,true)) { return false; }
+    std::ranges::copy(selected.shortId,shortId.begin());
+    const auto publicKey=verifySingletonSubscription(shortId,body->bytes,privateKey->bytes,anonymous);
+    return publicKey&&*publicKey==selected.publicKey;
+  };
   const auto observed=state::stateStampAt(root,"subs");
-  if (!seed||seed->anonymous!=anonymous||!seed->presence||!observed||!*observed||!sameDirectory(**observed,stamp)
+  if (!validDefinition()||!observed||!*observed||!sameDirectory(**observed,stamp)
       ||!stillNamed(subs->get(),*body)) { return std::unexpected(E::SourceChanged); }
   auto replacement=std::string(original.substr(list.begin,entry.begin-list.begin));
   replacement+=changed->serialize();
@@ -444,7 +528,8 @@ std::expected<void,E> recoverI2pSubscriptionUpgrade(const storage::ProfileLease&
   const auto document=core::Document::parse(journal->bytes,{UpgradeJournalBytes,MetaBytes,64,4});
   if (!document) { return std::unexpected(E::Malformed); }
   const auto* schema=document->find("schema");
-  if (bytes(schema,128,true)&&(schema->bytes==DiscoverySchema||schema->bytes==PlatformDiscoverySchema||schema->bytes==PublicDiscoverySchema)) {
+  if (bytes(schema,128,true)&&(schema->bytes==DiscoverySchema||schema->bytes==PlatformDiscoverySchema||
+      schema->bytes==PublicDiscoverySchema||schema->bytes==SingletonDiscoverySchema)) {
     const auto intent=parseDiscovery(*document,schema->bytes);
     if (!intent) { return std::unexpected(intent.error()); }
     return recoverDiscovery(lease,*intent,*journal);

@@ -43,6 +43,25 @@ struct SubscriptionAssociationKey {
   std::string application;
   std::array<char,20> dht;
 };
+struct SingletonSubscriptionPublication {
+  std::string url;
+  std::string name;
+  std::int32_t checkIntervalMinutes=-1;
+  bool anonymous=false;
+  std::array<char,10> shortId{};
+  bool operator==(const SingletonSubscriptionPublication&) const = default;
+};
+std::expected<SingletonSubscriptionPublication,SubscriptionSeedError> readSingletonSubscriptionPublication(
+    const SubscriptionAssociationHint&,std::string_view wire);
+struct SignedSingletonSubscription {
+  std::array<char,10> shortId;
+  std::string definition;
+  std::string privateKey;
+};
+std::expected<SignedSingletonSubscription,SubscriptionSeedError> signSingletonSubscription(
+    const SingletonSubscriptionPublication&,std::string_view engineJson);
+std::expected<std::string,SubscriptionSeedError> verifySingletonSubscription(
+    const std::array<char,10>& shortId,std::string_view definition,std::string_view privateKey,bool anonymous);
 std::expected<std::array<char,20>,SubscriptionSeedError> subscriptionPublicationDhtKey(const SubscriptionAssociationHint&);
 // A publication from an untrusted directory. It only constrains metainfo
 // retrieval. Authenticity is established after verifying the entire body.

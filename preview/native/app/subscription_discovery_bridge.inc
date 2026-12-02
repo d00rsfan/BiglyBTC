@@ -237,14 +237,32 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
         auto found=host.chats->takeSubscriptionPublications(host.lease,job.publicRequest);
         if (found&&!*found) { return; }
         job.publicRequest=0;
-        if (!anonymous) {
+        if (found) {
+          for (auto& publication:**found) {
+            if (const auto* singleton=std::get_if<search::SingletonSubscriptionPublication>(&publication)) {
+              if (singleton->anonymous!=anonymous) { continue; }
+              if (job.command.receiver->stop_requested()) { finishSubscriptionDiscovery(tr("Cancelled"));return; }
+              const auto saved=search::installSingletonSubscription(host.lease,*singleton);
+              if (saved) {
+                job.candidates.clear();
+                job.stage=Stage::Platform;
+                static_cast<void>(showSaved(singleton->shortId));
+                return;
+              }
+              if (saved.error()!=search::SavedRssSourceError::Malformed&&saved.error()!=search::SavedRssSourceError::Unsupported) {
+                finishSubscriptionDiscovery(tr("The subscription could not be saved safely."));
+                return;
+              }
+            } else if (anonymous) {
+              job.candidates.push_back(std::move(std::get<search::DiscoveredSubscriptionPublication>(publication)));
+            }
+          }
+        }
+        if (job.candidates.empty()) {
           job.unresolved=true;
           job.stage=Stage::Platform;
           return;
         }
-        if (found) {
-          for (auto& publication:**found) { job.candidates.push_back(std::move(publication)); }
-        } else { job.unresolved=true; }
         job.stage=Stage::Metainfo;
       } else if (!job.hints.empty()) {
         const auto found=host.chats->findSubscriptionPublication(host.lease,job.hints.front());

@@ -79,6 +79,8 @@ std::expected<void,SavedRssSourceError> installDiscoveredI2pSubscription(
     const storage::ProfileLease&,const DiscoveredSubscriptionPublication&,std::string definition);
 std::expected<void,SavedRssSourceError> installPlatformSubscription(
     const storage::ProfileLease&,const std::array<char,10>& shortId,std::string_view reply,bool anonymous);
+std::expected<void,SavedRssSourceError> installSingletonSubscription(
+    const storage::ProfileLease&,const SingletonSubscriptionPublication&);
 
 // The definition journal also protects the first import of a signed subscription.
 // Host worker after the user accepts the verified version and its payload is present.

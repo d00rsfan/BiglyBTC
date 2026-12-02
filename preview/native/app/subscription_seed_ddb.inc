@@ -107,9 +107,15 @@ DiscoveredPublications Owner::collectSubscriptionPublications(const Subscription
  DiscoveredPublications values;
  const auto snapshot=job.control.snapshot();
  if (!snapshot) { return values; }
+ const auto& hint=std::get<search::SubscriptionAssociationHint>(job.request->input);
+ const auto append=[&](SubscriptionPublication value) {
+  if (std::ranges::find(values,value)==values.end()) { values.push_back(std::move(value)); }
+ };
  for (const auto& result:snapshot->results) {
-  auto selected=search::DiscoveredSubscriptionPublication::parse(std::get<search::SubscriptionAssociationHint>(job.request->input),result.value.bytes);
-  if (selected&&std::ranges::find(values,*selected)==values.end()) { values.push_back(std::move(*selected)); }
+  auto signedDefinition=search::DiscoveredSubscriptionPublication::parse(hint,result.value.bytes);
+  if (signedDefinition) { append(std::move(*signedDefinition));continue; }
+  auto singleton=search::readSingletonSubscriptionPublication(hint,result.value.bytes);
+  if (singleton) { append(std::move(*singleton)); }
  }
  return values;
 }

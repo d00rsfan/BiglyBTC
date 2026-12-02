@@ -18,12 +18,14 @@
 #include <functional>
 #include <optional>
 #include <string_view>
+#include <variant>
 namespace biglybtc::engine {class PersistentSession;}
 namespace biglybtc::app {
 struct SubscriptionMetainfo {
  std::string bytes;
  core::SharedUdpEndpoint contributor;
 };
+using SubscriptionPublication=std::variant<search::DiscoveredSubscriptionPublication,search::SingletonSubscriptionPublication>;
 struct ChatViewTarget {std::uint64_t generation=0,epoch=0,view=0;};
 class GeneralChats;
 using ChatTransportFactory=engine::ChatTransportFactory;
@@ -160,7 +162,7 @@ public:
      takeSubscriptionAssociations(const storage::ProfileLease&,std::uint64_t request);
  std::expected<std::uint64_t,storage::Error> findSubscriptionPublication(const storage::ProfileLease&,
      const search::SubscriptionAssociationHint&);
- std::expected<std::optional<std::vector<search::DiscoveredSubscriptionPublication>>,storage::Error>
+ std::expected<std::optional<std::vector<SubscriptionPublication>>,storage::Error>
      takeSubscriptionPublications(const storage::ProfileLease&,std::uint64_t request);
  std::expected<std::uint64_t,storage::Error> findSubscriptionMetainfo(const storage::ProfileLease&,
      const search::DiscoveredSubscriptionPublication&);

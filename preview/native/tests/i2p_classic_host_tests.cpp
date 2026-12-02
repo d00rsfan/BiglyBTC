@@ -51,13 +51,16 @@ private slots:
 #ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
   void findsPublicSubscriptionForStoppedTorrent_data() {
     QTest::addColumn<QByteArray>("networks");
-    QTest::newRow("Public")<<QByteArray("l6:Publice");
-    QTest::newRow("Public-and-I2P")<<QByteArray("l3:I2P6:Publice");
+    QTest::addColumn<bool>("singleton");
+    QTest::newRow("Public")<<QByteArray("l6:Publice")<<false;
+    QTest::newRow("Public-and-I2P")<<QByteArray("l3:I2P6:Publice")<<false;
+    QTest::newRow("Public-singleton")<<QByteArray("l6:Publice")<<true;
   }
   void findsPublicSubscriptionForStoppedTorrent() {
     namespace test=search::test;
     namespace profile=owned_i2p_test;
     QFETCH(QByteArray,networks);
+    QFETCH(bool,singleton);
     profile::Fixture area(true);
     const auto reference=core::Document::parse(profile::read(
         std::filesystem::path(BIGLYBTC_I2P_TEST_KEYS_DIR).parent_path()/"subscription-seed-reference.dat"));
@@ -69,16 +72,23 @@ private slots:
     const auto body=generated->find("payload")->bytes;
     const auto seed=search::makeSubscriptionSeed(original,std::string(body),1000);
     QVERIFY(seed&&!seed->anonymous&&seed->presence);
-    const auto id=QByteArray::fromHex(QByteArray::fromStdString(seed->fileName).left(20));
+    const std::string singletonUrl="https://feeds.example.invalid/releases.atom";
+    const auto id=singleton?QByteArray::fromHex("F54826D28324849F136D"):
+        QByteArray::fromHex(QByteArray::fromStdString(seed->fileName).left(20));
     search::SubscriptionAssociationHint association;
     QCOMPARE(id.size(),static_cast<qsizetype>(association.shortId.size()));
     std::ranges::copy(id,association.shortId.begin());
-    association.version=seed->presence->version;
-    auto row=core::Document::parse(*core::encodeValue(original));
-    QVERIFY(row&&row->replaceValue("subscribed","i0e"));
-    std::filesystem::create_directory(area.path/"subs");
-    profile::write(area.path/"subs"/(id.toHex().toUpper().toStdString()+".biglybt"),body);
-    profile::write(area.path/"subscriptions.config","d4:subsl"+row->serialize()+"ee");
+    association.version=singleton?1:seed->presence->version;
+    std::optional<std::string> singletonWire;
+    if (singleton) {
+      singletonWire=std::string(1,'\0')+"d1:!i208e1:vi1e1:xd3:key"+profile::b(singletonUrl)+"4:name12:Release feedee";
+    } else {
+      auto row=core::Document::parse(*core::encodeValue(original));
+      QVERIFY(row&&row->replaceValue("subscribed","i0e"));
+      std::filesystem::create_directory(area.path/"subs");
+      profile::write(area.path/"subs"/(id.toHex().toUpper().toStdString()+".biglybt"),body);
+      profile::write(area.path/"subscriptions.config","d4:subsl"+row->serialize()+"ee");
+    }
 
     QTcpServer tcp;
     QUdpSocket udp;
@@ -104,7 +114,7 @@ private slots:
     QVERIFY(state&&state->replaceValue("attributes",profile::dict({{"networks",networks.toStdString()}})));
     profile::write(area.state(),state->serialize());
     test::SubscriptionPublicDht publicDht;
-    publicDht.serve(*area.lease,*seed,std::pair{area.hash,association});
+    publicDht.serve(*area.lease,*seed,std::pair{area.hash,association},singletonWire);
     area.lease.reset();
     tcp.close();
     udp.close();
@@ -155,6 +165,10 @@ private slots:
     QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
     const auto saved=core::Document::parse(profile::read(area.path/"subscriptions.config"));
     QVERIFY(saved&&saved->find("subs")->children.front().find("subscribed")->integer==1);
+    if (singleton) {
+      const auto* details=saved->find("subs")->children.front().find("sin_details");
+      QVERIFY(details&&details->find("key")&&details->find("key")->bytes==singletonUrl);
+    }
     QVERIFY(!std::filesystem::exists(std::filesystem::path(area.payloadDirectory.path().toStdString())/"owned.bin"));
   }
 #endif

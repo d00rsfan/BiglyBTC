@@ -100,7 +100,7 @@ struct RoomToken {std::uint64_t epoch=0;std::string key,configKey;storage::ChatI
 struct SwarmCommand {enum class Kind {Refresh,Lookup,Attributes,ScanTags,CancelTagScan,DismissTag,Change,Cycle,Search,CancelSearch,MergeSearch};Kind kind=Kind::Refresh;std::string hash;std::int64_t fileSize=0;SwarmDiscoveryChanges changes;std::optional<rcm::SearchRequest> search={};rcm::TagScanSelections tagSelections={};std::optional<engine::SwarmMergeSearchTarget> mergeSearch={};};
 #ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
 using SubscriptionAssociations=std::vector<search::SubscriptionAssociationHint>;
-using DiscoveredPublications=std::vector<search::DiscoveredSubscriptionPublication>;
+using DiscoveredPublications=std::vector<SubscriptionPublication>;
 using SubscriptionLookupTarget=std::variant<core::TorrentHash,search::SubscriptionAssociationHint,search::DiscoveredSubscriptionPublication>;
 using SubscriptionLookupResult=std::variant<SubscriptionAssociations,DiscoveredPublications,SubscriptionMetainfo>;
 struct SubscriptionLookupRequest {
@@ -1519,7 +1519,7 @@ std::expected<std::uint64_t,storage::Error> GeneralChats::findSubscriptionPublic
 #endif
 }
 
-std::expected<std::optional<std::vector<search::DiscoveredSubscriptionPublication>>,storage::Error>
+std::expected<std::optional<std::vector<SubscriptionPublication>>,storage::Error>
 GeneralChats::takeSubscriptionPublications(const storage::ProfileLease& lease,std::uint64_t request) {
 #ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
  if (!impl_||!impl_->shared->lease->sharesOwnership(lease)) {
