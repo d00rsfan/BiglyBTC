@@ -15,6 +15,7 @@ enum class SubscriptionSeedFile { Prepare, Verify };
 struct SavedSubscriptionSeed {
   SubscriptionSeed metainfo;
   std::string payload;
+  std::string publicKey;
 };
 
 struct SavedSubscriptionUpgradeProbe {

@@ -515,6 +515,13 @@ class Owner final:public QObject {
   std::string key;
   Clock::time_point refreshAfter;
  };
+ struct SubscriptionPresenceProbe {
+  std::string key,value,publicKey;
+  std::uint32_t version=0;
+  std::set<std::pair<nodes::NodeId,std::string>> hits;
+  std::size_t pending=0;
+  bool diversified=false;
+ };
  std::array<std::map<engine::SubscriptionSeedHash,LocalSubscriptionPresence>,3> localSubscriptionPresence_;
  std::array<std::map<std::string,engine::SubscriptionSeedHash,std::less<>>,3> subscriptionPresenceKeys_;
  std::array<std::size_t,3> subscriptionPresenceCursor_{};
@@ -576,7 +583,10 @@ class Owner final:public QObject {
  void associationPermit(const std::shared_ptr<AssociationLookup>&,biglybtc::core::MoveOnlyFunction<void()>,
      const std::shared_ptr<std::optional<std::int32_t>>& version={});
  void forgetLocalSubscriptionPresence(std::size_t,const engine::SubscriptionSeedHash&);
- bool subscriptionPresenceReadPermit(std::size_t,std::string_view,biglybtc::core::MoveOnlyFunction<void(bool)>);
+ bool subscriptionPresenceReadPermit(std::size_t,std::string_view,biglybtc::core::MoveOnlyFunction<void(bool)>,
+     const std::shared_ptr<std::optional<std::int32_t>>& version={},std::string expectedWire={});
+ void lookupSubscriptionPresence(std::size_t,std::shared_ptr<SubscriptionPresenceProbe>);
+ void publishSubscriptionPresence(std::size_t,std::shared_ptr<SubscriptionPresenceProbe>);
  bool storeSubscriptionPresence(std::size_t,std::string,const services::azureus_values::Value&);
  void registerSubscriptionSeedRead(std::size_t);
  void receiveSubscriptionSeedRead(std::size_t,std::shared_ptr<const udp::TransferRequest>);

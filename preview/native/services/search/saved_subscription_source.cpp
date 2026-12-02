@@ -268,7 +268,7 @@ std::expected<std::optional<SavedSubscriptionSeed>,E> subscriptionSeedFromProfil
     if (!published) { return std::unexpected(published.error()); }
     *associations=std::move(*published);
   }
-  return std::optional{SavedSubscriptionSeed{std::move(*seed),std::move(body->bytes)}};
+  return std::optional{SavedSubscriptionSeed{std::move(*seed),std::move(body->bytes),std::string(publicKey->bytes)}};
 } catch(const std::bad_alloc&) { return std::unexpected(E::Memory); }
 } // namespace
 

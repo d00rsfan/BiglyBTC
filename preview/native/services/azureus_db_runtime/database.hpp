@@ -24,7 +24,7 @@ struct Limits {
 };
 // Original DDB and tracker single-value flags. ANON is protocol0x10, not anonymous
 // network routing, and never permits arbitrary flag/replication overrides.
-enum class LocalPublicationFlags:std::uint8_t {Normal=0,Downloading=1,Seeding=2,Anonymous=0x10};
+enum class LocalPublicationFlags:std::uint8_t {Normal=0,Downloading=1,Seeding=2,Anonymous=0x10,Precious=0x20};
 struct Snapshot {std::size_t keys=0,values=0,bytes=0;std::uint64_t stores=0,reads=0,expired=0,localPuts=0;bool closed=false;};
 struct LocalCheckpoint {std::uint64_t revision=1;std::vector<core::AzureusLocalDiversification> entries;};
 struct Read {std::int8_t diversification=1;std::vector<azureus_values::Value> values;std::uint64_t revision=0;};

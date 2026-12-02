@@ -136,6 +136,7 @@ private slots:
   QTest::newRow("IPv6")<<3<<0;
   QTest::newRow("IPv4-three-existing-publishers")<<0<<3;
   QTest::newRow("IPv4-ten-existing-publishers")<<0<<10;
+  QTest::newRow("IPv4-invalid-presence-records")<<0<<-10;
  }
  void subscriptionsExposeSignedPresence() {
   QFETCH(int,network);
@@ -173,6 +174,12 @@ private slots:
   QCOMPARE(sha1.size(),key.size());
   std::ranges::copy(sha1,key.begin());
   const auto hash=(**publication).metainfo.publicationHash;
+  unsigned presenceReads=0;
+  QVERIFY(peer.actor->setLocalReadPreflight([&](std::string requested,auto reply) {
+   if (requested==sha1) { ++presenceReads; }
+   reply(true);
+   return true;
+  }));
   const auto associationKey=search::subscriptionAssociationDhtKey(*core::TorrentHash::parse(client.common));
   QVERIFY(associationKey);
   const std::string rawAssociationKey(associationKey->data(),associationKey->size());
@@ -182,7 +189,7 @@ private slots:
   QCOMPARE(sidBytes.size(),static_cast<qsizetype>(existingHint.shortId.size()));
   std::copy_n(sidBytes.cbegin(),existingHint.shortId.size(),existingHint.shortId.begin());
   existingHint.version=presence.version;
-  for (int hit=0;hit<initialHits;++hit) {
+  for (int hit=0;hit<std::abs(initialHits);++hit) {
    existingHint.fixedRandom=static_cast<std::uint8_t>(hit);
    const auto wire=search::encodeSubscriptionAssociationHint(existingHint);
    QVERIFY(wire);
@@ -190,9 +197,16 @@ private slots:
    Wall clock;
    const std::array existing{services::azureus_values::Value{
        hit+1,clock.nowMilliseconds(),{wire->data(),wire->size()},origin,0x10,0,-1}};
-   QVERIFY(peer.database->store(rawAssociationKey,origin,existing,clock));
+   if (initialHits>0) { QVERIFY(peer.database->store(rawAssociationKey,origin,existing,clock)); }
+   auto publishedVersion=presence;
+   if (initialHits<0) { publishedVersion.signature.back()^=0x01; }
+   const auto encodedPresence=search::encodeSubscriptionPresence(publishedVersion,hit);
+   QVERIFY(encodedPresence);
+   const std::array existingVersion{services::azureus_values::Value{
+       hit+1,clock.nowMilliseconds(),*encodedPresence,origin,0,0,-1}};
+   QVERIFY(peer.database->store(sha1,origin,existingVersion,clock));
   }
-  if (initialHits) {
+  if (initialHits>0) {
    Wall clock;
    const auto stored=peer.database->read(rawAssociationKey,contact(peer.endpoint()),30,0,clock);
    QVERIFY(stored&&*stored);
@@ -218,22 +232,24 @@ private slots:
    actual=readPresence();
    return actual&&!actual->empty();
   };
-  QTRY_VERIFY_WITH_TIMEOUT(refresh(),10000);
-  QVERIFY(actual->front()=='\0');
-  const auto body=core::Document::parse(actual->substr(1));
-  QVERIFY(body&&body->find("v")&&body->find("z")&&body->find("h")&&body->find("s"));
-  QCOMPARE(body->find("v")->integer,static_cast<std::int64_t>(presence.version));
-  QCOMPARE(body->find("z")->integer,static_cast<std::int64_t>(presence.signedSize));
-  QCOMPARE(body->find("h")->bytes,std::string_view(presence.publicationHash.data(),presence.publicationHash.size()));
-  QCOMPARE(body->find("s")->bytes,std::string_view(presence.signature));
-  const auto replicated=[&] {
-   Wall clock;
-   const auto stored=peer.database->read(sha1,contact(peer.endpoint()),24,0,clock);
-   return stored&&*stored&&std::ranges::any_of((**stored).values,[&](const auto& value) {
-    return value.bytes==*actual;
-   });
-  };
-  QTRY_VERIFY_WITH_TIMEOUT(replicated(),9000);
+  if (initialHits<10) {
+   QTRY_VERIFY_WITH_TIMEOUT(refresh(),10000);
+   QVERIFY(actual->front()=='\0');
+   const auto body=core::Document::parse(actual->substr(1));
+   QVERIFY(body&&body->find("v")&&body->find("z")&&body->find("h")&&body->find("s"));
+   QCOMPARE(body->find("v")->integer,static_cast<std::int64_t>(presence.version));
+   QCOMPARE(body->find("z")->integer,static_cast<std::int64_t>(presence.signedSize));
+   QCOMPARE(body->find("h")->bytes,std::string_view(presence.publicationHash.data(),presence.publicationHash.size()));
+   QCOMPARE(body->find("s")->bytes,std::string_view(presence.signature));
+   const auto replicated=[&] {
+    Wall clock;
+    const auto stored=peer.database->read(sha1,contact(peer.endpoint()),24,0,clock);
+    return stored&&*stored&&std::ranges::any_of((**stored).values,[&](const auto& value) {
+     return value.bytes==*actual&&value.flags==(initialHits<3?0x20:0);
+    });
+   };
+   QTRY_VERIFY_WITH_TIMEOUT(replicated(),9000);
+  }
 
   const auto associationReplicated=[&](std::string_view association,std::uint8_t expectedFlags) {
    client.service->updateSubscriptionCatalog(std::span{&hash,1},{},1000);
@@ -250,6 +266,13 @@ private slots:
    QVERIFY(control);
    QTRY_VERIFY_WITH_TIMEOUT(associationReplicated({control->data(),control->size()},0x30),12000);
    QVERIFY(!associationReplicated(rawAssociationKey,0x30)&&!associationReplicated(rawAssociationKey,0x10));
+   QTRY_VERIFY_WITH_TIMEOUT(presenceReads>0,6000);
+   const auto local=readPresence();
+   QVERIFY(local&&local->empty());
+   Wall clock;
+   const auto stored=peer.database->read(sha1,contact(peer.endpoint()),24,0,clock);
+   QVERIFY(stored&&*stored);
+   QCOMPARE((**stored).values.size(),std::size_t{10});
   } else {
    QTRY_VERIFY_WITH_TIMEOUT(associationReplicated(rawAssociationKey,initialHits==3?0x10:0x30),12000);
   }

@@ -253,7 +253,9 @@ std::expected<lifecycle::DbValue,Error> Owner::putLocal(std::string_view key,
 std::expected<lifecycle::DbValue,Error> Owner::putLocal(std::string_view key,
     std::string_view bytes,std::int32_t version,lifecycle::WallClock& clock,LocalPublicationFlags flags){
   if(auto valid=impl_->check();!valid){return std::unexpected(valid.error());}
-  if((flags!=LocalPublicationFlags::Normal&&flags!=LocalPublicationFlags::Anonymous&&flags!=LocalPublicationFlags::Downloading&&flags!=LocalPublicationFlags::Seeding)||!impl_->local||key.size()!=20||bytes.empty()||bytes.size()>512){return std::unexpected(Error::Invalid);}
+  if((flags!=LocalPublicationFlags::Normal&&flags!=LocalPublicationFlags::Anonymous&&flags!=LocalPublicationFlags::Downloading&&
+      flags!=LocalPublicationFlags::Seeding&&flags!=LocalPublicationFlags::Precious)||!impl_->local||key.size()!=20||bytes.empty()||
+      bytes.size()>512){return std::unexpected(Error::Invalid);}
   try{
     Impl::Guard guard(*impl_);if(impl_->localPuts==UINT64_MAX){return std::unexpected(Error::Capacity);}
     auto found=impl_->records.find(key);

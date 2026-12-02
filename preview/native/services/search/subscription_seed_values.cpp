@@ -260,6 +260,10 @@ std::expected<SingletonSubscriptionPublication,SubscriptionSeedError> readSingle
   return readSingletonSubscriptionFields(association,record->root());
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }
 
+bool canDecodeSubscriptionPresence(std::string_view wire) try {
+  return readPresenceRecord(wire).has_value();
+} catch (const std::bad_alloc&) { return false; }
+
 namespace {
 std::string singletonDetails(const SingletonSubscriptionPublication& source) {
   auto details=std::string("d");

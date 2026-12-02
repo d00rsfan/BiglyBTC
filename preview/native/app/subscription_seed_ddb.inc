@@ -30,12 +30,17 @@ void Owner::forgetLocalSubscriptionPresence(std::size_t lane,const engine::Subsc
 }
 
 bool Owner::subscriptionPresenceReadPermit(std::size_t lane,std::string_view key,
-    biglybtc::core::MoveOnlyFunction<void(bool)> complete) {
- const auto hash=subscriptionPresenceKeys_[lane].find(key)->second;
+    biglybtc::core::MoveOnlyFunction<void(bool)> complete,const std::shared_ptr<std::optional<std::int32_t>>& version,
+    std::string expectedWire) {
+ const auto entry=subscriptionPresenceKeys_[lane].find(key);
+ if (entry==subscriptionPresenceKeys_[lane].end()) { return false; }
+ const auto hash=entry->second;
  const auto catalog=shared_->subscriptionSeeds.load();
  const auto creation=catalog?catalog->creationSeconds:0;
  const auto lease=shared_->lease;
  const auto policy=lanes_[lane]->policy;
+ const auto versions=lanes_[lane]->versions;
+ const auto nonce=subscriptionPresenceNonce_;
  auto accepted=std::make_shared<bool>(false);
  auto callback=std::make_shared<biglybtc::core::MoveOnlyFunction<void(bool)>>(std::move(complete));
  const auto end=Clock::now()+std::chrono::seconds(5);
@@ -47,7 +52,8 @@ bool Owner::subscriptionPresenceReadPermit(std::size_t lane,std::string_view key
   }
   active_->operation->data.lanes[lane]=true;
   (*callback)(allowed(lane));
- },[lease,policy,hash,creation,accepted,end](std::stop_token stop,const storage::ProfileSourceAccess& access)->Broker::Result {
+ },[lease,policy,versions,hash,creation,accepted,version,nonce,expectedWire=std::move(expectedWire),end]
+     (std::stop_token stop,const storage::ProfileSourceAccess& access)->Broker::Result {
   if (stop.stop_requested()||Clock::now()>=end) {
    return std::unexpected(failure(storage::ErrorCode::Cancelled,"Subscription publication read expired"));
   }
@@ -56,10 +62,18 @@ bool Owner::subscriptionPresenceReadPermit(std::size_t lane,std::string_view key
   const auto seed=search::readSavedSubscriptionSeed(*lease,access,{hash.data(),hash.size()},
       search::SubscriptionSeedKey::Publication,search::SubscriptionSeedNetwork::Public,creation);
   *accepted=seed&&bool(*seed)&&(**seed).metainfo.presence.has_value();
-  if (!*accepted) {
+  if (*accepted&&version) {
+   const auto wire=search::encodeSubscriptionPresence(*(**seed).metainfo.presence,nonce);
+   *accepted=wire&&*wire==expectedWire;
+  } else if (!*accepted) {
    const auto singleton=search::readSavedSingletonSubscriptionPresence(*lease,access,{hash.data(),hash.size()},
-       search::SubscriptionSeedNetwork::Public,0);
-   *accepted=singleton&&bool(*singleton);
+       search::SubscriptionSeedNetwork::Public,version?nonce:0);
+   *accepted=singleton&&bool(*singleton)&&(!version||(**singleton).wire==expectedWire);
+  }
+  if (*accepted&&version) {
+   const auto next=versions->next(QDateTime::currentMSecsSinceEpoch());
+   if (!next) { return std::unexpected(next.error()); }
+   version->emplace(*next);
   }
   return Broker::Data{};
  },[callback]{(*callback)(false);});
@@ -459,6 +473,62 @@ bool Owner::storeSubscriptionPresence(std::size_t lane,std::string key,const ser
  return requested;
 }
 
+void Owner::lookupSubscriptionPresence(std::size_t lane,std::shared_ptr<SubscriptionPresenceProbe> probe) {
+ nodes::NodeId key{};
+ std::ranges::copy(probe->key,key.begin());
+ const auto epoch=networkEpoch_;
+ auto& actor=*lanes_[lane]->actor;
+ for (const auto& contact:subscriptionDestinations(lane,probe->key)) {
+  const auto sent=actor.findValue(peerOf(contact),contact.protocol,key,0,24,this,[this,lane,epoch,probe](auto response) {
+   if (closing_||resettingNetwork_||epoch!=networkEpoch_||!lanes_[lane]||
+       !subscriptionPresenceKeys_[lane].contains(probe->key)) { return; }
+   const auto* reply=response?std::get_if<udp::lookup::ReplyBody>(&response->body()):nullptr;
+   const auto* values=reply?std::get_if<udp::lookup::FoundValues>(&reply->result):nullptr;
+   if (values) {
+    probe->diversified|=values->diversification!=1;
+    for (const auto& value:values->values) {
+     if (probe->hits.size()>=10||probe->diversified) { break; }
+     const bool matches=probe->publicKey.empty()?search::canDecodeSubscriptionPresence(value.bytes):
+         bool(search::verifySubscriptionPresence(value.bytes,probe->publicKey,probe->version));
+     if (matches) { probe->hits.emplace(value.originator.id,value.bytes); }
+    }
+   }
+   if ((!reply||!reply->continuation)&&--probe->pending==0) { publishSubscriptionPresence(lane,probe); }
+  },std::chrono::seconds(8));
+  if (sent) { ++probe->pending; }
+ }
+ if (!probe->pending) { publishSubscriptionPresence(lane,std::move(probe)); }
+}
+
+void Owner::publishSubscriptionPresence(std::size_t lane,std::shared_ptr<SubscriptionPresenceProbe> probe) {
+ const auto indexed=subscriptionPresenceKeys_[lane].find(probe->key);
+ if (indexed==subscriptionPresenceKeys_[lane].end()) { return; }
+ auto record=localSubscriptionPresence_[lane].find(indexed->second);
+ if (record==localSubscriptionPresence_[lane].end()) { return; }
+ if (probe->diversified||probe->hits.size()>=10) {
+  record->second.refreshAfter=Clock::now()+std::chrono::minutes(10);
+  return;
+ }
+ auto version=std::make_shared<std::optional<std::int32_t>>();
+ static_cast<void>(subscriptionPresenceReadPermit(lane,probe->key,[this,lane,probe,version](bool permitted) {
+  if (!permitted||!*version||!lanes_[lane]||!lanes_[lane]->database) { return; }
+  const auto indexed=subscriptionPresenceKeys_[lane].find(probe->key);
+  if (indexed==subscriptionPresenceKeys_[lane].end()) { return; }
+  auto record=localSubscriptionPresence_[lane].find(indexed->second);
+  if (record==localSubscriptionPresence_[lane].end()) { return; }
+  using Flags=services::azureus_db_runtime::LocalPublicationFlags;
+  const auto flags=probe->hits.size()<3?Flags::Precious:Flags::Normal;
+  auto& network=*lanes_[lane];
+  PublicationClock clock;
+  const auto local=network.database->putLocal(probe->key,probe->value,**version,clock,flags);
+  if (!local) { return; }
+  if (storeSubscriptionPresence(lane,probe->key,{local->version(),local->creationTime(),probe->value,
+      network.local,local->flags(),local->lifeTimeHours(),local->replicationControl()})) {
+   record->second.refreshAfter=Clock::now()+std::chrono::minutes(10);
+  }
+ },version,probe->value));
+}
+
 void Owner::subscriptionPresenceTick() {
  const auto now=Clock::now();
  if (now<subscriptionPresenceNext_ || subscriptionPresencePending_) { return; }
@@ -484,12 +554,10 @@ void Owner::subscriptionPresenceTick() {
    if (prior!=records.end()&&now<prior->second.refreshAfter) { continue; }
    const auto lease=shared_->lease;
    const auto policy=lane->policy;
-   const auto versions=lane->versions;
    const auto creation=catalog->creationSeconds;
    const auto nonce=subscriptionPresenceNonce_;
    const auto end=now+std::chrono::seconds(5);
-   struct PreparedPresence { std::string key,value;std::int32_t version=0; };
-   auto prepared=std::make_shared<std::optional<PreparedPresence>>();
+   auto prepared=std::make_shared<std::optional<SubscriptionPresenceProbe>>();
    const bool accepted=gateWithSourceAccess(end,[this,index,hash,prepared] {
     subscriptionPresencePending_=false;
     const auto selected=shared_->subscriptionSeeds.load();
@@ -500,8 +568,6 @@ void Owner::subscriptionPresenceTick() {
     }
     active_->operation->data.lanes[index]=true;
     if (!allowed(index)) { return; }
-    auto& network=*lanes_[index];
-    PublicationClock clock;
     auto& records=localSubscriptionPresence_[index];
     auto& keys=subscriptionPresenceKeys_[index];
     const auto& record=**prepared;
@@ -517,14 +583,9 @@ void Owner::subscriptionPresenceTick() {
     const auto [indexed,fresh]=keys.try_emplace(record.key,hash);
     indexedNew=fresh;
     if (!fresh && indexed->second!=hash) { return; }
-    const auto local=network.database->putLocal(record.key,record.value,record.version,clock);
-    if (!local) { return; }
-    entry->second.refreshAfter=Clock::now()+std::chrono::seconds(10);
-    if (storeSubscriptionPresence(index,record.key,{local->version(),local->creationTime(),
-        record.value,network.local,local->flags(),local->lifeTimeHours(),local->replicationControl()})) {
-     entry->second.refreshAfter=Clock::now()+std::chrono::minutes(10);
-    }
-   },[lease,policy,versions,creation,nonce,hash,end,prepared](std::stop_token stop,
+    entry->second.refreshAfter=Clock::now()+std::chrono::seconds(15);
+    lookupSubscriptionPresence(index,std::make_shared<SubscriptionPresenceProbe>(std::move(**prepared)));
+   },[lease,policy,creation,nonce,hash,end,prepared](std::stop_token stop,
        const storage::ProfileSourceAccess& access)->Broker::Result {
     if (stop.stop_requested() || Clock::now()>=end) {
      return std::unexpected(failure(storage::ErrorCode::Cancelled,"Subscription publication expired"));
@@ -533,23 +594,23 @@ void Owner::subscriptionPresenceTick() {
     if (!permitted) { return std::unexpected(permitted.error()); }
     const auto seed=search::readSavedSubscriptionSeed(*lease,access,{hash.data(),hash.size()},
         search::SubscriptionSeedKey::Publication,search::SubscriptionSeedNetwork::Public,creation);
-    std::string key,value;
+    SubscriptionPresenceProbe probe;
     if (seed&&*seed&&(**seed).metainfo.presence) {
      const auto& presence=*(**seed).metainfo.presence;
      auto wire=search::encodeSubscriptionPresence(presence,nonce);
      if (!wire) { return Broker::Data{}; }
-     key.assign(presence.dhtKey.data(),presence.dhtKey.size());
-     value=std::move(*wire);
+     probe.key.assign(presence.dhtKey.data(),presence.dhtKey.size());
+     probe.value=std::move(*wire);
+     probe.publicKey=(**seed).publicKey;
+     probe.version=presence.version;
     } else {
      auto singleton=search::readSavedSingletonSubscriptionPresence(*lease,access,{hash.data(),hash.size()},
          search::SubscriptionSeedNetwork::Public,nonce);
      if (!singleton||!*singleton) { return Broker::Data{}; }
-     key.assign((**singleton).dhtKey.data(),(**singleton).dhtKey.size());
-     value=std::move((**singleton).wire);
+     probe.key.assign((**singleton).dhtKey.data(),(**singleton).dhtKey.size());
+     probe.value=std::move((**singleton).wire);
     }
-    auto version=versions->next(QDateTime::currentMSecsSinceEpoch());
-    if (!version) { return std::unexpected(version.error()); }
-    prepared->emplace(PreparedPresence{std::move(key),std::move(value),*version});
+    prepared->emplace(std::move(probe));
     return Broker::Data{};
    },[this]{subscriptionPresencePending_=false;});
    if (accepted) {
