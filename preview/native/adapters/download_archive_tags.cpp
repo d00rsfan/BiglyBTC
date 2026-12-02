@@ -231,7 +231,12 @@ struct ScriptTagChange {
   bool add;
 };
 
-std::optional<ScriptTagChange> simpleApiTagCommand(std::string_view command) {
+struct ScriptNetworkChange {
+  std::vector<std::string> networks;
+};
+
+std::optional<std::variant<ScriptTagChange, ScriptNetworkChange>> simpleApiArchiveCommand(
+    std::string_view command) {
   std::map<std::string, std::string> arguments;
   while (!command.empty()) {
     auto entry = takeField(command, '&');
@@ -242,6 +247,22 @@ std::optional<ScriptTagChange> simpleApiTagCommand(std::string_view command) {
   }
   const auto method = lowerAscii(arguments["method"]);
   if (method == "test") { return std::nullopt; }
+  if (method == "setnetworks") {
+    const auto found = arguments.find("networks");
+    require(found != arguments.end(), ErrorCode::InvalidFormat,
+        "Archived Simple API network command has no network list");
+    auto names = javaTrim(found->second);
+    while (names.ends_with(',')) { names.remove_suffix(1); }
+    ScriptNetworkChange change;
+    while (!names.empty()) {
+      const auto name = lowerAscii(javaTrim(takeField(names, ',')));
+      if (name == "public") { change.networks.emplace_back("Public"); }
+      else if (name == "i2p") { change.networks.emplace_back("I2P"); }
+      else if (name == "tor") { change.networks.emplace_back("Tor"); }
+      else { throw Error{ErrorCode::InvalidFormat, "Invalid network in archived Simple API command"}; }
+    }
+    return change;
+  }
   const bool add = method == "addtag";
   require(add || method == "removetag", ErrorCode::Unsupported, "Archived Simple API method is unavailable");
   auto name = arguments.find("tag");
@@ -487,15 +508,20 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
           const auto command = javaTrim(takeField(commands, ';'));
           if (command.empty()) { continue; }
           consumeAction();
-          const auto action = simpleApiTagCommand(command);
+          auto action = simpleApiArchiveCommand(command);
           if (!action) { continue; }
+          if (auto* networks = std::get_if<ScriptNetworkChange>(&*action)) {
+            options.networks = std::move(networks->networks);
+            continue;
+          }
+          const auto& change = std::get<ScriptTagChange>(*action);
           const auto parsed = readTags();
-          const auto tag = tagByName(parsed, action->name);
+          const auto tag = tagByName(parsed, change.name);
           if (tag == parsed.tags.end()) {
-            require(action->add, ErrorCode::Missing, "Script could not find the tag to remove");
-            changeMembership(core::SavedTagAddMember{createTag(action->name, false), hash, addedSeconds});
+            require(change.add, ErrorCode::Missing, "Script could not find the tag to remove");
+            changeMembership(core::SavedTagAddMember{createTag(change.name, false), hash, addedSeconds});
           } else {
-            require(applyMembership(parsed, *tag, action->add, true), ErrorCode::Unsupported,
+            require(applyMembership(parsed, *tag, change.add, true), ErrorCode::Unsupported,
                 "Script target has unsupported tag effects");
           }
         }

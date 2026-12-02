@@ -12,7 +12,8 @@ namespace biglybtc::storage::detail {
 struct ArchiveTagOptions {
   std::optional<std::int32_t> uploadRate, downloadRate;
   std::map<std::string, std::int32_t> parameters;
-  bool empty() const { return !uploadRate && !downloadRate && parameters.empty(); }
+  std::optional<std::vector<std::string>> networks;
+  bool empty() const { return !uploadRate && !downloadRate && parameters.empty() && !networks; }
 };
 
 struct ArchiveTagMove {

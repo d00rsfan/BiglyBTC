@@ -56,18 +56,30 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
           "Cannot apply the archived tag rate limit");
     }
   }
-  if (options.parameters.empty()) { return std::nullopt; }
+  if (options.parameters.empty() && !options.networks) { return std::nullopt; }
 
   auto state = EncodedDocument::parse(*source.state.bytes, compatibleConfigLimits());
   require(state.has_value(), ErrorCode::InvalidFormat, "Cannot read archived state for tag options");
   auto attributes = archiveOptionsDictionary(state->document(), "attributes");
-  auto parameters = archiveOptionsDictionary(attributes, "parameters");
-  for (const auto& [key, value] : options.parameters) {
-    require(parameters.replaceValue(key, integer(value)).has_value(), ErrorCode::InvalidFormat,
-        "Cannot apply the archived tag parameter");
+  if (!options.parameters.empty()) {
+    auto parameters = archiveOptionsDictionary(attributes, "parameters");
+    for (const auto& [key, value] : options.parameters) {
+      require(parameters.replaceValue(key, integer(value)).has_value(), ErrorCode::InvalidFormat,
+          "Cannot apply the archived tag parameter");
+    }
+    require(attributes.replaceValue("parameters", parameters.serialize()).has_value(),
+        ErrorCode::InvalidFormat, "Cannot save archived torrent parameters");
   }
-  require(attributes.replaceValue("parameters", parameters.serialize()).has_value() &&
-      state->replaceValue("attributes", attributes.serialize()).has_value(), ErrorCode::InvalidFormat,
+  if (options.networks) {
+    std::string encoded = "l";
+    for (const auto& network : *options.networks) {
+      encoded += std::to_string(network.size()) + ':' + network;
+    }
+    encoded += 'e';
+    require(attributes.replaceValue("networks", encoded).has_value(),
+        ErrorCode::InvalidFormat, "Cannot save archived torrent networks");
+  }
+  require(state->replaceValue("attributes", attributes.serialize()).has_value(), ErrorCode::InvalidFormat,
       "Cannot save archived torrent options");
   auto changed = state->serialize();
   require(changed.has_value(), ErrorCode::Io, "Cannot encode restored torrent options");

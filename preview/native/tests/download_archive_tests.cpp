@@ -376,7 +376,9 @@ enum class MovedMetainfo { None, Valid, Foreign, OriginalStillPresent };
 enum class ArchiveLifecycle { None, ForceLast, ClearLast, Queue };
 enum class ArchiveMembership { None, Assign, Pause, Resume, Stop, Queue };
 
-enum class ArchiveScriptTest { Enabled, Disabled, FailedCommand, MissingProvider, DisabledPlugin, Recovery };
+enum class ArchiveScriptTest {
+  Enabled, Disabled, FailedCommand, MissingProvider, DisabledPlugin, Recovery, ClearNetworks, InvalidNetwork
+};
 
 void verifyArchiveScriptActions(ArchiveScriptTest test) {
   QTemporaryDir area;
@@ -384,7 +386,8 @@ void verifyArchiveScriptActions(ArchiveScriptTest test) {
   const auto root = std::filesystem::path(area.path().toStdU16String());
   std::filesystem::create_directory(root / "active");
   std::filesystem::create_directory(root / "dlarchive");
-  const auto torrent = "d4:infod6:lengthi7e4:name11:fixture.bin12:piece lengthi16384e6:pieces20:"
+  const auto torrent = "d10:attributesd8:networksl6:Publicee4:infod6:lengthi7e4:name11:fixture.bin"
+      "12:piece lengthi16384e6:pieces20:"
       + std::string(20, 'p') + "ee";
   const auto hash = storage::digestOriginalTorrentIdentity(*core::Document::parse(torrent)).value().originalKey;
   const auto key = hash.bytes();
@@ -400,9 +403,14 @@ void verifyArchiveScriptActions(ArchiveScriptTest test) {
   write(root / "dlarchive.config", "d5:stubsld2:gm" + row + "4:hash" + identifier + "1:tl6:Victim6:Scripteeee");
   const auto tail = test == ArchiveScriptTest::FailedCommand
       ? "method=removetag&tag=Missing;method=addtag&tag=Too+late" : "method=removetag&tag=Victim";
+  const auto network = test == ArchiveScriptTest::InvalidNetwork
+      ? "method=setnetworks&networks=I2P%2Cwrong;"
+      : "method=setnetworks&networks=I2P%2C+public%2CTOR%2C%2C;";
+  const auto clear = test == ArchiveScriptTest::ClearNetworks ? ";method=setnetworks&networks=" : "";
   const std::string script = test == ArchiveScriptTest::MissingProvider ? R"(javascript("true"))"
-      : std::string(R"(PlUgIn("simpleapi+,method=ADDTAG&tag=Cascade&hash=ignore;method=removetag&tag=Cascade+done;)")
-          + "method=addtag&tag=From+script%20%26%20x%3By%3Dz;" + tail + R"("))";
+      : std::string(R"(PlUgIn("simpleapi+,)") + network
+          + "method=ADDTAG&tag=Cascade&hash=ignore;method=removetag&tag=Cascade+done;"
+          + "method=addtag&tag=From+script%20%26%20x%3By%3Dz;" + tail + clear + R"("))";
   const auto settings = "d7:eos.scr" + encode(script) + "5:pp.32i"
       + (test == ArchiveScriptTest::Disabled ? "0ee" : "1ee");
   write(root / "tag.config", "d1:3d1:1d1:c" + settings + "1:n6:Script1:olee1:2d1:n6:Victim1:olee"
@@ -422,7 +430,7 @@ void verifyArchiveScriptActions(ArchiveScriptTest test) {
     require(restored.has_value() != recovery && storage::hasPendingArchiveRestore(*lease) == recovery,
         "Archive script effects follow the restore transaction");
     const auto failed = test == ArchiveScriptTest::FailedCommand || test == ArchiveScriptTest::MissingProvider
-        || test == ArchiveScriptTest::DisabledPlugin;
+        || test == ArchiveScriptTest::DisabledPlugin || test == ArchiveScriptTest::InvalidNetwork;
     require(warnings.size() == (failed ? 1 : 0)
         && (!failed || warnings.front().message.starts_with("Script on tag Script failed.")),
         "Report the affected tag once for a failed script");
@@ -442,11 +450,21 @@ void verifyArchiveScriptActions(ArchiveScriptTest test) {
     const auto found = find(name);
     return found != tags->tags.end() && found->uniqueHashes == std::vector{hash};
   };
-  const bool ran = test == ArchiveScriptTest::Enabled || recovery || test == ArchiveScriptTest::FailedCommand;
+  const bool completed = test == ArchiveScriptTest::Enabled || recovery || test == ArchiveScriptTest::ClearNetworks;
+  const bool ran = completed || test == ArchiveScriptTest::FailedCommand;
   require(member("Script") && member("Cascade") == ran && member("Cascade done") == ran
       && member("From script & x;y=z") == ran, "Apply script membership and its FIFO cascade");
-  require(member("Victim") != (test == ArchiveScriptTest::Enabled || recovery)
+  require(member("Victim") != completed
       && find("Too late") == tags->tags.end(), "Stop the current script at its first failing command");
+  const auto state = core::Document::parse(read(root / "active" / (hash.hex() + ".dat")));
+  const auto* attributes = state ? state->find("attributes") : nullptr;
+  const auto* networks = attributes ? attributes->find("networks") : nullptr;
+  require(networks && networks->type == core::Node::Type::List, "Read the restored network list");
+  const auto encodedNetworks = core::encodeValue(*networks);
+  const auto expectedNetworks = test == ArchiveScriptTest::ClearNetworks ? "le" :
+      ran ? "l3:I2P6:Public3:Tore" : "l6:Publice";
+  require(encodedNetworks && *encodedNetworks == expectedNetworks,
+      "Retain valid script network changes and leave the network list intact on invalid input");
   require(finalTags.contains(encode(script)) && !std::filesystem::exists(source),
       "Retain the script definition and retire the restored archive");
 }
@@ -1309,7 +1327,8 @@ int main(int argc, char** argv) try {
   verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::StatePublished, true);
   verifyArchiveOptionTemplates(storage::DownloadArchiveRestoreStage::InventoryPublished, false);
   for (const auto test : {ArchiveScriptTest::Enabled, ArchiveScriptTest::Disabled, ArchiveScriptTest::FailedCommand,
-      ArchiveScriptTest::MissingProvider, ArchiveScriptTest::DisabledPlugin, ArchiveScriptTest::Recovery}) {
+      ArchiveScriptTest::MissingProvider, ArchiveScriptTest::DisabledPlugin, ArchiveScriptTest::Recovery,
+      ArchiveScriptTest::ClearNetworks, ArchiveScriptTest::InvalidNetwork}) {
     verifyArchiveScriptActions(test);
   }
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,
