@@ -32,6 +32,7 @@
 #include <vector>
 
 namespace biglybtc::storage {struct IntakeHistoryOutcome;class TorrentIntakeMetadata;struct ProfileBackupTransferStatistics;}
+namespace biglybtc::search {class DiscoveredSubscriptionPublication;}
 
 namespace biglybtc::engine {
 class ProfileTagRates;
@@ -264,6 +265,11 @@ public:
   void watchDormantSeedDemand(std::span<const core::TorrentHash>);
   bool publicSubscriptionSeedsAvailable() const;
   bool refreshPublicSubscriptionSeeds(std::span<const SubscriptionSeedHash>, const SubscriptionSeedResolver&);
+  std::expected<void,storage::Error> downloadPublicSubscription(const storage::ProfileLease&,
+      const search::DiscoveredSubscriptionPublication&,std::string metainfo,const core::SharedUdpEndpoint& contributor,
+      std::stop_token,std::chrono::steady_clock::time_point deadline);
+  std::optional<std::expected<std::string,storage::Error>> takePublicSubscriptionPayload();
+  void cancelPublicSubscriptionDownload();
   std::vector<core::TorrentHash> selectRestoredDownloads(std::vector<ExternalQueueRow>);
   std::expected<void, storage::Error> configureQueuePolicy(const core::QueuePolicy&, int configuredSmoothingSeconds=30);
   std::optional<core::QueuePolicy> queuePolicy() const;

@@ -34,6 +34,8 @@
 #include "i2p_subscription_discovery_host_fixture.hpp"
 #ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
 #include "subscription_public_dht_fixture.hpp"
+#include <libtorrent/session.hpp>
+#include <libtorrent/torrent_info.hpp>
 #include <QUdpSocket>
 #endif
 #include <QTimer>
@@ -47,20 +49,33 @@
 using namespace biglybtc;
 class I2pClassicHostTests final:public QObject {
   Q_OBJECT
+#ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
+  template<class Metadata>
+  static bool useSubscriptionHash(Metadata& metadata,const libtorrent::sha1_hash& hash) {
+    if constexpr (requires { metadata.use_biglybt_subscription_hash(hash); }) {
+      return metadata.use_biglybt_subscription_hash(hash);
+    }
+    return false;
+  }
+#endif
 private slots:
 #ifdef BIGLYBTC_TEST_PUBLIC_SUBSCRIPTION_DDB
   void findsPublicSubscriptionForStoppedTorrent_data() {
     QTest::addColumn<QByteArray>("networks");
     QTest::addColumn<bool>("singleton");
-    QTest::newRow("Public")<<QByteArray("l6:Publice")<<false;
-    QTest::newRow("Public-and-I2P")<<QByteArray("l3:I2P6:Publice")<<false;
-    QTest::newRow("Public-singleton")<<QByteArray("l6:Publice")<<true;
+    QTest::addColumn<int>("bodyDownload");
+    QTest::newRow("Public")<<QByteArray("l6:Publice")<<false<<0;
+    QTest::newRow("Public-and-I2P")<<QByteArray("l3:I2P6:Publice")<<false<<0;
+    QTest::newRow("Public-singleton")<<QByteArray("l6:Publice")<<true<<0;
+    QTest::newRow("Public-body")<<QByteArray("l6:Publice")<<false<<1;
+    QTest::newRow("Public-body-disabled")<<QByteArray("l6:Publice")<<false<<-1;
   }
   void findsPublicSubscriptionForStoppedTorrent() {
     namespace test=search::test;
     namespace profile=owned_i2p_test;
     QFETCH(QByteArray,networks);
     QFETCH(bool,singleton);
+    QFETCH(int,bodyDownload);
     profile::Fixture area(true);
     const auto reference=core::Document::parse(profile::read(
         std::filesystem::path(BIGLYBTC_I2P_TEST_KEYS_DIR).parent_path()/"subscription-seed-reference.dat"));
@@ -82,7 +97,7 @@ private slots:
     std::optional<std::string> singletonWire;
     if (singleton) {
       singletonWire=std::string(1,'\0')+"d1:!i208e1:vi1e1:xd3:key"+profile::b(singletonUrl)+"4:name12:Release feedee";
-    } else {
+    } else if (!bodyDownload) {
       auto row=core::Document::parse(*core::encodeValue(original));
       QVERIFY(row&&row->replaceValue("subscribed","i0e"));
       std::filesystem::create_directory(area.path/"subs");
@@ -109,12 +124,40 @@ private slots:
     QVERIFY(document.replaceValue("Bind IP","9:127.0.0.1"));
     QVERIFY(document.replaceValue("Enforce Bind IP","i1e"));
     QVERIFY(document.replaceValue("UDP.NonData.Listen.Port.Same","i1e"));
+    if (bodyDownload<0) { QVERIFY(document.replaceValue("subscriptions.config.dl_subs_enable","i0e")); }
     QVERIFY(settings->save(*area.lease));
     auto state=core::Document::parse(profile::read(area.state()));
     QVERIFY(state&&state->replaceValue("attributes",profile::dict({{"networks",networks.toStdString()}})));
     profile::write(area.state(),state->serialize());
     test::SubscriptionPublicDht publicDht;
     publicDht.serve(*area.lease,*seed,std::pair{area.hash,association},singletonWire);
+    namespace lt=libtorrent;
+    QTemporaryDir seeding;
+    std::unique_ptr<lt::session> seeder;
+    if (bodyDownload>0) {
+      QVERIFY(seeding.isValid());
+      lt::error_code error;
+      auto metadata=std::make_shared<lt::torrent_info>(lt::span<const char>{seed->metainfo},error,lt::from_span);
+      QVERIFY(!error);
+      if (!useSubscriptionHash(*metadata,lt::sha1_hash(lt::span<const char>{seed->publicationHash}))) {
+        QSKIP("The release subscription hash SDK is unavailable");
+      }
+      profile::write(std::filesystem::path(seeding.path().toStdU16String())/seed->fileName,body);
+      lt::settings_pack network;
+      network.set_str(lt::settings_pack::listen_interfaces,"127.122.31.1:"+std::to_string(publicDht.port()));
+      network.set_str(lt::settings_pack::outgoing_interfaces,"127.122.31.1");
+      for (auto flag:{lt::settings_pack::enable_dht,lt::settings_pack::enable_lsd,lt::settings_pack::enable_upnp,
+          lt::settings_pack::enable_natpmp}) { network.set_bool(flag,false); }
+      seeder=std::make_unique<lt::session>(std::move(network));
+      lt::add_torrent_params parameters;
+      parameters.ti=std::move(metadata);
+      parameters.save_path=seeding.path().toUtf8().toStdString();
+      parameters.flags&=~(lt::torrent_flags::auto_managed|lt::torrent_flags::paused);
+      parameters.flags|=lt::torrent_flags::override_trackers|lt::torrent_flags::disable_dht|lt::torrent_flags::disable_pex;
+      auto torrent=seeder->add_torrent(std::move(parameters),error);
+      QVERIFY(!error&&torrent.is_valid());
+      QTRY_VERIFY_WITH_TIMEOUT(seeder->listen_port()==publicDht.port()&&torrent.status({}).is_seeding,7000);
+    }
     area.lease.reset();
     tcp.close();
     udp.close();
@@ -137,6 +180,7 @@ private slots:
       if (!bridge.subscribeToDiscovery(key,std::move(sid))) { window.refuseSubscriptionDiscovery(key); }
     });
     QSignalSpy closed(&bridge,&Bridge::sessionClosed);
+    QSignalSpy packets(&bridge,&Bridge::subscriptionDiscoveryReady);
     QVERIFY(bridge.openNormal(area.path));
     auto* table=window.findChild<QTableView*>("incomplete-torrents");
     auto* action=window.findChild<QAction*>("classic-find-subscriptions");
@@ -153,12 +197,28 @@ private slots:
     auto* subscribe=dialog->findChild<QPushButton*>("subscribe-discovered");
     auto* status=dialog->findChild<QLabel*>("subscription-search-status");
     QVERIFY(matches&&subscribe&&status);
+    if (bodyDownload<0) {
+      QTRY_VERIFY_WITH_TIMEOUT(!packets.empty()&&packets.back().front().value<ui::SubscriptionDiscoveryPresentation>()->finished,20000);
+      QVERIFY(!subscribe->isEnabled());
+      QCOMPARE(matches->count(),0);
+      QCOMPARE(publicDht.reads,0U);
+      QVERIFY(std::ranges::contains(publicDht.lookups,publicDht.publicationKey));
+      QVERIFY(!std::ranges::contains(publicDht.lookups,publicDht.metainfoKey));
+      QVERIFY(bridge.closeSession());
+      QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+      QVERIFY(!std::filesystem::exists(area.path/"subscriptions.config"));
+      return;
+    }
     QTRY_VERIFY2_WITH_TIMEOUT(subscribe->isEnabled(),qPrintable(status->text()),20000);
     QCOMPARE(matches->count(),1);
     QCOMPARE(matches->item(0)->data(Qt::UserRole).toByteArray(),id);
     const auto associationKey=search::subscriptionAssociationDhtKey(area.hash);
     QVERIFY(associationKey&&std::ranges::contains(publicDht.lookups,std::string(associationKey->data(),associationKey->size())));
-    QCOMPARE(publicDht.reads,0U);
+    QCOMPARE(publicDht.reads,bodyDownload>0?1U:0U);
+    if (bodyDownload>0) {
+      QVERIFY(std::ranges::contains(publicDht.lookups,publicDht.metainfoKey));
+      QCOMPARE(profile::read(area.path/"subs"/(id.toHex().toUpper().toStdString()+".biglybt")),body);
+    }
     subscribe->click();
     QTRY_VERIFY_WITH_TIMEOUT(matches->count()==1&&matches->item(0)->data(Qt::UserRole+1).toBool(),5000);
     QVERIFY(bridge.closeSession());

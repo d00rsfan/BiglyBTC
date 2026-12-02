@@ -25,6 +25,7 @@
 #include <libtorrent/entry.hpp>
 #include <libtorrent/bencode.hpp>
 #include <libtorrent/hasher.hpp>
+#include <libtorrent/session.hpp>
 #include <libtorrent/torrent_info.hpp>
 using namespace biglybtc;using namespace std::chrono_literals;
 namespace {
@@ -33,6 +34,13 @@ void ensure(bool okay,const char* why){if(!okay){throw std::runtime_error(why);}
 std::string encoded(const lt::entry& entry){std::string out;lt::bencode(std::back_inserter(out),entry);return out;}
 void write(const QString& path,std::string_view bytes){ensure(QDir().mkpath(QFileInfo(path).absolutePath()),"Generated parent");QFile file(path);ensure(file.open(QIODevice::WriteOnly)&&file.write(bytes.data(),bytes.size())==static_cast<qint64>(bytes.size()),"Generated write");}
 std::string read(const QString& path){QFile file(path);ensure(file.open(QIODevice::ReadOnly),"Generated read");return file.readAll().toStdString();}
+template<class Metadata>
+bool prepareSubscriptionSeedIdentity(Metadata& metadata,const lt::sha1_hash& hash) {
+ if constexpr (requires { metadata.use_biglybt_subscription_hash(hash); }) {
+  return metadata.use_biglybt_subscription_hash(hash);
+ }
+ return false;
+}
 struct Wall final:services::azureus_db_value::WallClock{std::int64_t nowMilliseconds()noexcept override{return QDateTime::currentMSecsSinceEpoch();}};
 nodes::Contact contact(udp::Peer peer){nodes::ResolvedEndpoint endpoint;endpoint.address.port=peer.port;endpoint.address.length=peer.address.protocol()==QAbstractSocket::IPv4Protocol?4:16;
  if(endpoint.address.length==4){const auto ip=peer.address.toIPv4Address();for(int i=0;i<4;++i){endpoint.address.bytes[i]=static_cast<std::uint8_t>(ip>>(24-8*i));}}else{const auto ip=peer.address.toIPv6Address();std::copy_n(ip.c,16,endpoint.address.bytes.begin());}
@@ -380,6 +388,102 @@ private slots:
   QCOMPARE((**metadata).contributor.length,v6?16:4);
   QVERIFY(!client.chats->takeSubscriptionMetainfo(*client.lease,*validRead));
   QVERIFY(!QFileInfo::exists(client.profile+"/subscriptions.config"));
+  client.close();
+ }
+ void downloadsPublicSubscriptionBody_data() {
+  QTest::addColumn<bool>("v6");
+  QTest::newRow("IPv4")<<false;
+  QTest::newRow("IPv6")<<true;
+ }
+ void downloadsPublicSubscriptionBody() {
+  QFETCH(bool,v6);
+  const auto fixturePath=qEnvironmentVariable("BIGLYBTC_SUBSCRIPTION_SEED_FIXTURE");
+  if (fixturePath.isEmpty()) { QSKIP("Subscription fixture was not supplied"); }
+  const auto fixture=core::Document::parse(read(fixturePath));
+  QVERIFY(fixture&&fixture->find("new"));
+  const auto& original=*fixture->find("new");
+  const auto source=core::Document::parse(std::string(original.find("config")->bytes));
+  QVERIFY(source&&source->find("subs")&&source->find("subs")->children.size()==1);
+  const auto body=std::string(original.find("payload")->bytes);
+  const auto seed=search::makeSubscriptionSeed(source->find("subs")->children.front(),body,1000);
+  QVERIFY(seed&&seed->presence&&!seed->anonymous);
+
+  QTemporaryDir seeding;
+  QVERIFY(seeding.isValid());
+  write(seeding.filePath(QString::fromStdString(seed->fileName)),body);
+  lt::settings_pack settings;
+  settings.set_str(lt::settings_pack::listen_interfaces,v6?"[::1]:0":"127.0.0.1:0");
+  settings.set_str(lt::settings_pack::outgoing_interfaces,v6?"::1":"127.0.0.1");
+  for (auto flag:{lt::settings_pack::enable_dht,lt::settings_pack::enable_lsd,lt::settings_pack::enable_upnp,
+      lt::settings_pack::enable_natpmp,lt::settings_pack::enable_incoming_utp,lt::settings_pack::enable_outgoing_utp}) {
+   settings.set_bool(flag,false);
+  }
+  lt::session server(std::move(settings));
+  lt::error_code error;
+  auto metadata=std::make_shared<lt::torrent_info>(lt::span<const char>{seed->metainfo},error,lt::from_span);
+  QVERIFY(!error);
+  if (!prepareSubscriptionSeedIdentity(*metadata,lt::sha1_hash(lt::span<const char>{seed->publicationHash}))) {
+   QSKIP("The release subscription hash SDK is unavailable");
+  }
+  lt::add_torrent_params parameters;
+  parameters.ti=std::move(metadata);
+  parameters.save_path=seeding.path().toStdString();
+  parameters.flags&=~(lt::torrent_flags::auto_managed|lt::torrent_flags::paused);
+  parameters.flags|=lt::torrent_flags::override_trackers|lt::torrent_flags::disable_dht|lt::torrent_flags::disable_pex;
+  auto serverTorrent=server.add_torrent(std::move(parameters),error);
+  QVERIFY(!error&&serverTorrent.is_valid());
+  QTRY_VERIFY_WITH_TIMEOUT(server.listen_port()!=0&&serverTorrent.status({}).is_seeding,7000);
+
+  search::SubscriptionAssociationHint hint;
+  const auto sid=QByteArray::fromHex(QByteArray::fromStdString(seed->fileName).left(20));
+  QCOMPARE(sid.size(),static_cast<qsizetype>(hint.shortId.size()));
+  std::ranges::copy(sid,hint.shortId.begin());
+  hint.version=seed->presence->version;
+  const auto presence=search::encodeSubscriptionPresence(*seed->presence,321);
+  QVERIFY(presence);
+  const auto publication=search::DiscoveredSubscriptionPublication::parse(hint,*presence);
+  QVERIFY(publication);
+  core::SharedUdpEndpoint contributor;
+  contributor.length=v6?16:4;
+  if (v6) { contributor.address[15]=1; }
+  else { contributor.address[0]=127;contributor.address[3]=1; }
+  contributor.port=server.listen_port();
+  Seed bootstrap(v6?3:0,v6);
+  Client client(false,v6,false,{unsigned(bootstrap.endpoint().port%(v6?8:5))});
+  client.open(false);
+  std::array<Seed*,1> seeds{&bootstrap};
+  client.network(seeds);
+  const auto inventory=read(client.profile+"/downloads.config");
+  std::stop_source receiver;
+  const auto deadline=std::chrono::steady_clock::now()+20s;
+  QVERIFY(!client.engine->downloadPublicSubscription(*client.lease,*publication,"invalid metainfo",contributor,
+      receiver.get_token(),deadline));
+  const auto interrupted=client.engine->downloadPublicSubscription(*client.lease,*publication,seed->metainfo,contributor,
+      receiver.get_token(),deadline);
+  QVERIFY2(interrupted,interrupted?"":interrupted.error().message.c_str());
+  receiver.request_stop();
+  client.pump();
+  const auto stopped=client.engine->takePublicSubscriptionPayload();
+  QVERIFY(stopped&&!*stopped&&stopped->error().code==storage::ErrorCode::Cancelled);
+
+  std::stop_source accepted;
+  const auto started=client.engine->downloadPublicSubscription(*client.lease,*publication,seed->metainfo,contributor,
+      accepted.get_token(),std::chrono::steady_clock::now()+15s);
+  QVERIFY2(started,started?"":started.error().message.c_str());
+  std::optional<std::expected<std::string,storage::Error>> received;
+  const auto finished=[&] {
+   if (received) { return true; }
+   client.pump();
+   received=client.engine->takePublicSubscriptionPayload();
+   return received.has_value();
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(finished(),16000);
+  QVERIFY2(*received,*received?"":received->error().message.c_str());
+  QCOMPARE(**received,body);
+  QVERIFY(client.engine->managedDownloads().empty());
+  QCOMPARE(read(client.profile+"/downloads.config"),inventory);
+  QVERIFY(!QFileInfo::exists(client.profile+"/subscriptions.config"));
+  QVERIFY(QDir(client.profile).entryList({".BiglyBTC-subscription-download-*"},QDir::AllEntries|QDir::Hidden).empty());
   client.close();
  }
  void dormantSubscriptionAnnouncesAndWithdraws_data() {

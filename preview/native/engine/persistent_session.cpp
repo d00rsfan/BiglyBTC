@@ -552,6 +552,9 @@ struct PersistentSession::Impl {
         removalLost = true; transferError = true;
         counterError(AccountingError::CounterResponseLost); continue;
       }
+      if (const auto* piece=lt::alert_cast<lt::read_piece_alert>(alert)) {
+        subscriptionDownload.readPiece(*session,*diskPolicy,*piece);
+      }
       if (auto* dropped = lt::alert_cast<lt::alerts_dropped_alert>(alert)) {
         detail::runtimeConsole("engine.alerts") << " dropped_types=" << dropped->dropped_alerts.count() << '\n' << std::flush;
         if(dropped->dropped_alerts.test(lt::tracker_announce_alert::alert_type)){
@@ -758,6 +761,7 @@ struct PersistentSession::Impl {
     if(mixedTransport){mixedTransport->retire();mixedTransport.reset();}
     releaseTagRateOwner();
     session.reset();
+    subscriptionDownload.release(*diskPolicy);
     releaseRegularTrackerLease();
     for (auto& [key, entry] : managed) {
       static_cast<void>(key);
@@ -876,7 +880,8 @@ struct PersistentSession::Impl {
     }
   }
   void prepare(const storage::ProfileLease& lease, const LocalOptions& options) {
-    detail::require(call && onWorker() && !registered && !managedActive() && !magnetActive() && !poisoned && !closed,
+    detail::require(call && onWorker() && !registered && !managedActive() && !magnetActive() && !poisoned && !closed
+        && !subscriptionDownload.active(),
         "Persistent owner is not available", storage::ErrorCode::Conflict);
     bind(lease);
     // Optional callback allocation failure does not prevent safe transfer or
@@ -2059,6 +2064,7 @@ PersistentSession::~PersistentSession() {
   if(impl_->mixedTransport){impl_->mixedTransport->retire();impl_->mixedTransport.reset();}
   impl_->releaseTagRateOwner();
   impl_->session.reset();
+  impl_->subscriptionDownload.release(*impl_->diskPolicy);
   impl_->releaseRegularTrackerLease();
 }
 std::expected<void,storage::Error> PersistentSession::configureMagnetCompletionHook(
@@ -3818,6 +3824,63 @@ bool PersistentSession::refreshPublicSubscriptionSeeds(std::span<const Subscript
   impl_->refreshDormantListener();
   return impl_->subscriptionSeeds.listening();
 }
+std::expected<void,storage::Error> PersistentSession::downloadPublicSubscription(const storage::ProfileLease& lease,
+    const search::DiscoveredSubscriptionPublication& publication,std::string metainfo,
+    const core::SharedUdpEndpoint& contributor,std::stop_token receiver,Clock::time_point deadline) try {
+  using Code=storage::ErrorCode;
+  if (!managedAvailable()||impl_->call||impl_->closingAdmission||impl_->tagRateProblem||!impl_->azureusEnabled||
+      !impl_->session||!impl_->network||impl_->network->mode!=NetworkMode::Normal||!impl_->network->outgoingTcp||
+      impl_->network->proxy.kind!=NetworkProxyKind::None||!impl_->bindingHealthy()) {
+    return std::unexpected(storage::Error{Code::Unsupported,"The Public subscription download route is unavailable"});
+  }
+  const auto stamp=storage::detail::stateStamp(lease.directoryHandle());
+  if (!lease.valid()||!stamp||!impl_->profileBound||stamp->device!=impl_->profileDevice||stamp->inode!=impl_->profileInode) {
+    return std::unexpected(storage::Error{Code::Conflict,"The Public subscription download profile changed"});
+  }
+  lt::address address;
+  if (contributor.length==4) {
+    lt::address_v4::bytes_type bytes{};
+    std::copy_n(contributor.address.begin(),4,bytes.begin());
+    address=lt::address_v4(bytes);
+  } else if (contributor.length==16&&impl_->network->ipv6) {
+    lt::address_v6::bytes_type bytes{};
+    std::copy_n(contributor.address.begin(),16,bytes.begin());
+    address=lt::address_v6(bytes);
+  } else {
+    return std::unexpected(storage::Error{Code::Unsupported,"Subscription contributor address is unavailable on this binding"});
+  }
+  if (impl_->azureusOwned?!address.is_loopback():
+      !core::azureusPublicAddress(std::span(contributor.address).first(contributor.length))) {
+    return std::unexpected(storage::Error{Code::Unsupported,"Subscription contributor is outside the Public route"});
+  }
+  const auto profile=storage::detail::stateDirectoryPath(lease.directoryHandle());
+  if (!profile||impl_->subscriptionDownloadSequence==UINT64_MAX) {
+    return std::unexpected(storage::Error{Code::Io,"Cannot reserve a subscription download slot"});
+  }
+  const auto slot=*profile/(".BiglyBTC-subscription-download-"+std::to_string(++impl_->subscriptionDownloadSequence));
+  auto started=impl_->subscriptionDownload.start(*impl_->session,*impl_->diskPolicy,slot,publication,std::move(metainfo),
+      lt::tcp::endpoint(address,contributor.port),receiver,deadline);
+  if (started) { impl_->refreshDormantListener(); }
+  return started;
+} catch (...) {
+  return std::unexpected(storage::Error{storage::ErrorCode::Io,"Cannot prepare the Public subscription download"});
+}
+
+std::optional<std::expected<std::string,storage::Error>> PersistentSession::takePublicSubscriptionPayload() {
+  if (!impl_->onWorker()||impl_->call||impl_->closingAdmission) { return {}; }
+  if (impl_->poisoned||!impl_->session||!impl_->bindingHealthy()) {
+    return std::expected<std::string,storage::Error>{std::unexpected(
+        storage::Error{storage::ErrorCode::Conflict,"The Public subscription download route changed"})};
+  }
+  return impl_->subscriptionDownload.take();
+}
+
+void PersistentSession::cancelPublicSubscriptionDownload() {
+  if (!impl_->onWorker()||impl_->call||!impl_->session) { return; }
+  impl_->subscriptionDownload.cancel(*impl_->session,*impl_->diskPolicy);
+  impl_->refreshDormantListener();
+}
+
 std::vector<MainlineScrapeEstimate> PersistentSession::mainlineScrapeEstimates() const {
   if(!impl_->onWorker()||impl_->closed||impl_->poisoned||impl_->closingAdmission||!impl_->mainline){return {};}
   return impl_->mainlineScrapes.estimates();
@@ -3989,7 +4052,13 @@ std::expected<void, AccountingError> PersistentSession::poll() {
     if(!impl_->tagRateProblem){impl_->advanceManaged();}
 
     try{impl_->advanceFileMerge();}catch(...){impl_->mergeSettings.enabled=false;for(auto& [key,entry]:impl_->managed){(void)key;impl_->cancelMerge(*entry);}impl_->mergeState="File merge stopped after an internal failure";}
-    if(impl_->session){impl_->advanceMagnets();}
+    if(impl_->session){
+      impl_->advanceMagnets();
+      if (impl_->subscriptionDownload.occupied()) {
+        impl_->subscriptionDownload.advance(*impl_->session,*impl_->diskPolicy);
+        impl_->refreshDormantListener();
+      }
+    }
     impl_->advanceMainline();
     if (impl_->transferError || impl_->removalLost) {
       impl_->counterError(AccountingError::Engine);
@@ -4065,6 +4134,7 @@ CloseWithoutCheckpointReceipt PersistentSession::closeWithoutCheckpoint(Clock::t
   // SDK disk shutdown retains the original disk objects through its callbacks.
   impl_->releaseTagRateOwner();
   impl_->session.reset();
+  impl_->subscriptionDownload.release(*impl_->diskPolicy);
   impl_->active={};impl_->registered=false;impl_->outstanding=false;
   impl_->managedByHandle.clear();impl_->managed.clear();impl_->magnets.clear();
   impl_->autoStarts.clear();impl_->importPeers.clear();
@@ -4104,6 +4174,7 @@ CloseReceipt PersistentSession::close(Clock::time_point deadline,CloseProgressSi
   impl_->releaseTagRateOwner();
   const auto joinStarted=Clock::now();
   impl_->session.reset(); // Join may outlive the certification effort deadline.
+  impl_->subscriptionDownload.release(*impl_->diskPolicy);
   impl_->releaseRegularTrackerLease();
   impl_->registered = false; impl_->outstanding = false;
   impl_->closed = true; impl_->phase = AccountingState::Closed;

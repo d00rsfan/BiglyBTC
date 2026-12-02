@@ -3,7 +3,10 @@
 #include "../platform/utf8_path.hpp"
 #include "metadata_disk_router.hpp"
 #include "original_disk_io.hpp"
+#include "../services/search/subscription_seed_values.hpp"
 
+#include <libtorrent/alert_types.hpp>
+#include <libtorrent/peer_info.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_status.hpp>
@@ -201,5 +204,141 @@ void SubscriptionSeedOwner::refresh(lt::session& session, MetadataDiskPolicy& di
     seed->second.source = std::move(*source);
     if (error || !seed->second.handle.is_valid()) { active_.erase(seed); }
   }
+}
+
+struct PublicSubscriptionDownload::Transfer {
+  search::DiscoveredSubscriptionPublication publication;
+  std::filesystem::path slot;
+  lt::tcp::endpoint peer;
+  std::stop_token receiver;
+  Clock::time_point deadline,nextPeer{};
+  PreparedSubscriptionTorrent prepared;
+  lt::torrent_handle handle;
+  std::string bytes;
+  std::vector<bool> pieces;
+  std::optional<Result> result;
+};
+
+PublicSubscriptionDownload::PublicSubscriptionDownload()=default;
+PublicSubscriptionDownload::~PublicSubscriptionDownload()=default;
+
+bool PublicSubscriptionDownload::active() const noexcept { return transfer_&&!transfer_->result; }
+
+std::expected<void,storage::Error> PublicSubscriptionDownload::start(lt::session& session,MetadataDiskPolicy& disks,
+    const std::filesystem::path& slot,const search::DiscoveredSubscriptionPublication& publication,
+    std::string metainfo,lt::tcp::endpoint peer,std::stop_token receiver,Clock::time_point deadline) {
+  using Code=storage::ErrorCode;
+  if (occupied()) { return std::unexpected(storage::Error{Code::Busy,"Another Public subscription download is in progress"}); }
+  if (!receiver.stop_possible()||receiver.stop_requested()||Clock::now()>=deadline) {
+    return std::unexpected(storage::Error{Code::Cancelled,"The subscription lookup was cancelled"});
+  }
+  if (!peer.port()) { return std::unexpected(storage::Error{Code::InvalidFormat,"Missing subscription contributor port"}); }
+  const auto validated=publication.validateMetainfo(std::move(metainfo));
+  if (!validated) { return std::unexpected(storage::Error{Code::InvalidFormat,"Invalid discovered subscription metainfo"}); }
+  const lt::sha1_hash identity(lt::span<const char>{publication.hash()});
+  if (session.find_torrent(identity).is_valid()) {
+    return std::unexpected(storage::Error{Code::Conflict,"The subscription torrent already has an owner"});
+  }
+  auto candidate=std::make_unique<Transfer>(Transfer{publication,slot,peer,receiver,deadline,{}, {},{}, {},{},{}});
+  auto prepared=prepareSubscriptionUpgradeTorrent(identity,*validated,slot,disks);
+  if (!prepared) { return std::unexpected(storage::Error{Code::Io,"Cannot reserve storage for the subscription definition"}); }
+  candidate->prepared=std::move(*prepared);
+  try {
+    if (!receiver.stop_requested()) {
+      lt::error_code error;
+      candidate->handle=session.add_torrent(candidate->prepared.parameters,error);
+      if (!error&&candidate->handle.is_valid()) {
+        transfer_=std::move(candidate);
+        return {};
+      }
+    }
+  } catch (...) {}
+  if (candidate->handle.is_valid()) { session.remove_torrent(candidate->handle); }
+  disks.releaseOriginalPath(slot,candidate->prepared.files);
+  return std::unexpected(storage::Error{receiver.stop_requested()?Code::Cancelled:Code::Io,
+      "The subscription download could not start"});
+}
+
+void PublicSubscriptionDownload::finish(lt::session& session,MetadataDiskPolicy& disks,Result result) {
+  if (!active()) { return; }
+  if (transfer_->handle.is_valid()) { session.remove_torrent(transfer_->handle); }
+  transfer_->handle={};
+  disks.releaseOriginalPath(transfer_->slot,transfer_->prepared.files);
+  transfer_->prepared={};
+  transfer_->result=std::move(result);
+}
+
+void PublicSubscriptionDownload::advance(lt::session& session,MetadataDiskPolicy& disks) {
+  if (!active()) { return; }
+  using Code=storage::ErrorCode;
+  const auto now=Clock::now();
+  auto& transfer=*transfer_;
+  if (transfer.receiver.stop_requested()||now>=transfer.deadline) {
+    finish(session,disks,std::unexpected(storage::Error{Code::Cancelled,"The subscription download expired or was cancelled"}));
+    return;
+  }
+  if (!transfer.handle.is_valid()) {
+    finish(session,disks,std::unexpected(storage::Error{Code::Io,"The subscription download failed"}));
+    return;
+  }
+  const auto status=transfer.handle.status({});
+  if (status.errc) {
+    finish(session,disks,std::unexpected(storage::Error{Code::Io,"The subscription download failed"}));
+    return;
+  }
+  if (status.is_seeding) {
+    if (!transfer.pieces.empty()) { return; }
+    const auto& metadata=*transfer.prepared.parameters.ti;
+    transfer.bytes.resize(static_cast<std::size_t>(metadata.total_size()));
+    transfer.pieces.resize(static_cast<std::size_t>(metadata.num_pieces()));
+    for (int index=0;index<metadata.num_pieces();++index) { transfer.handle.read_piece(lt::piece_index_t{index}); }
+  } else if (now>=transfer.nextPeer) {
+    transfer.handle.connect_peer(transfer.peer,lt::peer_info::dht);
+    transfer.nextPeer=now+5s;
+  }
+}
+
+void PublicSubscriptionDownload::readPiece(lt::session& session,MetadataDiskPolicy& disks,const lt::read_piece_alert& piece) {
+  if (!active()||transfer_->handle!=piece.handle) { return; }
+  using Code=storage::ErrorCode;
+  auto& transfer=*transfer_;
+  const auto& metadata=*transfer.prepared.parameters.ti;
+  const auto index=static_cast<int>(piece.piece);
+  if (transfer.pieces.empty()||piece.error||!piece.buffer||index<0||index>=metadata.num_pieces()||
+      piece.size!=metadata.files().piece_size(piece.piece)) {
+    finish(session,disks,std::unexpected(storage::Error{Code::Io,"Cannot read the verified subscription definition"}));
+    return;
+  }
+  const auto offset=static_cast<std::size_t>(index)*static_cast<std::size_t>(metadata.piece_length());
+  std::copy_n(piece.buffer.get(),piece.size,transfer.bytes.data()+offset);
+  transfer.pieces[static_cast<std::size_t>(index)]=true;
+  if (!std::ranges::all_of(transfer.pieces,[](bool value){return value;})) { return; }
+  if (!transfer.publication.verifyPayload(transfer.bytes,false)) {
+    finish(session,disks,std::unexpected(storage::Error{Code::InvalidFormat,"The Public subscription signature is invalid"}));
+    return;
+  }
+  finish(session,disks,std::move(transfer.bytes));
+}
+
+std::optional<PublicSubscriptionDownload::Result> PublicSubscriptionDownload::take() {
+  if (!transfer_||!transfer_->result) { return {}; }
+  auto result=std::move(transfer_->result);
+  if (transfer_->receiver.stop_requested()||Clock::now()>=transfer_->deadline) {
+    result=std::unexpected(storage::Error{storage::ErrorCode::Cancelled,"The subscription lookup was cancelled"});
+  }
+  transfer_.reset();
+  return result;
+}
+
+void PublicSubscriptionDownload::cancel(lt::session& session,MetadataDiskPolicy& disks) {
+  if (!transfer_) { return; }
+  if (transfer_->handle.is_valid()) { session.remove_torrent(transfer_->handle); }
+  release(disks);
+}
+
+void PublicSubscriptionDownload::release(MetadataDiskPolicy& disks) noexcept {
+  if (!transfer_) { return; }
+  if (transfer_->prepared.files) { disks.releaseOriginalPath(transfer_->slot,transfer_->prepared.files); }
+  transfer_.reset();
 }
 } // namespace biglybtc::engine::detail

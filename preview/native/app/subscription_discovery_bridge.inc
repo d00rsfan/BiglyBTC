@@ -12,6 +12,14 @@ ui::SubscriptionDiscoveryPresentation discoveryPresentation(ui::SubscriptionDisc
   }
   return result;
  }
+
+bool subscriptionTorrentDownloadEnabled(const storage::ProfileLease& lease) {
+  const auto settings=storage::ConfigFile::load(lease,"biglybt.config");
+  if (!settings) { return settings.error().code==storage::ErrorCode::Missing; }
+  const auto* value=settings->document().find("subscriptions.config.dl_subs_enable");
+  return settings->recoverySource()==storage::RecoverySource::Primary&&
+      (!value||(value->type==core::Node::Type::Integer&&static_cast<std::int32_t>(value->integer)!=0));
+}
 }
 #endif
 
@@ -114,6 +122,7 @@ void SessionBridge::finishSubscriptionDiscovery(QString status) {
       if (job.bodyRequested) { static_cast<void>(host.i2p->takeDiscoveredSubscriptionPayload(job.associationRequest)); }
     }
   }
+  if (job.publicTorrent&&job.bodyRequested&&host.engine) { host.engine->cancelPublicSubscriptionDownload(); }
   job.publicRequest=job.associationRequest=0;
   job.bodyRequested=false;
   job.stage=Host::SubscriptionDiscovery::Stage::Finished;
@@ -253,7 +262,7 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
                 finishSubscriptionDiscovery(tr("The subscription could not be saved safely."));
                 return;
               }
-            } else if (anonymous) {
+            } else {
               job.candidates.push_back(std::move(std::get<search::DiscoveredSubscriptionPublication>(publication)));
             }
           }
@@ -287,9 +296,11 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
       }
     }
     if (job.stage==Stage::Metainfo) {
-      if (!host.chats) {
+      if (!host.chats||!subscriptionTorrentDownloadEnabled(host.lease)) {
+        if (host.chats&&job.publicRequest) { host.chats->cancelSubscriptionLookup(host.lease,job.publicRequest); }
         job.publicRequest=0;
-        job.publicUnavailable=true;
+        job.publicUnavailable=!host.chats;
+        job.unresolved=true;
         job.publication.reset();
         job.candidates.clear();
         job.stage=Stage::Platform;
@@ -299,10 +310,17 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
         auto result=host.chats->takeSubscriptionMetainfo(host.lease,job.publicRequest);
         if (result&&!*result) { return; }
         job.publicRequest=0;
-        if (result&&host.i2p->downloadDiscoveredSubscription(job.associationRequest,*job.publication,std::move((**result).bytes))) {
-          job.bodyRequested=true;
-          job.stage=Stage::Body;
-          return;
+        if (result) {
+          auto& verified=**result;
+          const bool started=anonymous ?
+              bool(host.i2p->downloadDiscoveredSubscription(job.associationRequest,*job.publication,std::move(verified.bytes))) :
+              host.engine&&bool(host.engine->downloadPublicSubscription(host.lease,*job.publication,std::move(verified.bytes),
+                  verified.contributor,job.command.receiver->get_token(),job.deadline));
+          if (started) {
+            job.bodyRequested=true;
+            job.stage=Stage::Body;
+            return;
+          }
         }
         job.unresolved=true;
         job.publication.reset();
@@ -321,12 +339,17 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
       return;
     }
     if (job.stage==Stage::Body) {
-      auto result=host.i2p->takeDiscoveredSubscriptionPayload(job.associationRequest);
+      if (!subscriptionTorrentDownloadEnabled(host.lease)||(!anonymous&&!host.engine)) {
+        finishSubscriptionDiscovery(tr("Subscription downloads are unavailable."));
+        return;
+      }
+      auto result=anonymous?host.i2p->takeDiscoveredSubscriptionPayload(job.associationRequest):
+          host.engine->takePublicSubscriptionPayload();
       if (!result) { return; }
       job.bodyRequested=false;
       if (*result) {
         if (job.command.receiver->stop_requested()) { finishSubscriptionDiscovery(tr("Cancelled"));return; }
-        auto saved=search::installDiscoveredI2pSubscription(host.lease,*job.publication,std::move(**result));
+        auto saved=search::installDiscoveredSubscription(host.lease,*job.publication,std::move(**result),anonymous);
         if (!saved) { finishSubscriptionDiscovery(tr("The subscription could not be saved safely."));return; }
         if (!showSaved(job.publication->associationIdentity().shortId)) { return; }
         job.candidates.clear();

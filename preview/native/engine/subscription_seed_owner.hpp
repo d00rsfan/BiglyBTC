@@ -5,10 +5,13 @@
 #include "subscription_seed_runtime.hpp"
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/socket.hpp>
 
 #include <memory>
+#include <stop_token>
 
-namespace libtorrent { struct session; }
+namespace libtorrent { struct session; struct read_piece_alert; }
+namespace biglybtc::search { class DiscoveredSubscriptionPublication; }
 
 namespace biglybtc::engine::detail {
 
@@ -55,6 +58,28 @@ private:
   std::vector<libtorrent::sha1_hash> candidates_;
   std::map<libtorrent::sha1_hash, Active> active_;
   std::uint64_t nextStorageSlot_ = 0;
+};
+
+class PublicSubscriptionDownload {
+public:
+  using Clock=std::chrono::steady_clock;
+  using Result=std::expected<std::string,storage::Error>;
+  PublicSubscriptionDownload();
+  ~PublicSubscriptionDownload();
+  bool occupied() const noexcept { return bool(transfer_); }
+  bool active() const noexcept;
+  std::expected<void,storage::Error> start(libtorrent::session&,MetadataDiskPolicy&,const std::filesystem::path& slot,
+      const search::DiscoveredSubscriptionPublication&,std::string metainfo,libtorrent::tcp::endpoint peer,
+      std::stop_token,Clock::time_point deadline);
+  void advance(libtorrent::session&,MetadataDiskPolicy&);
+  void readPiece(libtorrent::session&,MetadataDiskPolicy&,const libtorrent::read_piece_alert&);
+  std::optional<Result> take();
+  void cancel(libtorrent::session&,MetadataDiskPolicy&);
+  void release(MetadataDiskPolicy&) noexcept; // After the SDK has joined.
+private:
+  struct Transfer;
+  std::unique_ptr<Transfer> transfer_;
+  void finish(libtorrent::session&,MetadataDiskPolicy&,Result);
 };
 
 } // namespace biglybtc::engine::detail

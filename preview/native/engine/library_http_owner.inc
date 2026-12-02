@@ -3,12 +3,14 @@
 detail::LibraryHttpTracker libraryHttp;
 std::shared_ptr<detail::DormantSeedDemand> dormantSeedDemand;
 detail::SubscriptionSeedOwner subscriptionSeeds;
+detail::PublicSubscriptionDownload subscriptionDownload;
+std::uint64_t subscriptionDownloadSequence=0;
 bool watchingPrivateSeeds=false;
 bool resumedDormantListener=false;
 void refreshDormantListener() {
   if(!session){return;}
   const bool idle=phase==AccountingState::Idle&&managed.empty()&&magnets.empty()&&!registered;
-  if(!watchingPrivateSeeds&&!subscriptionSeeds.listening()){
+  if(!watchingPrivateSeeds&&!subscriptionSeeds.listening()&&!subscriptionDownload.active()){
     if(std::exchange(resumedDormantListener,false)&&idle){session->pause();}
     return;
   }

@@ -86,6 +86,8 @@ public:
     require(contacts&&(*contacts)->save(std::span(&saved,1)),"Save the Public DHT bootstrap contact");
   }
 
+  quint16 port() const { return actor_->endpoint().port; }
+
   std::string publicationKey,metainfoKey;
   std::vector<std::string> lookups;
   QString failure;

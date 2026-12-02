@@ -1258,7 +1258,7 @@ private slots:
       QVERIFY(!original::fs::exists(fixture.path/"subscriptions.config"));
       if (transfer==1) {
         auto installed=std::async(std::launch::async,[&] {
-          return search::installDiscoveredI2pSubscription(*fixture.lease,*publication,std::move(**result));
+          return search::installDiscoveredSubscription(*fixture.lease,*publication,std::move(**result),true);
         });
         QTRY_VERIFY_WITH_TIMEOUT(installed.wait_for(std::chrono::seconds(0))==std::future_status::ready,5000);
         QVERIFY(installed.get().has_value());

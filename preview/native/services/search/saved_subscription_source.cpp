@@ -425,11 +425,11 @@ std::expected<std::string,E> singletonEngineJson(const storage::ProfileLease& le
 }
 } // namespace
 
-std::expected<void,E> installDiscoveredI2pSubscription(const storage::ProfileLease& lease,
-    const DiscoveredSubscriptionPublication& publication,std::string definition) {
+std::expected<void,E> installDiscoveredSubscription(const storage::ProfileLease& lease,
+    const DiscoveredSubscriptionPublication& publication,std::string definition,bool anonymous) {
   const auto access=lease.sourceAccess(true);
   if (!access) { return std::unexpected(E::Lease); }
-  return writeDiscoveredSubscription(lease,*access,publication,std::move(definition),std::nullopt,true);
+  return writeDiscoveredSubscription(lease,*access,publication,std::move(definition),std::nullopt,anonymous);
 }
 
 std::expected<void,E> installPlatformSubscription(const storage::ProfileLease& lease,

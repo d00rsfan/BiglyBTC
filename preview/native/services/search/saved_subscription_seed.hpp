@@ -75,8 +75,8 @@ std::expected<void,SavedRssSourceError> subscribeDiscoveredSubscription(
     const storage::ProfileLease&,const SavedSubscriptionSelector&,bool anonymous);
 
 // Publish a verified, unsubscribed lookup result or retain its existing registry entry.
-std::expected<void,SavedRssSourceError> installDiscoveredI2pSubscription(
-    const storage::ProfileLease&,const DiscoveredSubscriptionPublication&,std::string definition);
+std::expected<void,SavedRssSourceError> installDiscoveredSubscription(
+    const storage::ProfileLease&,const DiscoveredSubscriptionPublication&,std::string definition,bool anonymous);
 std::expected<void,SavedRssSourceError> installPlatformSubscription(
     const storage::ProfileLease&,const std::array<char,10>& shortId,std::string_view reply,bool anonymous);
 std::expected<void,SavedRssSourceError> installSingletonSubscription(

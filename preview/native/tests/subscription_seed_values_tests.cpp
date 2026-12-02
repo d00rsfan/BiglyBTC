@@ -572,15 +572,15 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
     require(lease.has_value(),"Open the isolated Java-compatible profile");
     auto wrong=body;
     wrong.back()='x';
-    require(!search::installDiscoveredI2pSubscription(*lease,*candidate,wrong)&&
+    require(!search::installDiscoveredSubscription(*lease,*candidate,wrong,true)&&
         !fs::exists(root/"subs")&&!fs::exists(marker),"Invalid body cannot create registry or journal files");
-    require(search::installDiscoveredI2pSubscription(*lease,*candidate,body).has_value(),"Commit a verified discovery");
+    require(search::installDiscoveredSubscription(*lease,*candidate,body,true).has_value(),"Commit a verified discovery");
     const auto configuration=read(primary);
     inspect(configuration,!blank);
     require(!fs::exists(marker)&&read(root/"subs"/leaf)==body&&
         (blank?!fs::exists(root/"subscriptions.config.bak"):read(root/"subscriptions.config.bak")==previous),
         "Publish the exact body and keep the preceding registry backup");
-    require(search::installDiscoveredI2pSubscription(*lease,*candidate,body).has_value()&&
+    require(search::installDiscoveredSubscription(*lease,*candidate,body,true).has_value()&&
         read(primary)==configuration&&read(root/"subs"/leaf)==body,"Duplicate discovery does not reset the original row");
     require(!fs::exists(root/"subs"/(stem+".results")),"A lookup leaves results absent until a feed check");
     const auto candidates=search::savedSubscriptionSeedCandidates(*lease,Network::I2P);
