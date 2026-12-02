@@ -46,7 +46,7 @@ std::expected<StateDescriptor, E> subscriptionDirectory(const storage::ProfileLe
   identity = *held;
   return std::move(*dir);
 }
-bool matchingBody(const core::Document& body,const core::Node& row,const SavedSubscriptionSelector& selected){
+bool matchingBody(const core::Document& body,const core::Node& row,const SubscriptionSavedRow& saved){
   const auto* vuze=body.find("vuze");const auto* list=vuze?vuze->find("components"):nullptr;if(!list||list->type!=core::Node::Type::List||list->children.size()!=1){return false;}
   const auto* content=list->children[0].find("content");const auto* details=content?content->find("details"):nullptr;if(!details||!content){return false;}
   const auto identical=[](const core::Node& a,std::string_view x,const core::Node& b,std::string_view y){const auto* left=a.find(x);const auto* right=b.find(y);return left&&right&&left->type==core::Node::Type::Bytes&&right->type==core::Node::Type::Bytes&&left->bytes==right->bytes;};
@@ -56,7 +56,10 @@ bool matchingBody(const core::Document& body,const core::Node& row,const SavedSu
   const auto detailBytes=body.originalBytes().substr(details->begin,details->end-details->begin);
   const auto actualHash=QCryptographicHash::hash(QByteArray::fromStdString(detailBytes),QCryptographicHash::Sha1).toStdString();
   const auto* storedHash=content->find("hash");if(!storedHash||storedHash->bytes!=actualHash||size->integer!=static_cast<std::int64_t>(detailBytes.size())){return false;}
-  if(!integer(*details,"az_version",1,1,1)||!zero(*details,"is_anonymous")){return false;}
+  const int anonymous=saved.anonymous?1:0;
+  if(!integer(*details,"az_version",1,1,1)||
+      !integer(*details,"is_anonymous",anonymous,anonymous,0)){return false;}
+  const auto& selected=saved.selected;
   const auto* singleton=details->find("sin_details");if(selected.singletonKey){const auto* key=singleton?singleton->find("key"):nullptr;return key&&key->type==core::Node::Type::Bytes&&key->bytes==*selected.singletonKey;}return !singleton;
 }
 #include "subscription_store_internal.inc"
@@ -594,7 +597,7 @@ std::expected<std::string,E> SavedSubscriptionSourceSnapshot::freezeAcquisitionS
 
 std::expected<RssContext,E> SavedSubscriptionSourceSnapshot::resultUrlContext(std::string_view value){return context(value);}
 std::expected<void,E> SavedSubscriptionSourceSnapshot::resultHeaderPolicy()const{
-  if (impl_->description.i2pProxy) { return std::unexpected(E::Unsupported); }
+  if (metadata().anonymous || impl_->description.i2pProxy) { return std::unexpected(E::Unsupported); }
   const auto* file=findFile(impl_->rootFiles,"biglybt.config");auto settings=core::Document::parse(file&&file->present?file->bytes:"de",{SettingsBytes,SettingsBytes,65536,64});if(!settings){return std::unexpected(E::Malformed);}
   if(const auto* headers=settings->find("metasearch.web.last.headers")){if(headers->type!=core::Node::Type::Bytes){return std::unexpected(E::Malformed);}if(!headers->bytes.empty()){return std::unexpected(E::Unsupported);}}return {};
 }
@@ -627,7 +630,7 @@ std::expected<SavedSubscriptionSourceSnapshot,E> SavedSubscriptionSourceSnapshot
     auto subs=subscriptionDirectory(lease,data->subsIdentity);if(!subs){return std::unexpected(subs.error());}data->subs=std::move(*subs);
     const auto stem=QByteArray::fromStdString(selected.shortId).toHex().toUpper().toStdString();const auto bodyName=stem+".biglybt";data->resultsName=stem+".results";
     for(const auto& name:{bodyName,data->resultsName}){for(const auto suffix:{"",".bak",".saving"}){auto file=named(data->subs.get(),name+suffix,4*1024*1024);if(!file){return std::unexpected(file.error());}if(std::string_view(suffix)==".saving"&&file->present){return std::unexpected(E::SourceChanged);}data->subFiles.push_back(std::move(*file));}const auto* primary=findFile(data->subFiles,name);const auto* backup=findFile(data->subFiles,name+".bak");if(primary&&!primary->present&&backup&&backup->present){return std::unexpected(E::SourceChanged);}}
-    const auto* bodyFile=findFile(data->subFiles,bodyName);if(!bodyFile||!bodyFile->present){return std::unexpected(E::Malformed);}auto body=core::Document::parse(bodyFile->bytes,ConfigLimits);const auto* rows=data->index.source->find("subs");if(!body||!rows||!matchingBody(*body,rows->children[selected.sourceIndex],selected)){return std::unexpected(E::Malformed);}
+    const auto* bodyFile=findFile(data->subFiles,bodyName);if(!bodyFile||!bodyFile->present){return std::unexpected(E::Malformed);}auto body=core::Document::parse(bodyFile->bytes,ConfigLimits);const auto* rows=data->index.source->find("subs");if(!body||!rows||!matchingBody(*body,rows->children[selected.sourceIndex],selectedRow)){return std::unexpected(E::Malformed);}
     const auto* meta=findFile(data->rootFiles,"metasearch.config");std::optional<core::Document> catalog;if(meta&&meta->present){auto parsed=core::Document::parse(meta->bytes,ConfigLimits);if(!parsed){return std::unexpected(E::Malformed);}catalog.emplace(std::move(*parsed));}
     auto definition=parseSubscriptionDefinition(bodyFile->bytes,selectedRow,catalog?&*catalog:nullptr);if(!definition){return std::unexpected(valueError(definition.error()));}const auto& engineRow=definition->engine->root();const auto* uid=engineRow.find("uid");if(!bytes(uid,256,true)){return std::unexpected(E::Malformed);}
     std::expected<RssGetDescription,E> transport=describeRow(engineRow);

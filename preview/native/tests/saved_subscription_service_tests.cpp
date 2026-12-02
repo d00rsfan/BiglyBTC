@@ -51,6 +51,55 @@ class SavedSubscriptionServiceTests final:public QObject {
  Q_OBJECT
 private slots:
  void cleanup(){failRename=0;failRollbackSync=false;faultRoot.clear();}
+ void anonymousRssRecordsRefreshUsingTheSavedRoute_data(){
+   QTest::addColumn<int>("route");
+   QTest::newRow("i2p") << 0;
+   QTest::newRow("public") << 1;
+   QTest::newRow("missing-i2p-proxy") << 2;
+   QTest::newRow("different-anonymous-flag") << 3;
+ }
+ void anonymousRssRecordsRefreshUsingTheSavedRoute(){
+   QFETCH(int,route);
+   w::Server server;
+   server.body=R"(<rss><channel><item><title>Subscription result</title></item></channel></rss>)";
+   f::Profile area(route==1?server.url():"http://feeds.i2p/feed",nullptr,false,{},true);
+   if(route==0||route==3){w::configureI2pProxy(area.path,server.serverPort());}
+   if(route==3){
+     auto altered=core::Document::parse(area.metadataRow.toStdString());
+     QVERIFY(altered&&altered->replaceValue("is_anonymous","i0e"));
+     w::write(area.path+"/subscriptions.config",f::dictionary({{"subs","l"+QByteArray::fromStdString(altered->serialize())+"e"}}));
+   }
+   const auto before=area.sourceBytes();
+   std::atomic<int> made{0};
+   const auto service=s::SavedSubscriptionService::open(*area.lease,area.path.toStdString(),1,
+       s::SubscriptionServiceMode::Normal,factory(area,made));
+   QVERIFY(service);
+   const auto started=(*service)->check(*area.lease,1,area.selector());
+   if(route>=2){
+     QVERIFY(!started);
+     QCOMPARE(made.load(),0);
+     QCOMPARE(server.connections,0);
+     QCOMPARE(area.sourceBytes(),before);
+     return;
+   }
+   QVERIFY(started);
+   std::optional<s::SubscriptionCheckOutcome> outcome;
+   const auto poll=[&]{
+     if(outcome){return;}
+     auto event=(*service)->poll(*area.lease,1);
+     w::require(bool(event),"Anonymous RSS poll failed");
+     if(*event){outcome=std::move(**event);}
+   };
+   QTRY_VERIFY_WITH_TIMEOUT((poll(),outcome.has_value()),10000);
+   QVERIFY(outcome->stored);
+   const auto saved=s::parseSubscriptionResults(read(area.resultsPath).toStdString());
+   QVERIFY(saved&&saved->rows.size()==1);
+   const auto index=s::parseSubscriptionIndex(read(area.path+"/subscriptions.config").toStdString());
+   QVERIFY(index&&index->rows.size()==1&&index->rows.front().anonymous);
+   QCOMPARE(read(area.bodyPath),area.body);
+   QCOMPARE(server.requests.size(),qsizetype{1});
+   if(route==0){QVERIFY(server.requests.first().startsWith("GET http://feeds.i2p/feed HTTP/1.1\r\n"));}
+ }
  void actualIdentityCollisionIndexesMalformedSiblingAndNotificationsRefuse(){
    f::Profile area("http://feeds.example.org/feed");auto malformed=core::Document::parse(area.metadataRow.toStdString());QVERIFY(malformed);QVERIFY(malformed->replaceValue("version","i0e"));
    auto index=s::parseSubscriptionIndex(f::dictionary({{"subs","l"+area.metadataRow+QByteArray::fromStdString(malformed->serialize())+"e"}}).toStdString());QVERIFY(index);QCOMPARE(index->rows.size(),std::size_t{2});QCOMPARE(index->rows[0].issue,std::optional{s::SubscriptionValueError::Ambiguous});
