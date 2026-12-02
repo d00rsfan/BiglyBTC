@@ -5,6 +5,8 @@
 #include <QComboBox>
 #include <QCheckBox>
 #include <QDir>
+#include <QFile>
+#include <QFileDialog>
 #include <QPixmap>
 #include <QItemSelectionModel>
 #include <QLineEdit>
@@ -15,6 +17,8 @@
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QTableView>
+#include <QTemporaryDir>
+#include <QTimer>
 #include <QtTest>
 #include <memory>
 
@@ -350,7 +354,54 @@ private slots:
     ui::TorrentIntakeDialog intact;QVERIFY(intact.beginSession(101));inputs(intact);intact.show();QSignalSpy reads(&intact,&ui::TorrentIntakeDialog::previewRequested),writes(&intact,&ui::TorrentIntakeDialog::submitted);auto* load=intact.findChild<QPushButton*>(QStringLiteral("import-load-files"));QTRY_VERIFY(load->isEnabled());load->click();intact.setPreview(packet(request(reads)));auto* table=intact.findChild<QTableView*>(QStringLiteral("import-file-table"));QVERIFY(table);QTRY_COMPARE(table->model()->rowCount(),3);auto* add=intact.findChild<QPushButton*>(QStringLiteral("import-confirm"));QTRY_VERIFY(add->isEnabled());
     delete intact.findChild<QLineEdit*>(QStringLiteral("import-save-name"));intact.accept();QCOMPARE(writes.size(),0);QCoreApplication::processEvents();QCOMPARE(writes.size(),0);
   }
-  void initTestCase(){QCOMPARE(QGuiApplication::platformName(),QStringLiteral("offscreen"));QApplication::setQuitOnLastWindowClosed(false);}
+  void initTestCase() {
+    QCOMPARE(QGuiApplication::platformName(), QStringLiteral("offscreen"));
+    QApplication::setQuitOnLastWindowClosed(false);
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+  }
+
+  void browsingLoadsTheFileListAndEnablesOpen() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QFile torrent(directory.filePath(QStringLiteral("выбранный.torrent")));
+    QVERIFY(torrent.open(QIODevice::WriteOnly));
+    torrent.close();
+
+    ui::TorrentIntakeDialog dialog;
+    QVERIFY(dialog.beginSession(77, directory.path()));
+    dialog.show();
+    QSignalSpy reads(&dialog, &ui::TorrentIntakeDialog::previewRequested);
+    auto* browse = dialog.findChild<QPushButton*>(QStringLiteral("import-browse-torrent"));
+    auto* open = dialog.findChild<QPushButton*>(QStringLiteral("import-confirm"));
+    auto* table = dialog.findChild<QTableView*>(QStringLiteral("import-file-table"));
+    QVERIFY(browse && open && table);
+    QTRY_VERIFY(browse->isEnabled());
+
+    QTimer::singleShot(0, &dialog, [&] {
+      if (auto* picker = dialog.findChild<QFileDialog*>()) {
+        picker->selectFile(torrent.fileName());
+        QMetaObject::invokeMethod(picker, "accept", Qt::QueuedConnection);
+      }
+    });
+    browse->click();
+    QTRY_COMPARE(reads.size(), 1);
+    QCOMPARE(request(reads).metadata, torrent.fileName());
+    QTRY_VERIFY(!open->isEnabled());
+
+    dialog.setPreview(packet(request(reads)));
+    QTRY_COMPARE(table->model()->rowCount(), 3);
+    QTRY_VERIFY(open->isEnabled());
+
+    QTimer::singleShot(0, &dialog, [&] {
+      if (auto* picker = dialog.findChild<QFileDialog*>()) {
+        picker->reject();
+      }
+    });
+    browse->click();
+    QCOMPARE(reads.size(), 1);
+    QCOMPARE(table->model()->rowCount(), 3);
+    QVERIFY(open->isEnabled());
+  }
   void trackerDraftPreservesDefaultAndExplicitTiersOrClearAcrossFailure() {
     ui::TorrentIntakeDialog dialog;QVERIFY(dialog.beginSession(77));inputs(dialog);dialog.show();
     QSignalSpy reads(&dialog,&ui::TorrentIntakeDialog::previewRequested),writes(&dialog,&ui::TorrentIntakeDialog::submitted);

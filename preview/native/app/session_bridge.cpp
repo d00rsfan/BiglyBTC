@@ -3019,14 +3019,14 @@ bool SessionBridge::torrentImport(QString metadata, QString destination, bool st
     checkpoint(stop);
     if (host_->fileRecoveryRequired || guardedLibraryRecovery(host_->lease) || storage::hasPendingOriginalCompaction(host_->lease)) { throw Failure{{storage::ErrorCode::Conflict, "Restart to recover the interrupted file operation before changing the profile"}}; }
     static_cast<void>(take(recoverTorrentIntakeAfterSubscription(host_->lease,host_->profile,[owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash);})));
-    const auto metadataPath=std::filesystem::path(metadata.toUtf8().toStdString());
+    const auto metadataPath=platform::pathFromUtf8(metadata.toUtf8().toStdString());
     const auto filenameContext=take(storage::readOriginalFilenameContext(host_->lease));
     const auto inspected=take(storage::inspectTorrentIntake(metadataPath,stop,filenameContext.conversions,filenameContext.decoderShowAll));
     const auto hash=inspected.hash();
     storage::IntakeHistoryOutcome history;QString historyWarning;
     const auto import=[&]()->std::expected<void,storage::Error>{auto imported=storage::importTorrent(host_->lease,
-        std::filesystem::path(metadata.toUtf8().toStdString()),
-        std::filesystem::path(destination.toUtf8().toStdString()), !start, nullptr, false,
+        metadataPath, platform::pathFromUtf8(destination.toUtf8().toStdString()),
+        !start, nullptr, false,
         host_->privateOnly()?storage::TorrentIntakeNetwork::I2p:storage::TorrentIntakeNetwork::Public,host_->normalNetwork?&history:nullptr);if(!imported){return std::unexpected(imported.error());}if(*imported!=hash){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Imported torrent identity changed"});}return {};};
     take(host_->publishTarget(hash,import));historyWarning=host_->consumeHistoryIntake(std::move(history),stop);host_->noteFreshIntake(hash);
     const auto details = engine::queryTorrent(host_->lease, hash);
@@ -3052,7 +3052,8 @@ bool SessionBridge::previewTorrentIntake(ui::TorrentIntakeRequest request) {
       packet->i2pOnly=host_->privateOnly();packet->i2pAvailable=host_->coexistence();packet->mixedAvailable=host_->mixedCapable();
       host_->closeMetasearchDownload();host_->intakeRequest=request;host_->intakeMetadata.reset();
       const auto filenameContext=take(storage::readOriginalFilenameContext(host_->lease));
-      auto value=take(storage::inspectTorrentIntake(std::filesystem::path(request.metadata.toUtf8().toStdString()),stop,filenameContext.conversions,filenameContext.decoderShowAll));
+      const auto metadataPath = platform::pathFromUtf8(request.metadata.toUtf8().toStdString());
+      auto value=take(storage::inspectTorrentIntake(metadataPath,stop,filenameContext.conversions,filenameContext.decoderShowAll));
       if(take(storage::readOriginalFilenameContext(host_->lease))!=filenameContext){throw Failure{{storage::ErrorCode::Conflict,"Filename context changed during file preview; load it again"}};}
       if(value.layout().files.size()>ui::MaximumIntakePreviewFiles){throw Failure{{storage::ErrorCode::Unsupported,"This torrent has too many files for the preview editor"}};}
       if(host_->intakePreviewRevision==std::numeric_limits<quint64>::max()){throw Failure{{storage::ErrorCode::Conflict,"File preview revisions are exhausted"}};}
@@ -3143,7 +3144,7 @@ bool SessionBridge::importTorrentFiles(ui::TorrentIntakeSubmission submission) {
           sourceGate.emplace(std::move(*access));
         }
         auto imported=storage::importTorrentWithFileOptions(host_->lease,*host_->intakeMetadata,
-          std::filesystem::path(submission.destination.toUtf8().toStdString()),!start,submission.files,nullptr,force,importStop,submission.limits,submission.sequentialDownload,queued,paused,submission.trackers,std::move(saveName),submission.verifyExisting,std::move(submission.fileDestinations),submission.goal,submission.allocation,privateI2p?storage::TorrentIntakeNetwork::I2p:mixedNetwork?storage::TorrentIntakeNetwork::Mixed:storage::TorrentIntakeNetwork::Public,host_->normalNetwork?&history:nullptr,
+          platform::pathFromUtf8(submission.destination.toUtf8().toStdString()),!start,submission.files,nullptr,force,importStop,submission.limits,submission.sequentialDownload,queued,paused,submission.trackers,std::move(saveName),submission.verifyExisting,std::move(submission.fileDestinations),submission.goal,submission.allocation,privateI2p?storage::TorrentIntakeNetwork::I2p:mixedNetwork?storage::TorrentIntakeNetwork::Mixed:storage::TorrentIntakeNetwork::Public,host_->normalNetwork?&history:nullptr,
           host_->normalNetwork&&host_->tagManagerAtOpen ? &*host_->tagManagerAtOpen : nullptr);
         if(!imported){return std::unexpected(imported.error());}if(*imported!=hash){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Imported torrent identity changed"});}return {};};
       take(host_->publishTarget(hash,import));

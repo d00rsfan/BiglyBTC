@@ -208,8 +208,15 @@ TorrentIntakeDialog::TorrentIntakeDialog(QWidget* parent):QDialog(parent) {
   connect(sourceBrowse,&QPushButton::clicked,this,[this]{
     if(ownedReview_){return;}
     QPointer<TorrentIntakeDialog> guard(this);
+    const auto session = session_;
     const auto selected=QFileDialog::getOpenFileName(this,tr("Open Torrent File"),{},tr("Torrent files (*.torrent)"));
-    if(guard&&source_&&!selected.isEmpty()){source_->setText(selected);}
+    if (!guard || session_ != session || ownedReview_ || !source_ || selected.isEmpty()) {
+      return;
+    }
+    source_->setText(selected);
+    if (guard && session_ == session && source_ && source_->text() == selected) {
+      requestPreview();
+    }
   });
   connect(destinationBrowse,&QPushButton::clicked,this,[this]{
     QPointer<TorrentIntakeDialog> guard(this);
@@ -437,7 +444,7 @@ void TorrentIntakeDialog::render() {
         :!validName?tr("Enter one safe file or folder name, up to 255 UTF8 bytes.")
         :!validTrackers?tr("Enter valid HTTP, HTTPS or UDP tracker URLs (up to 16 tiers and 64 URLs).")
         :loading_?tr("Loading torrent files…"):committing_?tr("Adding torrent…")
-        :!frame?tr("Choose a torrent file and load its files."):model_->selectedBytes()==0
+        :!frame?tr("Choose a torrent file."):model_->selectedBytes()==0
         ?tr("No files selected. The torrent will be added stopped.")
         :tr("%1 bytes selected. Existing files are checked before downloading.").arg(model_->selectedBytes());
   }
