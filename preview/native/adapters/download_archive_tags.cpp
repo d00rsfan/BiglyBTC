@@ -535,7 +535,14 @@ void applyScriptAttributes(const ProfileLease& lease, std::string_view archivedS
   }
 }
 
-std::vector<compat::FilePolicy> archiveFilePolicies(const ProfileLease& lease, std::string_view state,
+struct ArchiveScriptFileState {
+  std::vector<compat::FilePolicy> values;
+  std::vector<bool> padding;
+  bool changed = false;
+  bool deferred = false;
+};
+
+ArchiveScriptFileState archiveFilePolicies(const ProfileLease& lease, std::string_view state,
     const core::Node& savedDownload) {
   const auto document = EncodedDocument::parse(std::string(state), compatibleConfigLimits());
   require(document.has_value(), ErrorCode::InvalidFormat, "Cannot read archived metadata for file priorities");
@@ -543,28 +550,51 @@ std::vector<compat::FilePolicy> archiveFilePolicies(const ProfileLease& lease, s
   if (!layout) { throw layout.error(); }
   auto policies = compat::originalFilePolicy(savedDownload, layout->files.size());
   require(policies.has_value(), ErrorCode::InvalidFormat, "Cannot read archived file priorities");
-  return std::move(*policies);
+  ArchiveScriptFileState result{std::move(*policies), {}};
+  result.padding.reserve(layout->files.size());
+  for (const auto& file : layout->files) { result.padding.push_back(file.padding); }
+  return result;
 }
 
-void applyScriptFileAttributes(const ScriptFileAttributes& changes, const std::vector<compat::FilePolicy>& original,
-    std::optional<std::vector<compat::FilePolicy>>& staged) {
+void applyScriptFileAttributes(const ScriptFileAttributes& changes, ArchiveScriptFileState& files,
+    std::optional<std::vector<compat::FilePolicy>>& staged, std::vector<ArchivePostRestoreAction>& actions) {
+  const auto enqueue = [&](ArchiveFileAction action) {
+    require(actions.size() < MaximumArchivePostRestoreActions, ErrorCode::Unsupported, "Too many archived file actions");
+    actions.push_back(action);
+  };
   for (std::size_t i = 0; i < changes.indexes.size(); ++i) {
     const auto number = scriptInteger<std::int32_t>(changes.indexes[i]);
     const auto index = static_cast<std::size_t>(number);
-    require(number >= 0 && index < original.size(), ErrorCode::InvalidFormat,
+    require(number >= 0 && index < files.values.size(), ErrorCode::InvalidFormat,
         "Archived file attribute index is outside the torrent's file list");
     const auto name = lowerAscii(changes.names[i]);
-    if (name == "skipped" || name == "datapath") {
-      throw Error{ErrorCode::Unsupported, "Archived script changes to file selection or location are unavailable"};
+    auto& current = files.values[index];
+    if (name == "skipped") {
+      const auto skipped = scriptBoolean(changes.values[i]);
+      require(!files.padding[index], ErrorCode::Unsupported, "Archived script cannot select a padding file");
+      if (!files.deferred && files.changed) {
+        // Priorities set while a file is skipped only survive within this dispatcher run.
+        staged = files.values;
+        for (auto& file : *staged) { if (file.skipped) { file.priority = 0; } }
+      }
+      enqueue({index, skipped ? 0 : current.priority, skipped});
+      current.skipped = skipped;
+      files.deferred = true;
+      continue;
+    }
+    if (name == "datapath") {
+      throw Error{ErrorCode::Unsupported, "Archived script changes to file location are unavailable"};
     }
     if (name != "priority") { continue; }
     auto priority = scriptInteger<std::int32_t>(changes.values[i]);
     // Original stores MIN_VALUE as MIN_VALUE, which reopens as MIN_VALUE+1.
     if (priority == std::numeric_limits<std::int32_t>::min()) { ++priority; }
-    const auto& current = (staged ? *staged : original)[index];
-    if (current.skipped || current.priority == priority) { continue; }
-    if (!staged) { staged = original; }
-    (*staged)[index].priority = priority;
+    if (current.priority == priority) { continue; }
+    if (!current.skipped) {
+      if (files.deferred) { enqueue({index, priority, std::nullopt}); }
+      else { files.changed = true; }
+    }
+    current.priority = priority;
   }
 }
 
@@ -628,12 +658,12 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   // fixed during restore, so queue only its identity on each assignment.
   std::map<std::int32_t, ArchiveScript> scripts;
   ArchiveTagOptions options;
-  std::vector<ArchiveTagMove> moves;
+  std::vector<ArchivePostRestoreAction> actions;
   std::vector<ArchiveTrackerAction> tracker;
   std::vector<Error> warnings;
   std::optional<bool> simpleApiEnabled;
   std::optional<ArchivedPeerSourcePolicy> peerSourcePolicy;
-  std::optional<std::vector<compat::FilePolicy>> filePolicies;
+  std::optional<ArchiveScriptFileState> filePolicies;
   std::optional<ArchiveCategoryEdit> categories;
   // Cyclic assignment and removal can keep re-adding the same member.
   std::size_t remainingActions = 32768;
@@ -703,8 +733,8 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
         const auto moveFlags = flags ? flags->integer : 1;
         for (const auto bit : {1, 2}) {
           if (moveFlags & bit) {
-            require(moves.size() < 4096, ErrorCode::Unsupported, "Too many archived tag move actions");
-            moves.push_back({std::string(path->bytes), bit == 2});
+            require(actions.size() < MaximumArchivePostRestoreActions, ErrorCode::Unsupported, "Too many archived tag actions");
+            actions.emplace_back(ArchiveTagMove{std::string(path->bytes), bit == 2});
           }
         }
       }
@@ -826,7 +856,7 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
           }
           if (const auto* attributes = std::get_if<ScriptFileAttributes>(&*action)) {
             if (!filePolicies) { filePolicies = archiveFilePolicies(lease, archivedState, archivedDownload); }
-            applyScriptFileAttributes(*attributes, *filePolicies, options.filePolicies);
+            applyScriptFileAttributes(*attributes, *filePolicies, options.filePolicies, actions);
             continue;
           }
           if (const auto* choice = std::get_if<ScriptCategoryChange>(&*action)) {
@@ -870,11 +900,15 @@ std::expected<std::optional<ArchiveTagRestore>, Error> prepareArchiveTagRestore(
   if (lifecycle == initialLifecycle) { lifecycle.reset(); }
   if (categories && (!options.category || options.category->empty()) &&
       categories->after == categories->before.value_or("de")) { categories.reset(); }
-  if (current == original && !lifecycle && options.empty() && moves.empty() && tracker.empty() && warnings.empty()) {
+  if (filePolicies && filePolicies->changed && !filePolicies->deferred) {
+    options.filePolicies = std::move(filePolicies->values);
+    for (auto& file : *options.filePolicies) { if (file.skipped) { file.priority = 0; } }
+  }
+  if (current == original && !lifecycle && options.empty() && actions.empty() && tracker.empty() && warnings.empty()) {
     return std::nullopt;
   }
   return ArchiveTagRestore{config ? std::optional<ConfigFile>{std::move(*config)} : std::nullopt,
-      std::move(current), lifecycle, std::move(options), std::move(moves), std::move(tracker), std::move(warnings),
+      std::move(current), lifecycle, std::move(options), std::move(actions), std::move(tracker), std::move(warnings),
       std::move(categories)};
 } catch (const Error& error) {
   return std::unexpected(error);

@@ -17,6 +17,22 @@ std::string raw(const core::Document& document,const core::Node& node) {
   return document.originalBytes().substr(node.begin,node.end-node.begin);
 }
 }
+
+bool detail::matchesArchiveFileSelection(const core::Node& before, const core::Node& mask, std::string_view after,
+    const ArchiveFileSelection& action) {
+  const auto* bytes = mask.find("mask");
+  if (!bytes || bytes->type != core::Node::Type::Bytes || action.index >= bytes->bytes.size()) { return false; }
+  const auto count = bytes->bytes.size();
+  const auto selection = compat::readOriginalFileSelectionIntent(mask, count);
+  if (!selection || selection->skipped != action.policy.skipped || !selection->changed[action.index] ||
+      std::ranges::count(selection->changed, std::uint8_t{1}) != 1) { return false; }
+  auto expected = compat::originalFilePolicy(before, count);
+  if (!expected) { return false; }
+  (*expected)[action.index] = action.policy;
+  auto encoded = compat::encodeOriginalFilePolicy(*expected);
+  return encoded && *encoded == after;
+}
+
 std::expected<void,Error> setFilePolicies(const ProfileLease& lease,const core::TorrentHash& hash,
     std::span<const compat::FilePolicy> policies,std::optional<FileSelectionIntent> intent) {
   auto allowed=requireNoPendingSubscriptionAcquisition(lease);if(!allowed){return std::unexpected(allowed.error());}

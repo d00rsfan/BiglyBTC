@@ -61,6 +61,41 @@ struct Fixture {
 };
 st::OriginalSelectionGroupStage cut=st::OriginalSelectionGroupStage::Completed;int remaining=1;
 void interrupt(st::OriginalSelectionGroupStage stage){if(stage==cut&&--remaining==0){throw std::runtime_error("owned group cut");}}
+void configureDnd(Fixture&);
+
+void archiveSelectionRecovery() {
+  for (const bool handoff : {false, true}) {
+    Fixture f(handoff);
+    if (handoff) { configureDnd(f); }
+    const std::array desired{compat::FilePolicy{true, 0}, compat::FilePolicy{false, -4}, compat::FilePolicy{false, 2}};
+    const auto policy = compat::encodeOriginalFilePolicy(desired);
+    const auto mask = compat::encodeOriginalFileSelectionIntent(std::array<std::uint8_t, 3>{0, 1, 0}, false);
+    check(policy && mask, "Encode the archive's one-file unskip request");
+    st::FileOperationRequest request{f.hash, st::FileOperationKind::SetFilePolicies, {}, *policy, f.row()};
+    request.selectionIntentEncoding = *mask;
+    request.postSkipIntentEncoding = *mask;
+    cut = handoff ? st::OriginalSelectionGroupStage::HandoffJournalSynced : st::OriginalSelectionGroupStage::JournalSynced;
+    remaining = 1;
+    check(!st::convertOriginalSelectionGroup(*f.lease, request, interrupt) && st::hasPendingOriginalCompaction(*f.lease),
+        "Interrupt the grouped unskip before archive completion");
+    check(st::hasPendingFileOperation(*f.lease) == handoff, "Retain the file-operation handoff when requested");
+    f.cold();
+    const auto state = read(f.state), row = f.row();
+    auto wrong = st::detail::recoverArchiveSelectionGroup(*f.lease, f.hash, {1, {false, 2}});
+    check(!wrong && wrong.error().code == st::ErrorCode::Conflict && read(f.state) == state && f.row() == row,
+        "Refuse a different priority before replaying an archive's grouped unskip");
+    done(st::detail::recoverArchiveSelectionGroup(*f.lease, f.hash, {1, desired[1]}));
+    const auto finalRow = doc(f.row());
+    const auto actual = compat::originalFilePolicy(finalRow.root(), desired.size());
+    check(actual && std::ranges::equal(*actual, desired), "Apply only the selected file and its priority");
+    const auto other = handoff ? f.payloadRoot / "dnd/0.bin" : f.path(0);
+    check(read(f.path(1)) == f.linear && read(other) == f.xData && read(f.controls / "fmfile0.dat.2") == f.xControl,
+        "Expand the selected compact data and preserve the other skipped file");
+    check(!st::hasPendingOriginalCompaction(*f.lease) && !st::hasPendingFileOperation(*f.lease),
+        "Retire every matching nested journal");
+    ++families;
+  }
+}
 st::OriginalStorageConversionStage conversionCut=st::OriginalStorageConversionStage::Completed;int conversionRemaining=1;
 void interruptConversion(st::OriginalStorageConversionStage stage){if(stage==conversionCut&&--conversionRemaining==0){throw std::runtime_error("owned conversion cut");}}
 void recover(Fixture& f){f.cold();auto result=take(st::recoverOriginalCompaction(*f.lease));check(result&&result->selectionExpanded&&result->convertedFiles==2&&result->previousPhysicalBytes==70848&&result->physicalBytes==103616,"shared stopped recovery dispatches group");f.verify();}
@@ -120,4 +155,4 @@ void journalTampering(){for(unsigned mode=0;mode<8;++mode){Fixture f;auto reques
 }}
 
 }
-int main(){try{normalCommands();dndAndMissingOwners();groupCuts();absentResumeCuts();conversionCuts();refusalAndStale();archiveAliases();journalTampering();std::cout<<"PASS_ORIGINAL_SELECTION_GROUP "<<families<<" families; "<<assertions<<" assertions; generated stopped profiles only\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL_ORIGINAL_SELECTION_GROUP "<<e.what()<<" after "<<families<<" families; "<<assertions<<" assertions\n";return 1;}}
+int main(){try{normalCommands();dndAndMissingOwners();groupCuts();absentResumeCuts();conversionCuts();refusalAndStale();archiveAliases();journalTampering();archiveSelectionRecovery();std::cout<<"PASS_ORIGINAL_SELECTION_GROUP "<<families<<" families; "<<assertions<<" assertions; generated stopped profiles only\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL_ORIGINAL_SELECTION_GROUP "<<e.what()<<" after "<<families<<" families; "<<assertions<<" assertions\n";return 1;}}

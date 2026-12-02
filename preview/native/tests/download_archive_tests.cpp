@@ -3,6 +3,7 @@
 #include "download_archive.hpp"
 #include "biglybtc/saved_categories.hpp"
 #include "biglybtc/file_policy.hpp"
+#include "biglybtc/file_selection_intent.hpp"
 #include "encoded_document.hpp"
 #include "file_operations.hpp"
 #include "biglybtc/library.hpp"
@@ -694,6 +695,122 @@ void verifyArchiveScriptFilePriorities() {
     require(read(root / "active" / (hash.hex() + ".dat")) == torrent,
         "Priority-only commands preserve the torrent state and abort later edits after an invalid index");
   }
+}
+
+enum class ArchiveFileSelectionTest { Skip, RoundTrip, Partial, Invalid, CompletedStep, Nested, Foreign };
+
+void interruptSelectionBeforeFiles(storage::FileOperationStage stage) {
+  if (stage == storage::FileOperationStage::JournalSynced) { throw std::runtime_error("Interrupted file selection"); }
+}
+
+void verifyArchiveFileSelection(ArchiveFileSelectionTest test) {
+  QTemporaryDir area;
+  require(area.isValid(), "Create an isolated archive file selection profile");
+  const std::filesystem::path base(area.path().toStdU16String());
+  const auto profile = base / "profile";
+  const auto payload = base / "payload";
+  const auto file = payload / "fixture.bin";
+  const auto skippedFile = payload / ".dnd" / "fixture.bin";
+  for (const auto& path : {profile / "active", profile / "dlarchive", payload}) {
+    std::filesystem::create_directories(path);
+  }
+  write(file, "payload");
+  const auto info = "d6:lengthi7e4:name11:fixture.bin12:piece lengthi16384e6:pieces20:" + std::string(20, 'p') + 'e';
+  const auto torrent = "d10:attributesd6:dnd_sf4:.dnd5:flagsi0e10:storetypesl1:Lee4:info" + info + 'e';
+  const auto state = core::Document::parse(torrent);
+  require(state.has_value(), "Read the archive file selection fixture");
+  const auto hash = storage::digestOriginalTorrentIdentity(*state).value().originalKey;
+  const auto bytes = hash.bytes();
+  const auto key = encode({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+  write(profile / "dlarchive" / (hash.hex() + ".dat"), torrent);
+  write(profile / "downloads.config", "d9:downloadslee");
+  const auto metadata = base / "fixture.torrent";
+  write(metadata, "d4:info" + info + 'e');
+  const auto row = "d15:file_prioritiesli-1ee8:save_dir" + encode(platform::pathToUtf8(payload))
+      + "9:save_file11:fixture.bin5:statei70e7:torrent" + encode(platform::pathToUtf8(metadata))
+      + "12:torrent_hash" + key + 'e';
+  write(profile / "dlarchive.config", "d5:stubsld2:gm" + row + "4:hash" + key + "1:tl6:Scripteeee");
+  const auto arguments = [&]() -> std::string_view {
+    switch (test) {
+      case ArchiveFileSelectionTest::RoundTrip:
+        return "index=0&name=priority&value=3&index=0&name=skipped&value=y"
+               "&index=0&name=priority&value=-4&index=0&name=skipped&value=N";
+      case ArchiveFileSelectionTest::Partial:
+        return "index=0&name=skipped&value=1&index=9&name=skipped&value=0;method=setdownloadattribute&name=usercomment&value=unexpected";
+      case ArchiveFileSelectionTest::Invalid:
+        return "index=0&name=skipped&value=invalid;method=setdownloadattribute&name=usercomment&value=unexpected";
+      default: return "index=0&name=skipped&value=y";
+    }
+  }();
+  const auto script = std::string(R"(plugin("simpleapi,method=setdownloadfileattribute&)") + std::string(arguments) + R"("))";
+  write(profile / "tag.config", "d1:3d1:1d1:cd7:eos.scr" + encode(script) + "5:pp.32i1ee1:n6:Script1:oleeee");
+
+  const bool nested = test == ArchiveFileSelectionTest::Nested || test == ArchiveFileSelectionTest::Foreign;
+  const bool interrupted = nested || test == ArchiveFileSelectionTest::CompletedStep;
+  {
+    auto lease = storage::ProfileLease::acquire(profile);
+    require(lease.has_value(), "Open the archive file selection profile");
+    const auto mode = storage::TagManagerStartupMode::capture(*lease);
+    require(mode.has_value(), "Load the archived file selection script");
+    interruptAfter = nested ? storage::DownloadArchiveRestoreStage::TagMovesReady : storage::DownloadArchiveRestoreStage::TagMoveCompleted;
+    std::vector<storage::Error> warnings;
+    const auto result = storage::restoreArchivedDownload(*lease, hash, {}, interrupted ? interruptRestore : nullptr,
+        &*mode, false, nullptr, &warnings);
+    require(result.has_value() != interrupted, result ? "Interrupt the archived file action" : result.error().message.c_str());
+    require(storage::hasPendingArchiveRestore(*lease) == interrupted, "Keep unfinished archive file actions");
+    if (!interrupted) {
+      const bool invalid = test == ArchiveFileSelectionTest::Partial || test == ArchiveFileSelectionTest::Invalid;
+      require(warnings.size() == (invalid ? 1u : 0u), warnings.empty() ? "Expected an archived script warning" : warnings.front().message.c_str());
+    }
+  }
+
+  if (interrupted) {
+    auto lease = storage::ProfileLease::acquire(profile);
+    require(lease.has_value(), "Reopen the archived file selection profile");
+    if (nested) {
+      const bool foreign = test == ArchiveFileSelectionTest::Foreign;
+      const auto inventory = core::Document::parse(read(profile / "downloads.config"));
+      require(inventory && inventory->find("downloads") && !inventory->find("downloads")->children.empty(),
+          "Read the freshly restored file selection row");
+      const auto saved = core::encodeValue(inventory->find("downloads")->children.front());
+      const std::array policies{compat::FilePolicy{!foreign, 0}};
+      const auto policy = compat::encodeOriginalFilePolicy(policies);
+      require(saved && policy, "Encode the selected file and its inventory scope");
+      const std::array<std::uint8_t,1> changed{1};
+      storage::FileOperationRequest request{hash, storage::FileOperationKind::SetFilePolicies, {}, *policy, *saved};
+      request.postSkipIntentEncoding = compat::encodeOriginalFileSelectionIntent(changed, !foreign).value();
+      auto prepared = storage::prepareFileOperation(*lease, request);
+      require(prepared.has_value(), prepared ? "Prepare the nested file selection" : prepared.error().message.c_str());
+      const auto approved = storage::confirmFileOperation(*prepared, prepared->preview().approvalScopeDigest, false);
+      require(approved.has_value(), "Confirm the isolated file selection fixture");
+      require(!storage::applyFileOperation(*lease, std::move(*prepared), *approved, interruptSelectionBeforeFiles)
+          && storage::hasPendingFileOperation(*lease), "Retain the nested selection before payload changes");
+      if (foreign) {
+        const auto refused = storage::recoverArchiveRestore(*lease);
+        require(!refused && refused.error().code == storage::ErrorCode::Conflict && read(file) == "payload",
+            "Refuse a conflicting selection for the same torrent and file");
+        require(storage::recoverFileOperation(*lease).has_value(), "Settle the explicitly prepared test request");
+      }
+    } else {
+      require(read(skippedFile) == "payload" && !std::filesystem::exists(file), "Finish the DND move before interruption");
+    }
+    const auto recovered = storage::recoverArchiveRestore(*lease);
+    require(recovered && *recovered && !storage::hasPendingArchiveRestore(*lease) && !storage::hasPendingFileOperation(*lease),
+        recovered ? "Complete the archive selection after recovery" : recovered.error().message.c_str());
+  }
+
+  const bool skipped = test != ArchiveFileSelectionTest::RoundTrip && test != ArchiveFileSelectionTest::Invalid;
+  require(read(skipped ? skippedFile : file) == "payload" && !std::filesystem::exists(skipped ? file : skippedFile),
+      "Leave the intact payload at the selected original path");
+  const auto inventory = core::Document::parse(read(profile / "downloads.config"));
+  require(inventory && inventory->find("downloads") && inventory->find("downloads")->children.size() == 1,
+      "Read the restored file selection inventory");
+  const auto policies = compat::originalFilePolicy(inventory->find("downloads")->children.front(), 1);
+  require(policies && policies->front() == compat::FilePolicy{skipped, test == ArchiveFileSelectionTest::RoundTrip ? -4 : 0},
+      "Restore the selected file and its signed priority");
+  const auto active = core::Document::parse(read(profile / "active" / (hash.hex() + ".dat")));
+  const auto* attributes = active ? active->find("attributes") : nullptr;
+  require(attributes && !attributes->find("comment"), "A failing script stops at its first bad file selection");
 }
 
 enum class ArchiveCategoryTest { Create, Existing, Clear, Recover, Foreign };
@@ -1643,6 +1760,9 @@ int main(int argc, char** argv) try {
   verifyArchiveScriptDhtTrackerOption();
   verifyArchiveScriptPeerSources();
   verifyArchiveScriptFilePriorities();
+  for (const auto test : {ArchiveFileSelectionTest::Skip, ArchiveFileSelectionTest::RoundTrip, ArchiveFileSelectionTest::Partial,
+      ArchiveFileSelectionTest::Invalid, ArchiveFileSelectionTest::CompletedStep, ArchiveFileSelectionTest::Nested,
+      ArchiveFileSelectionTest::Foreign}) { verifyArchiveFileSelection(test); }
   for (const auto test : {ArchiveCategoryTest::Create, ArchiveCategoryTest::Existing, ArchiveCategoryTest::Clear,
       ArchiveCategoryTest::Recover, ArchiveCategoryTest::Foreign}) { verifyArchiveCategoryScript(test); }
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,

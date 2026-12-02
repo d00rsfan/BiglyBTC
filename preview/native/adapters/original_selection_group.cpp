@@ -2,6 +2,7 @@
 #include "original_payload_io.hpp"
 #include "original_storage_defaults.hpp"
 #include "original_selection_group.hpp"
+#include "file_policy_commands.hpp"
 #include "file_storage_selection_source.hpp"
 #include "biglybtc/file_selection_intent.hpp"
 #include "biglybtc/file_storage_selection.hpp"
@@ -185,11 +186,34 @@ std::expected<bool,Error> convertOriginalSelectionGroup(const ProfileLease& leas
  });
 }
 std::expected<bool,Error> isOriginalSelectionGroupPending(const ProfileLease& lease){return guarded([&]()->std::expected<bool,Error>{const auto root=pathFromUtf8(profilePath(lease));return prefix(root/Journal)||prefix(root/Saving);});}
-std::expected<OriginalCompactionResult,Error> recoverOriginalSelectionGroup(const ProfileLease& lease,Observer observer,void(*conversion)(OriginalStorageConversionStage)){
+namespace {
+std::expected<OriginalCompactionResult,Error> recoverOriginalSelectionGroupImpl(const ProfileLease& lease,
+    Observer observer,void(*conversion)(OriginalStorageConversionStage),const core::TorrentHash* archivedHash=nullptr,
+    const detail::ArchiveFileSelection* selection=nullptr){
  return guarded([&]()->std::expected<OriginalCompactionResult,Error>{done(requireNoPendingSubscriptionAcquisition(lease));const auto root=pathFromUtf8(profilePath(lease));auto journal=read(root/Journal,Maximum),saving=read(root/Saving,Maximum);
+  if (selection) {
+    const auto record = decode(journal.bytes ? journal : saving);
+    const auto& fields = record.root();
+    const auto before = parse(text(fields, "row"));
+    const auto mask = parse(text(fields, "mask"));
+    require(decodeHash(text(fields, "hash")) == *archivedHash && detail::matchesArchiveFileSelection(
+        before.root(), mask.root(), text(fields, "policy"), *selection), ErrorCode::Conflict,
+        "Storage conversion does not belong to the pending archive file selection");
+  }
   if(!journal.bytes){require(saving.bytes.has_value(),ErrorCode::Missing,"Selection group absent");auto record=decode(saving);(void)prepare(lease,record);check(root/Saving,saving,Maximum);require(saving.stamp.has_value(),ErrorCode::Conflict,"Saved group stamp is absent");renamePayload(lease.directoryHandle(),Saving,*saving.stamp,lease.directoryHandle(),Journal);journal=read(root/Journal,Maximum);}
   else{require(!saving.bytes,ErrorCode::Conflict,"Unexpected second selection journal");}
   return execute(lease,journal,observer,conversion,true);
  });
+}
+}
+std::expected<OriginalCompactionResult,Error> recoverOriginalSelectionGroup(const ProfileLease& lease,Observer observer,
+    void(*conversion)(OriginalStorageConversionStage)) {
+  return recoverOriginalSelectionGroupImpl(lease,observer,conversion);
+}
+std::expected<void,Error> detail::recoverArchiveSelectionGroup(const ProfileLease& lease, const core::TorrentHash& hash,
+    const ArchiveFileSelection& action) {
+  const auto recovered = recoverOriginalSelectionGroupImpl(lease,nullptr,nullptr,&hash,&action);
+  if (!recovered) { return std::unexpected(recovered.error()); }
+  return {};
 }
 }

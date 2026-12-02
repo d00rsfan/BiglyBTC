@@ -6,6 +6,7 @@
 #include "biglybtc/original_file_links.hpp"
 #include "biglybtc/file_policy.hpp"
 #include "file_operations.hpp"
+#include "file_policy_commands.hpp"
 #include "file_storage_selection_source.hpp"
 #include "original_selection_group.hpp"
 #include "torrent_intake.hpp"
@@ -1094,9 +1095,17 @@ bool keepDataRemovalNeedsReview(const ProfileLease& lease) noexcept {
 namespace {
 std::expected<std::optional<FileOperationResult>,Error> recoverFileOperationImpl(const ProfileLease& lease,
     void(*observer)(FileOperationStage),const core::TorrentHash* archiveHash=nullptr,
-    const fs::path* archiveDestination=nullptr){
+    const fs::path* archiveDestination=nullptr, const detail::ArchiveFileSelection* archiveSelection=nullptr){
   return guarded([&]()->std::expected<std::optional<FileOperationResult>,Error>{acquisitionAvailable(lease);require(!hasPendingOriginalCompaction(lease),ErrorCode::Conflict,"Recover pending explicit compaction before file-operation recovery");const auto profile=pathFromUtf8(profilePath(lease));auto raw=read(profile/JournalName,MaximumJournal);if(!raw.bytes){require(!hasPendingFileOperation(lease),ErrorCode::Conflict,"Unpublished file-operation journal requires explicit review");return std::nullopt;}require(!journalIsKeepData(raw),ErrorCode::Conflict,"Interrupted Keep Data removal requires explicit review; no files were replayed");auto p=decode(raw,profile);profileIdentity(lease,p);validateLegacyNaming(lease,p);validateCurrentIndependence(lease,p);
-    if(archiveHash){require(p.preview.kind==FileOperationKind::Relocate&&p.preview.hash==*archiveHash&&
+    if (archiveSelection) {
+      require(p.postSkip && p.preview.kind == FileOperationKind::SetFilePolicies && p.preview.hash == *archiveHash,
+          ErrorCode::Conflict, "File operation does not belong to the pending archive file selection");
+      const auto scope = parse('d' + p.scopeSelection + 'e', MaximumJournal);
+      const auto* mask = scope.find("BiglyBTC.postSkip.intent");
+      require(mask && detail::matchesArchiveFileSelection(scope.root(), *mask,
+          text(scope.find("BiglyBTC.selection.policy")), *archiveSelection), ErrorCode::Conflict,
+          "File operation differs from the archived selection request");
+    } else if(archiveHash){require(p.preview.kind==FileOperationKind::Relocate&&p.preview.hash==*archiveHash&&
         p.destinationParent==*archiveDestination,ErrorCode::Conflict,"File operation does not belong to the pending archive tag move");}
     // Check every affected document before any further data mutation. Sparse
     // target row/pauses/cache merges tolerate unrelated owner checkpoints.
@@ -1113,6 +1122,13 @@ std::expected<void,Error> detail::recoverArchiveTagRelocation(const ProfileLease
   const auto recovered=recoverFileOperationImpl(lease,nullptr,&hash,&destinationParent);
   if(!recovered){return std::unexpected(recovered.error());}
   if(!*recovered){return std::unexpected(Error{ErrorCode::Conflict,"The archive tag move journal disappeared"});}
+  return {};
+}
+std::expected<void,Error> detail::recoverArchiveFileSelection(const ProfileLease& lease, const core::TorrentHash& hash,
+    const ArchiveFileSelection& action) {
+  const auto recovered = recoverFileOperationImpl(lease, nullptr, &hash, nullptr, &action);
+  if (!recovered) { return std::unexpected(recovered.error()); }
+  if (!*recovered) { return std::unexpected(Error{ErrorCode::Conflict, "The archive file selection journal disappeared"}); }
   return {};
 }
 #include "selection_group_handoff.inc"

@@ -7,6 +7,7 @@
 #include "profile.hpp"
 #include "tag_manager_startup.hpp"
 #include <map>
+#include <variant>
 #include <vector>
 
 namespace biglybtc::storage::detail {
@@ -37,6 +38,15 @@ struct ArchiveTagMove {
   bool metainfo = false;
 };
 
+struct ArchiveFileAction {
+  std::size_t index;
+  std::int32_t priority;
+  std::optional<bool> selection; // Empty for a priority-only change.
+};
+
+using ArchivePostRestoreAction = std::variant<ArchiveTagMove, ArchiveFileAction>;
+inline constexpr std::size_t MaximumArchivePostRestoreActions = 4096;
+
 enum class ArchiveTrackerAction { Host, Publish };
 
 struct ArchiveCategoryEdit {
@@ -49,7 +59,7 @@ struct ArchiveTagRestore {
   std::string after;
   std::optional<ArchiveTagLifecycle> lifecycle;
   ArchiveTagOptions options;
-  std::vector<ArchiveTagMove> moves;
+  std::vector<ArchivePostRestoreAction> actions;
   std::vector<ArchiveTrackerAction> tracker;
   std::vector<Error> warnings;
   std::optional<ArchiveCategoryEdit> categories;

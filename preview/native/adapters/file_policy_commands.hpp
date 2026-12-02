@@ -17,4 +17,17 @@ struct FileSelectionIntent {std::span<const std::uint8_t> changed;bool skipped=f
 // Priority-only changes retain the ConfigFile/cache/resume transaction.
 std::expected<void, Error> setFilePolicies(const ProfileLease&,const core::TorrentHash&,
     std::span<const compat::FilePolicy>,std::optional<FileSelectionIntent> intent={});
+
+namespace detail {
+struct ArchiveFileSelection {
+  std::size_t index;
+  compat::FilePolicy policy;
+};
+bool matchesArchiveFileSelection(const core::Node& before, const core::Node& mask, std::string_view after,
+    const ArchiveFileSelection&);
+std::expected<void, Error> recoverArchiveFileSelection(const ProfileLease&, const core::TorrentHash&,
+    const ArchiveFileSelection&);
+std::expected<void, Error> recoverArchiveSelectionGroup(const ProfileLease&, const core::TorrentHash&,
+    const ArchiveFileSelection&);
+}
 }
