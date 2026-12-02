@@ -931,10 +931,15 @@ struct PersistentSession::Impl {
       throw;
     }
   }
+  static bool managedStorageActive(const Managed& value) noexcept {
+    // The removal alert and handle expiry can arrive between retirement
+    // passes. Keep the owner active until its final checkpoint has run.
+    return (value.allocationIntent&&value.status.retained)||value.handle.is_valid()||value.removing;
+  }
   bool managedActive() const noexcept {
     for (const auto& [key, entry] : managed) {
       static_cast<void>(key);
-      if ((entry->allocationIntent&&entry->status.retained)||entry->handle.is_valid() || (entry->removing && !entry->removed)) { return true; }
+      if (managedStorageActive(*entry)) { return true; }
     }
     return false;
   }
@@ -1745,8 +1750,7 @@ struct PersistentSession::Impl {
     try{
       const auto now=Clock::now();if(!closingAdmission||(!force&&now<closeNextProgress)){return;}
       closeNextProgress=now+std::chrono::seconds(1);std::size_t remaining=0;
-      for(const auto& [key,entry]:managed){(void)key;const auto& row=*entry;
-        if((row.allocationIntent&&row.status.retained)||row.handle.is_valid()||(row.removing&&!row.removed)){++remaining;}}
+      for(const auto& [key,entry]:managed){(void)key;if(managedStorageActive(*entry)){++remaining;}}
       const auto total=std::max(closeProgressTotal,remaining),done=total-remaining;
       detail::runtimeConsole("session.close")<<" stage=save-progress stopped="<<done<<" total="<<total<<" remaining="<<remaining<<'\n'<<std::flush;
       if(closeProgressSink){try{closeProgressSink(done,total);}catch(...){closeProgressSink={};}}
@@ -1759,17 +1763,16 @@ struct PersistentSession::Impl {
     try {
       if(closingAdmission&&batchCloseInventory){group.staged.reserve(managed.size());}
       constexpr std::size_t MaximumRetiring=32;
-      const auto active=[](const Managed& value){return (value.allocationIntent&&value.status.retained)||value.handle.is_valid()||(value.removing&&!value.removed);};
       // Pausing/flushing every torrent at once can overflow the SDK alert queue
       // before the sole consumer sees essential pause/save/removal receipts.
       while (managedActive() && Clock::now() < deadline && !removalLost) {
         std::size_t retiring=0;
-        for(const auto& [key,entry]:managed){(void)key;if(active(*entry)&&entry->stop){++retiring;}}
+        for(const auto& [key,entry]:managed){(void)key;if(managedStorageActive(*entry)&&entry->stop){++retiring;}}
         for(auto& [key,entry]:managed){
           (void)key;if(retiring>=MaximumRetiring){break;}
-          if(active(*entry)&&!entry->stop){requestStop(*entry);++retiring;}
+          if(managedStorageActive(*entry)&&!entry->stop){requestStop(*entry);++retiring;}
         }
-        if(closingAdmission){for(auto& [key,entry]:managed){(void)key;if(active(*entry)&&entry->stop&&!entry->status.failure){entry->deadline=std::max(entry->deadline,deadline);}}}
+        if(closingAdmission){for(auto& [key,entry]:managed){(void)key;if(managedStorageActive(*entry)&&entry->stop&&!entry->status.failure){entry->deadline=std::max(entry->deadline,deadline);}}}
         if(session){static_cast<void>(pop());}
         advanceManaged(closingAdmission&&batchCloseInventory?&group:nullptr);
         if(managedActive()||!group.inventory.pending()){reportCloseProgress();}

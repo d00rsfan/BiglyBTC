@@ -12,14 +12,16 @@ using namespace biglybtc;
 namespace f=test::recheck;
 constexpr qsizetype Piece=65536;
 struct Library {
-  QTemporaryDir root{QStringLiteral("/tmp/biglybtc-check-owned-XXXXXX")};
+  QTemporaryDir root{QDir::temp().filePath(QStringLiteral("biglybtc-check-owned-XXXXXX"))};
   QTemporaryDir other;
   QString profile;
   std::vector<core::TorrentHash> hashes;
   std::vector<QString> files;
   std::vector<qint64> sizes;
   std::optional<storage::ProfileLease> lease;
-  Library(bool different,bool concurrent,int maximum):other(different?QStringLiteral("/dev/shm/biglybtc-check-owned-XXXXXX"):QStringLiteral("/tmp/biglybtc-check-secondary-XXXXXX")) {
+  Library(bool different,bool concurrent,int maximum):other(different
+      ?QStringLiteral("/dev/shm/biglybtc-check-owned-XXXXXX")
+      :QDir::temp().filePath(QStringLiteral("biglybtc-check-secondary-XXXXXX"))) {
     f::require(root.isValid()&&other.isValid());profile=root.path()+"/profile";
     f::require(QDir().mkpath(profile+"/active"));QByteArray rows="l";
     const QByteArray piece(Piece,'s');const auto digest=QCryptographicHash::hash(piece,QCryptographicHash::Sha1);
@@ -111,14 +113,25 @@ private slots:
     QVERIFY(owner->stopManaged(fixture.hash));const auto retired=[&]{static_cast<void>(owner->poll());return !owner->managedDownloads()[0].retained;};QTRY_VERIFY_WITH_TIMEOUT(retired(),5000);QVERIFY(owner->forgetManaged(fixture.hash));
     QVERIFY(owner->startManaged(*fixture.lease,{.hash=fixture.hash,.forceStart=true,.queued=true}));QTRY_VERIFY_WITH_TIMEOUT(checked(),5000);current=owner->managedDownloads()[0];QVERIFY(current.complete);QCOMPARE(current.storageHashOperations,std::uint64_t{0});const auto closed=owner->close(std::chrono::steady_clock::now()+std::chrono::seconds{10});QVERIFY(closed.sessionJoined&&!closed.checkpointFailure);
   }
+  void queuedMixedMapSurvivesJoinedCloseAndForceStart_data(){
+    QTest::addColumn<bool>("batch");
+    QTest::newRow("individual-inventory")<<false;
+    QTest::newRow("batched-inventory")<<true;
+  }
   void queuedMixedMapSurvivesJoinedCloseAndForceStart(){
+    QFETCH(bool,batch);
+    using InventoryMode=engine::PersistentSession::CloseInventoryMode;
+    const auto inventoryMode=batch?InventoryMode::BatchPublic:InventoryMode::Individual;
     f::Fixture fixture(QStringLiteral("linked"));const auto path=fixture.profile+"/active/"+QString::fromStdString(fixture.hash.hex())+".dat";
     auto state=core::Document::parse(f::read(path).toStdString());auto library=core::Document::parse(f::read(fixture.profile+"/downloads.config").toStdString());QVERIFY(state&&library);
     const auto resume=f::dict({{"data",f::dict({{"valid","i0e"},{"resume data",f::bytes(QByteArray("\1\2\0",3))},{"blocks","de"}})}});QVERIFY(state->replaceValue("resume",resume.toStdString()));
     auto row=core::Document::parse(core::encodeValue(library->find("downloads")->children[0]).value());QVERIFY(row);QVERIFY(row->replaceValue("completedbytes","i"+std::to_string(fixture.originalPayload.size())+"e"));QVERIFY(row->replaceValue("state","i75e"));QVERIFY(library->replaceValue("downloads","l"+row->serialize()+"e"));f::write(path,QByteArray::fromStdString(state->serialize()));f::write(fixture.profile+"/downloads.config",QByteArray::fromStdString(library->serialize()));
     engine::NetworkPolicy policy;policy.mode=engine::NetworkMode::Normal;policy.context=engine::NetworkPolicyContext::ExistingLibraryPublic;core::QueuePolicy queues;queues.rankMode=core::QueueRankMode::None;queues.firstPriorityShareRatio=0;queues.ignoreShareRatio=1;queues.lightSeedingEnabled=false;queues.reservedLightSeedSlots=0;queues.flexibleSeedSlots=0;
     for(int turn=0;turn<2;++turn){auto made=engine::PersistentSession::create({9101,9201,quint64(9301+turn)});QVERIFY(made);auto owner=std::move(*made);QVERIFY(owner->configureNetwork(policy));QVERIFY(owner->configureQueuePolicy(queues));QVERIFY(owner->configureMainlineBootstrap({}));QVERIFY(owner->startIdle(*fixture.lease));QVERIFY(owner->startManaged(*fixture.lease,{.hash=fixture.hash,.queued=true}));
-      for(int i=0;i<10;++i){QVERIFY(owner->poll());QTest::qWait(5);}QVERIFY(!owner->managedDownloads()[0].checked);QCOMPARE(owner->managedDownloads()[0].storageHashOperations,std::uint64_t{0});const auto closed=owner->close(std::chrono::steady_clock::now()+std::chrono::seconds{10});QVERIFY(closed.sessionJoined&&!closed.checkpointFailure);
+      for(int i=0;i<10;++i){QVERIFY(owner->poll());QTest::qWait(5);}QVERIFY(!owner->managedDownloads()[0].checked);QCOMPARE(owner->managedDownloads()[0].storageHashOperations,std::uint64_t{0});
+      const auto closed=owner->close(std::chrono::steady_clock::now()+std::chrono::seconds{10},{},inventoryMode);
+      QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased&&!closed.checkpointFailure);
+      QVERIFY(!owner->managedDownloads()[0].retained);
       const auto saved=core::Document::parse(f::read(path).toStdString());QVERIFY(saved);QCOMPARE(core::encodeValue(*saved->find("resume")).value(),resume.toStdString());
     }
     auto made=engine::PersistentSession::create({9101,9201,9401});QVERIFY(made);auto owner=std::move(*made);QVERIFY(owner->configureNetwork(policy));QVERIFY(owner->configureQueuePolicy(queues));QVERIFY(owner->configureMainlineBootstrap({}));QVERIFY(owner->startIdle(*fixture.lease));QVERIFY(owner->startManaged(*fixture.lease,{.hash=fixture.hash,.forceStart=true,.queued=true}));
