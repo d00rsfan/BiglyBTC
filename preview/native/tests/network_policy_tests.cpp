@@ -762,6 +762,28 @@ int main(int argc, char** argv) {
       CHECK(engine::applyTorrentNetworkPolicy(normal(), noSeeds, params));
       CHECK(params.url_seeds.empty());
     });
+    run("the original external seed startup switch controls both metadata dialects", [] {
+      constexpr std::string_view key="PluginInfo.azextseed.enabled";
+      auto torrent=metadata(true);
+      torrent->add_url_seed("https://seed.invalid/file");
+      torrent->add_http_seed("https://seed.invalid/pieces");
+      for (const auto value : {0LL, 1LL, -1LL, 4294967296LL}) {
+        const auto configuration=config({{key,integer(value)}});
+        const auto policy=normal(&configuration);
+        const auto enabled=static_cast<std::uint32_t>(value)!=0;
+        CHECK(policy.webSeeds==enabled);
+        lt::add_torrent_params params;
+        params.ti=torrent;
+        params.url_seeds={"https://resume.invalid/file"};
+        params.http_seeds={"https://resume.invalid/pieces"};
+        CHECK(engine::applyTorrentNetworkPolicy(policy,{},params));
+        CHECK(params.url_seeds.size()==(enabled?2u:0u)&&params.http_seeds.size()==(enabled?2u:0u));
+        CHECK(params.flags&lt::torrent_flags::override_web_seeds);
+        CHECK(torrent->web_seeds().size()==2);
+      }
+      auto invalid=config({{key,bytes("invalid")}});
+      rejected(invalid,Code::InvalidConfiguration);
+    });
     run("no direct fallback for alternate-network endpoints or selection", [] {
       for (const auto* endpoint : {"https://secret.ONION./a", "udp://secret.i2p:80/a",
           "http://secret.onion.alt/a", "https://%73ecret.onion/a", "wss://tracker.invalid/a"}) {

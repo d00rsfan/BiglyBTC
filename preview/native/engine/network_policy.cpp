@@ -360,7 +360,7 @@ static std::expected<NetworkPolicy, NetworkPolicyError> readNetworkPolicyImpl(
     p.dht = c.boolean("Peer Source Selection Default.DHT", true)
         && mainline->loadedAtStartup && mainline->enabled && (p.mainlineIpv4 || p.mainlineIpv6);
     p.pex = c.boolean("Peer Source Selection Default.PeerExchange", true);
-    p.webSeeds = true;
+    p.webSeeds = static_cast<std::uint32_t>(c.integer("PluginInfo.azextseed.enabled", 1)) != 0;
     p.lsd = options.localDiscovery;
     p.upnp = options.portMapping && c.boolean("Plugin.UPnP.upnp.enable", true);
     p.natpmp = p.upnp && c.boolean("Plugin.UPnP.natpmp.enable", false);

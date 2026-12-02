@@ -6,6 +6,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QUdpSocket>
+#include <QUrlQuery>
 #include <QtTest>
 #include <algorithm>
 #include <chrono>
@@ -78,6 +79,126 @@ bool trackerReportedCounts(const engine::PersistentSession& owner) {
 class ManagedTrackerTests final:public QObject {
   Q_OBJECT
 private slots:
+  void originalExternalSeedCanSupplyPayload_data() {
+    QTest::addColumn<bool>("pieceProtocol");
+    QTest::addColumn<bool>("enabled");
+    QTest::newRow("getright-range") << false << true;
+    QTest::newRow("webseed-piece") << true << true;
+    QTest::newRow("startup-disabled-range") << false << false;
+    QTest::newRow("startup-disabled-piece") << true << false;
+  }
+  void originalExternalSeedCanSupplyPayload() {
+    QFETCH(bool,pieceProtocol);
+    QFETCH(bool,enabled);
+    test::OwnedEngineFixture fixture(false);
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost,0));
+    const auto endpoint="http://127.0.0.1:"+std::to_string(server.serverPort())+
+        (pieceProtocol?"/pieces":"/sample.bin");
+    const auto key=pieceProtocol?"httpseeds":"url-list";
+    auto metainfo=core::Document::parse(test::read(fixture.stateFile).toStdString());
+    QVERIFY(metainfo&&metainfo->replaceValue(key,"l"+std::to_string(endpoint.size())+':'+endpoint+'e'));
+    test::write(fixture.stateFile,QByteArray::fromStdString(metainfo->serialize()));
+    const auto settings=std::string("d28:PluginInfo.azextseed.enabledi")+(enabled?"1ee":"0ee");
+    const auto saved=core::Document::parse(settings);
+    QVERIFY(saved);
+    test::write(fixture.profile+"/biglybt.config",QByteArray::fromStdString(settings));
+    const auto external=engine::readNetworkPolicy(&*saved,{.mode=engine::NetworkMode::Normal});
+    QVERIFY(external);
+    QCOMPARE(external->webSeeds,enabled);
+    auto route=policy(false);
+    route.httpTrackers=false;
+    route.webSeeds=external->webSeeds;
+
+    const auto& expected=fixture.files.front().expected;
+    const auto rawHash=QByteArray::fromHex(QByteArray::fromStdString(fixture.hash->hex()));
+    int requests=0;
+    int ranges=0;
+    QByteArray failedRequest;
+    connect(&server,&QTcpServer::newConnection,&server,[&] {
+      while (auto* socket=server.nextPendingConnection()) {
+        auto pending=std::make_shared<QByteArray>();
+        connect(socket,&QTcpSocket::disconnected,socket,&QObject::deleteLater);
+        connect(socket,&QTcpSocket::readyRead,socket,[&,socket,pending] {
+          *pending+=socket->readAll();
+          for (auto end=pending->indexOf("\r\n\r\n");end>=0;end=pending->indexOf("\r\n\r\n")) {
+            const auto header=pending->first(end);
+            pending->remove(0,end+4);
+            const auto line=header.left(header.indexOf("\r\n"));
+            qsizetype first=0,last=expected.size()-1;
+            bool valid=line.startsWith("GET ");
+            bool partial=false;
+            if (pieceProtocol) {
+              const auto uri=QUrl::fromEncoded("http://127.0.0.1"+line.split(' ').value(1));
+              const QUrlQuery query(uri);
+              bool number=false;
+              const auto piece=query.queryItemValue("piece").toInt(&number);
+              valid=valid&&uri.path()=="/pieces"&&number&&piece>=0&&piece<expected.size()/16384&&
+                  QByteArray::fromPercentEncoding(query.queryItemValue("info_hash",QUrl::FullyEncoded).toLatin1())==rawHash;
+              first=static_cast<qsizetype>(piece)*16384;
+              last=first+16383;
+            } else {
+              valid=valid&&line.startsWith("GET /sample.bin ");
+              for (auto field:header.split('\n')) {
+                field=field.trimmed().toLower();
+                if (field.startsWith("range: bytes=")) {
+                  auto parts=field.sliced(13).split('-');
+                  bool lower=false,upper=false;
+                  first=parts.value(0).toLongLong(&lower);
+                  last=parts.value(1).toLongLong(&upper);
+                  valid=valid&&parts.size()==2&&lower&&upper;
+                  partial=true;
+                }
+              }
+            }
+            if (!valid||first<0||last<first||last>=expected.size()) {
+              failedRequest=header;
+              socket->abort();
+              return;
+            }
+            ++requests;
+            const auto body=expected.sliced(first,last-first+1);
+            auto response=QByteArray(partial?"HTTP/1.1 206 Partial Content\r\n":"HTTP/1.1 200 OK\r\n");
+            response+="Content-Type: application/octet-stream\r\nContent-Length: "+QByteArray::number(body.size())+"\r\n";
+            if (partial) {
+              ++ranges;
+              response+="Content-Range: bytes "+QByteArray::number(first)+'-'+QByteArray::number(last)+'/'+
+                  QByteArray::number(expected.size())+"\r\n";
+            }
+            socket->write(response+"\r\n"+body);
+          }
+        });
+      }
+    });
+    auto lease=storage::ProfileLease::acquire(fixture.native());
+    QVERIFY(lease);
+    auto owner=engine::PersistentSession::create({911,912,913});
+    QVERIFY(owner&&(*owner)->configureNetwork(route)&&(*owner)->startIdle(*lease));
+    QVERIFY((*owner)->startManaged(*lease,{.hash=*fixture.hash,.forceStart=true}));
+    if (enabled) {
+      QTRY_VERIFY_WITH_TIMEOUT(([&] {
+        const auto status=pollDownload(**owner);
+        return !failedRequest.isEmpty()||(status&&status->complete&&status->received>0);
+      }()),18000);
+      QVERIFY2(failedRequest.isEmpty(),failedRequest.constData());
+      QVERIFY(requests>0);
+      QVERIFY(pieceProtocol||ranges>0);
+    } else {
+      QTRY_VERIFY_WITH_TIMEOUT(([&] {
+        const auto status=pollDownload(**owner);
+        return status&&status->checked&&status->phase==engine::ManagedPhase::Downloading;
+      }()),5000);
+      for (int index=0;index<10;++index) {
+        QVERIFY((*owner)->poll());
+        QTest::qWait(100);
+      }
+      QCOMPARE(requests,0);
+      QVERIFY(failedRequest.isEmpty());
+    }
+    const auto closed=(*owner)->close(std::chrono::steady_clock::now()+5s);
+    QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased&&!closed.checkpointFailure);
+    QCOMPARE(test::read(fixture.payload+"/sample.bin"),enabled?expected:QByteArray(expected.size(),'\0'));
+  }
   void trackerHealthScopesFailuresToTheirActualRouteAndUrl() {
     engine::detail::ManagedTrackerHealth health;
     using O=engine::detail::ManagedTrackerHealth::Outcome;
