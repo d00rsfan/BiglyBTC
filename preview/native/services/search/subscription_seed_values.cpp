@@ -509,8 +509,8 @@ std::expected<std::string,SubscriptionSeedError> DiscoveredSubscriptionPublicati
 }
 
 std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError>
-DiscoveredSubscriptionPublication::verifyAnonymousDefinition(
-    const std::array<char,10>& shortId,std::string_view definition) try {
+DiscoveredSubscriptionPublication::verifyDefinition(
+    const std::array<char,10>& shortId,std::string_view definition,bool anonymous) try {
   if (definition.size()>MaxBytes) { return std::unexpected(Error::Limit); }
   const core::Limits limits{MaxBytes,MaxBytes,4096,32};
   const auto body=core::Document::parse(std::string(definition),limits);
@@ -531,7 +531,7 @@ DiscoveredSubscriptionPublication::verifyAnonymousDefinition(
       static_cast<std::uint32_t>(version),static_cast<std::uint32_t>(size));
   if (!presence) { return std::unexpected(presence.error()); }
   DiscoveredSubscriptionPublication publication(shortId,std::move(*presence));
-  const auto verified=publication.verifyPayload(definition,true);
+  const auto verified=publication.verifyPayload(definition,anonymous);
   if (!verified) { return std::unexpected(verified.error()); }
   return publication;
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Limit); }

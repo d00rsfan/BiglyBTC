@@ -15,8 +15,8 @@ namespace biglybtc::search::test {
 
 class LoopbackSocks final:public QTcpServer {
 public:
-  LoopbackSocks(QSslConfiguration tls,QByteArray form,QByteArray response)
-      :body(std::move(response)),tls_(std::move(tls)),form_(std::move(form)) { setProxy(QNetworkProxy::NoProxy); }
+  LoopbackSocks(QSslConfiguration tls,QByteArray form,QByteArray response,bool socks=true)
+      :body(std::move(response)),tls_(std::move(tls)),form_(std::move(form)),socks_(socks) { setProxy(QNetworkProxy::NoProxy); }
 
   QByteArray body,status="200 OK",headers,unavailableForm;
   QList<QByteArray> destinations,requests;
@@ -64,11 +64,13 @@ protected:
         socket->startServerEncryption();
       }
     });
+    if (!socks_) { socket->startServerEncryption(); }
   }
 
 private:
   QSslConfiguration tls_;
   QByteArray form_;
+  bool socks_;
 };
 
 struct SignedPlatformReply {
@@ -80,19 +82,19 @@ struct SignedPlatformReply {
   SubscriptionSeed seed;
 };
 
-inline SignedPlatformReply signedPlatformReply(const QString& fixturePath) {
+inline SignedPlatformReply signedPlatformReply(const QString& fixturePath,bool anonymous=true) {
   using update::test::require;
   QFile fixture(fixturePath);
   require(fixture.open(QIODevice::ReadOnly),"Read the Java-signed subscription fixture");
   const auto document=core::Document::parse(fixture.readAll().toStdString());
-  const auto* entry=document?document->find("i2p"):nullptr;
-  require(entry&&entry->find("config")&&entry->find("payload"),"Read the anonymous fixture row");
+  const auto* entry=document?document->find(anonymous?"i2p":"new"):nullptr;
+  require(entry&&entry->find("config")&&entry->find("payload"),"Read the subscription fixture row");
   const auto config=core::Document::parse(std::string(entry->find("config")->bytes));
   const auto* rows=config?config->find("subs"):nullptr;
   require(rows&&rows->children.size()==1,"Read the Java subscription configuration");
   const auto payload=entry->find("payload")->bytes;
   auto signedSeed=makeSubscriptionSeed(rows->children.front(),std::string(payload),1000);
-  require(signedSeed&&signedSeed->presence&&signedSeed->anonymous,"Authenticate the I2P subscription fixture");
+  require(signedSeed&&signedSeed->presence&&signedSeed->anonymous==anonymous,"Authenticate the subscription fixture");
   constexpr std::string_view prefix="subscription:publish:";
   const auto& presence=*signedSeed->presence;
   require(presence.applicationKey.starts_with(prefix),"Read the signed subscription publication key");
@@ -100,7 +102,7 @@ inline SignedPlatformReply signedPlatformReply(const QString& fixturePath) {
   SignedPlatformReply result{{},presence.version,{}, {},std::string(payload),std::move(*signedSeed)};
   require(sid.size()==static_cast<qsizetype>(result.shortId.size()),"Decode the signed short identifier");
   std::ranges::copy(sid,result.shortId.begin());
-  result.form=makeI2pSubscriptionPlatformRequest(result.shortId).form;
+  result.form=makeSubscriptionPlatformRequest(result.shortId).form;
   const QByteArray formPrefix="service=rpc&payload=";
   require(result.form.startsWith(formPrefix),"Use the original platform form field");
   const auto command=QJsonDocument::fromJson(QByteArray::fromPercentEncoding(result.form.mid(formPrefix.size())))

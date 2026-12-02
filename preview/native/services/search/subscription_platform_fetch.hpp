@@ -4,6 +4,7 @@
 #include "profile.hpp"
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -17,7 +18,8 @@ class SubscriptionPlatformFetch final {
 public:
   static std::expected<std::unique_ptr<SubscriptionPlatformFetch>,SubscriptionPlatformFetchError> open(
       const storage::ProfileLease&,const std::array<char,10>& shortId,std::stop_token receiver,
-      std::chrono::steady_clock::time_point discoveryDeadline);
+      std::chrono::steady_clock::time_point discoveryDeadline,bool anonymous,
+      std::optional<std::uint16_t> ownedLoopbackPort={});
   ~SubscriptionPlatformFetch();
   std::expected<std::optional<std::string>,SubscriptionPlatformFetchError> poll(const storage::ProfileLease&);
 

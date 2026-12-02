@@ -10,20 +10,20 @@
 namespace biglybtc::search {
 inline constexpr std::size_t MaximumSubscriptionPlatformReplyBytes=6*1024*1024;
 
-struct I2pSubscriptionPlatformRequest {
+struct SubscriptionPlatformRequest {
   QUrl url;
   QByteArray form;
 };
 
-// Send this request only through an anonymous proxy that resolves the host.
-I2pSubscriptionPlatformRequest makeI2pSubscriptionPlatformRequest(const std::array<char,10>& shortId);
+// Anonymous lookups require the selected proxy to resolve the platform host.
+SubscriptionPlatformRequest makeSubscriptionPlatformRequest(const std::array<char,10>& shortId);
 
-struct I2pSubscriptionPlatformReply {
+struct SubscriptionPlatformReply {
   DiscoveredSubscriptionPublication publication;
   std::string definition;
   std::int32_t popularity=-1;
 };
 
-std::expected<I2pSubscriptionPlatformReply,SavedRssSourceError> parseI2pSubscriptionPlatformReply(
-    const std::array<char,10>& shortId,std::string_view reply);
+std::expected<SubscriptionPlatformReply,SavedRssSourceError> parseSubscriptionPlatformReply(
+    const std::array<char,10>& shortId,std::string_view reply,bool anonymous);
 } // namespace biglybtc::search

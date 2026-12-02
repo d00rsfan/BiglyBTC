@@ -201,7 +201,7 @@ private slots:
       search::SubscriptionAssociationHint missing{{},signedReply.version,12};
       QVERIFY(missing.shortId!=signedReply.shortId);
       router.prependAssociation(missing);
-      proxy.unavailableForm=search::makeI2pSubscriptionPlatformRequest(missing.shortId).form;
+      proxy.unavailableForm=search::makeSubscriptionPlatformRequest(missing.shortId).form;
     }
     QVERIFY(proxy.listen(QHostAddress::LocalHost,0));
 

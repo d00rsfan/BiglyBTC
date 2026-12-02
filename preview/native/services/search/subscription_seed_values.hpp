@@ -50,8 +50,8 @@ class DiscoveredSubscriptionPublication final {
 public:
   static std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError> parse(
       const SubscriptionAssociationHint&,std::string_view wire);
-  static std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError> verifyAnonymousDefinition(
-      const std::array<char,10>& shortId,std::string_view definition);
+  static std::expected<DiscoveredSubscriptionPublication,SubscriptionSeedError> verifyDefinition(
+      const std::array<char,10>& shortId,std::string_view definition,bool anonymous);
   const std::array<char,20>& hash() const noexcept { return presence_.publicationHash; }
   std::uint32_t signedSize() const noexcept { return presence_.signedSize; }
   SubscriptionAssociationHint associationIdentity() const noexcept { return {shortId_,presence_.version,0}; }

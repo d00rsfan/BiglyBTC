@@ -507,7 +507,7 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
   }
   require(!completed.empty(),"Capture the committed configuration for restart tests");
   const auto platformId=[](const std::array<char,10>& id) {
-    const auto request=search::makeI2pSubscriptionPlatformRequest(id);
+    const auto request=search::makeSubscriptionPlatformRequest(id);
     const QByteArray prefix="service=rpc&payload=";
     require(request.url.toEncoded()=="https://rpc.biglybt.com/rpc.php?msg=subscription:get-subscriptions"&&
         request.form.startsWith(prefix),"Use the original single-command POST endpoint and form");
@@ -540,12 +540,12 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
       core::encodeValue(component).value()+"d7:contentde4:typei1eeeee";
   const auto response=rpcReply(id,body,74);
   const auto flatResponse=rpcReply(id,bundle,74,true);
-  const auto decoded=search::parseI2pSubscriptionPlatformReply(hint.shortId,flatResponse);
+  const auto decoded=search::parseSubscriptionPlatformReply(hint.shortId,flatResponse,true);
   require(decoded&&decoded->definition==body&&decoded->publication==*candidate&&decoded->popularity==74,
       "Match the anonymous signed component in a Java bundle and retain its popularity");
-  const auto negative=search::parseI2pSubscriptionPlatformReply(hint.shortId,rpcReply(id,body,-9));
+  const auto negative=search::parseSubscriptionPlatformReply(hint.shortId,rpcReply(id,body,-9),true);
   require(negative&&negative->popularity==-1,"Unknown platform popularity retains the original default");
-  const auto missing=search::parseI2pSubscriptionPlatformReply(hint.shortId,rpcReply(id,body,74,false,1));
+  const auto missing=search::parseSubscriptionPlatformReply(hint.shortId,rpcReply(id,body,74,false,1),true);
   require(!missing&&missing.error()==Error::Unsupported,"An unrelated platform sequence cannot complete the request");
   const auto* signature=component.find("content")->find("sig");
   auto badSignature=body;
@@ -558,16 +558,16 @@ void checkDiscoveryJournal(const core::Node& fixture,const core::Node& unrelated
   write(platformPrimary,previous);
   auto platformLease=storage::ProfileLease::acquire(platformRoot);
   require(platformLease.has_value(),"Open the platform discovery profile");
-  require(!search::installPlatformI2pSubscription(*platformLease,exampleId,rpcReply(platformId(exampleId),body,74))&&
-      !search::installPlatformI2pSubscription(*platformLease,hint.shortId,rpcReply(id,badSignature,74))&&
+  require(!search::installPlatformSubscription(*platformLease,exampleId,rpcReply(platformId(exampleId),body,74),true)&&
+      !search::installPlatformSubscription(*platformLease,hint.shortId,rpcReply(id,badSignature,74),true)&&
       read(platformPrimary)==previous&&!fs::exists(platformRoot/"subs"),
       "A mismatched signed ID or invalid signature cannot modify the profile");
-  require(search::installPlatformI2pSubscription(*platformLease,hint.shortId,response).has_value(),
+  require(search::installPlatformSubscription(*platformLease,hint.shortId,response,true).has_value(),
       "Commit a verified platform reply in the original profile");
   const auto platformCompleted=read(platformPrimary);
   inspect(platformCompleted,true,74);
   require(read(platformRoot/"subs"/leaf)==body&&
-      search::installPlatformI2pSubscription(*platformLease,hint.shortId,rpcReply(id,body,12)).has_value()&&
+      search::installPlatformSubscription(*platformLease,hint.shortId,rpcReply(id,body,12),true).has_value()&&
       read(platformPrimary)==platformCompleted,"A second lookup preserves the existing cached popularity and definition");
 
   const auto accepted=core::Document::parse(completed);

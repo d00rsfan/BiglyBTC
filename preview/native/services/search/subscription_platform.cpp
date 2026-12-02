@@ -64,7 +64,7 @@ std::expected<QJsonObject,Error> subscriptionRow(const QJsonArray& replies,const
 }
 } // namespace
 
-I2pSubscriptionPlatformRequest makeI2pSubscriptionPlatformRequest(const std::array<char,10>& shortId) {
+SubscriptionPlatformRequest makeSubscriptionPlatformRequest(const std::array<char,10>& shortId) {
   const QJsonObject values{{QStringLiteral("subscription_ids"),QJsonArray{platformId(shortId)}}};
   const QJsonObject command{{QStringLiteral("seq-id"),0},{QStringLiteral("listener-id"),QStringLiteral("subscription")},
       {QStringLiteral("op-id"),QStringLiteral("get-subscriptions")},{QStringLiteral("values"),values}};
@@ -75,8 +75,8 @@ I2pSubscriptionPlatformRequest makeI2pSubscriptionPlatformRequest(const std::arr
           QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)))};
 }
 
-std::expected<I2pSubscriptionPlatformReply,SavedRssSourceError> parseI2pSubscriptionPlatformReply(
-    const std::array<char,10>& shortId,std::string_view reply) try {
+std::expected<SubscriptionPlatformReply,SavedRssSourceError> parseSubscriptionPlatformReply(
+    const std::array<char,10>& shortId,std::string_view reply,bool anonymous) try {
   if (reply.size()>MaximumSubscriptionPlatformReplyBytes) { return std::unexpected(Error::Limit); }
   const auto document=QJsonDocument::fromJson(QByteArray::fromRawData(reply.data(),static_cast<qsizetype>(reply.size())));
   const auto replies=document.object().value(QStringLiteral("replies"));
@@ -103,8 +103,8 @@ std::expected<I2pSubscriptionPlatformReply,SavedRssSourceError> parseI2pSubscrip
     // Keep only this component when the platform sent a bundle.
     auto definition=components->children.size()==1?file->originalBytes():
         "d4:vuzed10:componentsl"+file->originalBytes().substr(component.begin,component.end-component.begin)+"eee";
-    auto publication=DiscoveredSubscriptionPublication::verifyAnonymousDefinition(shortId,definition);
-    if (publication) { return I2pSubscriptionPlatformReply{std::move(*publication),std::move(definition),cached<0?-1:cached}; }
+    auto publication=DiscoveredSubscriptionPublication::verifyDefinition(shortId,definition,anonymous);
+    if (publication) { return SubscriptionPlatformReply{std::move(*publication),std::move(definition),cached<0?-1:cached}; }
   }
   return std::unexpected(Error::Malformed);
 } catch (const std::bad_alloc&) { return std::unexpected(Error::Memory); }

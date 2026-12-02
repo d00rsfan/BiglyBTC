@@ -185,23 +185,19 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
         if (known==saved->end()) { job.hints.push_back(hint); }
         else { job.rows.push_back(*known); }
       }
-      if (anonymous) { job.stage=Stage::Platform; }
-      else {
-        job.unresolved=!job.hints.empty();
-        job.hints.clear();
-        job.stage=Stage::Publication;
-      }
+      job.stage=Stage::Platform;
       if (!job.hints.empty()) {
         postSubscriptionDiscovery(discoveryPresentation(job.command.key,false,tr("Retrieving subscription definitions…"),job.rows));
       }
     }
     if (job.stage==Stage::Platform) {
+      if (!anonymous&&ownedLoopbackChatTransport_) { job.platformUnavailable=true; }
       if (!job.hints.empty()&&!job.platformUnavailable) {
         const auto shortId=job.hints.front().shortId;
         using FetchError=search::SubscriptionPlatformFetchError;
         if (!job.platformRequest) {
           auto request=search::SubscriptionPlatformFetch::open(host.lease,shortId,
-              job.command.receiver->get_token(),job.deadline);
+              job.command.receiver->get_token(),job.deadline,anonymous);
           if (request) { job.platformRequest=std::move(*request);return; }
           if (request.error()==FetchError::Cancelled) { finishSubscriptionDiscovery(tr("Cancelled"));return; }
           job.platformUnavailable=request.error()==FetchError::Unavailable;
@@ -213,7 +209,7 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
           // A failed request falls back for this ID. Later IDs still try the platform.
           if (result) {
             if (job.command.receiver->stop_requested()) { finishSubscriptionDiscovery(tr("Cancelled"));return; }
-            const auto saved=search::installPlatformI2pSubscription(host.lease,shortId,**result);
+            const auto saved=search::installPlatformSubscription(host.lease,shortId,**result,anonymous);
             if (saved) {
               job.hints.pop_front();
               static_cast<void>(showSaved(shortId));
@@ -241,6 +237,11 @@ void SessionBridge::pollSubscriptionDiscovery(bool profileReady) {
         auto found=host.chats->takeSubscriptionPublications(host.lease,job.publicRequest);
         if (found&&!*found) { return; }
         job.publicRequest=0;
+        if (!anonymous) {
+          job.unresolved=true;
+          job.stage=Stage::Platform;
+          return;
+        }
         if (found) {
           for (auto& publication:**found) { job.candidates.push_back(std::move(publication)); }
         } else { job.unresolved=true; }
