@@ -7,6 +7,7 @@
 
 namespace biglybtc::search {
 enum class SubscriptionServiceMode {ReadOnlyPreview,Normal};
+enum class SubscriptionCheckRouting {Default,I2pOnly,MixedDefaults};
 enum class SubscriptionServiceError {Source,WrongWorker,Unsupported,Busy,Cancelled,Limit,PendingWrite,Memory};
 enum class SubscriptionResultAction {MarkRead,MarkUnread,Delete};
 struct SubscriptionCheckOutcome {
@@ -28,7 +29,8 @@ public:
   // Explicit M2/test consumer path. Ordinary open remains automatic-disabled.
   static std::expected<std::unique_ptr<SavedSubscriptionService>,SubscriptionServiceError> openAutomatic(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,
-      SubscriptionServiceMode,SubscriptionFetchFactory={},SubscriptionFetchFactory automaticFactory={});
+      SubscriptionServiceMode,SubscriptionFetchFactory={},SubscriptionFetchFactory automaticFactory={},
+      SubscriptionCheckRouting=SubscriptionCheckRouting::Default);
   ~SavedSubscriptionService();
   std::expected<std::vector<SubscriptionSavedRow>,SubscriptionServiceError> catalog(
       const storage::ProfileLease&,std::uint64_t);
@@ -53,7 +55,7 @@ private:
   enum class Purpose {ManualOnly,Automatic};
   static std::expected<std::unique_ptr<SavedSubscriptionService>,SubscriptionServiceError> openImpl(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,SubscriptionServiceMode,
-      SubscriptionFetchFactory,SubscriptionFetchFactory,Purpose);
+      SubscriptionFetchFactory,SubscriptionFetchFactory,Purpose,SubscriptionCheckRouting);
   std::expected<SavedSubscriptionSourceSnapshot,SavedRssSourceError> readSnapshot(
       const storage::ProfileLease&,std::uint64_t,const SavedSubscriptionSelector&);
   static std::expected<std::vector<SavedSubscriptionResultSelector>,SubscriptionServiceError> candidates(

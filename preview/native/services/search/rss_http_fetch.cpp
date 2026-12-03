@@ -651,14 +651,18 @@ std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> RssHttpFetch::openOne
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
 std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> RssHttpFetch::openSubscriptionOneShot(
-    const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,SavedSubscriptionSelector selected,std::stop_token stop){
-  auto value=Impl::make(lease,path,session,std::move(selected),stop);if(!value){return std::unexpected(value.error());}
+    const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
+    SavedSubscriptionSelector selected,std::stop_token stop,bool allowMixedDefaults){
+  auto value=Impl::make(lease,path,session,std::move(selected),stop,{},allowMixedDefaults);
+  if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<RssHttpFetch>(new RssHttpFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
 std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> RssHttpFetch::openAutomaticSubscriptionOneShot(
-    const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,SavedSubscriptionSelector selected,std::stop_token stop){
-  auto value=Impl::make(lease,path,session,Impl::AutomaticSubscription{std::move(selected)},stop);if(!value){return std::unexpected(value.error());}
+    const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
+    SavedSubscriptionSelector selected,std::stop_token stop,bool allowMixedDefaults){
+  auto value=Impl::make(lease,path,session,Impl::AutomaticSubscription{std::move(selected)},stop,{},allowMixedDefaults);
+  if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<RssHttpFetch>(new RssHttpFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
@@ -670,14 +674,19 @@ std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> RssHttpFetch::openFix
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
 std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> RssHttpFetch::openSubscriptionFixture(
-    const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,SavedSubscriptionSelector selected,PrivateEndpointFixture fixture,std::stop_token stop){
-  auto value=Impl::make(lease,path,session,std::move(selected),stop,std::move(fixture));if(!value){return std::unexpected(value.error());}
+    const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
+    SavedSubscriptionSelector selected,PrivateEndpointFixture fixture,std::stop_token stop,bool allowMixedDefaults){
+  auto value=Impl::make(lease,path,session,std::move(selected),stop,std::move(fixture),allowMixedDefaults);
+  if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<RssHttpFetch>(new RssHttpFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
 std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> RssHttpFetch::openAutomaticSubscriptionFixture(
-    const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,SavedSubscriptionSelector selected,PrivateEndpointFixture fixture,std::stop_token stop){
-  auto value=Impl::make(lease,path,session,Impl::AutomaticSubscription{std::move(selected)},stop,std::move(fixture));if(!value){return std::unexpected(value.error());}
+    const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
+    SavedSubscriptionSelector selected,PrivateEndpointFixture fixture,std::stop_token stop,bool allowMixedDefaults){
+  auto value=Impl::make(lease,path,session,Impl::AutomaticSubscription{std::move(selected)},
+      stop,std::move(fixture),allowMixedDefaults);
+  if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<RssHttpFetch>(new RssHttpFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
@@ -693,21 +702,23 @@ bool RssHttpFetch::matchesSavedRssSource(const storage::ProfileLease& caller,
   }catch(...){return false;}
 }
 bool RssHttpFetch::matchesSubscriptionSource(const storage::ProfileLease& caller,
-    const std::filesystem::path& profile,std::uint64_t session,const SavedSubscriptionSelector& selected,std::stop_token receiver)const noexcept{
+    const std::filesystem::path& profile,std::uint64_t session,const SavedSubscriptionSelector& selected,
+    std::stop_token receiver,bool allowMixedDefaults)const noexcept{
   try{
     if(!impl_||impl_->closed||std::this_thread::get_id()!=impl_->worker||!impl_->lease||!impl_->source
         ||impl_->automatic()||!caller.sharesOwnership(*impl_->lease)||impl_->profile!=profile||impl_->session!=session||impl_->receiverToken!=receiver){return false;}
     const auto* saved=std::get_if<SavedSubscriptionSourceSnapshot>(&*impl_->source);
-    return saved&&saved->description().selected==selected;
+    return saved&&saved->description().selected==selected&&impl_->allowMixedDefaults==allowMixedDefaults;
   }catch(...){return false;}
 }
 bool RssHttpFetch::matchesAutomaticSubscriptionSource(const storage::ProfileLease& caller,
-    const std::filesystem::path& profile,std::uint64_t session,const SavedSubscriptionSelector& selected,std::stop_token receiver)const noexcept{
+    const std::filesystem::path& profile,std::uint64_t session,const SavedSubscriptionSelector& selected,
+    std::stop_token receiver,bool allowMixedDefaults)const noexcept{
   try{
     if(!impl_||impl_->closed||std::this_thread::get_id()!=impl_->worker||!impl_->lease||!impl_->source
         ||!impl_->automatic()||!caller.sharesOwnership(*impl_->lease)||impl_->profile!=profile||impl_->session!=session||impl_->receiverToken!=receiver){return false;}
     const auto* saved=std::get_if<SavedSubscriptionSourceSnapshot>(&*impl_->source);
-    return saved&&saved->description().selected==selected;
+    return saved&&saved->description().selected==selected&&impl_->allowMixedDefaults==allowMixedDefaults;
   }catch(...){return false;}
 }
 RssFetchObservation RssHttpFetch::observation()const{std::lock_guard lock(impl_->box->mutex);return impl_->box->view;}

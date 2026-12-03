@@ -397,11 +397,75 @@ private slots:
   QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
   QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
  }
+ void committedRealFeedScanFlowsThroughAutomaticMetadataAndActualQueue_data(){
+  QTest::addColumn<bool>("mixed");
+  QTest::addColumn<bool>("checkDue");
+  QTest::addColumn<bool>("refused");
+  QTest::newRow("public-manual-check")<<false<<false<<false;
+#if BIGLYBTC_HOST_I2P_OWNER
+  QTest::newRow("mixed-defaults-manual-check")<<true<<false<<false;
+  QTest::newRow("mixed-defaults-due-check")<<true<<true<<false;
+  QTest::newRow("private-only-refuses-public-check")<<false<<false<<true;
+#endif
+ }
  void committedRealFeedScanFlowsThroughAutomaticMetadataAndActualQueue(){
+  QFETCH(bool,mixed);QFETCH(bool,checkDue);QFETCH(bool,refused);
+#if BIGLYBTC_HOST_I2P_OWNER
+  if(mixed&&!engine::PersistentSession::mixedNetworksAvailable()){
+    QSKIP("Qualified mixed I2P runtime unavailable");
+  }
+#endif
   a::w::Server feed,meta;meta.body=a::metainfo();feed.body=QByteArray("<rss><channel><title>Owned feed</title><item><title>Scan Owned</title><link>")+QByteArray::fromStdString(meta.url("/owned.torrent"))+"</link></item></channel></rss>";
-  a::f::Profile area(feed.url(),nullptr,true);const auto paths=a::prepare(area,meta.url("/owned.torrent"));const auto signedBody=a::bytes(area.bodyPath);std::atomic<int> feeds{0},metadata{0};app::SessionBridge bridge(nullptr,{},{},{},{},{},{},{},a::feedFactory(area,feeds),a::factory(area,metadata));
-  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed),snapshots(&bridge,&app::SessionBridge::snapshotReady);
-  QVERIFY(bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);QCOMPARE(feeds.load(),0);QCOMPARE(metadata.load(),0);QVERIFY(bridge.subscriptionCatalog({sessions.front().front().toULongLong(),1,1}));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty(),10000);QVERIFY(bridge.subscriptionCommand(a::command(catalogs,ui::SubscriptionAction::Check)));
+  a::f::Profile area(feed.url(),nullptr,true);
+  a::Policy policy;policy.checkDue=checkDue;
+  const auto paths=a::prepare(area,meta.url("/owned.torrent"),policy);
+  const auto before=area.sourceBytes();
+  const auto signedBody=a::bytes(area.bodyPath);
+  std::optional<app::I2pServiceOptions> options;
+  if(mixed||refused){
+    QVERIFY(QFile::setPermissions(area.path,QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner));
+    options.emplace();
+    options->publicCoexistence=mixed;
+    if(mixed){
+      auto held=storage::ProfileLease::acquire(area.path.toStdString());
+      QVERIFY(held);
+      auto config=storage::ConfigFile::load(*held,"biglybt.config");
+      QVERIFY(config);
+      QVERIFY(config->document().replaceValue("Network Selection Default.I2P","i1e"));
+      QVERIFY(config->save(*held));
+    }
+  }
+  std::atomic<int> feeds{0},metadata{0};
+  app::SessionBridge bridge(nullptr,{},{},{},options,{},{},{},a::feedFactory(area,feeds,mixed),
+      a::factory(area,metadata,0,mixed));
+  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),
+      notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed),
+      snapshots(&bridge,&app::SessionBridge::snapshotReady),packets(&bridge,&app::SessionBridge::subscriptionReady);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+  if(!checkDue){
+    QCOMPARE(feeds.load(),0);
+    QCOMPARE(metadata.load(),0);
+    QVERIFY(bridge.subscriptionCatalog({sessions.front().front().toULongLong(),1,1}));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty(),10000);
+    QVERIFY(a::catalog(catalogs)->normalNetwork);
+    QVERIFY(bridge.subscriptionCommand(a::command(catalogs,ui::SubscriptionAction::Check)));
+  }
+  if(refused){
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!packets.empty(),10000);
+    const auto reply=qvariant_cast<ui::SubscriptionPresentation>(packets.last()[0]);
+    QVERIFY(reply&&reply->state==ui::SubscriptionState::Rejected&&!reply->committed);
+    QCOMPARE(feeds.load(),0);
+    QCOMPARE(metadata.load(),0);
+    QCOMPARE(feed.connections,0);
+    QCOMPARE(meta.connections,0);
+    QVERIFY(area.sourceBytes()==before);
+    a::noPending(area);
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+    QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
+    return;
+  }
   QTRY_VERIFY2_WITH_TIMEOUT(automaticTerminal(notices),qPrintable(a::diagnostic(notices,metadata.load())),25000);QVERIFY2(a::notice(notices,"added to the download queue"),qPrintable(a::diagnostic(notices,metadata.load())));QCOMPARE(feeds.load(),1);QCOMPARE(metadata.load(),1);QCOMPARE(feed.requests.size(),qsizetype{1});QCOMPARE(meta.requests.size(),qsizetype{1});QCOMPARE(a::bytes(paths.torrents+"/Owned.torrent"),meta.body);QCOMPARE(a::bytes(area.bodyPath),signedBody);
   const auto values=search::parseSubscriptionResults(a::bytes(area.resultsPath).toStdString());QVERIFY(values&&values->rows.size()==2);const auto key=QCryptographicHash::hash("-7:Scan Owned",QCryptographicHash::Sha1).left(10).toStdString();const auto selected=std::ranges::find(values->rows,key,&search::SubscriptionResultValue::key);QVERIFY(selected!=values->rows.end()&&selected->read&&!selected->deleted);const auto inventory=a::library(area);QCOMPARE(inventory.downloads.size(),std::size_t{1});a::noPending(area);
   QTRY_VERIFY_WITH_TIMEOUT(a::oneSnapshot(snapshots),10000);const auto live=qvariant_cast<ui::Presentation>(snapshots.last()[0]);QVERIFY((live->items.front().actionMask&(1U<<static_cast<unsigned>(core::DownloadAction::Start)))==0);QVERIFY(live->items.front().state!="Error");QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));

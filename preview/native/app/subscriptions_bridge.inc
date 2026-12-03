@@ -33,7 +33,13 @@ search::SavedSubscriptionService& SessionBridge::ensureSubscriptions(){
     if(subscriptionFetchFactory_){factory=[chosen=subscriptionFetchFactory_](const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,const search::SavedSubscriptionSelector& selected,std::stop_token stop){return chosen(lease,path,session,subscription_bridge_detail::key(selected),stop);};}
     search::SubscriptionFetchFactory automaticFactory;
     if(automaticSubscriptionFetchFactory_){automaticFactory=[chosen=automaticSubscriptionFetchFactory_](const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,const search::SavedSubscriptionSelector& selected,std::stop_token stop){return chosen(lease,path,session,subscription_bridge_detail::key(selected),stop);};}
-    auto opened=normal?search::SavedSubscriptionService::openAutomatic(host_->lease,profile,host_->columnLayoutSession,search::SubscriptionServiceMode::Normal,std::move(factory),std::move(automaticFactory)):search::SavedSubscriptionService::open(host_->lease,profile,host_->columnLayoutSession,search::SubscriptionServiceMode::ReadOnlyPreview,std::move(factory));
+    using Routing=search::SubscriptionCheckRouting;
+    const auto routing=host_->privateOnly()?Routing::I2pOnly
+        :host_->mixedCapable()?Routing::MixedDefaults:Routing::Default;
+    auto opened=normal?search::SavedSubscriptionService::openAutomatic(host_->lease,profile,host_->columnLayoutSession,
+        search::SubscriptionServiceMode::Normal,std::move(factory),std::move(automaticFactory),routing)
+        :search::SavedSubscriptionService::open(host_->lease,profile,host_->columnLayoutSession,
+            search::SubscriptionServiceMode::ReadOnlyPreview,std::move(factory));
     if(!opened){throw Failure{{storage::ErrorCode::Conflict,"Subscription service cannot open safely"}};}host_->subscriptions=std::move(*opened);host_->subscriptionsNormal=normal;
   }return *host_->subscriptions;
 }

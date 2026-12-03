@@ -46,10 +46,10 @@ public:
   // description is never accepted as caller authority or a fabricated RSS row.
   static std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> openSubscriptionOneShot(
       const storage::ProfileLease&,const std::filesystem::path& profileDirectory,
-      std::uint64_t profileSession,SavedSubscriptionSelector,std::stop_token receiverStop={});
+      std::uint64_t profileSession,SavedSubscriptionSelector,std::stop_token receiverStop={},bool allowMixedDefaults=false);
   static std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> openAutomaticSubscriptionOneShot(
       const storage::ProfileLease&,const std::filesystem::path& profileDirectory,
-      std::uint64_t profileSession,SavedSubscriptionSelector,std::stop_token receiverStop={});
+      std::uint64_t profileSession,SavedSubscriptionSelector,std::stop_token receiverStop={},bool allowMixedDefaults=false);
   ~RssHttpFetch();
   RssHttpFetch(const RssHttpFetch&)=delete;
   std::expected<std::optional<RssFetchCompletion>,RssFetchError> poll(
@@ -76,10 +76,10 @@ public:
       SavedRssSelector,PrivateEndpointFixture,std::stop_token receiverStop={});
   static std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> openSubscriptionFixture(
       const storage::ProfileLease&,const std::filesystem::path&,std::uint64_t,
-      SavedSubscriptionSelector,PrivateEndpointFixture,std::stop_token receiverStop={});
+      SavedSubscriptionSelector,PrivateEndpointFixture,std::stop_token receiverStop={},bool allowMixedDefaults=false);
   static std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> openAutomaticSubscriptionFixture(
       const storage::ProfileLease&,const std::filesystem::path&,std::uint64_t,
-      SavedSubscriptionSelector,PrivateEndpointFixture,std::stop_token receiverStop={});
+      SavedSubscriptionSelector,PrivateEndpointFixture,std::stop_token receiverStop={},bool allowMixedDefaults=false);
 #endif
 private:
   friend class SubscriptionMetainfoFetch;
@@ -92,9 +92,9 @@ private:
   bool matchesSavedRssSource(const storage::ProfileLease&,const std::filesystem::path&,
       std::uint64_t,const SavedRssSelector&,std::stop_token)const noexcept;
   bool matchesSubscriptionSource(const storage::ProfileLease&,const std::filesystem::path&,
-      std::uint64_t,const SavedSubscriptionSelector&,std::stop_token)const noexcept;
+      std::uint64_t,const SavedSubscriptionSelector&,std::stop_token,bool allowMixedDefaults)const noexcept;
   bool matchesAutomaticSubscriptionSource(const storage::ProfileLease&,const std::filesystem::path&,
-      std::uint64_t,const SavedSubscriptionSelector&,std::stop_token)const noexcept;
+      std::uint64_t,const SavedSubscriptionSelector&,std::stop_token,bool allowMixedDefaults)const noexcept;
   struct Impl;
   explicit RssHttpFetch(std::unique_ptr<Impl>);
   std::unique_ptr<Impl> impl_;

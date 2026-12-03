@@ -24,7 +24,7 @@ inline quint16 isolatedPort(const std::string& http){
   for(unsigned n=0;n<16;++n){w::Server tcp;QUdpSocket udp;const auto port=tcp.serverPort();if(port!=excluded&&udp.bind(QHostAddress::LocalHost,port,QAbstractSocket::DontShareAddress)){udp.close();tcp.close();return port;}}
   throw std::runtime_error("Cannot reserve automatic fixture listener");
 }
-struct Policy {bool start=true,defaultStopped=false,autoPause=false,hashNames=false;int minMiB=0,maxMiB=0;QByteArray network;bool automatic=true;};
+struct Policy {bool start=true,defaultStopped=false,autoPause=false,hashNames=false;int minMiB=0,maxMiB=0;QByteArray network;bool automatic=true,checkDue=false;};
 struct Paths {QString payload,torrents;};
 inline Paths prepare(f::Profile& area,const std::string& metainfoUrl,Policy policy={}){
   w::require(area.lease.has_value(),"Automatic setup needs its actual lease");Paths out{area.root.filePath("payload"),area.root.filePath("named-torrents")};w::require(QDir().mkpath(out.payload)&&QDir().mkpath(out.torrents),"Cannot create automatic owned scopes");
@@ -37,14 +37,38 @@ inline Paths prepare(f::Profile& area,const std::string& metainfoUrl,Policy poli
   w::require(bool(storage::ConfigFile::createMissing(*area.lease,"downloads.config","d9:downloadsle6:future3:rawe"))&&bool(storage::ConfigFile::createMissing(*area.lease,"tables.config","de")),"Cannot create automatic empty inventory");
   auto row=core::Document::parse(area.metadataRow.toStdString());w::require(bool(row),"Actual signed row missing");auto h=core::Document::parse(*core::encodeValue(*row->find("history")));w::require(bool(h),"Actual history missing");
   if(!policy.network.isEmpty()){w::require(bool(h->replaceValue("nets",w::b(policy.network).toStdString())),"Cannot save automatic network policy");}
-  for(const auto& [key,value]:std::vector<std::pair<std::string,qint64>>{{"auto_dl",policy.automatic},{"last_scan",QDateTime::currentMSecsSinceEpoch()},{"num_read",1},{"num_unread",0}}){w::require(bool(h->replaceValue(key,f::integer(value).toStdString())),"Cannot prepare actual subscription read history");}
+  const auto now=QDateTime::currentMSecsSinceEpoch();
+  const auto lastScan=policy.checkDue?now-2*60*60*1000:now;
+  for(const auto& [key,value]:std::vector<std::pair<std::string,qint64>>{{"auto_dl",policy.automatic},{"last_scan",lastScan},{"num_read",1},{"num_unread",0}}){w::require(bool(h->replaceValue(key,f::integer(value).toStdString())),"Cannot prepare actual subscription read history");}
   w::require(bool(row->replaceValue("history",h->serialize())),"Cannot retain actual signed metadata");area.metadataRow=QByteArray::fromStdString(row->serialize());area.configuration=f::dictionary({{"subs","l"+area.metadataRow+"e"}});w::write(area.path+"/subscriptions.config",area.configuration);
   const auto json=QJsonDocument(QJsonObject{{"n","Owned"},{"lb","1"},{"s","4294967297"},{"p","2"},{"tf","1"},{"ts","0"},{"dl",QString::fromStdString(metainfoUrl)},{"future","retain-json"}}).toJson(QJsonDocument::Compact);
   w::write(area.resultsPath,f::dictionary({{"future_results",w::b("retained")},{"results","l"+f::dictionary({{"key",w::b(Key)},{"read",f::integer(1)},{"result_json",w::b(json)},{"tz",f::integer(1)},{"future_row",w::b("retained")}})+"e"}}));area.lease.reset();return out;
 }
-inline app::SessionBridge::SubscriptionAcquisitionFactory factory(f::Profile& area,std::atomic<int>& made,int wrong=0){return [&area,&made,wrong](const storage::ProfileLease& lease,const std::filesystem::path& path,quint64 session,const ui::SubscriptionKey& key,const QByteArray& result,std::stop_token stop){++made;const s::SavedSubscriptionSelector selected{static_cast<std::size_t>(key.sourceIndex),key.sid.toStdString(),key.publicKey.toStdString(),key.singleton?std::optional{key.singletonKey.toStdString()}:std::nullopt,key.version};
-  auto owner=wrong==1?s::SubscriptionMetainfoFetch::openFixture(lease,path,session,selected,result.toStdString(),area.endpoint(),stop):s::SubscriptionMetainfoFetch::openAutomaticFixture(lease,path,session,selected,result.toStdString(),area.endpoint(),wrong==2?std::stop_token{}:stop);return owner?std::move(*owner):std::unique_ptr<s::SubscriptionMetainfoFetch>{};};}
-inline app::SessionBridge::SubscriptionFetchFactory feedFactory(f::Profile& area,std::atomic<int>& made){return [&area,&made](const storage::ProfileLease& lease,const std::filesystem::path& path,quint64 session,const ui::SubscriptionKey& key,std::stop_token stop){++made;const s::SavedSubscriptionSelector selected{static_cast<std::size_t>(key.sourceIndex),key.sid.toStdString(),key.publicKey.toStdString(),key.singleton?std::optional{key.singletonKey.toStdString()}:std::nullopt,key.version};auto owner=s::RssHttpFetch::openAutomaticSubscriptionFixture(lease,path,session,selected,area.endpoint(),stop);return owner?std::move(*owner):std::unique_ptr<s::RssHttpFetch>{};};}
+inline app::SessionBridge::SubscriptionAcquisitionFactory factory(f::Profile& area,std::atomic<int>& made,
+    int wrong=0,bool allowMixedDefaults=false){
+  return [&area,&made,wrong,allowMixedDefaults](const storage::ProfileLease& lease,const std::filesystem::path& path,
+      quint64 session,const ui::SubscriptionKey& key,const QByteArray& result,std::stop_token stop){
+    ++made;
+    const s::SavedSubscriptionSelector selected{static_cast<std::size_t>(key.sourceIndex),key.sid.toStdString(),
+        key.publicKey.toStdString(),key.singleton?std::optional{key.singletonKey.toStdString()}:std::nullopt,key.version};
+    const auto open=wrong==1?s::SubscriptionMetainfoFetch::openFixture:s::SubscriptionMetainfoFetch::openAutomaticFixture;
+    auto owner=open(lease,path,session,selected,result.toStdString(),area.endpoint(),
+        wrong==2?std::stop_token{}:stop,allowMixedDefaults);
+    return owner?std::move(*owner):std::unique_ptr<s::SubscriptionMetainfoFetch>{};
+  };
+}
+inline app::SessionBridge::SubscriptionFetchFactory feedFactory(f::Profile& area,std::atomic<int>& made,
+    bool allowMixedDefaults=false){
+  return [&area,&made,allowMixedDefaults](const storage::ProfileLease& lease,const std::filesystem::path& path,
+      quint64 session,const ui::SubscriptionKey& key,std::stop_token stop){
+    ++made;
+    const s::SavedSubscriptionSelector selected{static_cast<std::size_t>(key.sourceIndex),key.sid.toStdString(),
+        key.publicKey.toStdString(),key.singleton?std::optional{key.singletonKey.toStdString()}:std::nullopt,key.version};
+    auto owner=s::RssHttpFetch::openAutomaticSubscriptionFixture(lease,path,session,selected,area.endpoint(),
+        stop,allowMixedDefaults);
+    return owner?std::move(*owner):std::unique_ptr<s::RssHttpFetch>{};
+  };
+}
 inline ui::SubscriptionCatalogPresentation catalog(const QSignalSpy& spy){return qvariant_cast<ui::SubscriptionCatalogPresentation>(spy.last()[0]);}
 inline ui::SubscriptionCommand command(const QSignalSpy& catalogs,ui::SubscriptionAction action=ui::SubscriptionAction::MarkUnread,quint64 offset=1){const auto c=catalog(catalogs);w::require(c&&!c->sources.empty(),"Actual automatic catalog missing");return {{c->key.session,c->key.page,c->key.request+offset,c->generation,c->sources.front().key,action},{Key},std::make_shared<std::stop_source>(),{}};}
 inline bool notice(const QSignalSpy& notices,const QString& fragment){for(const auto& row:notices){if(row.at(0).toString().contains(fragment)){return true;}}return false;}

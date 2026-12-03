@@ -19,6 +19,7 @@ S sourceError(SavedRssSourceError e){switch(e){case SavedRssSourceError::WrongWo
 }
 struct SavedSubscriptionService::Impl {
   std::shared_ptr<const storage::ProfileLease> lease;std::filesystem::path profile;std::uint64_t session=0;std::thread::id worker=std::this_thread::get_id();SubscriptionServiceMode mode=SubscriptionServiceMode::ReadOnlyPreview;SubscriptionFetchFactory factory,automaticFactory;bool automaticEnabled=false;
+  SubscriptionCheckRouting routing=SubscriptionCheckRouting::Default;
   std::optional<SavedSubscriptionSourceSnapshot> source;std::unique_ptr<RssHttpFetch> fetch;std::shared_ptr<std::stop_source> stop;
   using Callback=std::stop_callback<std::function<void()>>;std::unique_ptr<Callback> receiver;
   struct Failure {std::int64_t time=0;unsigned count=0;};std::map<std::string,Failure> failures;
@@ -35,10 +36,25 @@ struct SavedSubscriptionService::Impl {
 };
 SavedSubscriptionService::SavedSubscriptionService(std::unique_ptr<Impl> value):impl_(std::move(value)){}
 SavedSubscriptionService::~SavedSubscriptionService(){cancel();if(impl_){impl_->retire();impl_->lease.reset();}}
-std::expected<std::unique_ptr<SavedSubscriptionService>,S> SavedSubscriptionService::open(const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,SubscriptionServiceMode mode,SubscriptionFetchFactory factory){return openImpl(lease,std::move(profile),session,mode,std::move(factory),{},Purpose::ManualOnly);}
-std::expected<std::unique_ptr<SavedSubscriptionService>,S> SavedSubscriptionService::openAutomatic(const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,SubscriptionServiceMode mode,SubscriptionFetchFactory factory,SubscriptionFetchFactory automaticFactory){return openImpl(lease,std::move(profile),session,mode,std::move(factory),std::move(automaticFactory),Purpose::Automatic);}
-std::expected<std::unique_ptr<SavedSubscriptionService>,S> SavedSubscriptionService::openImpl(const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,SubscriptionServiceMode mode,SubscriptionFetchFactory factory,SubscriptionFetchFactory automaticFactory,Purpose purpose){try{
+std::expected<std::unique_ptr<SavedSubscriptionService>,S> SavedSubscriptionService::open(
+    const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,
+    SubscriptionServiceMode mode,SubscriptionFetchFactory factory){
+  return openImpl(lease,std::move(profile),session,mode,std::move(factory),{},Purpose::ManualOnly,
+      SubscriptionCheckRouting::Default);
+}
+std::expected<std::unique_ptr<SavedSubscriptionService>,S> SavedSubscriptionService::openAutomatic(
+    const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,
+    SubscriptionServiceMode mode,SubscriptionFetchFactory factory,SubscriptionFetchFactory automaticFactory,
+    SubscriptionCheckRouting routing){
+  return openImpl(lease,std::move(profile),session,mode,std::move(factory),std::move(automaticFactory),
+      Purpose::Automatic,routing);
+}
+std::expected<std::unique_ptr<SavedSubscriptionService>,S> SavedSubscriptionService::openImpl(
+    const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,
+    SubscriptionServiceMode mode,SubscriptionFetchFactory factory,SubscriptionFetchFactory automaticFactory,
+    Purpose purpose,SubscriptionCheckRouting routing){try{
   if(!session||!profile_files::directory(lease,profile)){return std::unexpected(S::Source);}auto retained=lease.retain();if(!retained){return std::unexpected(S::Source);}auto value=std::make_unique<Impl>();value->lease=*retained;value->profile=std::move(profile);value->session=session;value->mode=mode;value->factory=std::move(factory);value->automaticFactory=std::move(automaticFactory);value->automaticEnabled=purpose==Purpose::Automatic;
+  value->routing=routing;
   if(mode==SubscriptionServiceMode::Normal){auto recovered=detail::recoverSubscriptionWrite(lease,value->profile);if(!recovered){return std::unexpected(S::PendingWrite);}}
   return std::unique_ptr<SavedSubscriptionService>(new SavedSubscriptionService(std::move(value)));
 }catch(const std::bad_alloc&){return std::unexpected(S::Memory);}}
@@ -60,9 +76,36 @@ std::expected<SubscriptionResults,S> SavedSubscriptionService::results(const sto
 std::expected<void,S> SavedSubscriptionService::check(const storage::ProfileLease& caller,std::uint64_t session,SavedSubscriptionSelector selected,std::stop_token receiver){return beginCheck(caller,session,std::move(selected),receiver,true);}
 std::expected<void,S> SavedSubscriptionService::beginCheck(const storage::ProfileLease& caller,std::uint64_t session,SavedSubscriptionSelector selected,std::stop_token receiver,bool manual){try{
   auto valid=impl_->guard(caller,session);if(!valid){return valid;}if(impl_->mode!=SubscriptionServiceMode::Normal){return std::unexpected(S::Unsupported);}if(receiver.stop_requested()){return std::unexpected(S::Cancelled);}if(!impl_->failures.contains(selected.shortId)&&impl_->failures.size()>=4096){return std::unexpected(S::Limit);}if(impl_->fetch){return std::unexpected(S::Busy);}
-  auto source=readSnapshot(caller,session,selected);if(!source){return std::unexpected(sourceError(source.error()));}if(!manual){const auto& policy=source->metadata();const auto now=wallNow();if(!policy.subscribed||!policy.enabled||subscriptionNextScan(policy.lastScan,policy.intervalOverride,policy.intervalMinutes,policy.defaultCheckMinutes,now)>now){return std::unexpected(S::Busy);}}auto allowed=impl_->rateAllowed(caller,*source,manual);if(!allowed){return std::unexpected(allowed.error());}if(!*allowed){return std::unexpected(S::Busy);}
-  const bool automatic=source->automaticPolicy()!=nullptr;auto stopped=std::make_shared<std::stop_source>();std::unique_ptr<RssHttpFetch> fetch;const auto& factory=automatic?impl_->automaticFactory:impl_->factory;if(factory){fetch=factory(caller,impl_->profile,session,source->description().selected,stopped->get_token());}else{auto opened=automatic?RssHttpFetch::openAutomaticSubscriptionOneShot(caller,impl_->profile,session,source->description().selected,stopped->get_token()):RssHttpFetch::openSubscriptionOneShot(caller,impl_->profile,session,source->description().selected,stopped->get_token());if(opened){fetch=std::move(*opened);}else if(opened.error()==RssFetchError::Busy){return std::unexpected(S::Busy);}}
-  if(!fetch){return std::unexpected(S::Source);}const auto state=fetch->observation();if(!(automatic?fetch->matchesAutomaticSubscriptionSource(caller,impl_->profile,session,source->description().selected,stopped->get_token()):fetch->matchesSubscriptionSource(caller,impl_->profile,session,source->description().selected,stopped->get_token()))||state.phase!=RssFetchPhase::BeforeDNS||state.gets||state.resolverSubmissions||state.failure||receiver.stop_requested()||!source->current(caller,session)){fetch->requestCancel();fetch->close();return std::unexpected(receiver.stop_requested()?S::Cancelled:S::Source);}
+  auto source=readSnapshot(caller,session,selected);
+  if(!source){return std::unexpected(sourceError(source.error()));}
+  if(impl_->routing==SubscriptionCheckRouting::I2pOnly&&!source->description().i2pProxy){
+    return std::unexpected(S::Unsupported);
+  }
+  if(!manual){const auto& policy=source->metadata();const auto now=wallNow();if(!policy.subscribed||!policy.enabled||subscriptionNextScan(policy.lastScan,policy.intervalOverride,policy.intervalMinutes,policy.defaultCheckMinutes,now)>now){return std::unexpected(S::Busy);}}
+  auto allowed=impl_->rateAllowed(caller,*source,manual);if(!allowed){return std::unexpected(allowed.error());}if(!*allowed){return std::unexpected(S::Busy);}
+  const bool automatic=source->automaticPolicy()!=nullptr;
+  const bool mixed=impl_->routing==SubscriptionCheckRouting::MixedDefaults;
+  auto stopped=std::make_shared<std::stop_source>();
+  const auto token=stopped->get_token();
+  std::unique_ptr<RssHttpFetch> fetch;
+  const auto& factory=automatic?impl_->automaticFactory:impl_->factory;
+  if(factory){
+    fetch=factory(caller,impl_->profile,session,source->description().selected,token);
+  }else{
+    const auto open=automatic?RssHttpFetch::openAutomaticSubscriptionOneShot:RssHttpFetch::openSubscriptionOneShot;
+    auto opened=open(caller,impl_->profile,session,source->description().selected,token,mixed);
+    if(!opened){return std::unexpected(opened.error()==RssFetchError::Busy?S::Busy:S::Source);}
+    fetch=std::move(*opened);
+  }
+  if(!fetch){return std::unexpected(S::Source);}
+  const auto state=fetch->observation();
+  const auto matches=automatic?&RssHttpFetch::matchesAutomaticSubscriptionSource:&RssHttpFetch::matchesSubscriptionSource;
+  if(!((*fetch).*matches)(caller,impl_->profile,session,source->description().selected,token,mixed)
+      ||state.phase!=RssFetchPhase::BeforeDNS||state.gets||state.resolverSubmissions||state.failure
+      ||receiver.stop_requested()||!source->current(caller,session)){
+    fetch->requestCancel();fetch->close();
+    return std::unexpected(receiver.stop_requested()?S::Cancelled:S::Source);
+  }
   impl_->source.emplace(std::move(*source));impl_->stop=std::move(stopped);impl_->fetch=std::move(fetch);impl_->receiver=std::make_unique<Impl::Callback>(receiver,[weak=std::weak_ptr<std::stop_source>(impl_->stop)]{if(const auto stop=weak.lock()){stop->request_stop();}});return {};
 }catch(const std::bad_alloc&){impl_->retire();return std::unexpected(S::Memory);}}
 std::expected<void,S> SavedSubscriptionService::changeResultState(const storage::ProfileLease& caller,std::uint64_t session,SavedSubscriptionSelector selected,const std::vector<std::string>& keys,SubscriptionResultAction action,std::vector<SavedSubscriptionResultSelector>* hints){

@@ -59,16 +59,34 @@ private slots:
   }
 
   void actualEmbeddedAndCatalogSourcesChooseOnlyTheirOwnLiteralGet_data(){
-    QTest::addColumn<bool>("catalog");QTest::newRow("embedded-with-no-metasearch-file")<<false;QTest::newRow("actual-catalog-precedes-embedded")<<true;
+    QTest::addColumn<bool>("catalog");
+    QTest::addColumn<bool>("mixed");
+    QTest::newRow("embedded-with-no-metasearch-file")<<false<<false;
+    QTest::newRow("actual-catalog-precedes-embedded")<<true<<false;
+    QTest::newRow("embedded-with-mixed-defaults")<<false<<true;
+    QTest::newRow("catalog-with-mixed-defaults")<<true<<true;
   }
   void actualEmbeddedAndCatalogSourcesChooseOnlyTheirOwnLiteralGet(){
-    QFETCH(bool,catalog);wire::Server embedded,selected;f::Profile source(embedded.url());
+    QFETCH(bool,catalog);QFETCH(bool,mixed);
+    wire::Server embedded,selected;f::Profile source(embedded.url());
     if(catalog){source.catalog(selected.url("/catalog/feed.xml?literal=1"));}else{QVERIFY(!QFile::exists(source.path+"/metasearch.config"));}
+    if(mixed){
+      wire::write(source.path+"/biglybt.config",f::dictionary({
+          {"Network Selection Default.Public","i1e"},{"Network Selection Default.I2P","i1e"}}));
+      auto denied=open(source,source.endpoint());
+      QVERIFY(!denied);
+      QCOMPARE(denied.error(),Error::UnsupportedRoute);
+      QCOMPARE(embedded.connections,0);
+      QCOMPARE(selected.connections,0);
+    }
     {
       auto real=s::SavedSubscriptionSourceSnapshot::read(*source.lease,source.path.toStdString(),session,source.selector());QVERIFY(real);
       QCOMPARE(real->description().embeddedEngine,!catalog);QVERIFY(real->description().selected==source.selector());
     }
-    const auto before=source.sourceBytes();auto made=open(source,source.endpoint());QVERIFY(made);auto owner=std::move(*made);Pump pump{*owner,source};
+    const auto before=source.sourceBytes();
+    auto made=Fetch::openSubscriptionFixture(*source.lease,source.path.toStdString(),session,source.selector(),
+        source.endpoint(),{},mixed);
+    QVERIFY(made);auto owner=std::move(*made);Pump pump{*owner,source};
     QTRY_VERIFY_WITH_TIMEOUT(!pump.step()||pump.completion,10000);QVERIFY(!pump.failure&&pump.completion);
     QCOMPARE(embedded.requests.size(),qsizetype{catalog?0:1});QCOMPARE(selected.requests.size(),qsizetype{catalog?1:0});
     const auto& request=catalog?selected.requests.front():embedded.requests.front();
