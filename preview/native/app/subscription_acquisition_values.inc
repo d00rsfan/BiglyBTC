@@ -25,7 +25,53 @@ struct AssociationReadValues {std::string association,results,finalConfiguration
 std::string applyAssociation(std::string configuration,std::size_t index,const std::string& list){auto root=document(std::move(configuration),4*1024*1024);const auto* rows=root.find("subs");require(rows&&rows->type==core::Node::Type::List&&index<rows->children.size(),storage::ErrorCode::InvalidFormat,"Acquisition subscription list changed");const auto& selected=rows->children[index];auto row=document(root.originalBytes().substr(selected.begin,selected.end-selected.begin),4*1024*1024);require(bool(row.replaceValue("assoc",list)),storage::ErrorCode::InvalidFormat,"Cannot prepare association values");std::string values="l";for(std::size_t i=0;i<rows->children.size();++i){const auto& value=rows->children[i];values+=i==index?row.serialize():root.originalBytes().substr(value.begin,value.end-value.begin);}values+='e';require(bool(root.replaceValue("subs",values)),storage::ErrorCode::InvalidFormat,"Cannot prepare subscription values");return root.serialize();}
 AssociationReadValues associationRead(std::string configuration,std::string results,const search::SavedSubscriptionResultSelector& selected,const core::TorrentHash& hash,std::int64_t when,search::SubscriptionIndexPurpose purpose=search::SubscriptionIndexPurpose::Manual){auto index=search::parseSubscriptionIndex(configuration,purpose);auto prior=search::parseSubscriptionResults(std::move(results));require(index&&prior&&selected.subscription.sourceIndex<index->rows.size()&&index->rows[selected.subscription.sourceIndex].selected==selected.subscription&&!index->rows[selected.subscription.sourceIndex].issue&&hash.bytes().size()==20,storage::ErrorCode::InvalidFormat,"Acquisition before values invalid");const auto found=std::ranges::find(prior->rows,selected.resultKey,&search::SubscriptionResultValue::key);require(found!=prior->rows.end()&&!found->read&&!found->deleted,storage::ErrorCode::Conflict,"Acquisition result no longer unread");const auto* rows=index->source->find("subs");const auto& selectedRow=rows->children[selected.subscription.sourceIndex];auto associations=search::detail::parseSubscriptionAssociations(index->source->originalBytes().substr(selectedRow.begin,selectedRow.end-selectedRow.begin));require(bool(associations),storage::ErrorCode::InvalidFormat,"Association values malformed");search::detail::SubscriptionAssociationHash full{};std::copy(hash.bytes().begin(),hash.bytes().end(),full.begin());auto added=search::detail::planSubscriptionAssociationValue(*associations,full,when);require(bool(added),storage::ErrorCode::Unsupported,"Association eviction is unsupported");auto read=search::changeSubscriptionResultState(*index,selected.subscription.sourceIndex,*prior,{selected.resultKey},true,false,when);require(bool(read),storage::ErrorCode::Conflict,"Cannot prepare result read values");return {applyAssociation(configuration,selected.subscription.sourceIndex,added->encodedList),std::move(read->results),applyAssociation(std::move(read->configuration),selected.subscription.sourceIndex,added->encodedList),added->changed};}
 
-storage::FixedSubscriptionDownloadPreparation frozenPreparation(const core::Node& source,
+bool requiresExistingTagMember(const core::Node& source,const core::Node& metadata,
+    const core::TorrentHash& hash){
+  const auto* configured=metadata.find("tag");
+  const auto* disabled=source.find("tag_manager_disabled");
+  const auto* files=source.find("tag_files");
+  if(configured){require(configured->type==core::Node::Type::Integer,storage::ErrorCode::InvalidFormat,
+      "Subscription tag UID is malformed");}
+  if(!configured||configured->integer<0){
+    require(!disabled&&!files,storage::ErrorCode::Conflict,"Unexpected frozen subscription tag source");
+    return false;
+  }
+  if(disabled){
+    require(!files&&disabled->type==core::Node::Type::Integer&&disabled->integer==1,
+        storage::ErrorCode::Conflict,"Invalid disabled subscription tag source");
+    return false;
+  }
+  const auto uid=static_cast<std::uint64_t>(configured->integer);
+  require((uid>>32)==3U&&files&&files->type==core::Node::Type::Dictionary&&files->children.size()==6U,
+      storage::ErrorCode::Conflict,"Missing frozen manual subscription tag source");
+  const auto* primary=files->find("tag.config");
+  const auto* backup=files->find("tag.config.bak");
+  const auto absent=[](const core::Node* node){return node&&node->type==core::Node::Type::Integer&&node->integer==0;};
+  const auto present=[](const core::Node* node){return node&&node->type==core::Node::Type::Dictionary&&node->children.size()==4U;};
+  require((present(primary)||absent(primary))&&(present(backup)||absent(backup))&&
+      (present(primary)||absent(backup))&&absent(files->find("tag.config.saving")),
+      storage::ErrorCode::Conflict,"Invalid frozen subscription tag files");
+  if(!present(primary)){return false;}
+  auto saved=core::readSavedDownloadTags(field(*primary,"bytes"));
+  require(bool(saved),storage::ErrorCode::InvalidFormat,"Saved manual tags are malformed");
+  const auto id=static_cast<std::uint32_t>(uid);
+  const auto matchesId=[id](const auto& row){
+    return row.id&&static_cast<std::uint32_t>(*row.id)==id;
+  };
+  const auto tag=std::ranges::find_if(saved->tags,matchesId);
+  if(tag==saved->tags.end()){return false;}
+  require(tag->uid==configured->integer&&!tag->membersMalformed&&std::ranges::count_if(saved->tags,matchesId)==1,
+      storage::ErrorCode::Conflict,"Subscription tag cannot be resolved unambiguously");
+  require(std::ranges::find(tag->uniqueHashes,hash)!=tag->uniqueHashes.end(),
+      storage::ErrorCode::Unsupported,"Assigning a new manual subscription tag is unsupported");
+  return true;
+}
+
+struct FrozenPreparation {
+  storage::FixedSubscriptionDownloadPreparation download;
+  bool requiresExistingTagMember=false;
+};
+FrozenPreparation frozenPreparation(const core::Node& source,
     const search::SavedSubscriptionResultSelector& selected,const core::TorrentHash& hash,
     search::SubscriptionIndexPurpose purpose,search::detail::SubscriptionRawScrapeCounts counts){
   auto index=search::parseSubscriptionIndex(field(source,"configuration"),purpose);
@@ -33,6 +79,7 @@ storage::FixedSubscriptionDownloadPreparation frozenPreparation(const core::Node
   require(index&&position<index->rows.size()&&index->rows[position].selected==selected.subscription&&
       !index->rows[position].issue&&hash.bytes().size()==20,storage::ErrorCode::Conflict,"Acquisition association source invalid");
   const auto& row=index->source->find("subs")->children[position];
+  const auto requiresExistingMember=requiresExistingTagMember(source,row,hash);
   auto values=search::detail::parseSubscriptionAssociations(index->source->originalBytes().substr(row.begin,row.end-row.begin));
   require(bool(values),storage::ErrorCode::InvalidFormat,"Acquisition association values malformed");
   search::detail::SubscriptionAssociationHash actual{};
@@ -59,6 +106,6 @@ storage::FixedSubscriptionDownloadPreparation frozenPreparation(const core::Node
     category.emplace(storage::SubscriptionCategoryPreparation{*metadata.category,
         present(primary)?field(*primary,"bytes"):std::string("de")});
   }
-  return {selected.subscription.shortId,capacity!=search::detail::SubscriptionAssociationCapacity::AlreadyPresent,
-      std::move(counts),metadata.downloadNetwork,std::move(category)};
+  return {{selected.subscription.shortId,capacity!=search::detail::SubscriptionAssociationCapacity::AlreadyPresent,
+      std::move(counts),metadata.downloadNetwork,std::move(category)},requiresExistingMember};
 }

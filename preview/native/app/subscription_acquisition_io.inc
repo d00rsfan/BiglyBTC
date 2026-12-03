@@ -199,8 +199,9 @@ bool staticBindings(StateHandle root, StateHandle child, const core::Node& sourc
   };
   require(labels(), storage::ErrorCode::Conflict, "Acquisition directory labels changed");
   const auto* categories=source.find("category_files");
+  const auto* tags=source.find("tag_files");
   const bool unchanged=frozenFilesCurrent(root,source.find("roots"))&&frozenFilesCurrent(child,source.find("children"))
-      &&(!categories||frozenFilesCurrent(root,categories));
+      &&(!categories||frozenFilesCurrent(root,categories))&&(!tags||frozenFilesCurrent(root,tags));
   require(labels(), storage::ErrorCode::Conflict, "Acquisition directory labels changed");
   return unchanged;
 }

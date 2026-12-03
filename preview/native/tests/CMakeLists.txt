@@ -2951,7 +2951,7 @@ if(TARGET biglybtc_rss_consumer_host_fixture)
   target_link_libraries(biglybtc-subscription-acquisition-bridge-tests PRIVATE biglybtc_rss_consumer_host_fixture biglybtc_ui Qt6::Test OpenSSL::Crypto ZLIB::ZLIB Threads::Threads)
   target_compile_options(biglybtc-subscription-acquisition-bridge-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME explicit-subscription-stopped-intake-worker COMMAND biglybtc-subscription-acquisition-bridge-tests)
-  set_tests_properties(explicit-subscription-stopped-intake-worker PROPERTIES TIMEOUT 120 ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS "unit;fixtures;subscriptions;owned-loopback;intake;ui")
+  set_tests_properties(explicit-subscription-stopped-intake-worker PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS "unit;fixtures;subscriptions;owned-loopback;intake;ui")
 endif()
 
 

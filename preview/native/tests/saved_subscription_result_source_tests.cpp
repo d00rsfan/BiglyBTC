@@ -23,12 +23,52 @@ private slots:
    QFETCH(QByteArray,raw);QFETCH(QString,chosen);const auto object=QJsonDocument::fromJson(raw).object();f::Profile area(object,{{"min_size",qint64{0}},{"min_seeds",qint64{0}},{"min_peers",qint64{0}}});const auto before=area.sourceBytes();auto source=s::SavedSubscriptionResultSnapshot::read(*area.lease,area.path.toStdString(),71,area.resultSelector());
    if(chosen.isEmpty()){QVERIFY(!source);QCOMPARE(source.error(),s::SavedRssSourceError::Unsupported);}else{QVERIFY(source);QCOMPARE(QString::fromStdString(source->description().literalGetUrl),chosen);QCOMPARE(source->description().result.size,std::int64_t{0});QCOMPARE(source->description().result.seeds,std::int32_t{0});QCOMPARE(source->description().result.peers,std::int32_t{0});QVERIFY(!source->description().result.initialScrapeCache);QCOMPARE(source->description().referer,std::optional{std::string("http://feeds.example.org")});QVERIFY(source->current(*area.lease,71));}QVERIFY(area.sourceBytes()==before);
  }
- void actualRefererModeReadFlagAndPreparationPolicyStayBound_data(){QTest::addColumn<int>("policy");QTest::newRow("explicit-referer-off")<<0;QTest::newRow("read-result")<<1;QTest::newRow("category")<<2;QTest::newRow("tag")<<3;QTest::newRow("explicit-public-network")<<4;QTest::newRow("saved-custom-browser-headers")<<5;QTest::newRow("empty-network")<<6;QTest::newRow("explicit-i2p-network")<<7;}
+ void actualRefererModeReadFlagAndPreparationPolicyStayBound_data(){
+   QTest::addColumn<int>("policy");
+   QTest::newRow("explicit-referer-off")<<0;
+   QTest::newRow("read-result")<<1;
+   QTest::newRow("category")<<2;
+   QTest::newRow("integer-tag-uid")<<3;
+   QTest::newRow("explicit-public-network")<<4;
+   QTest::newRow("saved-custom-browser-headers")<<5;
+   QTest::newRow("empty-network")<<6;
+   QTest::newRow("explicit-i2p-network")<<7;
+   QTest::newRow("malformed-tag-uid")<<8;
+ }
  void actualRefererModeReadFlagAndPreparationPolicyStayBound(){
-   QFETCH(int,policy);const QJsonObject row{{"n","A"},{"dl","https://files.example.org/owned.torrent"}};f::Profile area(row,{},policy!=0);
-   if(policy==1){area.save(row,true);}if(policy>=2&&policy!=5){auto metadata=core::Document::parse(area.metadataRow.toStdString());QVERIFY(metadata);if(policy==2){QVERIFY(metadata->replaceValue("cat","5:video"));}else if(policy==3){QVERIFY(metadata->replaceValue("tag","i7e"));}else{auto encoded=core::encodeValue(*metadata->find("history"));QVERIFY(encoded);auto history=core::Document::parse(*encoded);QVERIFY(history);QVERIFY(history->replaceValue("nets",policy==4?"6:Public":policy==6?"0:":"3:I2P"));QVERIFY(metadata->replaceValue("history",history->serialize()));}area.metadataRow=QByteArray::fromStdString(metadata->serialize());area.configuration=subscription_http_fixture::dictionary({{"subs","l"+area.metadataRow+"e"}});rss_fixture::write(area.path+"/subscriptions.config",area.configuration);}
+   QFETCH(int,policy);
+   const QJsonObject row{{"n","A"},{"dl","https://files.example.org/owned.torrent"}};
+   f::Profile area(row,{},policy!=0);
+   if(policy==1){area.save(row,true);}
+   if(policy>=2&&policy!=5){
+     auto metadata=core::Document::parse(area.metadataRow.toStdString());
+     QVERIFY(metadata);
+     if(policy==2){QVERIFY(metadata->replaceValue("cat","5:video"));}
+     else if(policy==3||policy==8){
+       QVERIFY(metadata->replaceValue("tag",policy==3?"i12884901895e":"1:7"));
+     }else{
+       auto encoded=core::encodeValue(*metadata->find("history"));
+       QVERIFY(encoded);
+       auto history=core::Document::parse(*encoded);
+       QVERIFY(history);
+       QVERIFY(history->replaceValue("nets",policy==4?"6:Public":policy==6?"0:":"3:I2P"));
+       QVERIFY(metadata->replaceValue("history",history->serialize()));
+     }
+     area.metadataRow=QByteArray::fromStdString(metadata->serialize());
+     area.configuration=subscription_http_fixture::dictionary({{"subs","l"+area.metadataRow+"e"}});
+     rss_fixture::write(area.path+"/subscriptions.config",area.configuration);
+   }
    if(policy==5){rss_fixture::write(area.path+"/biglybt.config",subscription_http_fixture::dictionary({{"metasearch.web.last.headers",rss_fixture::b("WC1UZXN0OiBvd25lZA==")}}));}
-   const auto before=area.sourceBytes();auto source=s::SavedSubscriptionResultSnapshot::read(*area.lease,area.path.toStdString(),72,area.resultSelector());if(policy==0||policy==4){QVERIFY(source);QCOMPARE(source->description().referer.has_value(),policy==4);}else{QVERIFY(!source);QCOMPARE(source.error(),s::SavedRssSourceError::Unsupported);}QVERIFY(area.sourceBytes()==before);
+   const auto before=area.sourceBytes();
+   auto source=s::SavedSubscriptionResultSnapshot::read(*area.lease,area.path.toStdString(),72,area.resultSelector());
+   if(policy==0||policy==2||policy==3||policy==4){
+     QVERIFY(source);
+     QCOMPARE(source->description().referer.has_value(),policy!=0);
+   }else{
+     QVERIFY(!source);
+     QCOMPARE(source.error(),policy==8?s::SavedRssSourceError::Malformed:s::SavedRssSourceError::Unsupported);
+   }
+   QVERIFY(area.sourceBytes()==before);
  }
  void explicitI2pBindsTheSavedResultProxy_data(){
    QTest::addColumn<QString>("link");QTest::addColumn<bool>("proxyConfigured");QTest::addColumn<bool>("accepted");

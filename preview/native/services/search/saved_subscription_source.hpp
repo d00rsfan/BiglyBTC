@@ -67,7 +67,8 @@ private:
   const SubscriptionResults& results()const noexcept;
   const core::Node& selectedSourceRow()const noexcept;
   std::string_view selectedSourceBytes()const noexcept;
-  std::expected<std::string,SavedRssSourceError> freezeAcquisitionSource(const storage::ProfileLease&,std::uint64_t)const;
+  std::expected<std::string,SavedRssSourceError> freezeAcquisitionSource(
+      const storage::ProfileLease&,std::uint64_t,std::optional<bool> tagManagerEnabled)const;
   const SubscriptionNumericFilter* numericFilter()const noexcept;
   const SubscriptionLiteralFilter* literalFilter()const noexcept;
   static std::expected<RssContext,SavedRssSourceError> resultUrlContext(std::string_view,bool allowI2p);

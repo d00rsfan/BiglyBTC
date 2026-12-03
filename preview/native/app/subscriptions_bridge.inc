@@ -106,7 +106,9 @@ bool SessionBridge::subscriptionCommand(ui::SubscriptionCommand command){
           return chosen(lease,path,session,subscription_bridge_detail::key(target.subscription),QByteArray::fromStdString(target.resultKey),token);};}
         auto opened=SavedSubscriptionAcquisition::begin(host_->lease,profile,command.key.session,
             {selected,command.resultKeys.front().toStdString()},platform::pathFromUtf8(command.destination.toStdString()),
-            command.receiver->get_token(),host_->i2pOptions.has_value(),std::move(factory),
+            command.receiver->get_token(),host_->i2pOptions.has_value(),
+            host_->tagManagerAtOpen?std::optional{host_->tagManagerAtOpen->enabled()}:std::nullopt,
+            std::move(factory),
             [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash,true);});
         if(!opened){packet->message=text(opened.error().message);}else{
           host_->subscriptionAcquisition=std::move(*opened);host_->acquisitionCommand=command;host_->acquisitionCommitted=receipt;
@@ -222,7 +224,9 @@ void SessionBridge::pollAutomaticSubscriptionQueue(){
   if(automaticSubscriptionAcquisitionFactory_){factory=[chosen=automaticSubscriptionAcquisitionFactory_](const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,const search::SavedSubscriptionResultSelector& target,std::stop_token stop){return chosen(lease,path,session,subscription_bridge_detail::key(target.subscription),QByteArray::fromStdString(target.resultKey),stop);};}
   auto opened=ec?std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error>{std::unexpected(storage::Error{storage::ErrorCode::UnsafePath,"Automatic profile path changed"})}
       :SavedSubscriptionAcquisition::beginAutomatic(host_->lease,profile,host_->columnLayoutSession,
-          selected,host_->automaticReceiver->get_token(),host_->i2pOptions.has_value(),std::move(factory),
+          selected,host_->automaticReceiver->get_token(),host_->i2pOptions.has_value(),
+          host_->tagManagerAtOpen?std::optional{host_->tagManagerAtOpen->enabled()}:std::nullopt,
+          std::move(factory),
           [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash,true);});
   if(!opened){host_->automaticCandidateKeys.erase(selected.subscription.shortId+selected.resultKey);host_->automaticCandidate.reset();automaticSubscriptionCancellation_.store({});host_->automaticReceiver.reset();automaticSubscriptionNotice(tr("Automatic subscription addition refused; the result stays unread. ")+text(opened.error().message));return;}
   host_->subscriptionAcquisition=std::move(*opened);automaticSubscriptionNotice(tr("Fetching an unread automatic subscription result…"));

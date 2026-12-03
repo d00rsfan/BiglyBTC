@@ -771,12 +771,32 @@ const core::Node& SavedSubscriptionSourceSnapshot::selectedSourceRow()const noex
 std::string_view SavedSubscriptionSourceSnapshot::selectedSourceBytes()const noexcept{const auto& row=selectedSourceRow();return std::string_view(impl_->index.source->originalBytes()).substr(row.begin,row.end-row.begin);}
 const SubscriptionNumericFilter* SavedSubscriptionSourceSnapshot::numericFilter()const noexcept{return impl_->numericFilter.get();}
 const SubscriptionLiteralFilter* SavedSubscriptionSourceSnapshot::literalFilter()const noexcept{return impl_->literalFilter.get();}
-std::expected<std::string,E> SavedSubscriptionSourceSnapshot::freezeAcquisitionSource(const storage::ProfileLease& caller,std::uint64_t session)const{try{
+std::expected<std::string,E> SavedSubscriptionSourceSnapshot::freezeAcquisitionSource(
+    const storage::ProfileLease& caller,std::uint64_t session,std::optional<bool> tagManagerEnabled)const{try{
   if(!impl_||impl_->worker!=std::this_thread::get_id()){return std::unexpected(E::WrongWorker);}if(session!=impl_->session||!caller.sharesOwnership(*impl_->lease)){return std::unexpected(E::Lease);}auto access=caller.sourceAccess();if(!access||!access->observationsAllowed()){return std::unexpected(E::SourceChanged);}auto stable=impl_->stable(caller);if(!stable){return std::unexpected(stable.error());}
   const auto entry=[&](const File& file){return file.present?bDictionary({{"bytes",bString(file.bytes)},{"stamp",bString(profile_files::stamp(*file.witness.stamp))}}):std::string("i0e");};std::map<std::string,std::string> roots,children;
   for(const auto& file:impl_->rootFiles){if(!file.name.starts_with("subscriptions.config")){roots[file.name]=entry(file);}}
   for(const auto& file:impl_->subFiles){if(!file.name.starts_with(impl_->resultsName)){children[file.name]=entry(file);}}
   std::map<std::string,std::string> fields{{"schema",bString("BiglyBTC.Subscription.Acquisition.Source.V1")},{"profile",bString(platform::pathToUtf8(impl_->profile))},{"root_scope",bString(profile_files::scope(impl_->directoryIdentity))},{"subs_scope",bString(profile_files::scope(impl_->subsIdentity))},{"roots",bDictionary(roots)},{"children",bDictionary(children)}};
+  if(const auto* tag=selectedSourceRow().find("tag");tag&&tag->type==core::Node::Type::Integer&&tag->integer>=0){
+    if(!tagManagerEnabled){return std::unexpected(E::SourceChanged);}
+    if(!*tagManagerEnabled){
+      fields["tag_manager_disabled"]="i1e";
+    }else{
+      if((static_cast<std::uint64_t>(tag->integer)>>32)!=3U){return std::unexpected(E::Unsupported);}
+      std::map<std::string,std::string> tags;
+      for(const auto* name:{"tag.config","tag.config.bak","tag.config.saving"}){
+        auto file=profile_files::named(caller.directoryHandle(),name,4*1024*1024);
+        if(!file){return std::unexpected(file.error());}
+        tags[name]=entry(*file);
+      }
+      if(tags.at("tag.config.saving")!="i0e"||
+          (tags.at("tag.config")=="i0e"&&tags.at("tag.config.bak")!="i0e")){
+        return std::unexpected(E::SourceChanged);
+      }
+      fields["tag_files"]=bDictionary(tags);
+    }
+  }
   if(metadata().category){
     std::map<std::string,std::string> definitions;
     for(const auto* name:{"categories.config","categories.config.bak","categories.config.new","categories.config.saving"}){

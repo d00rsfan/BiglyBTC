@@ -11,6 +11,7 @@
 #include "subscription_rss_http_fixture.hpp"
 #include "biglybtc/library.hpp"
 #include "biglybtc/saved_download_history.hpp"
+#include "biglybtc/saved_download_tag_edits.hpp"
 #include <QAction>
 #include <QApplication>
 #include <QCryptographicHash>
@@ -292,6 +293,92 @@ private slots:
 #if BIGLYBTC_HOST_I2P_OWNER
   QTest::newRow("active-private-owner")<<QString{}<<true;
 #endif
+ }
+ void subscriptionTagLookupUsesSavedUidAndMembership_data(){
+  QTest::addColumn<int>("mode");
+  QTest::newRow("missing-tag-file")<<0;
+  QTest::newRow("missing-tag-id")<<1;
+  QTest::newRow("existing-member")<<2;
+  QTest::newRow("new-member-needs-owner")<<3;
+  QTest::newRow("disabled-tag-manager")<<4;
+  QTest::newRow("different-tag-type-same-id")<<5;
+  QTest::newRow("tag-write-in-progress")<<6;
+  QTest::newRow("saved-member-without-download")<<7;
+ }
+ void subscriptionTagLookupUsesSavedUidAndMembership(){
+  QFETCH(int,mode);
+  w::Server server;server.body=metainfo();
+  f::Profile area(server.url());
+  prepare(area,server.url("/owned.torrent"));
+  const auto save=destination(area);
+  const auto uid=(std::int64_t{mode==5?2:3}<<32)|7;
+  f::configureTag(area,uid);
+  if(mode==4){
+    auto lease=storage::ProfileLease::acquire(area.path.toStdString());
+    QVERIFY(lease);
+    auto settings=storage::ConfigFile::load(*lease,"biglybt.config");
+    QVERIFY(settings&&settings->document().replaceValue("tagmanager.enable","i0e")&&settings->save(*lease));
+  }
+  const auto tagPath=area.path+"/tag.config";
+  QByteArray tags;
+  if(mode!=0){
+    tags=f::dictionary({{"3",f::dictionary({{mode==1?"8":"7",
+        f::dictionary({{"n",w::b("Feed tag")},{"o","le"}})}})},{"future",w::b("retain-tag")}});
+    if(mode==2||mode==7){
+      if(mode==2){(void)existingStopped(area,save,0);}
+      const auto input=area.root.filePath("tagged-input.torrent");
+      w::write(input,metainfo());
+      const auto torrent=storage::inspectTorrentIntake(input.toStdString());
+      QVERIFY(torrent);
+      const auto included=core::editSavedDownloadTags(tags.toStdString(),
+          core::SavedTagAddMember{7,torrent->hash(),123});
+      QVERIFY(included&&included->changed);
+      tags=QByteArray::fromStdString(included->value.source->originalBytes());
+    }
+    w::write(tagPath,tags);
+    w::write(tagPath+".bak","de");
+  }
+  if(mode==6){w::write(tagPath+".saving","de");}
+  const auto before=bytes(area.path+"/downloads.config");
+  const auto resultsBefore=bytes(area.resultsPath);
+
+  std::atomic<int> made{0};
+  app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made));
+  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),
+      catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),
+      notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+  const auto session=sessions.front().front().toULongLong();
+  QVERIFY(bridge.subscriptionCatalog({session,1,1}));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&catalogs.size()==1,10000);
+  QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));
+  QTRY_VERIFY2_WITH_TIMEOUT(terminal(packets),qPrintable(terminalDiagnostic(packets,made.load(),server,notices)),15000);
+  const bool accepted=mode<=2||mode==4;
+  QVERIFY2(last(packets)->state==(accepted?ui::SubscriptionState::Ready:ui::SubscriptionState::Rejected),
+      qPrintable(terminalDiagnostic(packets,made.load(),server,notices)));
+  QCOMPARE(last(packets)->committed,accepted);
+  if(accepted){
+    const auto inventory=core::Document::parse(bytes(area.path+"/downloads.config").toStdString());
+    QVERIFY(inventory);
+    const auto library=core::readLibrary(*inventory);
+    QVERIFY(library&&library->downloads.size()==1&&library->downloads.front().hash);
+  }
+  const auto results=s::parseSubscriptionResults(bytes(area.resultsPath).toStdString());
+  QVERIFY(results&&results->rows.size()==1);
+  QCOMPARE(results->rows.front().read,accepted);
+  if(!accepted||mode==2){QCOMPARE(bytes(area.path+"/downloads.config"),before);}
+  if(!accepted){QCOMPARE(bytes(area.resultsPath),resultsBefore);}
+  if(mode==0){
+    QVERIFY(!QFile::exists(tagPath));
+    QVERIFY(!QFile::exists(tagPath+".bak"));
+  }else{
+    QCOMPARE(bytes(tagPath),tags);
+    QCOMPARE(bytes(tagPath+".bak"),QByteArray("de"));
+  }
+  absentIntent(area);
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
  }
  void stoppedI2pResultUsesSavedProxyAndNetwork(){
   QFETCH(QString,existingNetwork);QFETCH(bool,privateSession);

@@ -78,12 +78,14 @@ private slots:
   QTest::newRow("manager-autostart-disabled")<<2;QTest::newRow("payload-below-minimum")<<3;
   QTest::newRow("stopped-with-global-general-pause")<<4;QTest::newRow("queued-ignores-global-auto-pause")<<5;
   QTest::newRow("hash-single-file")<<6;QTest::newRow("hash-multifile-inner-root")<<7;QTest::newRow("hash-single-existing-container")<<8;QTest::newRow("exact-preexisting-named-file-preserved")<<9;
+  QTest::newRow("missing-subscription-tag")<<10;
  }
  void changedUnreadEventUsesActualPolicyAndRealAdmission(){
   QFETCH(int,mode);a::w::Server server;server.body=a::metainfo(mode==7);a::f::Profile area(server.url(),nullptr,true);
   a::Policy policy;policy.defaultStopped=mode==1||mode==4;policy.start=mode!=2;policy.minMiB=mode==3?1:0;policy.autoPause=mode==4||mode==5;policy.hashNames=mode>=6&&mode<=8;
   if(mode==0){policy.network="Public";}
   const auto paths=a::prepare(area,server.url("/owned.torrent"),policy);const auto signedBody=a::bytes(area.bodyPath);
+  if(mode==10){a::f::configureTag(area,(std::int64_t{3}<<32)|7);}
   const auto info=core::Document::parse(server.body.toStdString());QVERIFY(info);const auto rawInfo=core::encodeValue(*info->find("info"));QVERIFY(rawInfo);const auto fullHash=QCryptographicHash::hash(QByteArray::fromStdString(*rawInfo),QCryptographicHash::Sha1);const auto suffix="_"+QString::fromLatin1(fullHash.toHex().toUpper().left(8));
   if(mode==8){QVERIFY(QDir().mkpath(paths.payload+"/Owned"+suffix));}
   struct stat preexisting{};if(mode==9){a::w::write(paths.torrents+"/Owned.torrent",server.body);QVERIFY(::lstat((paths.torrents+"/Owned.torrent").toLocal8Bit().constData(),&preexisting)==0);}
@@ -100,6 +102,7 @@ private slots:
   const auto expectedDirectory=(mode==7||mode==8)?paths.payload+"/Owned"+suffix:paths.payload;QCOMPARE(QString::fromStdString(row.saveDirectory),expectedDirectory);QCOMPARE(QString::fromStdString(*row.saveFile),(mode==6)?"Owned"+suffix:QString("Owned"));
   QCOMPARE(a::bytes(paths.torrents+"/Owned"+(policy.hashNames?suffix:QString{})+".torrent"),server.body);QCOMPARE(a::bytes(area.bodyPath),signedBody);a::noPending(area);if(mode==9){struct stat after{};QVERIFY(::lstat((paths.torrents+"/Owned.torrent").toLocal8Bit().constData(),&after)==0);QCOMPARE(after.st_dev,preexisting.st_dev);QCOMPARE(after.st_ino,preexisting.st_ino);QCOMPARE(after.st_mtim.tv_sec,preexisting.st_mtim.tv_sec);QCOMPARE(after.st_mtim.tv_nsec,preexisting.st_mtim.tv_nsec);}
   auto result=search::parseSubscriptionResults(a::bytes(area.resultsPath).toStdString());QVERIFY(result&&result->rows.size()==1&&result->rows.front().read);
+  if(mode==10){QVERIFY(!QFile::exists(area.path+"/tag.config"));}
   const auto state=core::Document::parse(a::bytes(area.path+"/active/"+QString::fromStdString(row.hash->hex())+".dat").toStdString());
   QVERIFY(state&&state->find("attributes"));
   const auto* flags=state->find("attributes")->find("flags");

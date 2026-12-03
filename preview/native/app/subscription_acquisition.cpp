@@ -7,6 +7,7 @@
 #include "subscription_values.hpp"
 #include "saved_search_profile.hpp"
 #include "original_filename_policy.hpp"
+#include "biglybtc/saved_download_tags.hpp"
 #include <QCryptographicHash>
 #include <QRandomGenerator>
 #include <QScopedValueRollback>
@@ -157,6 +158,7 @@ struct SavedSubscriptionAcquisition::Impl {
   Outcome result;RuntimeTargetCheck runtimeTargetCheck;
   bool ready=false,terminal=false,closed=false,automatic=false;
   bool privateOwnerPublication=false;
+  std::optional<bool> tagManagerEnabled;
 
   void guard(const storage::ProfileLease& caller,std::uint64_t current)const {
     require(!closed&&lease&&worker==std::this_thread::get_id()&&session==current&&current&&lease->sharesOwnership(caller),storage::ErrorCode::Conflict,"Acquisition worker, session or held profile changed");
@@ -178,9 +180,11 @@ struct SavedSubscriptionAcquisition::Impl {
           storage::ErrorCode::Conflict,"Fixed preparation does not match its storage base");
       auto rows=search::parseSubscriptionResults(field(frozen,"results"));require(rows.has_value(),storage::ErrorCode::InvalidFormat,"Frozen subscription results malformed");const auto row=std::ranges::find(rows->rows,selected.resultKey,&search::SubscriptionResultValue::key);require(row!=rows->rows.end()&&!row->read&&!row->deleted,storage::ErrorCode::Conflict,"Frozen selected result is not unread/live");
       auto raw=search::SavedSubscriptionResultSnapshot::frozenRawScrapeCounts(row->json);require(raw.has_value(),storage::ErrorCode::InvalidFormat,"Frozen saved raw scrape counts malformed");
-      const auto fixed=frozenPreparation(frozen,selected,target(),
+      const auto [fixed,requiresExistingMember]=frozenPreparation(frozen,selected,target(),
           automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
           std::move(*raw));
+      require(!requiresExistingMember||existing,storage::ErrorCode::Conflict,
+          "A saved subscription tag member has no existing download");
       const auto* preparation=plan?plan->fixedPreparation():existing->fixedPreparation();
       require(preparation&&preparation->rawShortId==fixed.rawShortId&&preparation->newAssociation==fixed.newAssociation&&
           intent->newAssociation==fixed.newAssociation&&preparation->rawCounts.seeds==fixed.rawCounts.seeds&&
@@ -338,18 +342,18 @@ SavedSubscriptionAcquisition::~SavedSubscriptionAcquisition(){if(impl_){try{(voi
 std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::begin(
     const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,
     search::SavedSubscriptionResultSelector selected,std::filesystem::path destination,std::stop_token receiver,
-    bool requireI2p,Factory factory,RuntimeTargetCheck target){
+    bool requireI2p,std::optional<bool> tagManagerEnabled,Factory factory,RuntimeTargetCheck target){
   return beginImpl(caller,std::move(profile),session,std::move(selected),std::move(destination),
-      receiver,std::move(factory),std::move(target),false,requireI2p);
+      receiver,std::move(factory),std::move(target),false,requireI2p,tagManagerEnabled);
 }
 std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::beginAutomatic(
     const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,
-    search::SavedSubscriptionResultSelector selected,std::stop_token receiver,bool requireI2p,
+    search::SavedSubscriptionResultSelector selected,std::stop_token receiver,bool requireI2p,std::optional<bool> tagManagerEnabled,
     Factory factory,RuntimeTargetCheck target){
   return beginImpl(caller,std::move(profile),session,std::move(selected),{},receiver,
-      std::move(factory),std::move(target),true,requireI2p);
+      std::move(factory),std::move(target),true,requireI2p,tagManagerEnabled);
 }
-std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::beginImpl(const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,search::SavedSubscriptionResultSelector selected,std::filesystem::path destination,std::stop_token receiver,Factory factory,RuntimeTargetCheck runtimeTargetCheck,bool automatic,bool requireI2p){try{
+std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::beginImpl(const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,search::SavedSubscriptionResultSelector selected,std::filesystem::path destination,std::stop_token receiver,Factory factory,RuntimeTargetCheck runtimeTargetCheck,bool automatic,bool requireI2p,std::optional<bool> tagManagerEnabled){try{
   require(bool(runtimeTargetCheck),storage::ErrorCode::Unsupported,"Actual Host target admission is required");
   require(session!=0&&!receiver.stop_requested(),storage::ErrorCode::Cancelled,"Acquisition was cancelled");profileCurrent(caller,profile);take(storage::requireNoPendingSubscriptionAcquisition(caller));
   std::error_code error;if(!automatic){require(destination.is_absolute()&&std::filesystem::canonical(destination,error)==destination&&!error,storage::ErrorCode::UnsafePath,"Choose an existing canonical save directory");auto ownedDestination=checkedDirectory(destination);(void)ownedDestination;}
@@ -358,6 +362,7 @@ std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> Save
       "This subscription session requires an I2P result route");
   auto value=std::make_unique<Impl>();value->lease=take(caller.retain());value->profile=std::move(profile);value->destination=std::move(destination);value->session=session;value->selected=std::move(selected);value->runtimeTargetCheck=std::move(runtimeTargetCheck);value->source.emplace(std::move(*source));value->automatic=automatic;value->result.automatic=automatic;
   const auto token=value->stopped->get_token();if(factory){value->fetch=factory(caller,value->profile,session,value->selected,token);}else{auto fetch=automatic?search::SubscriptionMetainfoFetch::openAutomaticOneShot(caller,value->profile,session,value->selected.subscription,value->selected.resultKey,token):search::SubscriptionMetainfoFetch::openOneShot(caller,value->profile,session,value->selected.subscription,value->selected.resultKey,token);require(bool(fetch),storage::ErrorCode::Unsupported,"Metainfo fetch could not be opened");value->fetch=std::move(*fetch);}
+  value->tagManagerEnabled=tagManagerEnabled;
   require(bool(value->fetch),storage::ErrorCode::Conflict,"Metainfo factory returned no actual owner");const auto observation=value->fetch->observation();
   require((automatic?value->fetch->matchesAutomaticSubscriptionResultSource(caller,value->profile,session,value->selected.subscription,value->selected.resultKey,token):value->fetch->matchesSubscriptionResultSource(caller,value->profile,session,value->selected.subscription,value->selected.resultKey,token))&&observation.phase==search::RssFetchPhase::BeforeDNS&&!observation.gets&&!observation.resolverSubmissions&&!observation.failure&&value->source->current(caller,session).has_value(),storage::ErrorCode::Conflict,"Metainfo owner does not match this saved result and receiver");
   std::weak_ptr<std::stop_source> weak=value->stopped;value->receiver.emplace(receiver,[weak]{if(auto live=weak.lock()){live->request_stop();}});
@@ -390,8 +395,12 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
       context.conversions, context.decoderShowAll));
   const auto expected=impl_->source->description().result.expectedV1Hash;if(expected){require(metadata.hash().bytes().size()==expected->size()&&std::equal(expected->begin(),expected->end(),metadata.hash().bytes().begin()),storage::ErrorCode::Conflict,"Fetched metainfo does not match the saved result hash");}
   take(impl_->runtimeTargetCheck(metadata.hash()));
-  auto frozen=impl_->source->freezeAcquisitionSource(caller,session);require(bool(frozen),storage::ErrorCode::Conflict,"Source changed before fixed preparation");impl_->preparedSource=std::move(*frozen);auto before=document(impl_->preparedSource);
-  auto fixed=frozenPreparation(before.root(),impl_->selected,metadata.hash(),
+  auto frozen=impl_->source->freezeAcquisitionSource(caller,session,impl_->tagManagerEnabled);
+  if(!frozen&&frozen.error()==search::SavedRssSourceError::Unsupported){
+    throw AcquisitionFailure{{storage::ErrorCode::Unsupported,"This subscription tag type is unsupported"}};
+  }
+  require(bool(frozen),storage::ErrorCode::Conflict,"Source changed before fixed preparation");impl_->preparedSource=std::move(*frozen);auto before=document(impl_->preparedSource);
+  auto [fixed,requiresExistingMember]=frozenPreparation(before.root(),impl_->selected,metadata.hash(),
       impl_->automatic?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
       impl_->source->description().result.rawScrapeCounts);
   const bool privateNetwork=fixed.network==search::detail::SubscriptionDownloadNetwork::I2p;
@@ -399,7 +408,11 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
       "Subscription torrent network differs from the held metadata route");
   impl_->newAssociation=fixed.newAssociation;
   auto fresh=impl_->automatic?storage::PreparedStoppedSubscriptionIntake::prepareAutomatic(caller,metadata,fixed,impl_->stopped->get_token()):storage::PreparedStoppedSubscriptionIntake::prepare(caller,metadata,impl_->destination,impl_->source->description().result.initialScrapeCache,impl_->stopped->get_token(),fixed);
-  if(fresh){impl_->plan.emplace(std::move(*fresh));}else{
+  if(fresh){
+    require(!requiresExistingMember,storage::ErrorCode::Unsupported,
+        "Importing a fresh download with a saved subscription tag membership is unsupported");
+    impl_->plan.emplace(std::move(*fresh));
+  }else{
     auto target=impl_->automatic
         ?storage::ExistingStoppedSubscriptionTarget::captureAutomatic(caller,metadata,session,impl_->stopped->get_token(),fixed.network)
         :storage::ExistingStoppedSubscriptionTarget::capture(caller,metadata,impl_->destination,session,impl_->stopped->get_token(),fixed.network);
@@ -418,7 +431,7 @@ std::expected<void,storage::Error> SavedSubscriptionAcquisition::verifySourceBef
     const storage::ProfileLease& caller,std::uint64_t session)const{try{
   impl_->guard(caller,session);
   require(impl_->source.has_value(),storage::ErrorCode::Conflict,"Acquisition source is absent");
-  auto source=impl_->source->freezeAcquisitionSource(caller,session);
+  auto source=impl_->source->freezeAcquisitionSource(caller,session,impl_->tagManagerEnabled);
   require(source&&*source==impl_->preparedSource,storage::ErrorCode::Conflict,"Acquisition source changed before intake");
   return {};
 }catch(const AcquisitionFailure& error){return std::unexpected(error.error);}

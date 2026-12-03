@@ -97,13 +97,18 @@ private:
   }
 };
 
-inline const QString SubscriptionCategory=QStringLiteral("Подписка 測試");
-inline void configureCategory(Profile& area,const QString& name=SubscriptionCategory){
+inline void configureSubscriptionField(Profile& area,const char* key,const QByteArray& value){
   auto row=biglybtc::core::Document::parse(area.metadataRow.toStdString());
-  wire::require(row&&row->replaceValue("cat",wire::b(name.toUtf8()).toStdString()),
-      "Cannot prepare subscription category");
+  wire::require(row&&row->replaceValue(key,value.toStdString()),"Cannot prepare subscription metadata");
   area.metadataRow=QByteArray::fromStdString(row->serialize());
   area.configuration=dictionary({{"subs","l"+area.metadataRow+"e"}});
   wire::write(area.path+"/subscriptions.config",area.configuration);
+}
+inline const QString SubscriptionCategory=QStringLiteral("Подписка 測試");
+inline void configureCategory(Profile& area,const QString& name=SubscriptionCategory){
+  configureSubscriptionField(area,"cat",wire::b(name.toUtf8()));
+}
+inline void configureTag(Profile& area,std::int64_t uid){
+  configureSubscriptionField(area,"tag",integer(uid));
 }
 } // namespace subscription_http_fixture

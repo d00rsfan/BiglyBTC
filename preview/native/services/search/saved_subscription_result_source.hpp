@@ -56,7 +56,8 @@ private:
   static std::expected<SavedSubscriptionResultSnapshot,SavedRssSourceError> readImpl(
       const storage::ProfileLease&,const std::filesystem::path&,std::uint64_t,SavedSubscriptionResultSelector,Purpose);
   const detail::SubscriptionAutomaticPolicyValues* automaticPolicy()const noexcept;
-  std::expected<std::string,SavedRssSourceError> freezeAcquisitionSource(const storage::ProfileLease&,std::uint64_t)const;
+  std::expected<std::string,SavedRssSourceError> freezeAcquisitionSource(
+      const storage::ProfileLease&,std::uint64_t,std::optional<bool> tagManagerEnabled)const;
   // Pure frozen-row scalars for private recovery binding; no profile/effect grant.
   static std::expected<detail::SubscriptionRawScrapeCounts,SavedRssSourceError> frozenRawScrapeCounts(std::string_view);
   struct Impl;

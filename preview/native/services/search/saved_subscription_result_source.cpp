@@ -45,8 +45,7 @@ std::expected<std::optional<std::array<std::byte,20>>,E> expectedHash(const QJso
   if(at!=20||bits){return std::unexpected(E::Malformed);}return std::optional{result};
 }
 std::expected<bool,E> preparation(const core::Node& metadata,bool explicitNetwork){
-  // Manual-tag preparation still needs the saved membership owner.
-  if(const auto* tag=metadata.find("tag")){if(tag->type!=core::Node::Type::Integer){return std::unexpected(E::Malformed);}if(tag->integer>=0){return std::unexpected(E::Unsupported);}}
+  if(const auto* tag=metadata.find("tag");tag&&tag->type!=core::Node::Type::Integer){return std::unexpected(E::Malformed);}
   const auto* history=metadata.find("history");if(history&&history->find("nets")&&!explicitNetwork){return std::unexpected(E::Unsupported);}
   // Original defaults Referer to true; its actual engine root is supported,
   // without accepting browser/custom/auth headers from a caller.
@@ -69,7 +68,11 @@ std::expected<bool,E> SavedSubscriptionResultSnapshot::automaticResultFiltered(c
   auto name=text(object,"n");auto size=number(object,"lb",0),seeds=number(object,"s",-1),peers=number(object,"p",-1);if(!name||!size||!seeds||!peers){return std::unexpected(E::Malformed);}auto literal=isSubscriptionLiteralFiltered(*source.literalFilter(),*name);if(!literal){return std::unexpected(literal.error()==SubscriptionValueError::Memory?E::Memory:literal.error()==SubscriptionValueError::Limit?E::Limit:E::Unsupported);}return *literal||isSubscriptionNumericFiltered(*source.numericFilter(),{name->has_value(),*size,savedCount(*seeds),savedCount(*peers)});
 }catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
 std::expected<detail::SubscriptionRawScrapeCounts,E> SavedSubscriptionResultSnapshot::frozenRawScrapeCounts(std::string_view json){try{QJsonParseError error;const auto value=QJsonDocument::fromJson(QByteArray(json.data(),static_cast<qsizetype>(json.size())),&error);if(error.error!=QJsonParseError::NoError||!value.isObject()){return std::unexpected(E::Malformed);}auto shape=propertyShapes(value.object());if(!shape){return std::unexpected(shape.error());}return rawScrapeCounts(value.object());}catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
-std::expected<std::string,E> SavedSubscriptionResultSnapshot::freezeAcquisitionSource(const storage::ProfileLease& lease,std::uint64_t session)const{if(!impl_){return std::unexpected(E::Lease);}return impl_->source.freezeAcquisitionSource(lease,session);}
+std::expected<std::string,E> SavedSubscriptionResultSnapshot::freezeAcquisitionSource(
+    const storage::ProfileLease& lease,std::uint64_t session,std::optional<bool> tagManagerEnabled)const{
+  if(!impl_){return std::unexpected(E::Lease);}
+  return impl_->source.freezeAcquisitionSource(lease,session,tagManagerEnabled);
+}
 std::expected<std::uint64_t,E> SavedSubscriptionResultSnapshot::current(const storage::ProfileLease& lease,std::uint64_t session)const{if(!impl_){return std::unexpected(E::Lease);}return impl_->source.current(lease,session);}
 std::expected<SavedSubscriptionResultSnapshot,E> SavedSubscriptionResultSnapshot::read(const storage::ProfileLease& lease,const std::filesystem::path& profile,std::uint64_t session,SavedSubscriptionResultSelector selected){return readImpl(lease,profile,session,std::move(selected),Purpose::Manual);}
 std::expected<SavedSubscriptionResultSnapshot,E> SavedSubscriptionResultSnapshot::readAutomatic(const storage::ProfileLease& lease,const std::filesystem::path& profile,std::uint64_t session,SavedSubscriptionResultSelector selected){return readImpl(lease,profile,session,std::move(selected),Purpose::Automatic);}
