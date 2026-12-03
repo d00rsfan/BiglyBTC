@@ -259,7 +259,13 @@ std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> Save
   return beginImpl(caller,std::move(profile),session,std::move(selected),std::move(destination),
       receiver,std::move(factory),std::move(target),false,requireI2p);
 }
-std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::beginAutomatic(const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,search::SavedSubscriptionResultSelector selected,std::stop_token receiver,Factory factory,RuntimeTargetCheck target){return beginImpl(caller,std::move(profile),session,std::move(selected),{},receiver,std::move(factory),std::move(target),true,false);}
+std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::beginAutomatic(
+    const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,
+    search::SavedSubscriptionResultSelector selected,std::stop_token receiver,bool requireI2p,
+    Factory factory,RuntimeTargetCheck target){
+  return beginImpl(caller,std::move(profile),session,std::move(selected),{},receiver,
+      std::move(factory),std::move(target),true,requireI2p);
+}
 std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::beginImpl(const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,search::SavedSubscriptionResultSelector selected,std::filesystem::path destination,std::stop_token receiver,Factory factory,RuntimeTargetCheck runtimeTargetCheck,bool automatic,bool requireI2p){try{
   require(bool(runtimeTargetCheck),storage::ErrorCode::Unsupported,"Actual Host target admission is required");
   require(session!=0&&!receiver.stop_requested(),storage::ErrorCode::Cancelled,"Acquisition was cancelled");profileCurrent(caller,profile);take(storage::requireNoPendingSubscriptionAcquisition(caller));
@@ -312,7 +318,7 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   auto fresh=impl_->automatic?storage::PreparedStoppedSubscriptionIntake::prepareAutomatic(caller,metadata,fixed,impl_->stopped->get_token()):storage::PreparedStoppedSubscriptionIntake::prepare(caller,metadata,impl_->destination,impl_->source->description().result.initialScrapeCache,impl_->stopped->get_token(),fixed);
   if(fresh){impl_->plan.emplace(std::move(*fresh));}else{
     auto target=impl_->automatic
-        ?storage::ExistingStoppedSubscriptionTarget::captureAutomatic(caller,metadata,session,impl_->stopped->get_token())
+        ?storage::ExistingStoppedSubscriptionTarget::captureAutomatic(caller,metadata,session,impl_->stopped->get_token(),fixed.network)
         :storage::ExistingStoppedSubscriptionTarget::capture(caller,metadata,impl_->destination,session,impl_->stopped->get_token(),fixed.network);
     if(!target){if(target.error().code==storage::ErrorCode::Missing){throw AcquisitionFailure{fresh.error()};}throw AcquisitionFailure{target.error()};}
     if(impl_->automatic){take(target->prepareAutomatic(std::move(fixed)));}else{take(target->prepare(std::move(fixed)));}

@@ -36,7 +36,8 @@ private:
       const ProfileLease&,const TorrentIntakeMetadata&,const std::filesystem::path&,
       std::uint64_t,std::stop_token,bool sharingVerified,std::optional<search::detail::SubscriptionDownloadNetwork> network={});
   static std::expected<ExistingStoppedSubscriptionTarget,Error> captureAutomatic(
-      const ProfileLease&,const TorrentIntakeMetadata&,std::uint64_t session,std::stop_token={});
+      const ProfileLease&,const TorrentIntakeMetadata&,std::uint64_t session,std::stop_token,
+      std::optional<search::detail::SubscriptionDownloadNetwork> network);
   std::expected<void,Error> prepareAutomatic(FixedSubscriptionDownloadPreparation);
   const search::detail::SubscriptionAutomaticPolicyValues* automaticPolicy()const noexcept;
   const search::detail::SubscriptionAutomaticGeometry* automaticGeometry()const noexcept;

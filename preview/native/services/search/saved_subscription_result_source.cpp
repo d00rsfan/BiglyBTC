@@ -78,7 +78,6 @@ std::expected<SavedSubscriptionResultSnapshot,E> SavedSubscriptionResultSnapshot
   if(!parent->metadata().subscribed||!parent->metadata().enabled){return std::unexpected(E::Unsupported);}
   const auto network=parent->metadata().downloadNetwork;
   const bool privateResult=network==detail::SubscriptionDownloadNetwork::I2p;
-  if(privateResult&&purpose==Purpose::Automatic){return std::unexpected(E::Unsupported);}
   auto supported=preparation(parent->selectedSourceRow(),network.has_value());if(!supported){return std::unexpected(supported.error());}
   const auto& rows=parent->results().rows;const auto found=std::ranges::find(rows,selected.resultKey,&SubscriptionResultValue::key);if(found==rows.end()||found->read||found->deleted){return std::unexpected(E::Unsupported);}
   // Parent already checked bounded UTF8/JSON and duplicate keys for this exact

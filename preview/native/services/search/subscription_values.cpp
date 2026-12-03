@@ -188,8 +188,6 @@ std::expected<SubscriptionIndex,V> parseSubscriptionIndex(std::string raw,Subscr
     if(!subscribed||!anonymous||!enabled||!automatic||!scan||!last||!over||!maximum||!notification||h.type!=core::Node::Type::Dictionary||(*subscribed!=0&&*subscribed!=1)||(*anonymous!=0&&*anonymous!=1)||(*enabled!=0&&*enabled!=1)||(*automatic!=0&&*automatic!=1)||*scan<0||*last<0){row.issue=V::Malformed;}
     else{row.subscribed=*subscribed==1;row.enabled=*enabled==1;row.autoDownload=*automatic==1;row.anonymous=*anonymous==1;row.lastScan=*scan;row.lastNew=*last;row.intervalOverride=*over;row.maxResults=*maximum;if(*notification!=0){row.issue=V::Unsupported;}}
     const auto readCount=number(h,"num_read",0),unreadCount=number(h,"num_unread",0);if(!readCount||!unreadCount||*readCount<0||*unreadCount<0){row.issue=V::Malformed;}else{row.readCount=*readCount;row.unreadCount=*unreadCount;}
-    if((row.autoDownload&&(purpose!=SubscriptionIndexPurpose::AutomaticAcquisition||row.anonymous))
-        ||!empty(node,"dep")||!empty(node,"eonr")){row.issue=V::Unsupported;}
     if(const auto* nets=h.find("nets")){
       // The result intake checks its own network policy. A saved I2P choice
       // still permits reading and refreshing the subscription's history.
@@ -198,6 +196,9 @@ std::expected<SubscriptionIndex,V> parseSubscriptionIndex(std::string raw,Subscr
       else if(nets->bytes=="Public"){row.downloadNetwork=detail::SubscriptionDownloadNetwork::Public;}
       else if(nets->bytes=="I2P"){row.downloadNetwork=detail::SubscriptionDownloadNetwork::I2p;}
     }
+    if((row.autoDownload&&(purpose!=SubscriptionIndexPurpose::AutomaticAcquisition||
+        (row.anonymous&&row.downloadNetwork!=detail::SubscriptionDownloadNetwork::I2p)))
+        ||!empty(node,"dep")||!empty(node,"eonr")){row.issue=V::Unsupported;}
     if(const auto age=number(h,"max_age_secs",-1);!age||*age>0){row.issue=V::Unsupported;}
     if(collision){row.issue=V::Ambiguous;}
     out.rows.push_back(std::move(row));

@@ -220,7 +220,10 @@ void SessionBridge::pollAutomaticSubscriptionQueue(){
   std::error_code ec;const auto profile=std::filesystem::canonical(host_->profile,ec);
   SavedSubscriptionAcquisition::Factory factory;
   if(automaticSubscriptionAcquisitionFactory_){factory=[chosen=automaticSubscriptionAcquisitionFactory_](const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,const search::SavedSubscriptionResultSelector& target,std::stop_token stop){return chosen(lease,path,session,subscription_bridge_detail::key(target.subscription),QByteArray::fromStdString(target.resultKey),stop);};}
-  auto opened=ec?std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error>{std::unexpected(storage::Error{storage::ErrorCode::UnsafePath,"Automatic profile path changed"})}:SavedSubscriptionAcquisition::beginAutomatic(host_->lease,profile,host_->columnLayoutSession,selected,host_->automaticReceiver->get_token(),std::move(factory),[owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash);});
+  auto opened=ec?std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error>{std::unexpected(storage::Error{storage::ErrorCode::UnsafePath,"Automatic profile path changed"})}
+      :SavedSubscriptionAcquisition::beginAutomatic(host_->lease,profile,host_->columnLayoutSession,
+          selected,host_->automaticReceiver->get_token(),host_->i2pOptions.has_value(),std::move(factory),
+          [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash);});
   if(!opened){host_->automaticCandidateKeys.erase(selected.subscription.shortId+selected.resultKey);host_->automaticCandidate.reset();automaticSubscriptionCancellation_.store({});host_->automaticReceiver.reset();automaticSubscriptionNotice(tr("Automatic subscription addition refused; the result stays unread. ")+text(opened.error().message));return;}
   host_->subscriptionAcquisition=std::move(*opened);automaticSubscriptionNotice(tr("Fetching an unread automatic subscription result…"));
 }
@@ -295,7 +298,7 @@ void SessionBridge::finishWorkerSubscriptionAcquisition(QString failure){
 #endif
           // Done is durable and the owner has been acknowledged/removed. The
           // real engine applies its existing queued/rate/retention admission.
-          const auto admitted=host_->startPublic({*outcome.hash,host_->peerPort,false,true});
+          const auto admitted=host_->startSaved(*outcome.hash,false,true);
           notice=admitted?tr("Automatic subscription torrent added to the download queue."):tr("Automatic subscription torrent saved queued; engine admission was deferred. ")+text(admitted.error().message);
         }else{notice=outcome.alreadyPresent?tr("Automatic result linked to the existing stopped torrent; it was not restarted."):outcome.paused?tr("Automatic subscription torrent saved stopped and paused by the global start policy."):tr("Automatic subscription torrent saved stopped by the start policy.");}
       }else if(outcome.needsReview){notice=tr("Automatic subscription addition needs review; saved files were retained.");}

@@ -105,7 +105,7 @@ Intent parseIntent(std::string raw){
 // remains fixed; restore independently authenticates the selected refined plan.
 bool automaticRecipeExtends(const std::string& before,const std::string& after){
   if(before==after){return true;}auto a=document(before),z=document(after);
-  const auto schema=field(a.root(),"schema");if(schema!=field(z.root(),"schema")||(schema!="BiglyBTC.StoppedPublicSubscriptionIntake.V3"&&schema!="BiglyBTC.ExistingStoppedSubscriptionTarget.V2")){return false;}
+  const auto schema=field(a.root(),"schema");if(schema!=field(z.root(),"schema")||(schema!="BiglyBTC.StoppedPublicSubscriptionIntake.V3"&&schema!=storage::AutomaticI2pSubscriptionSchema&&schema!="BiglyBTC.ExistingStoppedSubscriptionTarget.V2")){return false;}
   if(a.root().children.size()!=z.root().children.size()){return false;}
   for(std::size_t n=0;n<a.root().children.size();n+=2){const auto key=a.root().children[n].bytes;if(key=="automatic"){continue;}const auto* other=z.root().find(key);if(!other||a.originalBytes().substr(a.root().children[n+1].begin,a.root().children[n+1].end-a.root().children[n+1].begin)!=z.originalBytes().substr(other->begin,other->end-other->begin)){return false;}}
   auto x=document(field(a.root(),"automatic")),y=document(field(z.root(),"automatic"));if(x.root().children.size()!=y.root().children.size()){return false;}

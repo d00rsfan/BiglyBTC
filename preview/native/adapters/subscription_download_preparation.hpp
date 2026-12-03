@@ -2,7 +2,9 @@
 #pragma once
 #include "subscription_download_values.hpp"
 #include <string>
+#include <string_view>
 namespace biglybtc::storage {
+inline constexpr std::string_view AutomaticI2pSubscriptionSchema="BiglyBTC.StoppedI2pSubscriptionIntake.V2";
 // Trusted private-coordinator crash seam only; production passes null.
 enum class SubscriptionDownloadStateStage { SavingSynced };
 // Pure fixed recipe inputs; this value grants no source/write/target authority.

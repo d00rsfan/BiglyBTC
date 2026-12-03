@@ -605,7 +605,7 @@ Plan plan(std::string metadata, std::string destination, std::string profile,
   require(!automaticGeometry||subscriptionAcquisition,ErrorCode::InvalidFormat,"Automatic geometry requires its private acquisition owner");
   if(subscriptionAcquisition){
     require(stopped&&!forceStart&&!alias&&addedTime.has_value()&&
-        (network==TorrentIntakeNetwork::Public||(!automaticGeometry&&network==TorrentIntakeNetwork::I2p)),
+        (network==TorrentIntakeNetwork::Public||network==TorrentIntakeNetwork::I2p),
         ErrorCode::Unsupported,"Acquisition requires a stopped torrent on a supported network");
     require(options&&!options->verifyExisting&&options->allocation==core::TorrentAllocationMode::None&&!options->sequentialDownload&&!options->queued&&!options->paused&&!options->trackers&&(!options->saveName||automaticGeometry)&&options->destinations.empty()&&!options->limits.downloadBytesPerSecond&&!options->limits.uploadBytesPerSecond,ErrorCode::Unsupported,"Unsupported acquisition intake options");
   }
@@ -1303,7 +1303,9 @@ struct PreparedStoppedSubscriptionIntake::Data {
     if(automatic){
       require(preparation.has_value()&&plan.options&&plan.destination==automatic->geometry.destinationDirectory&&effectiveSaveName(metadataSubject(plan.metadata,*plan.filenameConversions,plan.decoderShowAll.value_or(false)).layout,*plan.options)==automatic->geometry.saveName,ErrorCode::Conflict,"Automatic geometry differs from actual saved plan");
       queued=automaticAdmissionInventory(plan,automatic->geometry.queued,automatic->geometry.paused);
-      frozen=existingDictionary({{"schema",b("BiglyBTC.StoppedPublicSubscriptionIntake.V3")},{"journal",b(journal)},{"preparation",fixedPreparationBytes(*preparation)},{"automatic",b(automatic->encoded())}});
+      const auto schema=preparation->network==SubscriptionDownloadNetwork::I2p
+          ?AutomaticI2pSubscriptionSchema:std::string_view("BiglyBTC.StoppedPublicSubscriptionIntake.V3");
+      frozen=existingDictionary({{"schema",b(schema)},{"journal",b(journal)},{"preparation",fixedPreparationBytes(*preparation)},{"automatic",b(automatic->encoded())}});
     }
   }
 };
@@ -1353,7 +1355,8 @@ std::expected<PreparedStoppedSubscriptionIntake,Error> PreparedStoppedSubscripti
     std::vector<compat::FilePolicy> selected;for(const auto& file:subject.layout.files){selected.push_back({file.padding,0});}
     auto options=fileOptions(lease,subject,automatic.geometry.destinationDirectory,selected,{},false,false,false,{},automatic.geometry.saveName,false,{},filename.conversions,core::ExistingVerificationGoal::FullTorrent,core::TorrentAllocationMode::None);
     const auto before=read(lease.directoryHandle(),"downloads.config",MaximumInventory),backup=read(lease.directoryHandle(),"downloads.config.bak",MaximumInventory);require(before||!backup,ErrorCode::Conflict,"Automatic intake refuses backup-only inventory");
-    auto value=plan(source->bytes,automatic.geometry.destinationDirectory,profile,contents(before),contents(backup),true,before?detail::stateWriteMode(before->info):0600,false,std::move(options),{},filename.conversions,filename.decoderShowAll,TorrentIntakeNetwork::Public,intakeAddedTime(),true,search::detail::subscriptionRawScrapeCache(preparation.rawCounts),true);
+    const auto network=preparation.network==SubscriptionDownloadNetwork::I2p?TorrentIntakeNetwork::I2p:TorrentIntakeNetwork::Public;
+    auto value=plan(source->bytes,automatic.geometry.destinationDirectory,profile,contents(before),contents(backup),true,before?detail::stateWriteMode(before->info):0600,false,std::move(options),{},filename.conversions,filename.decoderShowAll,network,intakeAddedTime(),true,search::detail::subscriptionRawScrapeCache(preparation.rawCounts),true);
     checkSaveNameScope(lease,value);automatic.verify(lease,true);
     auto data=std::make_unique<Data>(take(lease.retain()),std::move(value),std::move(preparation),std::move(automatic));
     require(data->frozen.size()<=MaximumJournal,ErrorCode::Unsupported,"Automatic frozen plan exceeds bound");data->source=metadata.data_->path;data->input=metadata.data_->input;data->fresh=true;return PreparedStoppedSubscriptionIntake(std::move(data));
@@ -1398,8 +1401,8 @@ std::expected<PreparedStoppedSubscriptionIntake,Error> PreparedStoppedSubscripti
     std::string ordinary=journal;std::optional<FixedSubscriptionDownloadPreparation> preparation;std::optional<std::string> automaticBytes;
     const auto wrapper=parse(journal,MaximumJournal);uniqueKeys(wrapper.root());if(const auto* schema=wrapper.find("schema")){
       require(schema->type==Node::Type::Bytes,ErrorCode::InvalidFormat,"Unknown frozen subscription intake schema");
-      const bool automatic=schema->bytes=="BiglyBTC.StoppedPublicSubscriptionIntake.V3";
-      const bool privateNetwork=schema->bytes==StoppedI2pSubscriptionSchema;
+      const bool automatic=schema->bytes=="BiglyBTC.StoppedPublicSubscriptionIntake.V3"||schema->bytes==AutomaticI2pSubscriptionSchema;
+      const bool privateNetwork=schema->bytes==StoppedI2pSubscriptionSchema||schema->bytes==AutomaticI2pSubscriptionSchema;
       require((automatic||privateNetwork||schema->bytes=="BiglyBTC.StoppedPublicSubscriptionIntake.V2")&&wrapper.root().children.size()==(automatic?8U:6U),ErrorCode::InvalidFormat,"Unknown frozen subscription intake schema");
       if(automatic){automaticBytes=text(wrapper.find("automatic"));}
       const auto* inner=wrapper.find("journal"),*fixed=wrapper.find("preparation");require(inner&&inner->type==Node::Type::Bytes&&fixed,ErrorCode::InvalidFormat,"Frozen subscription intake fields missing");ordinary=std::string(inner->bytes);preparation=fixedPreparationValue(*fixed);

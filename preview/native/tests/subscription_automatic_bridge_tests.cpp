@@ -32,7 +32,7 @@ private slots:
  void changedUnreadEventUsesActualPolicyAndRealAdmission(){
   QFETCH(int,mode);a::w::Server server;server.body=a::metainfo(mode==7);a::f::Profile area(server.url(),nullptr,true);
   a::Policy policy;policy.defaultStopped=mode==1||mode==4;policy.start=mode!=2;policy.minMiB=mode==3?1:0;policy.autoPause=mode==4||mode==5;policy.hashNames=mode>=6&&mode<=8;
-  policy.explicitPublicNetwork=mode==0;
+  if(mode==0){policy.network="Public";}
   const auto paths=a::prepare(area,server.url("/owned.torrent"),policy);const auto signedBody=a::bytes(area.bodyPath);
   const auto info=core::Document::parse(server.body.toStdString());QVERIFY(info);const auto rawInfo=core::encodeValue(*info->find("info"));QVERIFY(rawInfo);const auto fullHash=QCryptographicHash::hash(QByteArray::fromStdString(*rawInfo),QCryptographicHash::Sha1);const auto suffix="_"+QString::fromLatin1(fullHash.toHex().toUpper().left(8));
   if(mode==8){QVERIFY(QDir().mkpath(paths.payload+"/Owned"+suffix));}
@@ -53,10 +53,58 @@ private slots:
   const auto state=core::Document::parse(a::bytes(area.path+"/active/"+QString::fromStdString(row.hash->hex())+".dat").toStdString());
   QVERIFY(state&&state->find("attributes"));
   const auto* flags=state->find("attributes")->find("flags");
-  QCOMPARE(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0,policy.explicitPublicNetwork);
+  QCOMPARE(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0,!policy.network.isEmpty());
   QTRY_VERIFY_WITH_TIMEOUT(a::oneSnapshot(snapshots),10000);const auto snapshot=qvariant_cast<ui::Presentation>(snapshots.last()[0]);QVERIFY(snapshot&&snapshot->items.size()==1);
   if(queued){const auto mask=snapshot->items.front().actionMask;QVERIFY((mask&(1U<<static_cast<unsigned>(core::DownloadAction::Stop)))!=0);QVERIFY((mask&(1U<<static_cast<unsigned>(core::DownloadAction::Start)))==0);QVERIFY(snapshot->items.front().state!="Error");}
   QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));QVERIFY(server.failure.isEmpty());
+ }
+ void automaticI2pIntakeKeepsTheSavedStartPolicy_data(){
+  QTest::addColumn<bool>("start");
+  QTest::newRow("queued-pending-private-owner")<<true;
+  QTest::newRow("saved-stopped")<<false;
+ }
+ void automaticI2pIntakeKeepsTheSavedStartPolicy(){
+  QFETCH(bool,start);
+  a::w::Server proxy;proxy.body=a::metainfo();
+  a::f::Profile area("http://feeds.i2p/subscription.xml",nullptr,true,{},true);
+  a::w::configureI2pProxy(area.path,proxy.serverPort());
+  const auto url="http://files.i2p:"+std::to_string(proxy.serverPort())+"/owned.torrent";
+  a::Policy policy;policy.start=start;policy.network="I2P";
+  const auto paths=a::prepare(area,url,policy);
+  app::SessionBridge bridge;
+  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),
+      catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),
+      notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+  QVERIFY(bridge.subscriptionCatalog({sessions.front().front().toULongLong(),1,1}));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty(),10000);
+  QVERIFY(bridge.subscriptionCommand(a::command(catalogs)));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!packets.empty(),10000);
+  QTRY_VERIFY2_WITH_TIMEOUT(automaticTerminal(notices),qPrintable(a::diagnostic(notices,0)),20000);
+  QVERIFY2(a::notice(notices,start?QString("saved queued; engine admission was deferred"):QString("saved stopped")),
+      qPrintable(a::diagnostic(notices,0)));
+  QCOMPARE(proxy.requests.size(),qsizetype{1});
+  QVERIFY(proxy.requests.front().startsWith(QByteArray::fromStdString("GET "+url+" HTTP/1.1\r\n")));
+  const auto inventory=a::library(area);
+  QCOMPARE(inventory.downloads.size(),std::size_t{1});
+  const auto& row=inventory.downloads.front();
+  QVERIFY(row.hash&&row.persistent&&!row.forceStart);
+  QCOMPARE(row.originalState,std::int64_t{start?75:70});
+  const auto state=core::Document::parse(a::bytes(area.path+"/active/"+QString::fromStdString(row.hash->hex())+".dat").toStdString());
+  QVERIFY(state&&state->find("attributes"));
+  const auto* attributes=state->find("attributes");
+  const auto* flags=attributes->find("flags"),*networks=attributes->find("networks");
+  QVERIFY(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0);
+  QVERIFY(networks&&networks->type==core::Node::Type::List&&networks->children.size()==1);
+  QCOMPARE(networks->children.front().bytes,std::string("I2P"));
+  QCOMPARE(a::bytes(paths.torrents+"/Owned.torrent"),proxy.body);
+  const auto results=search::parseSubscriptionResults(a::bytes(area.resultsPath).toStdString());
+  QVERIFY(results&&results->rows.size()==1&&results->rows.front().read);
+  a::noPending(area);
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+  QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
  }
  void committedRealFeedScanFlowsThroughAutomaticMetadataAndActualQueue(){
   a::w::Server feed,meta;meta.body=a::metainfo();feed.body=QByteArray("<rss><channel><title>Owned feed</title><item><title>Scan Owned</title><link>")+QByteArray::fromStdString(meta.url("/owned.torrent"))+"</link></item></channel></rss>";

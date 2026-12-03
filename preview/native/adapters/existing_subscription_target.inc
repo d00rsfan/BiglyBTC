@@ -111,7 +111,8 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
 
 
 std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscriptionTarget::captureAutomatic(
-    const ProfileLease& lease,const TorrentIntakeMetadata& metadata,std::uint64_t session,std::stop_token stop){
+    const ProfileLease& lease,const TorrentIntakeMetadata& metadata,std::uint64_t session,std::stop_token stop,
+    std::optional<SubscriptionDownloadNetwork> network){
   try{
     require(metadata.data_&&!stop.stop_requested(),ErrorCode::Cancelled,"Automatic existing capture needs actual metainfo");fs::path destination;
     {
@@ -122,7 +123,7 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
       if(!selected){return std::unexpected(Error{ErrorCode::Missing,"No matching actual inventory row"});}
       const auto resolved=take(resolveOriginalSaveRoot(*selected,metadata.layout()));destination=pathFromUtf8(resolved.saveDirectory);
     }
-    auto target=take(capture(lease,metadata,destination,session,stop));
+    auto target=take(capture(lease,metadata,destination,session,stop,network));
     const auto subject=metadataSubject(metadata.data_->input.bytes,metadata.filenameConversions(),metadata.decoderShowAll());
     target.data_->automatic=AutomaticIntakeContext::capture(lease,subject,std::string(target.images().archive),metadata.filenameConversions());
     target.data_->verify(lease,session,{});return target;
@@ -198,8 +199,6 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
       require(wrapper.root().children.size()==6,ErrorCode::InvalidFormat,"Unknown automatic existing target wrapper");
       const auto ordinary=text(wrapper.find("target")),context=text(wrapper.find("automatic"));
       auto target=take(restore(lease,metadata,destination,session,ordinary,owner));
-      require(target.data_->preparation->network!=SubscriptionDownloadNetwork::I2p,
-          ErrorCode::Conflict,"Automatic existing target must use the Public network");
       const auto subject=metadataSubject(target.data_->independence.metadata,target.data_->independence.filenameConversions?std::optional<std::string_view>{*target.data_->independence.filenameConversions}:std::nullopt,target.data_->independence.decoderShowAll.value_or(false));
       target.data_->automatic=AutomaticIntakeContext::restore(lease,subject,std::string(target.images().archive),target.data_->independence.filenameConversions.value_or(std::string(compat::OriginalDefaultFilenameConversions)),context);
       target.data_->recipe=target.data_->encodeRecipe();require(target.data_->recipe==recipe,ErrorCode::InvalidFormat,"Automatic existing target recipe is not canonical");return target;

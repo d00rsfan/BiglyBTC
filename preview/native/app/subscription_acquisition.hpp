@@ -25,7 +25,7 @@ private:
       std::filesystem::path destination,std::stop_token receiver,bool requireI2p,Factory,RuntimeTargetCheck);
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> beginAutomatic(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
-      std::stop_token receiver,Factory={},RuntimeTargetCheck={});
+      std::stop_token receiver,bool requireI2p,Factory,RuntimeTargetCheck);
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> beginImpl(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
       std::filesystem::path,std::stop_token,Factory,RuntimeTargetCheck,bool automatic,bool requireI2p);
