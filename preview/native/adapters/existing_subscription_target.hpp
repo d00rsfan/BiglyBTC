@@ -5,13 +5,13 @@ namespace biglybtc::app { class SessionBridge; }
 namespace biglybtc::storage {
 // Disk-only target observation. Actual Host handle/controller exclusion remains
 // the concrete coordinator's responsibility; this class never queries an engine.
-class ExistingStoppedPublicSubscriptionTarget final {
+class ExistingStoppedSubscriptionTarget final {
 public:
-  ExistingStoppedPublicSubscriptionTarget(ExistingStoppedPublicSubscriptionTarget&&) noexcept;
-  ExistingStoppedPublicSubscriptionTarget& operator=(ExistingStoppedPublicSubscriptionTarget&&) noexcept;
-  ~ExistingStoppedPublicSubscriptionTarget();
-  ExistingStoppedPublicSubscriptionTarget(const ExistingStoppedPublicSubscriptionTarget&)=delete;
-  ExistingStoppedPublicSubscriptionTarget& operator=(const ExistingStoppedPublicSubscriptionTarget&)=delete;
+  ExistingStoppedSubscriptionTarget(ExistingStoppedSubscriptionTarget&&) noexcept;
+  ExistingStoppedSubscriptionTarget& operator=(ExistingStoppedSubscriptionTarget&&) noexcept;
+  ~ExistingStoppedSubscriptionTarget();
+  ExistingStoppedSubscriptionTarget(const ExistingStoppedSubscriptionTarget&)=delete;
+  ExistingStoppedSubscriptionTarget& operator=(const ExistingStoppedSubscriptionTarget&)=delete;
 private:
   friend class biglybtc::app::SavedSubscriptionAcquisition;
   friend class biglybtc::app::SessionBridge; // Genuine read-only stopped-share validation.
@@ -24,18 +24,18 @@ private:
     std::filesystem::path destination;
   };
   struct Data;
-  explicit ExistingStoppedPublicSubscriptionTarget(std::unique_ptr<Data>) noexcept;
+  explicit ExistingStoppedSubscriptionTarget(std::unique_ptr<Data>) noexcept;
   std::unique_ptr<Data> data_;
-  static std::expected<ExistingStoppedPublicSubscriptionTarget,Error> capture(
+  static std::expected<ExistingStoppedSubscriptionTarget,Error> capture(
       const ProfileLease&,const TorrentIntakeMetadata&,const std::filesystem::path& chosenDestination,
-      std::uint64_t session,std::stop_token={},std::string_view exactOwnerIntent={});
-  static std::expected<ExistingStoppedPublicSubscriptionTarget,Error> captureSharingVerified(
+      std::uint64_t session,std::stop_token={},std::optional<search::detail::SubscriptionDownloadNetwork> network={});
+  static std::expected<ExistingStoppedSubscriptionTarget,Error> captureSharingVerified(
       const ProfileLease&,const TorrentIntakeMetadata&,const std::filesystem::path&,
       std::uint64_t,std::stop_token);
-  static std::expected<ExistingStoppedPublicSubscriptionTarget,Error> captureBound(
+  static std::expected<ExistingStoppedSubscriptionTarget,Error> captureBound(
       const ProfileLease&,const TorrentIntakeMetadata&,const std::filesystem::path&,
-      std::uint64_t,std::stop_token,std::string_view,bool sharingVerified);
-  static std::expected<ExistingStoppedPublicSubscriptionTarget,Error> captureAutomatic(
+      std::uint64_t,std::stop_token,bool sharingVerified,std::optional<search::detail::SubscriptionDownloadNetwork> network={});
+  static std::expected<ExistingStoppedSubscriptionTarget,Error> captureAutomatic(
       const ProfileLease&,const TorrentIntakeMetadata&,std::uint64_t session,std::stop_token={});
   std::expected<void,Error> prepareAutomatic(FixedSubscriptionDownloadPreparation);
   const search::detail::SubscriptionAutomaticPolicyValues* automaticPolicy()const noexcept;
@@ -49,7 +49,7 @@ private:
   std::expected<void,Error> prepare(FixedSubscriptionDownloadPreparation);
   std::string_view frozenRecipe()const noexcept;
   const FixedSubscriptionDownloadPreparation* fixedPreparation()const noexcept;
-  static std::expected<ExistingStoppedPublicSubscriptionTarget,Error> restore(
+  static std::expected<ExistingStoppedSubscriptionTarget,Error> restore(
       const ProfileLease&,const TorrentIntakeMetadata&,const std::filesystem::path& chosenDestination,
       std::uint64_t session,std::string frozenRecipe,std::string_view exactOwnerIntent);
   enum class StatePhase : std::uint8_t { Base=1,Prepared=2,Associated=4 };

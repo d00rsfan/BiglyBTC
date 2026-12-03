@@ -77,7 +77,7 @@ struct SavedSubscriptionAcquisition::Impl {
   std::shared_ptr<std::stop_source> stopped=std::make_shared<std::stop_source>();
   std::optional<std::stop_callback<std::function<void()>>> receiver;
   std::optional<storage::PreparedStoppedSubscriptionIntake> plan;
-  std::optional<storage::ExistingStoppedPublicSubscriptionTarget> existing;
+  std::optional<storage::ExistingStoppedSubscriptionTarget> existing;
   std::optional<storage::TorrentIntakeMetadata> metadata;
   std::string preparedSource;bool newAssociation=false;
   std::optional<Intent> intent;
@@ -298,8 +298,12 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   impl_->newAssociation=fixed.newAssociation;
   auto fresh=impl_->automatic?storage::PreparedStoppedSubscriptionIntake::prepareAutomatic(caller,metadata,fixed,impl_->stopped->get_token()):storage::PreparedStoppedSubscriptionIntake::prepare(caller,metadata,impl_->destination,impl_->source->description().result.initialScrapeCache,impl_->stopped->get_token(),fixed);
   if(fresh){impl_->plan.emplace(std::move(*fresh));}else{
-    if(privateNetwork){throw AcquisitionFailure{fresh.error()};}
-    auto target=impl_->automatic?storage::ExistingStoppedPublicSubscriptionTarget::captureAutomatic(caller,metadata,session,impl_->stopped->get_token()):storage::ExistingStoppedPublicSubscriptionTarget::capture(caller,metadata,impl_->destination,session,impl_->stopped->get_token());if(!target){if(target.error().code==storage::ErrorCode::Missing){throw AcquisitionFailure{fresh.error()};}throw AcquisitionFailure{target.error()};}if(impl_->automatic){take(target->prepareAutomatic(std::move(fixed)));}else{take(target->prepare(std::move(fixed)));}impl_->existing.emplace(std::move(*target));
+    auto target=impl_->automatic
+        ?storage::ExistingStoppedSubscriptionTarget::captureAutomatic(caller,metadata,session,impl_->stopped->get_token())
+        :storage::ExistingStoppedSubscriptionTarget::capture(caller,metadata,impl_->destination,session,impl_->stopped->get_token(),fixed.network);
+    if(!target){if(target.error().code==storage::ErrorCode::Missing){throw AcquisitionFailure{fresh.error()};}throw AcquisitionFailure{target.error()};}
+    if(impl_->automatic){take(target->prepareAutomatic(std::move(fixed)));}else{take(target->prepare(std::move(fixed)));}
+    impl_->existing.emplace(std::move(*target));
   }
   if(impl_->automatic){impl_->destination=impl_->plan?platform::pathFromUtf8(impl_->plan->automaticGeometry()->destinationDirectory):impl_->existing->images().destination;const auto* storagePolicy=impl_->plan?impl_->plan->automaticPolicy():impl_->existing->automaticPolicy();require(storagePolicy&&impl_->source->automaticPolicy()&&*storagePolicy==*impl_->source->automaticPolicy(),storage::ErrorCode::Conflict,"Automatic policy changed before private plan");}
   impl_->metadata.emplace(std::move(metadata));impl_->hash=impl_->target();
@@ -369,7 +373,7 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   if(existingMode(value->intent->mode)){
     value->session=attemptSession(*value->intent);const auto hash=intentTarget(*value->intent);if(runtimeTargetCheck){take(runtimeTargetCheck(hash));}
     const auto archive=profile/"torrents"/(hash.hex()+".torrent");auto metadata=take(storage::inspectTorrentIntake(archive,{},value->intent->filenameConversions,value->intent->decoderShowAll));
-    value->existing.emplace(take(storage::ExistingStoppedPublicSubscriptionTarget::restore(caller,metadata,platform::pathFromUtf8(value->intent->destination),value->session,value->intent->plan,value->ownerBytes)));value->metadata.emplace(std::move(metadata));
+    value->existing.emplace(take(storage::ExistingStoppedSubscriptionTarget::restore(caller,metadata,platform::pathFromUtf8(value->intent->destination),value->session,value->intent->plan,value->ownerBytes)));value->metadata.emplace(std::move(metadata));
   }else{value->plan.emplace(take(storage::PreparedStoppedSubscriptionIntake::restore(caller,value->intent->plan)));if(runtimeTargetCheck){take(runtimeTargetCheck(value->plan->images().hash));}}
   auto frozen=document(value->intent->source);value->validateValues(frozen.root());auto child=sourceDirectory(caller,frozen.root());(void)child;
   if (saving.present) {

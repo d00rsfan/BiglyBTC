@@ -1,27 +1,27 @@
 // Included only for member definitions; sealed Data is in torrent_intake.cpp.
-ExistingStoppedPublicSubscriptionTarget::ExistingStoppedPublicSubscriptionTarget(std::unique_ptr<Data> data)noexcept:data_(std::move(data)){}
-ExistingStoppedPublicSubscriptionTarget::ExistingStoppedPublicSubscriptionTarget(ExistingStoppedPublicSubscriptionTarget&&)noexcept=default;
-ExistingStoppedPublicSubscriptionTarget& ExistingStoppedPublicSubscriptionTarget::operator=(ExistingStoppedPublicSubscriptionTarget&&)noexcept=default;
-ExistingStoppedPublicSubscriptionTarget::~ExistingStoppedPublicSubscriptionTarget()=default;
-const ExistingStoppedPublicSubscriptionTarget::Images& ExistingStoppedPublicSubscriptionTarget::images()const noexcept{return data_->view;}
-std::expected<void,Error> ExistingStoppedPublicSubscriptionTarget::current(const ProfileLease& lease,std::uint64_t session,std::string_view owner)const{
+ExistingStoppedSubscriptionTarget::ExistingStoppedSubscriptionTarget(std::unique_ptr<Data> data)noexcept:data_(std::move(data)){}
+ExistingStoppedSubscriptionTarget::ExistingStoppedSubscriptionTarget(ExistingStoppedSubscriptionTarget&&)noexcept=default;
+ExistingStoppedSubscriptionTarget& ExistingStoppedSubscriptionTarget::operator=(ExistingStoppedSubscriptionTarget&&)noexcept=default;
+ExistingStoppedSubscriptionTarget::~ExistingStoppedSubscriptionTarget()=default;
+const ExistingStoppedSubscriptionTarget::Images& ExistingStoppedSubscriptionTarget::images()const noexcept{return data_->view;}
+std::expected<void,Error> ExistingStoppedSubscriptionTarget::current(const ProfileLease& lease,std::uint64_t session,std::string_view owner)const{
   try{require(bool(data_),ErrorCode::Conflict,"Existing target observation was consumed");auto access=take(lease.sourceAccess());data_->verify(lease,session,owner);return {};}
   catch(const Failure& error){auto value=error.error;if(value.code==ErrorCode::Missing){value.code=ErrorCode::Conflict;}return std::unexpected(std::move(value));}catch(const std::bad_alloc&){return std::unexpected(Error{ErrorCode::Io,"Insufficient memory rechecking existing target"});}
   catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Cannot safely recheck existing target"});}
 }
-std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPublicSubscriptionTarget::capture(
-    const ProfileLease& lease,const TorrentIntakeMetadata& metadata,const fs::path& destination,std::uint64_t session,std::stop_token stop,std::string_view owner){
-  return captureBound(lease,metadata,destination,session,stop,owner,false);
+std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscriptionTarget::capture(
+    const ProfileLease& lease,const TorrentIntakeMetadata& metadata,const fs::path& destination,std::uint64_t session,std::stop_token stop,std::optional<SubscriptionDownloadNetwork> network){
+  return captureBound(lease,metadata,destination,session,stop,false,network);
 }
-std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPublicSubscriptionTarget::captureSharingVerified(
+std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscriptionTarget::captureSharingVerified(
     const ProfileLease& lease,const TorrentIntakeMetadata& metadata,const fs::path& destination,std::uint64_t session,std::stop_token stop){
-  return captureBound(lease,metadata,destination,session,stop,{},true);
+  return captureBound(lease,metadata,destination,session,stop,true);
 }
-std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPublicSubscriptionTarget::captureBound(
-    const ProfileLease& lease,const TorrentIntakeMetadata& metadata,const fs::path& destination,std::uint64_t session,std::stop_token stop,std::string_view owner,bool sharingVerified){
+std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscriptionTarget::captureBound(
+    const ProfileLease& lease,const TorrentIntakeMetadata& metadata,const fs::path& destination,std::uint64_t session,std::stop_token stop,bool sharingVerified,std::optional<SubscriptionDownloadNetwork> network){
   try{
     require(session&&metadata.data_&&!stop.stop_requested(),ErrorCode::Cancelled,"Existing target capture requires a live session and metadata");
-    auto access=take(lease.sourceAccess());if(owner.empty()){noAcquisitionIntent(lease);}else{acquisitionOwnerCurrent(lease,owner);}
+    auto access=take(lease.sourceAccess());noAcquisitionIntent(lease);
     auto data=std::make_unique<Data>();data->lease=take(lease.retain());data->session=session;data->profile=pathFromUtf8(profilePath(lease));
     data->scope(data->profile);data->scope(metadata.data_->path.parent_path());
     const auto root=data->profile,active=root/"active",archives=root/"torrents";
@@ -32,7 +32,7 @@ std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPubl
     const auto subject=metadataSubject(fetched->bytes,metadata.data_->filenameConversions,metadata.data_->decoderShowAll);const auto* info=subject.torrent.find("info");
     require(subject.identity.selected==OriginalSelectedHash::V1&&subject.identity.full.v1&&!subject.identity.full.v2&&subject.hash==metadata.hash()&&info&&!info->find("meta version")&&!info->find("file tree"),ErrorCode::Unsupported,"Existing target requires a full pure-v1 metainfo identity");
     const auto& inventory=data->observe(root/"downloads.config");const auto& inventoryBackup=data->observe(root/"downloads.config.bak");
-    if(!inventory){require(!inventoryBackup,ErrorCode::Conflict,"Existing target refuses backup-only inventory");return std::unexpected(Error{owner.empty()?ErrorCode::Missing:ErrorCode::Conflict,"No matching actual inventory row"});}auto source=parse(inventory->bytes,Data::DocumentBytes);uniqueKeys(source.root());
+    if(!inventory){require(!inventoryBackup,ErrorCode::Conflict,"Existing target refuses backup-only inventory");return std::unexpected(Error{ErrorCode::Missing,"No matching actual inventory row"});}auto source=parse(inventory->bytes,Data::DocumentBytes);uniqueKeys(source.root());
     const auto library=take([&]()->std::expected<core::LibrarySnapshot,Error>{auto value=core::readLibrary(source,{Data::MaximumRows,Data::MaximumRows});if(!value||!value->issues.empty()){return std::unexpected(Error{ErrorCode::InvalidFormat,"Existing target inventory is malformed"});}return std::move(*value);}());
     const core::SavedDownload* selected=nullptr;std::set<std::string> hashes;
     for(const auto& row:library.downloads){
@@ -42,7 +42,7 @@ std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPubl
       if(*row.hash==subject.hash){require(!selected,ErrorCode::Conflict,"Existing target is not unique");selected=&row;}
 
     }
-    if(!selected){return std::unexpected(Error{owner.empty()?ErrorCode::Missing:ErrorCode::Conflict,"No matching actual inventory row"});}
+    if(!selected){return std::unexpected(Error{ErrorCode::Missing,"No matching actual inventory row"});}
     pathShape(destination);std::error_code pathError;require(fs::canonical(destination,pathError)==destination&&!pathError,ErrorCode::UnsafePath,"Existing target destination is not canonical");data->scope(destination);
     require(!metadata.data_->initialDestinations.size(),ErrorCode::Unsupported,"Existing target refuses metainfo destination overrides");
     if(const auto* privateFlag=info->find("private")){require(privateFlag->type==Node::Type::Integer&&privateFlag->integer==0,ErrorCode::Unsupported,"Private existing targets are unsupported");}
@@ -76,8 +76,9 @@ std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPubl
     const auto stateLayout=compat::originalLayout(stateDoc,100000,metadata.data_->filenameConversions,metadata.data_->decoderShowAll);require(stateLayout.has_value(),ErrorCode::InvalidFormat,"Existing state layout is unavailable");existingSameLayout(*stateLayout,subject.layout);
     require(take(originalTorrentInfoSubject(stateDoc))==data->rawInfo,ErrorCode::Conflict,"Existing state raw info differs from fetched metainfo");const auto stateIdentity=take(selectOriginalTorrentIdentity(stateDoc,{data->rawInfo,subject.identity.full}));
     take(matchOriginalFullHashes(stateIdentity.full,subject.identity.full));require(stateIdentity.selected==OriginalSelectedHash::V1&&stateIdentity.originalKey==subject.hash,ErrorCode::Conflict,"Existing state identity is an alias");
-    const auto* attributes=stateDoc.find("attributes");require(attributes&&attributes->type==Node::Type::Dictionary,ErrorCode::Unsupported,"Existing target requires authoritative primary attributes");const auto* networks=attributes->find("networks");
-    require(networks&&networks->type==Node::Type::List&&networks->children.size()==1&&networks->children[0].type==Node::Type::Bytes&&networks->children[0].bytes=="Public",ErrorCode::Unsupported,"Existing target must be explicitly Public");
+    const auto* attributes=stateDoc.find("attributes");
+    require(attributes&&attributes->type==Node::Type::Dictionary&&hasSubscriptionNetwork(*attributes,network),
+        ErrorCode::Unsupported,"Existing target must match the subscription download network");
     if(const auto* links=attributes->find("filelinks2")){require(links->type==Node::Type::List&&links->children.empty(),ErrorCode::Unsupported,"Existing linked files are unsupported");}
     if(const auto* alternate=attributes->find("dnd_al")){require(alternate->type==Node::Type::Bytes&&alternate->bytes.empty(),ErrorCode::Unsupported,"Existing DND aliases are unsupported");}
     data->missing(active/subject.hash.hex());data->attributes=raw(stateDoc,*attributes);
@@ -94,7 +95,7 @@ std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPubl
     require(!aliasCheck.destinations.empty(),ErrorCode::Unsupported,"Existing target has no ordinary payload leaf");data->independence.options=std::move(aliasCheck);
     const auto view=[](const std::optional<File>& value)->std::optional<std::string_view>{return value?std::optional<std::string_view>{value->bytes}:std::nullopt;};
     data->view={subject.hash,subject.identity,data->rawInfo,inventory->bytes,archive->bytes,state->bytes,data->attributes,state->bytes,state->bytes,view(inventoryBackup),view(archiveBackup),view(stateBackup),destination};
-    require(!stop.stop_requested(),ErrorCode::Cancelled,"Existing target capture cancelled");data->verify(lease,session,owner);
+    require(!stop.stop_requested(),ErrorCode::Cancelled,"Existing target capture cancelled");data->verify(lease,session,{});
     // The network temp is authenticated input value, not a permanent target
     // capability. After this full capture, cleanup/crash recovery needs only
     // stored geometry and the actual archive/state/inventory target.
@@ -103,13 +104,13 @@ std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPubl
       data->directories.erase(std::remove_if(data->directories.begin(),data->directories.end(),[&](const auto& observed){return observed.path==tempParent&&observed.path!=root&&observed.path!=active&&observed.path!=archives&&observed.path!=destination;}),data->directories.end());
     }
     data->bytes=data->independence.metadata.size();for(const auto& [path,value]:data->inputs){static_cast<void>(path);if(value){require(value->bytes.size()<=Data::TotalBytes-data->bytes,ErrorCode::Unsupported,"Existing frozen target exceeds total bound");data->bytes+=value->bytes.size();}}
-    data->closedPaths();return ExistingStoppedPublicSubscriptionTarget(std::move(data));
+    data->closedPaths();return ExistingStoppedSubscriptionTarget(std::move(data));
   }catch(const Failure& error){auto value=error.error;if(value.code==ErrorCode::Missing){value.code=ErrorCode::Conflict;}return std::unexpected(std::move(value));}catch(const std::bad_alloc&){return std::unexpected(Error{ErrorCode::Io,"Insufficient memory capturing existing target"});}
   catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Cannot safely capture existing target"});}
 }
 
 
-std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPublicSubscriptionTarget::captureAutomatic(
+std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscriptionTarget::captureAutomatic(
     const ProfileLease& lease,const TorrentIntakeMetadata& metadata,std::uint64_t session,std::stop_token stop){
   try{
     require(metadata.data_&&!stop.stop_requested(),ErrorCode::Cancelled,"Automatic existing capture needs actual metainfo");fs::path destination;
@@ -127,34 +128,37 @@ std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPubl
     target.data_->verify(lease,session,{});return target;
   }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Cannot capture actual retained automatic target"});}
 }
-std::expected<void,Error> ExistingStoppedPublicSubscriptionTarget::prepareAutomatic(FixedSubscriptionDownloadPreparation preparation){
+std::expected<void,Error> ExistingStoppedSubscriptionTarget::prepareAutomatic(FixedSubscriptionDownloadPreparation preparation){
   if(!data_||!data_->automatic){return std::unexpected(Error{ErrorCode::Conflict,"Actual automatic target context missing"});}return prepare(std::move(preparation));
 }
-const search::detail::SubscriptionAutomaticPolicyValues* ExistingStoppedPublicSubscriptionTarget::automaticPolicy()const noexcept{return data_&&data_->automatic?&data_->automatic->policy:nullptr;}
-const search::detail::SubscriptionAutomaticGeometry* ExistingStoppedPublicSubscriptionTarget::automaticGeometry()const noexcept{return data_&&data_->automatic?&data_->automatic->geometry:nullptr;}
-std::expected<void,Error> ExistingStoppedPublicSubscriptionTarget::prepareAutomaticArtifacts(const ProfileLease& lease,std::uint64_t session,std::string_view owner){
+const search::detail::SubscriptionAutomaticPolicyValues* ExistingStoppedSubscriptionTarget::automaticPolicy()const noexcept{return data_&&data_->automatic?&data_->automatic->policy:nullptr;}
+const search::detail::SubscriptionAutomaticGeometry* ExistingStoppedSubscriptionTarget::automaticGeometry()const noexcept{return data_&&data_->automatic?&data_->automatic->geometry:nullptr;}
+std::expected<void,Error> ExistingStoppedSubscriptionTarget::prepareAutomaticArtifacts(const ProfileLease& lease,std::uint64_t session,std::string_view owner){
   try{require(data_&&data_->automatic&&data_->preparation,ErrorCode::Conflict,"Automatic existing target is not sealed");data_->verify(lease,session,owner,true,true);data_->automatic->stageOwned(lease,owner);if(!data_->automatic->copyParentScope){data_->automatic->copyParentScope=automaticDirectoryStamp(data_->automatic->copyPath.parent_path());}data_->recipe=data_->encodeRecipe();require(data_->recipe.size()<=MaximumJournal,ErrorCode::Unsupported,"Automatic target created-inode recipe exceeds bound");return {};}catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Automatic existing artifact preparation requires review"});}
 }
-std::expected<bool,Error> ExistingStoppedPublicSubscriptionTarget::automaticArtifactPresent(const ProfileLease& lease,std::uint64_t session,std::string_view owner)const{
+std::expected<bool,Error> ExistingStoppedSubscriptionTarget::automaticArtifactPresent(const ProfileLease& lease,std::uint64_t session,std::string_view owner)const{
   try{require(data_&&data_->automatic,ErrorCode::Conflict,"Automatic existing context missing");data_->verify(lease,session,owner,false,true);return data_->automatic->artifactPresent(lease);}catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Cannot observe automatic existing artifact"});}
 }
-std::expected<void,Error> ExistingStoppedPublicSubscriptionTarget::publishAutomaticArtifact(const ProfileLease& lease,std::uint64_t session,std::string_view owner){
+std::expected<void,Error> ExistingStoppedSubscriptionTarget::publishAutomaticArtifact(const ProfileLease& lease,std::uint64_t session,std::string_view owner){
   try{require(data_&&data_->automatic,ErrorCode::Conflict,"Automatic existing context missing");data_->verify(lease,session,owner,true,true);automaticOwnerRecipe(owner,data_->recipe);data_->automatic->publish(lease,owner);return {};}catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Automatic existing artifact needs review"});}
 }
-std::expected<void,Error> ExistingStoppedPublicSubscriptionTarget::rollbackAutomaticArtifact(const ProfileLease& lease,std::uint64_t session,std::string_view owner){
+std::expected<void,Error> ExistingStoppedSubscriptionTarget::rollbackAutomaticArtifact(const ProfileLease& lease,std::uint64_t session,std::string_view owner){
   try{require(data_&&data_->automatic,ErrorCode::Conflict,"Automatic existing context missing");data_->verify(lease,session,owner,false,true);automaticOwnerRecipe(owner,data_->recipe);data_->automatic->rollback(lease,owner);return {};}catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Automatic existing artifact rollback needs review"});}
 }
 
-std::expected<void,Error> ExistingStoppedPublicSubscriptionTarget::prepare(FixedSubscriptionDownloadPreparation preparation){
+std::expected<void,Error> ExistingStoppedSubscriptionTarget::prepare(FixedSubscriptionDownloadPreparation preparation){
   try{
     require(data_&&!data_->preparation,ErrorCode::Conflict,"Existing-target preparation is absent or already sealed");auto access=take(data_->lease->sourceAccess());data_->verify(*data_->lease,data_->session,{});
+    const auto attributes=parse(data_->attributes,Data::DocumentBytes);
+    require(hasSubscriptionNetwork(attributes.root(),preparation.network),ErrorCode::Conflict,
+        "Existing target network differs from its fixed preparation");
     data_->states=fixedSubscriptionStateImages(std::string(data_->view.state),preparation,false);data_->preparation=std::move(preparation);data_->bindViews();data_->closedPaths();auto recipe=data_->encodeRecipe();require(recipe.size()<=MaximumJournal,ErrorCode::Unsupported,"Existing target recipe exceeds bound");data_->recipe=std::move(recipe);return {};
   }catch(const Failure& error){return std::unexpected(error.error);}catch(const std::bad_alloc&){return std::unexpected(Error{ErrorCode::Io,"Insufficient memory preparing existing target"});}
   catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Cannot prepare existing target state"});}
 }
-std::string_view ExistingStoppedPublicSubscriptionTarget::frozenRecipe()const noexcept{return data_?std::string_view(data_->recipe):std::string_view{};}
-const FixedSubscriptionDownloadPreparation* ExistingStoppedPublicSubscriptionTarget::fixedPreparation()const noexcept{return data_&&data_->preparation?&*data_->preparation:nullptr;}
-std::expected<ExistingStoppedPublicSubscriptionTarget::StateObservation,Error> ExistingStoppedPublicSubscriptionTarget::inspectState(const ProfileLease& lease,std::uint64_t session,std::string_view owner)const{
+std::string_view ExistingStoppedSubscriptionTarget::frozenRecipe()const noexcept{return data_?std::string_view(data_->recipe):std::string_view{};}
+const FixedSubscriptionDownloadPreparation* ExistingStoppedSubscriptionTarget::fixedPreparation()const noexcept{return data_&&data_->preparation?&*data_->preparation:nullptr;}
+std::expected<ExistingStoppedSubscriptionTarget::StateObservation,Error> ExistingStoppedSubscriptionTarget::inspectState(const ProfileLease& lease,std::uint64_t session,std::string_view owner)const{
   try{
     require(data_&&data_->preparation&&!data_->recipe.empty()&&!owner.empty(),ErrorCode::Conflict,"Existing-target owned recipe is not sealed");auto access=take(lease.sourceAccess());data_->verify(lease,session,owner,false,true);auto active=directory(data_->statePath.parent_path());
     const auto observed=observeFixedSubscriptionState(active.get(),pathToUtf8(data_->statePath.filename()),data_->inputs.at(withSuffix(data_->statePath, ".bak")),{data_->states.base,data_->states.prepared,data_->states.associated});
@@ -162,21 +166,21 @@ std::expected<ExistingStoppedPublicSubscriptionTarget::StateObservation,Error> E
     return StateObservation{observed.primaryMatches,observed.savingMatches};
   }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Existing target state needs preserved review"});}
 }
-std::expected<void,Error> ExistingStoppedPublicSubscriptionTarget::publishPreparedState(const ProfileLease& lease,std::uint64_t session,std::string_view owner){
+std::expected<void,Error> ExistingStoppedSubscriptionTarget::publishPreparedState(const ProfileLease& lease,std::uint64_t session,std::string_view owner){
   try{
     require(data_&&data_->preparation&&!data_->recipe.empty(),ErrorCode::Conflict,"Existing target fixed preparation missing");auto access=take(lease.sourceAccess(true));data_->verify(lease,session,owner,true,true);const auto phase=take(inspectState(lease,session,owner));require((phase.primaryIs(StatePhase::Base)||phase.primaryIs(StatePhase::Prepared))&&(!phase.savingMatches||phase.savingIs(StatePhase::Prepared)),ErrorCode::Conflict,"Existing forward state crossed another fixed phase");auto active=directory(data_->statePath.parent_path());
     publishFixedSubscriptionState(lease,active.get(),pathToUtf8(data_->statePath.filename()),data_->inputs.at(withSuffix(data_->statePath, ".bak")),{data_->states.base,data_->states.prepared,data_->states.associated},1,owner);
     data_->verify(lease,session,owner,true,true);static_cast<void>(take(inspectState(lease,session,owner)));return {};
   }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Existing target preparation publication needs review"});}
 }
-std::expected<void,Error> ExistingStoppedPublicSubscriptionTarget::publishAssociationState(const ProfileLease& lease,std::uint64_t session,std::string_view owner,void(*observer)(SubscriptionDownloadStateStage)){
+std::expected<void,Error> ExistingStoppedSubscriptionTarget::publishAssociationState(const ProfileLease& lease,std::uint64_t session,std::string_view owner,void(*observer)(SubscriptionDownloadStateStage)){
   try{
     require(data_&&data_->preparation&&!data_->recipe.empty(),ErrorCode::Conflict,"Existing target fixed preparation missing");auto access=take(lease.sourceAccess(true));data_->verify(lease,session,owner,true,true);const auto phase=take(inspectState(lease,session,owner));require((phase.primaryIs(StatePhase::Prepared)||phase.primaryIs(StatePhase::Associated))&&(!phase.savingMatches||phase.savingIs(StatePhase::Associated)),ErrorCode::Conflict,"Existing forward state crossed another fixed phase");auto active=directory(data_->statePath.parent_path());
     publishFixedSubscriptionState(lease,active.get(),pathToUtf8(data_->statePath.filename()),data_->inputs.at(withSuffix(data_->statePath, ".bak")),{data_->states.base,data_->states.prepared,data_->states.associated},2,owner,observer);
     data_->verify(lease,session,owner,true,true);static_cast<void>(take(inspectState(lease,session,owner)));return {};
   }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Existing target callback publication needs review"});}
 }
-std::expected<void,Error> ExistingStoppedPublicSubscriptionTarget::rollbackState(const ProfileLease& lease,std::uint64_t session,std::string_view owner){
+std::expected<void,Error> ExistingStoppedSubscriptionTarget::rollbackState(const ProfileLease& lease,std::uint64_t session,std::string_view owner){
   try{
     require(data_&&data_->preparation&&!data_->recipe.empty(),ErrorCode::Conflict,"Existing target fixed preparation missing");auto access=take(lease.sourceAccess(true));data_->verify(lease,session,owner,false,true);static_cast<void>(take(inspectState(lease,session,owner)));auto active=directory(data_->statePath.parent_path());
     publishFixedSubscriptionState(lease,active.get(),pathToUtf8(data_->statePath.filename()),data_->inputs.at(withSuffix(data_->statePath, ".bak")),{data_->states.base,data_->states.prepared,data_->states.associated},0,owner);
@@ -185,7 +189,7 @@ std::expected<void,Error> ExistingStoppedPublicSubscriptionTarget::rollbackState
 }
 
 
-std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPublicSubscriptionTarget::restore(
+std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscriptionTarget::restore(
     const ProfileLease& lease,const TorrentIntakeMetadata& metadata,const fs::path& destination,std::uint64_t session,std::string recipe,std::string_view owner){
   try{
     require(session&&metadata.data_&&!recipe.empty()&&recipe.size()<=MaximumJournal,ErrorCode::InvalidFormat,"Existing target recovery inputs are missing or unbounded");auto access=take(lease.sourceAccess());existingReadonlyOwner(lease,owner);
@@ -194,6 +198,8 @@ std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPubl
       require(wrapper.root().children.size()==6,ErrorCode::InvalidFormat,"Unknown automatic existing target wrapper");
       const auto ordinary=text(wrapper.find("target")),context=text(wrapper.find("automatic"));
       auto target=take(restore(lease,metadata,destination,session,ordinary,owner));
+      require(target.data_->preparation->network!=SubscriptionDownloadNetwork::I2p,
+          ErrorCode::Conflict,"Automatic existing target must use the Public network");
       const auto subject=metadataSubject(target.data_->independence.metadata,target.data_->independence.filenameConversions?std::optional<std::string_view>{*target.data_->independence.filenameConversions}:std::nullopt,target.data_->independence.decoderShowAll.value_or(false));
       target.data_->automatic=AutomaticIntakeContext::restore(lease,subject,std::string(target.images().archive),target.data_->independence.filenameConversions.value_or(std::string(compat::OriginalDefaultFilenameConversions)),context);
       target.data_->recipe=target.data_->encodeRecipe();require(target.data_->recipe==recipe,ErrorCode::InvalidFormat,"Automatic existing target recipe is not canonical");return target;
@@ -221,18 +227,22 @@ std::expected<ExistingStoppedPublicSubscriptionTarget,Error> ExistingStoppedPubl
     data->closedPaths();const auto& archive=data->inputs.at(data->archivePath),&base=data->inputs.at(data->statePath);require(archive&&base&&supportsFixedStatePermissions(base->info)&&metadata.data_->path==data->archivePath&&metadata.data_->input.bytes==archive->bytes&&unchanged(metadata.data_->input.info,archive->info),ErrorCode::Conflict,"Existing recovery needs its actual canonical archive descriptor");
     const auto archived=metadataSubject(archive->bytes,conversions,decoderShowAll);existingSameLayout(archived.layout,subject.layout);require(archived.identity.selected==OriginalSelectedHash::V1&&archived.hash==subject.hash&&take(originalTorrentInfoSubject(archived.torrent))==data->rawInfo,ErrorCode::Conflict,"Existing archive differs from full frozen metainfo identity");take(matchOriginalFullHashes(archived.identity.full,subject.identity.full));
     auto state=EncodedDocument::parse(base->bytes,compatibleConfigLimits());require(state.has_value(),ErrorCode::InvalidFormat,"Existing recovery base state malformed");uniqueKeys(state->document().root());require(take(originalTorrentInfoSubject(state->document()))==data->rawInfo,ErrorCode::Conflict,"Existing recovery base raw info differs");const auto identity=take(selectOriginalTorrentIdentity(state->document(),{data->rawInfo,subject.identity.full}));require(identity.selected==OriginalSelectedHash::V1&&identity.originalKey==subject.hash,ErrorCode::Conflict,"Existing recovery base identity is aliased");take(matchOriginalFullHashes(identity.full,subject.identity.full));
-    const auto stateLayout=compat::originalLayout(state->document(),100000,conversions,decoderShowAll);require(stateLayout.has_value(),ErrorCode::InvalidFormat,"Existing recovery geometry unavailable");existingSameLayout(*stateLayout,subject.layout);const auto* attributes=state->document().find("attributes");require(attributes&&attributes->type==Node::Type::Dictionary,ErrorCode::InvalidFormat,"Existing recovery attributes missing");const auto* networks=attributes->find("networks");require(networks&&networks->type==Node::Type::List&&networks->children.size()==1&&networks->children[0].type==Node::Type::Bytes&&networks->children[0].bytes=="Public",ErrorCode::Conflict,"Existing recovery target is not explicitly Public");
+    const auto stateLayout=compat::originalLayout(state->document(),100000,conversions,decoderShowAll);require(stateLayout.has_value(),ErrorCode::InvalidFormat,"Existing recovery geometry unavailable");existingSameLayout(*stateLayout,subject.layout);
+    data->preparation=fixedPreparationValue(*fixed);
+    const auto* attributes=state->document().find("attributes");
+    require(attributes&&attributes->type==Node::Type::Dictionary&&hasSubscriptionNetwork(*attributes,data->preparation->network),
+        ErrorCode::Conflict,"Existing recovery target differs from its fixed network");
     if(const auto* links=attributes->find("filelinks2")){require(links->type==Node::Type::List&&links->children.empty(),ErrorCode::Conflict,"Existing recovery target has file aliases");}if(const auto* alternate=attributes->find("dnd_al")){require(alternate->type==Node::Type::Bytes&&alternate->bytes.empty(),ErrorCode::Conflict,"Existing recovery target has DND alias");}
     const auto frozenAbsent=[&](const fs::path& path){const auto found=data->inputs.find(path);require(found!=data->inputs.end()&&!found->second,ErrorCode::InvalidFormat,"Existing recipe contains a pending recovery observation");};for(const auto* name:ExistingRootPending){frozenAbsent(data->profile/name);}for(const auto* name:ExistingSettingsPending){frozenAbsent(data->profile/name);}for(const auto& hash:data->knownHashes){for(const auto* suffix:ExistingStatePending){frozenAbsent(data->profile/"active"/(hash+".dat"+suffix));}}for(const auto* suffix:ExistingStatePending){frozenAbsent(withSuffix(data->archivePath, suffix));}for(const auto* name:ExistingCachePending){frozenAbsent(data->profile/"active"/name);}frozenAbsent(data->profile/"active"/subject.hash.hex());
     const auto& cache=data->inputs.at(data->profile/"active/cache.dat"),&cacheBackup=data->inputs.at(data->profile/"active/cache.dat.bak");require(cache||!cacheBackup,ErrorCode::Conflict,"Existing recovery has backup-only cache");if(cache){auto decoded=EncodedDocument::parse(cache->bytes,compatibleConfigLimits());require(decoded.has_value(),ErrorCode::InvalidFormat,"Existing recovery cache invalid");auto values=core::readStateCache(decoded->document());require(values&&values->issues.empty()&&!values->torrents.contains(subject.hash.hex()),ErrorCode::Conflict,"Existing recovery attributes are shadowed by cache");for(const auto& [key,value]:values->torrents){static_cast<void>(value);require(key.size()!=64||!key.starts_with(subject.hash.hex()),ErrorCode::Conflict,"Existing recovery cache has a prefix collision");}}
     const std::set<fs::path> expectedScopes{data->profile,data->profile/"active",data->profile/"torrents",destination};std::set<fs::path> actualScopes;for(std::size_t n=0;n<scopes->children.size();n+=2){auto path = pathFromUtf8(std::string(scopes->children[n].bytes));require(expectedScopes.contains(path)&&actualScopes.insert(path).second,ErrorCode::InvalidFormat,"Unknown existing recovery directory scope");auto saved=existingStampValue(scopes->children[n+1]);require(saved.directory&&saved.owned,ErrorCode::InvalidFormat,"Existing recovery directory ownership invalid");auto held=directory(path);data->directories.push_back({path,std::move(held),saved});}require(actualScopes==expectedScopes,ErrorCode::InvalidFormat,"Missing existing recovery directory scope");
     auto otherInventory=source;if(library->legacyMap){std::string encoded="d";for(std::size_t n=0;n<source.root().children.size();n+=2){if(n/2!=selected->sourceIndex){encoded+=raw(source,source.root().children[n])+raw(source,source.root().children[n+1]);}}data->independence.before=encoded+'e';}else{const auto* rows=source.find("downloads");std::string encoded="l";for(std::size_t n=0;n<rows->children.size();++n){if(n!=selected->sourceIndex){encoded+=raw(source,rows->children[n]);}}put(otherInventory,"downloads",encoded+'e');data->independence.before=otherInventory.serialize();}
     require(subject.layout.files.size()<=4096,ErrorCode::Unsupported,"Existing recovery file count exceeds bound");data->independence.hash=subject.hash;data->independence.metadata=fetched;data->independence.destination=pathToUtf8(destination);data->independence.profile=pathToUtf8(data->profile);data->independence.filenameConversions=conversions;data->independence.decoderShowAll=decoderShowAll;IntakeFileOptions aliasCheck{};const auto paths=physicalIntakePaths(subject.layout,destination,subject.layout.name,{},conversions);for(std::size_t n=0;n<paths.size();++n){if(!subject.layout.files[n].padding&&!paths[n].empty()){aliasCheck.destinations.push_back({static_cast<std::uint32_t>(n),pathToUtf8(paths[n])});}}require(!aliasCheck.destinations.empty(),ErrorCode::Unsupported,"Existing recovery has no payload leaf");data->independence.options=std::move(aliasCheck);
-    data->preparation=fixedPreparationValue(*fixed);data->states=fixedSubscriptionStateImages(base->bytes,*data->preparation,false);data->bindViews();data->recipe=data->encodeRecipe();require(data->recipe==recipe,ErrorCode::InvalidFormat,"Existing recipe is not closed/canonical");
+    data->states=fixedSubscriptionStateImages(base->bytes,*data->preparation,false);data->bindViews();data->recipe=data->encodeRecipe();require(data->recipe==recipe,ErrorCode::InvalidFormat,"Existing recipe is not closed/canonical");
     // Readonly owner-candidate validation precedes coordinator promotion. This
     // constructs no forward policy grant and accepts no generic state override.
     data->checkDirectories();data->checkInputs(false,true);auto active=directory(data->statePath.parent_path());const auto actual=observeFixedSubscriptionState(active.get(),pathToUtf8(data->statePath.filename()),data->inputs.at(withSuffix(data->statePath, ".bak")),{data->states.base,data->states.prepared,data->states.associated});require(actual.primary.info.mode==base->info.mode&&actual.primary.info.group==base->info.group,ErrorCode::Conflict,"Existing recovery state permissions changed");data->checkInputs(false,true);data->checkDirectories();existingReadonlyOwner(lease,owner);
-    return ExistingStoppedPublicSubscriptionTarget(std::move(data));
+    return ExistingStoppedSubscriptionTarget(std::move(data));
   }catch(const Failure& error){auto value=error.error;if(value.code==ErrorCode::Missing){value.code=ErrorCode::Conflict;}return std::unexpected(std::move(value));}catch(const std::bad_alloc&){return std::unexpected(Error{ErrorCode::Io,"Insufficient memory restoring existing target"});}
   catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Existing target recovery requires preserved review"});}
 }

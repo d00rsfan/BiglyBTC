@@ -83,10 +83,11 @@ void wire(app::SessionBridge& bridge,ui::LibraryWindow& window){using B=app::Ses
 // Genuine stopped Public intake and public state-store writes construct B and
 // its ordinary backup. The future coordinator still captures its own target;
 // none of these fixture bytes is passed as a witness, receipt or postimage.
-void seedExisting(f::Profile& area,const QString& payload){
+void seedExisting(f::Profile& area,const QString& payload,bool privateNetwork){
   auto lease=storage::ProfileLease::acquire(area.path.toStdString());w::require(bool(lease),"Cannot acquire existing seed profile");
   const auto metadata=area.root.filePath("seed.torrent");w::write(metadata,metainfo());
-  auto imported=storage::importTorrent(*lease,metadata.toStdString(),payload.toStdString(),true,nullptr,false,storage::TorrentIntakeNetwork::Public);
+  const auto network=privateNetwork?storage::TorrentIntakeNetwork::I2p:storage::TorrentIntakeNetwork::Public;
+  auto imported=storage::importTorrent(*lease,metadata.toStdString(),payload.toStdString(),true,nullptr,false,network);
   w::require(bool(imported)&&QString::fromStdString(imported->hex())==targetStem(),"Cannot genuinely seed matching stopped torrent");
   auto store=storage::TorrentStateStore::open(*lease);w::require(bool(store),"Cannot open existing seed state store");auto state=store->beginUpdate(*lease,*imported);w::require(bool(state),"Cannot prepare existing seed state");
   const auto* attributes=state->document().find("attributes");w::require(attributes,"Existing seed attributes missing");auto values=core::Document::parse(*core::encodeValue(*attributes));
@@ -104,7 +105,7 @@ int producer(const QString& checkpoint,bool existing=false,bool privateNetwork=f
   const auto resultUrl=privateNetwork?"i2p:http://files.i2p:"+std::to_string(server.serverPort())+"/owned.torrent":server.url("/owned.torrent?recovery=1");
   prepare(area,resultUrl,privateNetwork?QByteArray("I2P"):existing?QByteArray{}:QByteArray("Public"));
   const auto payload=area.root.filePath("payload");w::require(QDir().mkpath(payload),"Cannot create recovery payload directory");
-  if(existing){seedExisting(area,payload);}
+  if(existing){seedExisting(area,payload,privateNetwork);}
   const auto receiptPath=area.root.filePath("producer-receipt.json");
   const auto statePath=area.path+"/active/"+targetStem()+".dat",archivePath=area.path+"/torrents/"+targetStem()+".torrent";
   const QJsonObject initial{{"body",QString::fromLatin1(bytes(area.bodyPath).toBase64())},{"configuration",QString::fromLatin1(bytes(area.path+"/subscriptions.config").toBase64())},{"results",QString::fromLatin1(bytes(area.resultsPath).toBase64())},{"inventory",QString::fromLatin1(bytes(area.path+"/downloads.config").toBase64())},{"inventory_backup",initialFile(area.path+"/downloads.config.bak")},{"state",initialFile(statePath)},{"state_backup",initialFile(statePath+".bak")},{"archive",initialFile(archivePath)},{"archive_backup",initialFile(archivePath+".bak")}};
@@ -145,7 +146,8 @@ struct Receipt {QString profile,body,results,payload;QByteArray initialBody,init
 std::expected<Receipt,QString> produce(const QString& ownedRoot,const QString& checkpoint,bool existing=false,bool privateNetwork=false){
   const auto temporary=ownedRoot+"/tmp";if(!QDir().mkpath(temporary)){return std::unexpected("Cannot create owned child TMPDIR");}
   auto environment=QProcessEnvironment::systemEnvironment();environment.remove("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");environment.insert("TMPDIR",temporary);environment.insert("QT_QPA_PLATFORM","offscreen");
-  QElapsedTimer lifetime;lifetime.start();QProcess child;child.setProcessEnvironment(environment);child.setProgram(QCoreApplication::applicationFilePath());child.setArguments({"--acquisition-crash-child",privateNetwork?"i2p":existing?"existing":"fresh",checkpoint});child.start();
+  const QString mode=privateNetwork?(existing?"existing-i2p":"i2p"):(existing?"existing":"fresh");
+  QElapsedTimer lifetime;lifetime.start();QProcess child;child.setProcessEnvironment(environment);child.setProgram(QCoreApplication::applicationFilePath());child.setArguments({"--acquisition-crash-child",mode,checkpoint});child.start();
   if(!child.waitForStarted(3000)){return std::unexpected("Owned recovery child did not start");}
   const bool ended=until([&]{return child.state()==QProcess::NotRunning;},std::max(0,30000-static_cast<int>(lifetime.elapsed())));if(!ended){child.kill();child.waitForFinished(3000);}
   const auto output=child.readAllStandardOutput(),errors=child.readAllStandardError();
@@ -197,8 +199,8 @@ bool recoverNormal(const Receipt& receipt,bool review,QString& diagnostic,bool p
   if(!closed.front()[1].toBool()||!closed.front()[2].toBool()||made.load()!=0||!reviewed){diagnostic=QString("joined=%1 released=%2 factories=%3 review=%4").arg(closed.front()[1].toBool()).arg(closed.front()[2].toBool()).arg(made.load()).arg(reviewed);return false;}
   if(!storage::ProfileLease::acquire(receipt.profile.toStdString())){diagnostic="Recovery close retained the actual profile lock";return false;}return true;
 }
-std::string excluding(const core::Node& dictionary,std::initializer_list<std::string_view> omitted){
-  std::string encoded="d";for(std::size_t i=0;i+1<dictionary.children.size();i+=2){const auto& key=dictionary.children[i];if(std::ranges::find(omitted,key.bytes)!=omitted.end()){continue;}encoded+=*core::encodeValue(key);encoded+=*core::encodeValue(dictionary.children[i+1]);}return encoded+'e';
+std::string excluding(const core::Node& dictionary,std::initializer_list<std::string_view> omitted,bool omitFlags=false){
+  std::string encoded="d";for(std::size_t i=0;i+1<dictionary.children.size();i+=2){const auto& key=dictionary.children[i];if((omitFlags&&key.bytes=="flags")||std::ranges::find(omitted,key.bytes)!=omitted.end()){continue;}encoded+=*core::encodeValue(key);encoded+=*core::encodeValue(dictionary.children[i+1]);}return encoded+'e';
 }
 bool absentIntent(const Receipt& receipt){for(const auto* name:{"BiglyBTC.subscription-acquire","BiglyBTC.torrent-import",".subscriptions-native-write"}){for(const auto* suffix:{"",".saving",".bak"}){if(QFile::exists(receipt.profile+"/"+name+suffix)){return false;}}}return true;}
 std::optional<QByteArray> optionalBytes(const QString& path){if(!QFile::exists(path)){return {};}return bytes(path);}
@@ -378,6 +380,7 @@ private slots:
     QTest::newRow("existing-foreign-state-after-S1")<<QString("DownloadStatePublished")<<true<<QString("foreign-state")<<false;
     QTest::newRow("i2p-state-saving")<<QString("DownloadStateSavingSynced")<<false<<QString("none")<<true;
     QTest::newRow("i2p-state-published")<<QString("DownloadStatePublished")<<false<<QString("none")<<true;
+    QTest::newRow("existing-i2p-state-saving")<<QString("DownloadStateSavingSynced")<<true<<QString("none")<<true;
   }
   void actualNormalStartupRecoversOwnedProcessCheckpoints(){
     QFETCH(QString,checkpoint);QFETCH(bool,existing);QFETCH(QString,fault);const bool conflict=fault=="sub-pair"||fault=="foreign-state";QTemporaryDir owned;QVERIFY(owned.isValid());
@@ -413,11 +416,20 @@ private slots:
       const auto expected=QCryptographicHash::hash(info(),QCryptographicHash::Sha1);const auto hash=QByteArray(reinterpret_cast<const char*>(added.hash->bytes().data()),20);QCOMPARE(hash,expected);
       const auto statePath=receipt.profile+"/active/"+QString::fromLatin1(hash.toHex().toUpper())+".dat";const auto state=core::Document::parse(bytes(statePath).toStdString());QVERIFY(state);const auto* attributes=state->find("attributes");QVERIFY(attributes&&attributes->find("scrapecache")&&attributes->find("scsrc")&&attributes->find("networks"));QCOMPARE(attributes->find("scrapecache")->integer,std::int64_t{4294967298});QCOMPARE(attributes->find("scsrc")->integer,std::int64_t{1});QCOMPARE(attributes->find("networks")->children.size(),std::size_t{1});QCOMPARE(attributes->find("networks")->children[0].bytes,std::string(privateNetwork?"I2P":"Public"));
       const auto* flags=attributes->find("flags");
-      QCOMPARE(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0,!existing);
+      QCOMPARE(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0,!existing||privateNetwork);
       QVERIFY(hasSourceSid(bytes(statePath),receipt.sid));QVERIFY(optionalBytes(statePath+".bak")==receipt.initialStateBackup);if(receipt.initialStateBackup){QVERIFY(!hasSourceSid(*receipt.initialStateBackup,receipt.sid));}
       const auto* plugin=attributes->find("Plugin.<internal>.azsubs.subs_info");QVERIFY(plugin&&plugin->find("s"));const auto& members=plugin->find("s")->children;
       if(existing){
-        const auto original=core::Document::parse(receipt.initialState->toStdString());QVERIFY(original&&original->find("attributes"));QCOMPARE(excluding(state->root(),{"attributes"}),excluding(original->root(),{"attributes"}));const auto* oldAttributes=original->find("attributes");QCOMPARE(excluding(*attributes,{"scsrc","scrapecache","Plugin.<internal>.azsubs.subs_info"}),excluding(*oldAttributes,{"scsrc","scrapecache","Plugin.<internal>.azsubs.subs_info"}));const auto* oldPlugin=oldAttributes->find("Plugin.<internal>.azsubs.subs_info");QVERIFY(oldPlugin&&oldPlugin->find("s"));QCOMPARE(excluding(*plugin,{"s"}),excluding(*oldPlugin,{"s"}));const auto& beforeMembers=oldPlugin->find("s")->children;QCOMPARE(members.size(),beforeMembers.size()+1);for(std::size_t i=0;i<beforeMembers.size();++i){QCOMPARE(members[i].bytes,beforeMembers[i].bytes);}QCOMPARE(members.back().bytes,receipt.sid.toStdString());
+        const auto original=core::Document::parse(receipt.initialState->toStdString());QVERIFY(original&&original->find("attributes"));QCOMPARE(excluding(state->root(),{"attributes"}),excluding(original->root(),{"attributes"}));
+        const auto* oldAttributes=original->find("attributes");
+        const std::initializer_list<std::string_view> changed={"scsrc","scrapecache","Plugin.<internal>.azsubs.subs_info"};
+        QCOMPARE(excluding(*attributes,changed,privateNetwork),excluding(*oldAttributes,changed,privateNetwork));
+        if(privateNetwork){
+          const auto* oldFlags=oldAttributes->find("flags");
+          QVERIFY(!oldFlags||oldFlags->type==core::Node::Type::Integer);
+          QCOMPARE(flags->integer,(oldFlags?oldFlags->integer:0)|0x1000);
+        }
+        const auto* oldPlugin=oldAttributes->find("Plugin.<internal>.azsubs.subs_info");QVERIFY(oldPlugin&&oldPlugin->find("s"));QCOMPARE(excluding(*plugin,{"s"}),excluding(*oldPlugin,{"s"}));const auto& beforeMembers=oldPlugin->find("s")->children;QCOMPARE(members.size(),beforeMembers.size()+1);for(std::size_t i=0;i<beforeMembers.size();++i){QCOMPARE(members[i].bytes,beforeMembers[i].bytes);}QCOMPARE(members.back().bytes,receipt.sid.toStdString());
       }else{QCOMPARE(members.size(),std::size_t{1});QVERIFY(!plugin->find("lc"));}
       const auto archivePath=QString::fromStdString(added.torrentFile);QVERIFY(within(receipt.profile,archivePath));const auto archive=core::Document::parse(bytes(archivePath).toStdString());QVERIFY(archive&&archive->find("info"));const auto* archivedInfo=archive->find("info");QVERIFY(!archivedInfo->find("meta version")&&!archivedInfo->find("file tree"));QCOMPARE(QByteArray::fromStdString(*core::encodeValue(*archivedInfo)),info());
       const auto config=core::Document::parse(bytes(receipt.profile+"/subscriptions.config").toStdString()),before=core::Document::parse(receipt.initialConfiguration.toStdString());QVERIFY(config&&before);const auto* subscriptions=config->find("subs"),*beforeSubscriptions=before->find("subs");QVERIFY(subscriptions&&beforeSubscriptions&&subscriptions->children.size()==1&&beforeSubscriptions->children.size()==1);const auto& row=subscriptions->children[0];const auto& old=beforeSubscriptions->children[0];const auto* associations=row.find("assoc");QVERIFY(associations&&associations->children.size()==1&&associations->children[0].find("h")&&associations->children[0].find("w"));QCOMPARE(associations->children[0].find("h")->bytes,hash.toStdString());QVERIFY(associations->children[0].find("w")->integer>0);QCOMPARE(excluding(row,{"assoc","history"}),excluding(old,{"assoc","history"}));QVERIFY(row.find("history")&&old.find("history"));QCOMPARE(excluding(*row.find("history"),{"num_read","num_unread"}),excluding(*old.find("history"),{"num_read","num_unread"}));QCOMPARE(row.find("history")->find("num_read")->integer,std::int64_t{1});QCOMPARE(row.find("history")->find("num_unread")->integer,std::int64_t{0});
@@ -479,7 +491,7 @@ int main(int argc,char** argv){
   if(application.arguments().size()==2&&application.arguments()[1]=="--legacy-upgrade"){try{return legacyUpgrade();}catch(const std::exception& error){std::fprintf(stderr,"Local legacy upgrade failed: %.256s\n",error.what());return 12;}}
   if(application.arguments().contains("--legacy-upgrade")){return 2;}
   const auto arguments=application.arguments();if(arguments.size()==3&&arguments[1]=="--acquisition-crash-child"){try{return producer(arguments[2]);}catch(const std::exception& error){std::fprintf(stderr,"Owned acquisition producer failed: %.256s\n",error.what());return 9;}}
-  if(arguments.size()==4&&arguments[1]=="--acquisition-crash-child"&&(arguments[2]=="fresh"||arguments[2]=="existing"||arguments[2]=="i2p")){try{return producer(arguments[3],arguments[2]=="existing",arguments[2]=="i2p");}catch(const std::exception& error){std::fprintf(stderr,"Owned acquisition producer failed: %.256s\n",error.what());return 9;}}
+  if(arguments.size()==4&&arguments[1]=="--acquisition-crash-child"&&(arguments[2]=="fresh"||arguments[2]=="existing"||arguments[2]=="i2p"||arguments[2]=="existing-i2p")){try{return producer(arguments[3],arguments[2].startsWith("existing"),arguments[2].endsWith("i2p"));}catch(const std::exception& error){std::fprintf(stderr,"Owned acquisition producer failed: %.256s\n",error.what());return 9;}}
   if(arguments.contains("--acquisition-crash-child")){return 2;}SubscriptionAcquisitionRecoveryTests tests;return QTest::qExec(&tests,argc,argv);
 }
 #include "subscription_acquisition_recovery_tests.moc"

@@ -85,7 +85,7 @@ void SessionBridge::beginSharePublication(sharing::SavedShareHandle actual, ui::
     throw Failure{{storage::ErrorCode::Unsupported, "The actual managed seed owner is unavailable"}};
   }
   const auto& descriptor=actual.description();
-  const auto library=take(storage::readLibraryView(host_->lease));const auto existing=std::ranges::find_if(library.items,[&](const auto& v){return v.saved.hash&&*v.saved.hash==descriptor.hash;});std::optional<storage::ExistingStoppedPublicSubscriptionTarget> stoppedTarget;if(existing!=library.items.end()){stoppedTarget.emplace(take(storage::ExistingStoppedPublicSubscriptionTarget::captureSharingVerified(host_->lease,actual.metadata(),descriptor.intakeDestination,session,token)));}
+  const auto library=take(storage::readLibraryView(host_->lease));const auto existing=std::ranges::find_if(library.items,[&](const auto& v){return v.saved.hash&&*v.saved.hash==descriptor.hash;});std::optional<storage::ExistingStoppedSubscriptionTarget> stoppedTarget;if(existing!=library.items.end()){stoppedTarget.emplace(take(storage::ExistingStoppedSubscriptionTarget::captureSharingVerified(host_->lease,actual.metadata(),descriptor.intakeDestination,session,token)));}
 
   const auto controllersAvailable=[&]{
    if(!stoppedTarget){take(host_->subscriptionTargetAvailable(descriptor.hash));return;}

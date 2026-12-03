@@ -78,9 +78,9 @@ QString terminalDiagnostic(const QSignalSpy& packets,int made,const w::Server& s
 ui::SubscriptionCommand command(const QSignalSpy& catalogs,const QString& destination,quint64 offset=100){const auto catalog=qvariant_cast<ui::SubscriptionCatalogPresentation>(catalogs.last()[0]);return {{catalog->key.session,catalog->key.page,catalog->key.request+offset,catalog->generation,catalog->sources.front().key,ui::SubscriptionAction::AcquireStopped},{Key},std::make_shared<std::stop_source>(),destination};}
 QString destination(f::Profile& area){const auto path=area.root.filePath("payload");w::require(QDir().mkpath(path),"Cannot create private save directory");return path;}
 struct ExistingFiles {core::TorrentHash hash;QString archivePath,statePath;QByteArray inventory,archive,state;};
-ExistingFiles existingStopped(f::Profile& area,const QString& save,int mode){
+ExistingFiles existingStopped(f::Profile& area,const QString& save,int mode,storage::TorrentIntakeNetwork network=storage::TorrentIntakeNetwork::Public){
   auto held=storage::ProfileLease::acquire(area.path.toStdString());w::require(bool(held),"Cannot own actual existing-target fixture");
-  const auto input=area.root.filePath("existing-input.torrent");w::write(input,metainfo());auto hash=storage::importTorrent(*held,input.toStdString(),save.toStdString(),true);w::require(bool(hash),"Genuine prior stopped intake failed");
+  const auto input=area.root.filePath("existing-input.torrent");w::write(input,metainfo());auto hash=storage::importTorrent(*held,input.toStdString(),save.toStdString(),true,nullptr,false,network);w::require(bool(hash),"Genuine prior stopped intake failed");
   const auto encoded=QByteArray(reinterpret_cast<const char*>(hash->bytes().data()),static_cast<qsizetype>(hash->bytes().size()));const auto upper=QString::fromLatin1(encoded.toHex().toUpper());const auto statePath=area.path+"/active/"+upper+".dat",archivePath=area.path+"/torrents/"+upper+".torrent";
   auto store=storage::TorrentStateStore::open(*held);w::require(bool(store),"Actual existing state store failed");auto state=store->loadAttributes(*held,*hash);if(!state){throw std::runtime_error("Actual existing attribute snapshot failed: code="+std::to_string(static_cast<int>(state.error().code))+" "+state.error().message);}const auto* attributes=state->document().find("attributes");auto encodedAttributes=core::encodeValue(*attributes);w::require(bool(encodedAttributes),"Actual existing attributes missing");auto attrs=core::Document::parse(*encodedAttributes);w::require(bool(attrs)&&bool(attrs->replaceValue("fixture_existing_unknown","li17e3:rawe")),"Cannot retain unknown existing state");
   if(mode==1){w::require(bool(attrs->replaceValue("Plugin.<internal>.azsubs.subs_info",f::dictionary({{"lc",f::integer(17)},{"s","l"+w::b("other12345")+w::b(area.shortId)+"e"},{"unknown",w::b("retained-map")}}).toStdString())),"Cannot seed actual existing membership");
@@ -182,13 +182,26 @@ private slots:
   exportOriginalStateFixture(area,save,hash);
 #endif
  }
+ void stoppedI2pResultUsesSavedProxyAndNetwork_data(){
+  QTest::addColumn<QString>("existingNetwork");
+  QTest::newRow("fresh")<<QString{};
+  QTest::newRow("existing-i2p")<<QString("I2P");
+  QTest::newRow("reject-existing-public")<<QString("Public");
+ }
  void stoppedI2pResultUsesSavedProxyAndNetwork(){
+  QFETCH(QString,existingNetwork);
   w::Server proxy;proxy.body=metainfo();
   f::Profile area("http://feeds.i2p/subscription.xml",nullptr,false,{},true);
   w::configureI2pProxy(area.path,proxy.serverPort());
   const auto url="http://files.i2p:"+std::to_string(proxy.serverPort())+"/owned.torrent";
   prepare(area,"i2p:"+url,false,false,"I2P");
   const auto save=destination(area);
+  std::optional<ExistingFiles> existing;
+  if(!existingNetwork.isEmpty()){
+    const auto network=existingNetwork=="I2P"?storage::TorrentIntakeNetwork::I2p:storage::TorrentIntakeNetwork::Public;
+    existing=existingStopped(area,save,0,network);
+  }
+  const auto beforeResults=bytes(area.resultsPath),beforeConfig=bytes(area.path+"/subscriptions.config");
   app::SessionBridge bridge;
   ui::LibraryWindow window;wire(bridge,window);
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed);
@@ -198,11 +211,26 @@ private slots:
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty()&&!packets.empty(),10000);
   QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));
   QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),15000);
-  QVERIFY2(last(packets)->state==ui::SubscriptionState::Ready,qPrintable(terminalDiagnostic(packets,0,proxy,notices)));
-  QVERIFY(last(packets)->committed);
   QCOMPARE(proxy.requests.size(),qsizetype{1});
   QVERIFY(proxy.requests.front().startsWith(QByteArray::fromStdString("GET "+url+" HTTP/1.1\r\n")));
   QVERIFY(proxy.failure.isEmpty());
+  if(existing){
+    QCOMPARE(bytes(area.path+"/downloads.config"),existing->inventory);
+    QCOMPARE(bytes(existing->archivePath),existing->archive);
+  }
+  if(existingNetwork=="Public"){
+    QCOMPARE(last(packets)->state,ui::SubscriptionState::Rejected);
+    QVERIFY(!last(packets)->committed);
+    QCOMPARE(bytes(existing->statePath),existing->state);
+    QCOMPARE(bytes(area.resultsPath),beforeResults);
+    QCOMPARE(bytes(area.path+"/subscriptions.config"),beforeConfig);
+    absentIntent(area);
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+    return;
+  }
+  QVERIFY2(last(packets)->state==ui::SubscriptionState::Ready,qPrintable(terminalDiagnostic(packets,0,proxy,notices)));
+  QVERIFY(last(packets)->committed);
   const auto inventory=core::Document::parse(bytes(area.path+"/downloads.config").toStdString());
   QVERIFY(inventory);
   const auto library=core::readLibrary(*inventory);

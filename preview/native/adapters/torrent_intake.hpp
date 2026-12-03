@@ -60,7 +60,7 @@ private:
   std::shared_ptr<const Data> data_;
   explicit TorrentIntakeMetadata(std::shared_ptr<const Data>);
   friend class PreparedStoppedSubscriptionIntake;
-  friend class ExistingStoppedPublicSubscriptionTarget;
+  friend class ExistingStoppedSubscriptionTarget;
   friend std::expected<TorrentIntakeMetadata, Error> inspectTorrentIntake(const std::filesystem::path&, std::stop_token,std::string,bool);
   friend std::expected<core::TorrentHash, Error> importTorrentWithFileOptions(ProfileLease&,
       const TorrentIntakeMetadata&, const std::filesystem::path&, bool, std::span<const compat::FilePolicy>,

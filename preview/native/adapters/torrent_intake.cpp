@@ -1577,7 +1577,7 @@ void existingReadonlyOwner(const ProfileLease& lease,std::string_view expected){
 }
 
 }
-struct ExistingStoppedPublicSubscriptionTarget::Data {
+struct ExistingStoppedSubscriptionTarget::Data {
   static constexpr std::size_t DocumentBytes=16*1024*1024,TotalBytes=64*1024*1024,MaximumRows=4096;
   struct Directory {fs::path path;Descriptor held;StateStamp stamp{};};
   std::shared_ptr<const ProfileLease> lease;

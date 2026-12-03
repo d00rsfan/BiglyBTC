@@ -1,5 +1,11 @@
 // Included inside intake's private namespace. Fixed typed values, not authority.
 using search::detail::SubscriptionDownloadNetwork;
+bool hasSubscriptionNetwork(const Node& attributes,std::optional<SubscriptionDownloadNetwork> network){
+  const auto* networks=attributes.find("networks");
+  const std::string_view expected=network==SubscriptionDownloadNetwork::I2p?"I2P":"Public";
+  return networks&&networks->type==Node::Type::List&&networks->children.size()==1&&
+      networks->children.front().type==Node::Type::Bytes&&networks->children.front().bytes==expected;
+}
 std::string fixedPreparationBytes(const FixedSubscriptionDownloadPreparation& value){
   require(value.rawShortId.size()==10,ErrorCode::InvalidFormat,"Subscription preparation needs actual raw10 SID");std::map<std::string,std::string> fields{{"newAssociation",i(value.newAssociation?1:0)},{"sid",b(value.rawShortId)}};
   if(value.network==SubscriptionDownloadNetwork::Public){fields["explicitPublicNetwork"]="i1e";}
@@ -51,10 +57,7 @@ SubscriptionStateImages fixedSubscriptionStateImages(std::string base,const Fixe
   if(preparation.network){
     auto attributes=core::Document::parse(std::move(callback),compatibleConfigLimits());
     require(attributes.has_value(),ErrorCode::InvalidFormat,"Cannot read subscription network attributes");
-    const auto* networks=attributes->find("networks");
-    const auto name=*preparation.network==SubscriptionDownloadNetwork::I2p?"I2P":"Public";
-    require(networks&&networks->type==Node::Type::List&&networks->children.size()==1&&
-        networks->children.front().type==Node::Type::Bytes&&networks->children.front().bytes==name,
+    require(hasSubscriptionNetwork(attributes->root(),preparation.network),
         ErrorCode::Conflict,"Subscription intake target differs from the explicit network");
     const auto flags=core::originalDownloadFlags(&attributes->root());
     // DownloadManagerState.FLAG_INITIAL_NETWORKS_SET preserves the explicit choice on Java reopen.
