@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <set>
+#include <span>
 #include <stdexcept>
 
 namespace biglybtc::services::i2p::provider {
@@ -155,20 +156,23 @@ std::string pendingConfigInvariant(const std::string& bytes,const core::TorrentH
     else{out+=doc.originalBytes().substr(k.begin,k.end-k.begin)+doc.originalBytes().substr(v.begin,v.end-v.begin);}}
   return out+"27:MagnetPlugin.active.magnets"+pending+'e';
 }
-std::string schedulerConfigInvariant(const std::string& bytes) {
+constexpr std::array<std::string_view,7> SchedulerConfigKeys{
+    "Max Upload Speed KBs","Max Upload Speed Seeding KBs","Max Download Speed KBs",
+    "Plugin.SpeedScheduler.speedscheduler.enabled","Plugin.SpeedScheduler.use.tags.not.cats",
+    "Plugin.SpeedScheduler.override.forced","Plugin.SpeedScheduler.thread.sleep.time"};
+constexpr std::array<std::string_view,4> DonationConfigKeys{
+    "donations.nextAskHours","donations.minDate","donations.maxDate","donations.donated"};
+
+std::string settingsConfigInvariant(const std::string& bytes,std::span<const std::string_view> settings) {
   const auto parsed=take(core::Document::parse(bytes,SourceLimits).transform_error([](const auto&) {
-    return Error{ErrorCode::InvalidFormat,"Invalid scheduler settings source"};
+    return Error{ErrorCode::InvalidFormat,"Invalid owned settings source"};
   }));
-  require(unique(parsed.root()),ErrorCode::InvalidFormat,"Unique scheduler settings source required");
-  const std::array<std::string_view,7> settings{
-      "Max Upload Speed KBs","Max Upload Speed Seeding KBs","Max Download Speed KBs",
-      "Plugin.SpeedScheduler.speedscheduler.enabled","Plugin.SpeedScheduler.use.tags.not.cats",
-      "Plugin.SpeedScheduler.override.forced","Plugin.SpeedScheduler.thread.sleep.time"};
+  require(unique(parsed.root()),ErrorCode::InvalidFormat,"Unique owned settings source required");
   std::string unchanged="d";
   const auto& entries=parsed.root().children;
   for (std::size_t index=0;index<entries.size();index+=2) {
     if(std::ranges::find(settings,entries[index].bytes)!=settings.end()){
-      require(entries[index+1].type==core::Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid scheduler settings value");
+      require(entries[index+1].type==core::Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid owned settings value");
       continue;
     }
     unchanged+=parsed.originalBytes().substr(entries[index].begin,entries[index+1].end-entries[index].begin);
@@ -861,25 +865,30 @@ std::expected<void,storage::Error> ProfileSource::publish(const core::TorrentHas
     const std::function<std::expected<void,storage::Error>()>& operation){return publishImpl(target,operation);}
 std::expected<void,storage::Error> ProfileSource::publishPositions(
     const std::function<std::expected<void,storage::Error>()>& operation){return publishImpl({},operation);}
-std::expected<void,storage::Error> ProfileSource::publishSchedulerSettings(
+std::expected<void,storage::Error> ProfileSource::publishSettings(ProfileSettingsUpdate scope,
     const std::function<std::expected<void,storage::Error>()>& operation) {
-  return publishImpl({},operation,Publication::SchedulerSettings);
+  switch(scope){
+    case ProfileSettingsUpdate::Scheduler: return publishImpl({},operation,Publication::SchedulerSettings);
+    case ProfileSettingsUpdate::DonationReminder: return publishImpl({},operation,Publication::DonationReminder);
+  }
+  return std::unexpected(Error{ErrorCode::Unsupported,"Unsupported owned settings update"});
 }
 std::expected<void,storage::Error> ProfileSource::publishImpl(const std::optional<core::TorrentHash>& target,
     const std::function<std::expected<void,storage::Error>()>& operation,Publication mode) {
   const bool pendingPublication=mode==Publication::PendingMagnet;
-  const bool schedulerPublication=mode==Publication::SchedulerSettings;
-  const bool updatesConfig=pendingPublication||schedulerPublication;
+  const bool settingsPublication=mode==Publication::SchedulerSettings||mode==Publication::DonationReminder;
+  const bool updatesConfig=pendingPublication||settingsPublication;
   try{auto access=take(impl_->lease->sourceAccess());require(impl_->session&&!impl_->publishing&&bool(operation),ErrorCode::Conflict,"I2P publication requires one nonreentrant anchor operation");
     auto valid=validate();if(!valid){return std::unexpected(valid.error());}
     require(!pendingPublication||target.has_value(),ErrorCode::Conflict,"Pending publication requires one target");
     const auto configScope=[&](const std::string& value) {
       if(pendingPublication){return pendingConfigInvariant(value,*target);}
-      if(schedulerPublication){return schedulerConfigInvariant(value);}
+      if(mode==Publication::SchedulerSettings){return settingsConfigInvariant(value,SchedulerConfigKeys);}
+      if(mode==Publication::DonationReminder){return settingsConfigInvariant(value,DonationConfigKeys);}
       return value;
     };
     const auto inventoryProjection=[&](const std::string& value,bool published) {
-      if(schedulerPublication){return value;}
+      if(settingsPublication){return value;}
       return target?inventoryScope(value,*target,false):positionInvariant(value,published);
     };
     const auto configBefore=configScope(impl_->stamp->config);
@@ -933,9 +942,9 @@ std::expected<void,storage::Error> ProfileSource::publishImpl(const std::optiona
         if(member.stamp){member.stamp->config=after.config;}
         if(member.accepted){member.accepted->config=after.config;}
       }
-      if(schedulerPublication){
+      if(settingsPublication){
         require(member.namedCurrent()&&member.memberSnapshot(false)==*member.snapshot(),ErrorCode::Conflict,
-            "Scheduler publication changed retained I2P torrent state");
+            "Settings publication changed retained I2P torrent state");
         continue;
       }
       if(member.pending){

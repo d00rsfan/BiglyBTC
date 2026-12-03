@@ -22,11 +22,11 @@ public:
   static std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> openOneShot(
       const storage::ProfileLease&,const std::filesystem::path& canonicalProfile,
       std::uint64_t session,SavedSubscriptionSelector,std::string exactResultKey,
-      std::stop_token receiverStop={});
+      std::stop_token receiverStop={},bool allowMixedDefaults=false);
   static std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> openAutomaticOneShot(
       const storage::ProfileLease&,const std::filesystem::path& canonicalProfile,
       std::uint64_t session,SavedSubscriptionSelector,std::string exactResultKey,
-      std::stop_token receiverStop={});
+      std::stop_token receiverStop={},bool allowMixedDefaults=false);
   ~SubscriptionMetainfoFetch();
   SubscriptionMetainfoFetch(const SubscriptionMetainfoFetch&)=delete;
   std::expected<std::optional<SubscriptionMetainfoCompletion>,RssFetchError> poll(
@@ -39,21 +39,21 @@ public:
   static std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> openFixture(
       const storage::ProfileLease&,const std::filesystem::path&,std::uint64_t,
       SavedSubscriptionSelector,std::string exactResultKey,RssHttpFetch::PrivateEndpointFixture,
-      std::stop_token receiverStop={});
+      std::stop_token receiverStop={},bool allowMixedDefaults=false);
   static std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> openAutomaticFixture(
       const storage::ProfileLease&,const std::filesystem::path&,std::uint64_t,
       SavedSubscriptionSelector,std::string exactResultKey,RssHttpFetch::PrivateEndpointFixture,
-      std::stop_token receiverStop={});
+      std::stop_token receiverStop={},bool allowMixedDefaults=false);
 #endif
 private:
   friend class ::biglybtc::app::SavedSubscriptionAcquisition;
   // Identity-only predicate for a real returned owner, never phase permission.
   bool matchesSubscriptionResultSource(const storage::ProfileLease&,const std::filesystem::path&,
       std::uint64_t,const SavedSubscriptionSelector&,std::string_view exactResultKey,
-      std::stop_token)const noexcept;
+      std::stop_token,bool allowMixedDefaults)const noexcept;
   bool matchesAutomaticSubscriptionResultSource(const storage::ProfileLease&,const std::filesystem::path&,
       std::uint64_t,const SavedSubscriptionSelector&,std::string_view exactResultKey,
-      std::stop_token)const noexcept;
+      std::stop_token,bool allowMixedDefaults)const noexcept;
   explicit SubscriptionMetainfoFetch(std::unique_ptr<RssHttpFetch::Impl>);
   std::unique_ptr<RssHttpFetch::Impl> impl_;
 };

@@ -680,9 +680,10 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     const auto final=mixed->observations();mixedJoined=std::ranges::all_of(final,[](const auto& row){return row.joined;});mixed.reset();
     mixedStatus.clear();mixedBindingTargets.clear();return result;
   }
-  std::expected<void,storage::Error> publishSchedulerSettings(const engine::SourceMutation& save) {
-    const auto mixedPublish=[&] {return mixed?mixed->publishSchedulerSettings(save):save();};
-    auto result=i2p?i2p->publishSchedulerSettings(mixedPublish):mixedPublish();
+  std::expected<void,storage::Error> publishSettings(services::i2p::provider::ProfileSettingsUpdate scope,
+      const engine::SourceMutation& save) {
+    const auto mixedPublish=[&] {return mixed?mixed->publishSettings(scope,save):save();};
+    auto result=i2p?i2p->publishSettings(scope,mixedPublish):mixedPublish();
     if(!result&&((i2p&&!i2p->sourceCurrent())||(mixed&&!mixed->sourceCurrent()))){
       if(i2p){i2p->revoke();}
       if(mixed){mixed->revoke();}
@@ -6294,7 +6295,7 @@ bool SessionBridge::saveScheduler(ui::SchedulerSubmission value) {
       }else{
       if(writeXml){static_cast<void>(take(storage::patchSchedulerXml(current.originalXml,xml)));}
       if(writeXml){static_cast<void>(take(host_->scheduler->saveSchedules(host_->lease,current.revision,xml,stop)));result->schedulesSaved=true;}
-      take(host_->publishSchedulerSettings([&]() -> std::expected<void,storage::Error> {
+      take(host_->publishSettings(services::i2p::provider::ProfileSettingsUpdate::Scheduler,[&]() -> std::expected<void,storage::Error> {
         const auto saved=host_->scheduler->saveSettings(host_->lease,host_->scheduler->snapshot().revision,settings,
             result->schedulesSaved?std::stop_token{}:stop);
         if(!saved){return std::unexpected(saved.error());}
@@ -6385,7 +6386,7 @@ bool SessionBridge::applySchedulerEngine() {
         host_->normalNetworkOptions(&prepared.document()));
     if(!requested){throw Failure{{storage::ErrorCode::InvalidFormat,"Invalid saved routing while applying scheduled rates"}};}
     auto safe=take(engine::prepareLiveSettings(host_->networkPolicy,*requested));
-    take(host_->publishSchedulerSettings([&]() -> std::expected<void,storage::Error> {
+    take(host_->publishSettings(services::i2p::provider::ProfileSettingsUpdate::Scheduler,[&]() -> std::expected<void,storage::Error> {
       const auto saved=storage::saveApplicationSettings(host_->lease,source,prepared);
       if(!saved){return std::unexpected(saved.error());}
       return {};

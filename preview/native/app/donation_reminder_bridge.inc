@@ -14,8 +14,9 @@ DonationReminder readDonationReminder(const core::Document& config) {
   return {integer(DonationNextHours), integer(DonationMinDate), integer(DonationMaxDate), integer(DonationDonated) != 0};
 }
 
-template<class Update>
-bool updateDonationReminder(const storage::ProfileLease& lease, Update update) {
+template<class Owner,class Update>
+bool updateDonationReminder(Owner& host, Update update) {
+  const auto& lease = host.lease;
   auto config = storage::ConfigFile::load(lease, DonationConfig);
   if (!config && config.error().code != storage::ErrorCode::Missing) { throw Failure{config.error()}; }
   auto document = config ? config->document() : *core::Document::parse("de");
@@ -35,23 +36,30 @@ bool updateDonationReminder(const storage::ProfileLease& lease, Update update) {
       throw Failure{{storage::ErrorCode::InvalidFormat, "Invalid donation reminder settings"}};
     }
   }
-  if (config) {
-    config->document() = std::move(document);
-    take(config->save(lease));
-  } else {
-    take(storage::ConfigFile::createMissing(lease, DonationConfig, document.serialize()));
-  }
+  take(host.publishSettings(services::i2p::provider::ProfileSettingsUpdate::DonationReminder,
+      [&]() -> std::expected<void,storage::Error> {
+    if (config) {
+      config->document() = std::move(document);
+      return config->save(lease);
+    }
+    auto created = storage::ConfigFile::createMissing(lease, DonationConfig, document.serialize());
+    if (!created) { return std::unexpected(created.error()); }
+    return {};
+  }));
   return show;
 }
 }
 
 void SessionBridge::publishDonationReminder() noexcept {
-  if (!host_ || !std::exchange(host_->donationIntakePending, false) || !host_->overall
-      || host_->overall->uncertified() || host_->fileRecoveryRequired || donationDialogOpen_.load()) { return; }
+  if (!host_ || !host_->donationIntakePending) { return; }
   try {
+    if (!storage::requireNoPendingSubscriptionAcquisition(host_->lease)) { return; }
+    host_->donationIntakePending = false;
+    if (!host_->overall || host_->overall->uncertified()
+        || host_->fileRecoveryRequired || donationDialogOpen_.load()) { return; }
     const auto hours = host_->overall->observation().uptime / 3600;
     const auto now = wallMillis();
-    if (!updateDonationReminder(host_->lease, [=](DonationReminder& value) { return value.onTorrentAdded(hours, now); })) { return; }
+    if (!updateDonationReminder(*host_, [=](DonationReminder& value) { return value.onTorrentAdded(hours, now); })) { return; }
     QMetaObject::invokeMethod(this, [this, session = host_->columnLayoutSession] {
       if (!profileClosed_ && !closingSession_ && session == publishedColumnLayoutSession_ && !donationDialogOpen_.load()) {
         emit donationReminderReady(session);
@@ -72,7 +80,7 @@ bool SessionBridge::updateDonationPreference(quint64 session, bool donated) {
     }
     take(storage::requireNoPendingSubscriptionAcquisition(host_->lease));
     const auto now = wallMillis();
-    updateDonationReminder(host_->lease, [&](DonationReminder& value) {
+    updateDonationReminder(*host_, [&](DonationReminder& value) {
       if (donated) { value.markDonated(now); }
       else { value.postpone(host_->overall->observation().uptime / 3600, now); }
       return false;

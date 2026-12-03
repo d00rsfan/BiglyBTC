@@ -441,6 +441,7 @@ struct RssHttpFetch::Impl {
   BodyKind bodyKind=BodyKind::RssDocument;
   std::filesystem::path profile;
   std::stop_token receiverToken;
+  bool allowMixedDefaults=false;
   engine::NetworkBinding binding;
   std::uint64_t session=0,nonce=0;
   std::shared_ptr<Mailbox> box=std::make_shared<Mailbox>();
@@ -507,7 +508,7 @@ struct RssHttpFetch::Impl {
   }
   static std::expected<std::unique_ptr<Impl>,Error> make(const storage::ProfileLease& caller,
       const std::filesystem::path& path,std::uint64_t session,Selected selector,
-      std::stop_token stop,std::optional<Fixture> fixture={}){
+      std::stop_token stop,std::optional<Fixture> fixture={},bool allowMixedDefaults=false){
     if(stop.stop_requested()){return std::unexpected(Error::Cancelled);}
     bool no=false;if(!activeSlot.compare_exchange_strong(no,true)){return std::unexpected(Error::Busy);}
     std::unique_ptr<Impl> result;
@@ -519,7 +520,7 @@ struct RssHttpFetch::Impl {
       if(!source){return std::unexpected(Error::Source);}result->source.emplace(std::move(*source));
       if(std::holds_alternative<SavedSubscriptionResultSnapshot>(*result->source)||std::holds_alternative<SavedMetasearchResultHandle>(*result->source)){result->bodyKind=BodyKind::TorrentMetainfo;}
       else if(std::holds_alternative<SavedMetasearchSourceSnapshot>(*result->source)){result->bodyKind=BodyKind::MetasearchDocument;}
-      result->profile=path;result->receiverToken=stop;
+      result->profile=path;result->receiverToken=stop;result->allowMixedDefaults=allowMixedDefaults;
       const auto& description=result->description();
       // The real result reader supplies URL/trust values, never configurable
       // metainfo resource limits. This private binary mode has one fixed cap.
@@ -553,7 +554,10 @@ struct RssHttpFetch::Impl {
       auto settings=storage::ConfigFile::load(caller,"biglybt.config",{1024*1024,1024*1024,65536,64});
       const core::Document* document=settings?&settings->document():nullptr;
       if(!settings&&settings.error().code!=storage::ErrorCode::Missing){return std::unexpected(Error::Source);}
-      const auto policy=engine::readNetworkPolicy(document,{.mode=engine::NetworkMode::Normal});
+      // Mixed defaults are a profile capability. The saved result still
+      // supplies the URL and explicit proxy for this request.
+      const auto readPolicy=allowMixedDefaults?engine::readMixedNetworkPolicy:engine::readNetworkPolicy;
+      const auto policy=readPolicy(document,{.mode=engine::NetworkMode::Normal});
       if(!policy||policy->proxy.kind!=engine::NetworkProxyKind::None){return std::unexpected(Error::UnsupportedRoute);}
       auto binding=engine::prepareNetworkBinding(*policy);if(!binding){return std::unexpected(Error::UnsupportedRoute);}result->binding=std::move(*binding);
       for(const auto& text:result->binding.effective.bindAddresses){
@@ -775,16 +779,18 @@ SubscriptionMetainfoFetch::SubscriptionMetainfoFetch(std::unique_ptr<RssHttpFetc
 SubscriptionMetainfoFetch::~SubscriptionMetainfoFetch(){close();}
 std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> SubscriptionMetainfoFetch::openOneShot(
     const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
-    SavedSubscriptionSelector selected,std::string resultKey,std::stop_token stop){
-  auto value=RssHttpFetch::Impl::make(lease,path,session,SavedSubscriptionResultSelector{std::move(selected),std::move(resultKey)},stop);
+    SavedSubscriptionSelector selected,std::string resultKey,std::stop_token stop,bool allowMixedDefaults){
+  auto value=RssHttpFetch::Impl::make(lease,path,session,
+      SavedSubscriptionResultSelector{std::move(selected),std::move(resultKey)},stop,{},allowMixedDefaults);
   if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<SubscriptionMetainfoFetch>(new SubscriptionMetainfoFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
 std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> SubscriptionMetainfoFetch::openAutomaticOneShot(
     const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
-    SavedSubscriptionSelector selected,std::string resultKey,std::stop_token stop){
-  auto value=RssHttpFetch::Impl::make(lease,path,session,RssHttpFetch::Impl::AutomaticResult{SavedSubscriptionResultSelector{std::move(selected),std::move(resultKey)}},stop);
+    SavedSubscriptionSelector selected,std::string resultKey,std::stop_token stop,bool allowMixedDefaults){
+  auto value=RssHttpFetch::Impl::make(lease,path,session,
+      RssHttpFetch::Impl::AutomaticResult{{std::move(selected),std::move(resultKey)}},stop,{},allowMixedDefaults);
   if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<SubscriptionMetainfoFetch>(new SubscriptionMetainfoFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
@@ -792,16 +798,20 @@ std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> Subscrip
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
 std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> SubscriptionMetainfoFetch::openFixture(
     const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
-    SavedSubscriptionSelector selected,std::string resultKey,RssHttpFetch::PrivateEndpointFixture fixture,std::stop_token stop){
-  auto value=RssHttpFetch::Impl::make(lease,path,session,SavedSubscriptionResultSelector{std::move(selected),std::move(resultKey)},stop,std::move(fixture));
+    SavedSubscriptionSelector selected,std::string resultKey,RssHttpFetch::PrivateEndpointFixture fixture,
+    std::stop_token stop,bool allowMixedDefaults){
+  auto value=RssHttpFetch::Impl::make(lease,path,session,
+      SavedSubscriptionResultSelector{std::move(selected),std::move(resultKey)},stop,std::move(fixture),allowMixedDefaults);
   if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<SubscriptionMetainfoFetch>(new SubscriptionMetainfoFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
 std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> SubscriptionMetainfoFetch::openAutomaticFixture(
     const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
-    SavedSubscriptionSelector selected,std::string resultKey,RssHttpFetch::PrivateEndpointFixture fixture,std::stop_token stop){
-  auto value=RssHttpFetch::Impl::make(lease,path,session,RssHttpFetch::Impl::AutomaticResult{SavedSubscriptionResultSelector{std::move(selected),std::move(resultKey)}},stop,std::move(fixture));
+    SavedSubscriptionSelector selected,std::string resultKey,RssHttpFetch::PrivateEndpointFixture fixture,
+    std::stop_token stop,bool allowMixedDefaults){
+  auto value=RssHttpFetch::Impl::make(lease,path,session,
+      RssHttpFetch::Impl::AutomaticResult{{std::move(selected),std::move(resultKey)}},stop,std::move(fixture),allowMixedDefaults);
   if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<SubscriptionMetainfoFetch>(new SubscriptionMetainfoFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
@@ -809,11 +819,12 @@ std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> Subscrip
 #endif
 bool SubscriptionMetainfoFetch::matchesSubscriptionResultSource(const storage::ProfileLease& caller,
     const std::filesystem::path& profile,std::uint64_t session,const SavedSubscriptionSelector& selected,
-    std::string_view resultKey,std::stop_token receiver)const noexcept{
+    std::string_view resultKey,std::stop_token receiver,bool allowMixedDefaults)const noexcept{
   try{
     if(!impl_||impl_->closed||std::this_thread::get_id()!=impl_->worker||!impl_->lease||!impl_->source
         ||impl_->automatic()||impl_->bodyKind!=BodyKind::TorrentMetainfo||!caller.sharesOwnership(*impl_->lease)
-        ||impl_->profile!=profile||impl_->session!=session||impl_->receiverToken!=receiver){return false;}
+        ||impl_->profile!=profile||impl_->session!=session||impl_->receiverToken!=receiver
+        ||impl_->allowMixedDefaults!=allowMixedDefaults){return false;}
     const auto* saved=std::get_if<SavedSubscriptionResultSnapshot>(&*impl_->source);if(!saved){return false;}
     const auto& actual=saved->description().selected;
     return actual.subscription==selected&&std::string_view(actual.resultKey)==resultKey;
@@ -821,11 +832,12 @@ bool SubscriptionMetainfoFetch::matchesSubscriptionResultSource(const storage::P
 }
 bool SubscriptionMetainfoFetch::matchesAutomaticSubscriptionResultSource(const storage::ProfileLease& caller,
     const std::filesystem::path& profile,std::uint64_t session,const SavedSubscriptionSelector& selected,
-    std::string_view resultKey,std::stop_token receiver)const noexcept{
+    std::string_view resultKey,std::stop_token receiver,bool allowMixedDefaults)const noexcept{
   try{
     if(!impl_||impl_->closed||std::this_thread::get_id()!=impl_->worker||!impl_->lease||!impl_->source
         ||!impl_->automatic()||impl_->bodyKind!=BodyKind::TorrentMetainfo||!caller.sharesOwnership(*impl_->lease)
-        ||impl_->profile!=profile||impl_->session!=session||impl_->receiverToken!=receiver){return false;}
+        ||impl_->profile!=profile||impl_->session!=session||impl_->receiverToken!=receiver
+        ||impl_->allowMixedDefaults!=allowMixedDefaults){return false;}
     const auto* saved=std::get_if<SavedSubscriptionResultSnapshot>(&*impl_->source);if(!saved){return false;}
     const auto& actual=saved->description().selected;
     return actual.subscription==selected&&std::string_view(actual.resultKey)==resultKey;

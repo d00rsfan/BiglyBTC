@@ -251,7 +251,7 @@ struct SavedSubscriptionAcquisition::Impl {
   std::optional<core::TorrentHash> hash;
   Outcome result;RuntimeTargetCheck runtimeTargetCheck;
   bool ready=false,terminal=false,closed=false,automatic=false;
-  bool privateOwnerPublication=false;
+  bool withinOwnerBarrier=false;
   TagPublication tagPublication=TagPublication::None;
   std::optional<bool> tagManagerEnabled;
 
@@ -262,7 +262,7 @@ struct SavedSubscriptionAcquisition::Impl {
   void closeFetch(){if(fetch){fetch->requestCancel();fetch->close();fetch.reset();}}
   void cleanupTemp(){if(!tempDirectory.empty()){Intent temporary;temporary.tempDirectory=tempDirectory;temporary.tempScope=tempScope;temporary.tempHash=tempHash;cleanupTemporary(temporary);tempDirectory.clear();}}
   bool validSourceBoundary(const storage::ProfileSourceAccess& access)const{
-    return access.observationsAllowed()||privateOwnerPublication;
+    return access.observationsAllowed()||withinOwnerBarrier;
   }
   void persisted(storage::ProfileLease& caller){const auto next=encodeIntent(*intent);{auto access=take(caller.sourceAccess(true));require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested acquisition source write");publishIntent(caller.directoryHandle(),ownerBytes,*intent);}ownerBytes=next;}
   const core::TorrentHash& target()const {return plan?plan->images().hash:existing->images().hash;}
@@ -497,18 +497,22 @@ SavedSubscriptionAcquisition::~SavedSubscriptionAcquisition(){if(impl_){try{(voi
 std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::begin(
     const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,
     search::SavedSubscriptionResultSelector selected,std::filesystem::path destination,std::stop_token receiver,
-    bool requireI2p,std::optional<bool> tagManagerEnabled,Factory factory,RuntimeTargetCheck target){
+    bool requireI2p,bool allowMixedDefaults,std::optional<bool> tagManagerEnabled,Factory factory,RuntimeTargetCheck target){
   return beginImpl(caller,std::move(profile),session,std::move(selected),std::move(destination),
-      receiver,std::move(factory),std::move(target),false,requireI2p,tagManagerEnabled);
+      receiver,std::move(factory),std::move(target),false,requireI2p,allowMixedDefaults,tagManagerEnabled);
 }
 std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::beginAutomatic(
     const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,
-    search::SavedSubscriptionResultSelector selected,std::stop_token receiver,bool requireI2p,std::optional<bool> tagManagerEnabled,
-    Factory factory,RuntimeTargetCheck target){
+    search::SavedSubscriptionResultSelector selected,std::stop_token receiver,bool requireI2p,bool allowMixedDefaults,
+    std::optional<bool> tagManagerEnabled,Factory factory,RuntimeTargetCheck target){
   return beginImpl(caller,std::move(profile),session,std::move(selected),{},receiver,
-      std::move(factory),std::move(target),true,requireI2p,tagManagerEnabled);
+      std::move(factory),std::move(target),true,requireI2p,allowMixedDefaults,tagManagerEnabled);
 }
-std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::beginImpl(const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,search::SavedSubscriptionResultSelector selected,std::filesystem::path destination,std::stop_token receiver,Factory factory,RuntimeTargetCheck runtimeTargetCheck,bool automatic,bool requireI2p,std::optional<bool> tagManagerEnabled){try{
+std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::beginImpl(
+    const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,
+    search::SavedSubscriptionResultSelector selected,std::filesystem::path destination,std::stop_token receiver,
+    Factory factory,RuntimeTargetCheck runtimeTargetCheck,bool automatic,bool requireI2p,bool allowMixedDefaults,
+    std::optional<bool> tagManagerEnabled){try{
   require(bool(runtimeTargetCheck),storage::ErrorCode::Unsupported,"Actual Host target admission is required");
   require(session!=0&&!receiver.stop_requested(),storage::ErrorCode::Cancelled,"Acquisition was cancelled");profileCurrent(caller,profile);take(storage::requireNoPendingSubscriptionAcquisition(caller));
   std::error_code error;if(!automatic){require(destination.is_absolute()&&std::filesystem::canonical(destination,error)==destination&&!error,storage::ErrorCode::UnsafePath,"Choose an existing canonical save directory");auto ownedDestination=checkedDirectory(destination);(void)ownedDestination;}
@@ -516,10 +520,26 @@ std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> Save
   require(!requireI2p||source->description().i2pProxy.has_value(),storage::ErrorCode::Unsupported,
       "This subscription session requires an I2P result route");
   auto value=std::make_unique<Impl>();value->lease=take(caller.retain());value->profile=std::move(profile);value->destination=std::move(destination);value->session=session;value->selected=std::move(selected);value->runtimeTargetCheck=std::move(runtimeTargetCheck);value->source.emplace(std::move(*source));value->automatic=automatic;value->result.automatic=automatic;
-  const auto token=value->stopped->get_token();if(factory){value->fetch=factory(caller,value->profile,session,value->selected,token);}else{auto fetch=automatic?search::SubscriptionMetainfoFetch::openAutomaticOneShot(caller,value->profile,session,value->selected.subscription,value->selected.resultKey,token):search::SubscriptionMetainfoFetch::openOneShot(caller,value->profile,session,value->selected.subscription,value->selected.resultKey,token);require(bool(fetch),storage::ErrorCode::Unsupported,"Metainfo fetch could not be opened");value->fetch=std::move(*fetch);}
+  const auto token=value->stopped->get_token();
+  if(factory){
+    value->fetch=factory(caller,value->profile,session,value->selected,token);
+  }else{
+    const auto open=automatic?search::SubscriptionMetainfoFetch::openAutomaticOneShot
+        :search::SubscriptionMetainfoFetch::openOneShot;
+    auto fetch=open(caller,value->profile,session,value->selected.subscription,value->selected.resultKey,
+        token,allowMixedDefaults);
+    require(bool(fetch),storage::ErrorCode::Unsupported,"Metainfo fetch could not be opened");
+    value->fetch=std::move(*fetch);
+  }
   value->tagManagerEnabled=tagManagerEnabled;
   require(bool(value->fetch),storage::ErrorCode::Conflict,"Metainfo factory returned no actual owner");const auto observation=value->fetch->observation();
-  require((automatic?value->fetch->matchesAutomaticSubscriptionResultSource(caller,value->profile,session,value->selected.subscription,value->selected.resultKey,token):value->fetch->matchesSubscriptionResultSource(caller,value->profile,session,value->selected.subscription,value->selected.resultKey,token))&&observation.phase==search::RssFetchPhase::BeforeDNS&&!observation.gets&&!observation.resolverSubmissions&&!observation.failure&&value->source->current(caller,session).has_value(),storage::ErrorCode::Conflict,"Metainfo owner does not match this saved result and receiver");
+  const auto matches=automatic?&search::SubscriptionMetainfoFetch::matchesAutomaticSubscriptionResultSource
+      :&search::SubscriptionMetainfoFetch::matchesSubscriptionResultSource;
+  require(((*value->fetch).*matches)(caller,value->profile,session,value->selected.subscription,
+          value->selected.resultKey,token,allowMixedDefaults)
+      &&observation.phase==search::RssFetchPhase::BeforeDNS&&!observation.gets&&!observation.resolverSubmissions
+      &&!observation.failure&&value->source->current(caller,session).has_value(),
+      storage::ErrorCode::Conflict,"Metainfo owner does not match this saved result and receiver");
   std::weak_ptr<std::stop_source> weak=value->stopped;value->receiver.emplace(receiver,[weak]{if(auto live=weak.lock()){live->request_stop();}});
   return std::unique_ptr<SavedSubscriptionAcquisition>(new SavedSubscriptionAcquisition(std::move(value)));
 }catch(const AcquisitionFailure& error){return std::unexpected(error.error);}catch(const std::bad_alloc&){return std::unexpected(storage::Error{storage::ErrorCode::Io,"Acquisition allocation failed"});}}
@@ -598,13 +618,11 @@ std::expected<void,storage::Error> SavedSubscriptionAcquisition::verifySourceBef
   return {};
 }catch(const AcquisitionFailure& error){return std::unexpected(error.error);}
 catch(const std::bad_alloc&){return std::unexpected(storage::Error{storage::ErrorCode::Io,"Acquisition source observation failed"});}}
-std::expected<void,storage::Error> SavedSubscriptionAcquisition::saveIntake(storage::ProfileLease& caller,std::uint64_t session,storage::IntakeHistoryOutcome* history,bool privateOwnerPublication){try{
+std::expected<void,storage::Error> SavedSubscriptionAcquisition::saveIntake(storage::ProfileLease& caller,std::uint64_t session,storage::IntakeHistoryOutcome* history,bool withOwnerBarrier){try{
   impl_->guard(caller,session);require(impl_->ready&&(impl_->plan||impl_->existing)&&impl_->source&&impl_->metadata&&!impl_->intent,storage::ErrorCode::Conflict,"Acquisition is not ready for stopped intake");require(!impl_->stopped->stop_requested(),storage::ErrorCode::Cancelled,"Acquisition cancelled before intake");
   take(impl_->runtimeTargetCheck(*impl_->hash));
-  require(!privateOwnerPublication||impl_->source->description().i2pProxy,
-      storage::ErrorCode::Conflict,"Private owner publication requires a proxied I2P result");
-  if(!privateOwnerPublication){take(verifySourceBeforeIntake(caller,session));}
-  const QScopedValueRollback boundary(impl_->privateOwnerPublication,privateOwnerPublication);
+  if(!withOwnerBarrier){take(verifySourceBeforeIntake(caller,session));}
+  const QScopedValueRollback boundary(impl_->withinOwnerBarrier,withOwnerBarrier);
   Intent intent;intent.source=impl_->preparedSource;intent.selection=selectedBytes(impl_->selected);intent.mode=impl_->automatic?(impl_->plan?IntentMode::AutomaticFresh:IntentMode::AutomaticExisting):(impl_->plan?IntentMode::Fresh:IntentMode::Existing);intent.plan=impl_->plan?impl_->plan->frozenJournal():impl_->existing->frozenRecipe();intent.destination=platform::pathToUtf8(impl_->destination);intent.ownerSession=std::to_string(session);const auto key=impl_->target().bytes();intent.targetHash.assign(reinterpret_cast<const char*>(key.data()),key.size());intent.filenameConversions=impl_->metadata->filenameConversions();intent.decoderShowAll=impl_->metadata->decoderShowAll();intent.newAssociation=impl_->newAssociation;intent.stateBaseSha256=digest(impl_->plan?impl_->plan->images().afterState:impl_->existing->images().state);intent.nonce=std::to_string(QRandomGenerator::system()->generate64());intent.tempDirectory=impl_->tempDirectory;intent.tempScope=impl_->tempScope;intent.tempHash=impl_->tempHash;impl_->intent=std::move(intent);
   {auto frozen=document(impl_->intent->source);impl_->validateValues(frozen.root());}
   // The owner marker is published only here, inside Host::publishTarget.
@@ -629,14 +647,14 @@ std::expected<void,storage::Error> SavedSubscriptionAcquisition::saveIntake(stor
   require(take(impl_->plan->inspect(caller,impl_->ownerBytes))==storage::PreparedStoppedSubscriptionIntake::State::Committed,storage::ErrorCode::Conflict,"Stopped intake postimages are incomplete");impl_->result.imported=true;impl_->result.hash=*committed;impl_->hash=*committed;return {};
 }catch(const AcquisitionFailure& error){impl_->result.needsReview=!impl_->ownerBytes.empty();return std::unexpected(error.error);}catch(const std::bad_alloc&){impl_->result.needsReview=!impl_->ownerBytes.empty();return std::unexpected(storage::Error{storage::ErrorCode::Io,"Acquisition intent allocation failed"});}}
 std::expected<SavedSubscriptionAcquisition::Outcome,storage::Error> SavedSubscriptionAcquisition::finishSubscription(
-    storage::ProfileLease& caller,std::uint64_t session,bool privateOwnerPublication){try{
+    storage::ProfileLease& caller,std::uint64_t session,bool withOwnerBarrier){try{
   impl_->guard(caller,session);
   take(impl_->runtimeTargetCheck(*impl_->hash));
   require(impl_->intent.has_value(),storage::ErrorCode::Conflict,"Acquisition intake has no owned intent");
-  const QScopedValueRollback boundary(impl_->privateOwnerPublication,privateOwnerPublication);
-  // Private publication rechecks the frozen source through raw file witnesses
+  const QScopedValueRollback boundary(impl_->withinOwnerBarrier,withOwnerBarrier);
+  // Publication under the barrier rechecks the frozen source through raw file witnesses
   // while both the provider and the profile source gate are held.
-  const bool current=privateOwnerPublication||(impl_->source&&impl_->source->current(caller,session).has_value());
+  const bool current=withOwnerBarrier||(impl_->source&&impl_->source->current(caller,session).has_value());
   return impl_->settle(caller,current);
 }catch(const AcquisitionFailure& error){impl_->result.needsReview=!impl_->ownerBytes.empty();return std::unexpected(error.error);}
 catch(const std::bad_alloc&){impl_->result.needsReview=true;return std::unexpected(storage::Error{storage::ErrorCode::Io,"Acquisition completion allocation failed"});}}

@@ -106,7 +106,7 @@ bool SessionBridge::subscriptionCommand(ui::SubscriptionCommand command){
           return chosen(lease,path,session,subscription_bridge_detail::key(target.subscription),QByteArray::fromStdString(target.resultKey),token);};}
         auto opened=SavedSubscriptionAcquisition::begin(host_->lease,profile,command.key.session,
             {selected,command.resultKeys.front().toStdString()},platform::pathFromUtf8(command.destination.toStdString()),
-            command.receiver->get_token(),host_->i2pOptions.has_value(),
+            command.receiver->get_token(),host_->privateOnly(),host_->mixedCapable(),
             host_->tagManagerAtOpen?std::optional{host_->tagManagerAtOpen->enabled()}:std::nullopt,
             std::move(factory),
             [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash,true);});
@@ -224,7 +224,7 @@ void SessionBridge::pollAutomaticSubscriptionQueue(){
   if(automaticSubscriptionAcquisitionFactory_){factory=[chosen=automaticSubscriptionAcquisitionFactory_](const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,const search::SavedSubscriptionResultSelector& target,std::stop_token stop){return chosen(lease,path,session,subscription_bridge_detail::key(target.subscription),QByteArray::fromStdString(target.resultKey),stop);};}
   auto opened=ec?std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error>{std::unexpected(storage::Error{storage::ErrorCode::UnsafePath,"Automatic profile path changed"})}
       :SavedSubscriptionAcquisition::beginAutomatic(host_->lease,profile,host_->columnLayoutSession,
-          selected,host_->automaticReceiver->get_token(),host_->i2pOptions.has_value(),
+          selected,host_->automaticReceiver->get_token(),host_->privateOnly(),host_->mixedCapable(),
           host_->tagManagerAtOpen?std::optional{host_->tagManagerAtOpen->enabled()}:std::nullopt,
           std::move(factory),
           [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash,true);});
@@ -376,7 +376,7 @@ void SessionBridge::pollSubscriptionAcquisition(){
     if(!polled){finishWorkerSubscriptionAcquisition(text(polled.error().message));return;}
     if(host_->subscriptionAcquisition->readyForIntake()){
       const auto hash=host_->subscriptionAcquisition->intakeHash();
-      const bool privatePublication=host_->i2p||host_->mixed;
+      const bool withOwnerBarrier=host_->i2p||host_->mixed;
       if(host_->subscriptionAcquisition->requiresTagPublication()&&host_->i2p&&!host_->usePrivateTagRates()){
         finishWorkerSubscriptionAcquisition(tr("The private profile cannot publish the subscription tag."));
         return;
@@ -392,19 +392,19 @@ void SessionBridge::pollSubscriptionAcquisition(){
 #endif
       };
       const auto settle=[&]{
-        auto finished=host_->subscriptionAcquisition->finishSubscription(host_->lease,host_->columnLayoutSession,privatePublication);
+        auto finished=host_->subscriptionAcquisition->finishSubscription(host_->lease,host_->columnLayoutSession,withOwnerBarrier);
         if(!finished){if(!warning.isEmpty()){warning+=' ';}warning+=text(finished.error().message);}
       };
-      const auto save=[&]{auto result=host_->subscriptionAcquisition->saveIntake(host_->lease,host_->columnLayoutSession,&history,privatePublication);
+      const auto save=[&]{auto result=host_->subscriptionAcquisition->saveIntake(host_->lease,host_->columnLayoutSession,&history,withOwnerBarrier);
         if((host_->subscriptionAcquisition->outcome().imported||host_->subscriptionAcquisition->outcome().needsReview)&&host_->acquisitionCommitted){host_->acquisitionCommitted->store(true);}
         return result;
       };
-      if(privatePublication){
+      if(withOwnerBarrier){
         take(host_->subscriptionTargetAvailable(hash,true));
         take(host_->subscriptionAcquisition->verifySourceBeforeIntake(host_->lease,host_->columnLayoutSession));
       }
       const auto imported=host_->publishTarget(hash,[&]{
-        if(!privatePublication){return save();}
+        if(!withOwnerBarrier){return save();}
         host_->subscriptionPublicationTarget=hash;
         const auto reset=qScopeGuard([&]{host_->subscriptionPublicationTarget.reset();});
         auto result=save();
@@ -416,10 +416,10 @@ void SessionBridge::pollSubscriptionAcquisition(){
         return result;
       });
       consumeHistory();
-      if(!privatePublication){historyCheckpoint();}
+      if(!withOwnerBarrier){historyCheckpoint();}
       if(!imported){if(!warning.isEmpty()){warning+=' ';}warning+=text(imported.error().message);finishWorkerSubscriptionAcquisition(std::move(warning));return;}
       if(!host_->automaticCandidate&&host_->subscriptionAcquisition->outcome().imported){host_->noteDonationIntake(hash);}
-      if(!privatePublication){settle();}
+      if(!withOwnerBarrier){settle();}
       if(host_->subscriptionAcquisition->tagPublicationPending()){
         auto finished=host_->subscriptionAcquisition->finishTagPublication(host_->lease,host_->columnLayoutSession,
             [this](const auto& write){return host_->publishSubscriptionTag(write);});

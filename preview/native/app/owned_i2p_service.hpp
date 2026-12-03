@@ -5,6 +5,7 @@
 #include "manual_tag_store.hpp"
 #include "../engine/coexist_queue.hpp"
 #include "../engine/subscription_seed_runtime.hpp"
+#include "../services/i2p_provider/profile_settings_update.hpp"
 #include "subscription_seed_values.hpp"
 #include "library_commands.hpp"
 #include "biglybtc/library.hpp"
@@ -146,7 +147,7 @@ public:
   // does not reenter that mutex, dispatch Qt, touch SDK or confer a new grant.
   std::expected<bool,storage::Error> rebaseCategory(const storage::ProfileLease&,const core::TorrentHash&);
   std::expected<void,storage::Error> publishPositions(const engine::SourceMutation&);
-  std::expected<void,storage::Error> publishSchedulerSettings(
+  std::expected<void,storage::Error> publishSettings(services::i2p::provider::ProfileSettingsUpdate,
       const std::function<std::expected<void,storage::Error>()>&);
   std::expected<void,storage::Error> configureExternalQueue(bool);
   std::expected<bool,storage::Error> pauseForProfileBackup();

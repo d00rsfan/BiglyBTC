@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "owner.hpp"
+#include "profile_settings_update.hpp"
 #include "coexist_queue.hpp"
 #include "pending_magnet_source.hpp"
 #include "subscription_seed_runtime.hpp"
@@ -168,7 +169,7 @@ public:
       const std::function<std::expected<void,storage::Error>()>&);
   std::expected<void,storage::Error> publishPositions(
       const std::function<std::expected<void,storage::Error>()>&);
-  std::expected<void,storage::Error> publishSchedulerSettings(
+  std::expected<void,storage::Error> publishSettings(ProfileSettingsUpdate,
       const std::function<std::expected<void,storage::Error>()>&);
   std::expected<std::unique_ptr<QueueState>,storage::Error> readQueueState();
   // Host-worker read/validation only; gate released before the Qt/SDK turn.

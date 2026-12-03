@@ -4,6 +4,7 @@
 #include "managed_storage.hpp"
 #include "identity.hpp"
 #include "effect_authority.hpp"
+#include "profile_settings_update.hpp"
 #include "subscription_source.hpp"
 #include "biglybtc/saved_download_tags.hpp"
 #include <atomic>
@@ -78,8 +79,8 @@ public:
   // row/pause/state field remains exact. No completion classification is minted.
   std::expected<void,storage::Error> publishPositions(
       const std::function<std::expected<void,storage::Error>()>& trustedWorkerOperation);
-  // A scheduler publication may only change its saved options or global rate settings.
-  std::expected<void,storage::Error> publishSchedulerSettings(
+  // The selected settings update can change only its dedicated config keys.
+  std::expected<void,storage::Error> publishSettings(ProfileSettingsUpdate,
       const std::function<std::expected<void,storage::Error>()>& trustedWorkerOperation);
   // Caller has removed the actual handle, expired its storage weak reference
   // and completed (or explicitly failed) checkpoint. Revokes only this child.
@@ -144,7 +145,7 @@ private:
   // all unrelated snapshots remain exact and every retained child participates.
   std::expected<void,storage::Error> acceptTagSources(std::span<const TagSourceRefresh>);
   std::expected<engine::detail::ManagedStorage,storage::Error> prepareStorageDirect();
-  enum class Publication { Library, PendingMagnet, SchedulerSettings };
+  enum class Publication { Library, PendingMagnet, SchedulerSettings, DonationReminder };
   std::expected<void,storage::Error> publishImpl(const std::optional<core::TorrentHash>&,
       const std::function<std::expected<void,storage::Error>()>&,Publication = Publication::Library);
   std::expected<void,storage::Error> bindPendingMetadata(std::shared_ptr<const engine::PendingMetadataSource>);

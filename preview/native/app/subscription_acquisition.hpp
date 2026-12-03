@@ -34,13 +34,16 @@ private:
   using Factory=std::function<std::unique_ptr<search::SubscriptionMetainfoFetch>(const storage::ProfileLease&,const std::filesystem::path&,std::uint64_t,const search::SavedSubscriptionResultSelector&,std::stop_token)>;
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> begin(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
-      std::filesystem::path destination,std::stop_token receiver,bool requireI2p,std::optional<bool> tagManagerEnabled,Factory,RuntimeTargetCheck);
+      std::filesystem::path destination,std::stop_token receiver,bool requireI2p,bool allowMixedDefaults,
+      std::optional<bool> tagManagerEnabled,Factory,RuntimeTargetCheck);
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> beginAutomatic(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
-      std::stop_token receiver,bool requireI2p,std::optional<bool> tagManagerEnabled,Factory,RuntimeTargetCheck);
+      std::stop_token receiver,bool requireI2p,bool allowMixedDefaults,
+      std::optional<bool> tagManagerEnabled,Factory,RuntimeTargetCheck);
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> beginImpl(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
-      std::filesystem::path,std::stop_token,Factory,RuntimeTargetCheck,bool automatic,bool requireI2p,std::optional<bool> tagManagerEnabled);
+      std::filesystem::path,std::stop_token,Factory,RuntimeTargetCheck,bool automatic,bool requireI2p,
+      bool allowMixedDefaults,std::optional<bool> tagManagerEnabled);
   // Null outcome: pending network or ready for private stopped intake. No effect
   // is imported by poll; Host::publishTarget must surround saveIntake.
   std::expected<std::optional<Outcome>,storage::Error> poll(storage::ProfileLease&,std::uint64_t);
@@ -52,9 +55,9 @@ private:
   const core::TorrentHash& intakeHash()const noexcept;
   std::expected<void,storage::Error> verifySourceBeforeIntake(const storage::ProfileLease&,std::uint64_t)const;
   std::expected<void,storage::Error> saveIntake(storage::ProfileLease&,std::uint64_t,
-      storage::IntakeHistoryOutcome*,bool privateOwnerPublication);
+      storage::IntakeHistoryOutcome*,bool withOwnerBarrier);
   // Consume any genuine fresh auxiliary history receipt BEFORE this A/R/F step.
-  std::expected<Outcome,storage::Error> finishSubscription(storage::ProfileLease&,std::uint64_t,bool privateOwnerPublication);
+  std::expected<Outcome,storage::Error> finishSubscription(storage::ProfileLease&,std::uint64_t,bool withOwnerBarrier);
   std::expected<Outcome,storage::Error> finishTagPublication(storage::ProfileLease&,std::uint64_t,const TagPublisher&);
   // Actual SessionBridge startup only, before Host/engine construction.
   static std::expected<std::optional<Outcome>,storage::Error> recoverBeforeHost(storage::ProfileLease&,const std::filesystem::path&);

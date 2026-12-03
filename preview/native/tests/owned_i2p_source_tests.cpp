@@ -416,6 +416,43 @@ private slots:
     QVERIFY(!(*anchor)->publishPositions([&]()->std::expected<void,storage::Error>{auto file=storage::ConfigFile::load(*f.lease,"biglybt.config");if(!file){return std::unexpected(file.error());}if(!file->document().replaceValue("future",owned_i2p_test::b("foreign change"))){return std::unexpected(storage::Error{storage::ErrorCode::InvalidFormat,"Owned config refusal"});}return file->save(*f.lease);}));
     QVERIFY((*anchor)->effectAuthority()->revoked());QVERIFY(!(*child)->validate());QCOMPARE(read(f.state()),protectedState);
   }
+  void profileSettingsPublicationKeepsItsKeyScope_data(){
+    QTest::addColumn<bool>("donation");
+    QTest::newRow("scheduler-scope")<<false;
+    QTest::newRow("donation-scope")<<true;
+  }
+  void profileSettingsPublicationKeepsItsKeyScope(){
+    QFETCH(bool,donation);
+    Fixture f;
+    auto anchor=sam::ProfileSource::createSession(*f.lease);
+    QVERIFY(anchor);
+    auto child=(*anchor)->prepareChild(f.hash);
+    QVERIFY(child);
+    auto prepared=(*child)->prepareStorage();
+    QVERIFY(prepared);
+    const auto state=read(f.state()),inventory=read(f.path/"downloads.config");
+    const auto scope=donation?sam::ProfileSettingsUpdate::DonationReminder:sam::ProfileSettingsUpdate::Scheduler;
+    const auto save=[&](std::string_view key)->std::expected<void,storage::Error>{
+      auto config=storage::ConfigFile::load(*f.lease,"biglybt.config");
+      if(!config){return std::unexpected(config.error());}
+      if(!config->document().replaceValue(key,"i37e")){
+        return std::unexpected(storage::Error{storage::ErrorCode::InvalidFormat,"Cannot edit fixture setting"});
+      }
+      return config->save(*f.lease);
+    };
+    constexpr auto DonationKey="donations.nextAskHours";
+    constexpr auto SchedulerKey="Max Upload Speed KBs";
+    QVERIFY((*anchor)->publishSettings(scope,[&]{return save(donation?DonationKey:SchedulerKey);}));
+    QVERIFY((*anchor)->validate());
+    QVERIFY((*child)->validate());
+    QCOMPARE(read(f.state()),state);
+    QCOMPARE(read(f.path/"downloads.config"),inventory);
+    const auto rejected=(*anchor)->publishSettings(scope,[&]{return save(donation?SchedulerKey:DonationKey);});
+    QVERIFY(!rejected);
+    QCOMPARE(rejected.error().code,storage::ErrorCode::Conflict);
+    QVERIFY((*anchor)->effectAuthority()->revoked());
+    QCOMPARE(read(f.state()),state);
+  }
   void boundSourceAuthorityRefusesLegacySingleStreamPath(){
     Fixture f;auto source=sam::ProfileSource::open(*f.lease,f.hash);QVERIFY(source);auto storage=(*source)->prepareStorage();QVERIFY(storage);
     i2cp::InitialChannel channel;QVERIFY(channel.bindEffectAuthority((*source)->effectAuthority()));
