@@ -98,10 +98,19 @@ struct SavedSubscriptionAcquisition::Impl {
     require((plan||existing)&&intent,storage::ErrorCode::Conflict,"Acquisition plan is absent");
     require(field(frozen,"schema")=="BiglyBTC.Subscription.Acquisition.Source.V1"&&field(frozen,"profile")==platform::pathToUtf8(profile),storage::ErrorCode::Conflict,"Acquisition profile binding changed");
     require(selectedBytes(selected)==intent->selection,storage::ErrorCode::Conflict,"Acquisition result identity changed");
-    if(intent->mode!=IntentMode::LegacyFresh){require(intentTarget(*intent)==target()&&intent->newAssociation==associationIsNew(field(frozen,"configuration"),selected,target(),automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual)&&intent->stateBaseSha256==digest(plan?plan->images().afterState:existing->images().state),storage::ErrorCode::Conflict,"V2 fixed preparation does not match its source and storage base");}
     if(intent->mode!=IntentMode::LegacyFresh){
+      require(intentTarget(*intent)==target()&&intent->stateBaseSha256==digest(plan?plan->images().afterState:existing->images().state),
+          storage::ErrorCode::Conflict,"Fixed preparation does not match its storage base");
       auto rows=search::parseSubscriptionResults(field(frozen,"results"));require(rows.has_value(),storage::ErrorCode::InvalidFormat,"Frozen subscription results malformed");const auto row=std::ranges::find(rows->rows,selected.resultKey,&search::SubscriptionResultValue::key);require(row!=rows->rows.end()&&!row->read&&!row->deleted,storage::ErrorCode::Conflict,"Frozen selected result is not unread/live");
-      auto raw=search::SavedSubscriptionResultSnapshot::frozenRawScrapeCounts(row->json);require(raw.has_value(),storage::ErrorCode::InvalidFormat,"Frozen saved raw scrape counts malformed");const auto* preparation=plan?plan->fixedPreparation():existing->fixedPreparation();require(preparation&&preparation->rawShortId==selected.subscription.shortId&&preparation->newAssociation==intent->newAssociation&&preparation->rawCounts.seeds==raw->seeds&&preparation->rawCounts.peers==raw->peers,storage::ErrorCode::Conflict,"Storage recipe differs from the actual frozen SID/membership/raw counts");
+      auto raw=search::SavedSubscriptionResultSnapshot::frozenRawScrapeCounts(row->json);require(raw.has_value(),storage::ErrorCode::InvalidFormat,"Frozen saved raw scrape counts malformed");
+      const auto fixed=frozenPreparation(field(frozen,"configuration"),selected,target(),
+          automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
+          std::move(*raw));
+      const auto* preparation=plan?plan->fixedPreparation():existing->fixedPreparation();
+      require(preparation&&preparation->rawShortId==fixed.rawShortId&&preparation->newAssociation==fixed.newAssociation&&
+          intent->newAssociation==fixed.newAssociation&&preparation->rawCounts.seeds==fixed.rawCounts.seeds&&
+          preparation->rawCounts.peers==fixed.rawCounts.peers&&preparation->explicitPublicNetwork==fixed.explicitPublicNetwork,
+          storage::ErrorCode::Conflict,"Storage recipe differs from the frozen subscription result and policy");
     }
     if(automaticMode(intent->mode)){
       const auto* roots=frozen.find("roots");const auto* settings=roots?roots->find("biglybt.config"):nullptr;require(settings&&settings->type==core::Node::Type::Dictionary,storage::ErrorCode::Conflict,"Automatic frozen settings witness missing");
@@ -279,8 +288,11 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
       context.conversions, context.decoderShowAll));
   const auto expected=impl_->source->description().result.expectedV1Hash;if(expected){require(metadata.hash().bytes().size()==expected->size()&&std::equal(expected->begin(),expected->end(),metadata.hash().bytes().begin()),storage::ErrorCode::Conflict,"Fetched metainfo does not match the saved result hash");}
   take(impl_->runtimeTargetCheck(metadata.hash()));
-  auto frozen=impl_->source->freezeAcquisitionSource(caller,session);require(bool(frozen),storage::ErrorCode::Conflict,"Source changed before fixed preparation");impl_->preparedSource=std::move(*frozen);auto before=document(impl_->preparedSource);impl_->newAssociation=associationIsNew(field(before.root(),"configuration"),impl_->selected,metadata.hash(),impl_->automatic?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual);
-  storage::FixedSubscriptionDownloadPreparation fixed{impl_->selected.subscription.shortId,impl_->newAssociation,impl_->source->description().result.rawScrapeCounts};
+  auto frozen=impl_->source->freezeAcquisitionSource(caller,session);require(bool(frozen),storage::ErrorCode::Conflict,"Source changed before fixed preparation");impl_->preparedSource=std::move(*frozen);auto before=document(impl_->preparedSource);
+  auto fixed=frozenPreparation(field(before.root(),"configuration"),impl_->selected,metadata.hash(),
+      impl_->automatic?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
+      impl_->source->description().result.rawScrapeCounts);
+  impl_->newAssociation=fixed.newAssociation;
   auto fresh=impl_->automatic?storage::PreparedStoppedPublicIntake::prepareAutomatic(caller,metadata,fixed,impl_->stopped->get_token()):storage::PreparedStoppedPublicIntake::prepare(caller,metadata,impl_->destination,impl_->source->description().result.initialScrapeCache,impl_->stopped->get_token(),fixed);
   if(fresh){impl_->plan.emplace(std::move(*fresh));}else{
     auto target=impl_->automatic?storage::ExistingStoppedPublicSubscriptionTarget::captureAutomatic(caller,metadata,session,impl_->stopped->get_token()):storage::ExistingStoppedPublicSubscriptionTarget::capture(caller,metadata,impl_->destination,session,impl_->stopped->get_token());if(!target){if(target.error().code==storage::ErrorCode::Missing){throw AcquisitionFailure{fresh.error()};}throw AcquisitionFailure{target.error()};}if(impl_->automatic){take(target->prepareAutomatic(std::move(fixed)));}else{take(target->prepare(std::move(fixed)));}impl_->existing.emplace(std::move(*target));

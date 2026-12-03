@@ -190,7 +190,10 @@ std::expected<SubscriptionIndex,V> parseSubscriptionIndex(std::string raw,Subscr
     const auto readCount=number(h,"num_read",0),unreadCount=number(h,"num_unread",0);if(!readCount||!unreadCount||*readCount<0||*unreadCount<0){row.issue=V::Malformed;}else{row.readCount=*readCount;row.unreadCount=*unreadCount;}
     if((row.autoDownload&&(purpose!=SubscriptionIndexPurpose::AutomaticAcquisition||row.anonymous))
         ||!empty(node,"dep")||!empty(node,"eonr")){row.issue=V::Unsupported;}
-    if(const auto* nets=h.find("nets");nets&&(nets->type!=core::Node::Type::Bytes||(!nets->bytes.empty()&&nets->bytes!="Public"))){row.issue=V::Unsupported;}
+    if(const auto* nets=h.find("nets")){
+      if(nets->type!=core::Node::Type::Bytes||(!nets->bytes.empty()&&nets->bytes!="Public")){row.issue=V::Unsupported;}
+      else{row.explicitPublicNetwork=nets->bytes=="Public";}
+    }
     if(const auto age=number(h,"max_age_secs",-1);!age||*age>0){row.issue=V::Unsupported;}
     if(collision){row.issue=V::Ambiguous;}
     out.rows.push_back(std::move(row));

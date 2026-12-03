@@ -61,7 +61,7 @@ quint16 isolatedNormalPort(const std::string& httpUrl){
   throw std::runtime_error("Cannot reserve isolated Normal Host TCP/UDP port");
 }
 
-void prepare(f::Profile& area,const std::string& url){
+void prepare(f::Profile& area,const std::string& url,bool explicitPublicNetwork){
   const auto normalPort=isolatedNormalPort(url);
   auto settings=storage::ConfigFile::load(*area.lease,"biglybt.config");w::require(bool(settings),"Private settings missing");
   for(const auto* key:{"Download History Enabled","TCP.Listen.Port.Enable","peercontrol.udp.public.enable","Plugin.DHT.dht.enabled","Plugin.mldht.enable","PluginInfo.mldht.enabled","Peer Source Selection Default.DHT","Peer Source Selection Default.PeerExchange","Peer Source Selection Default.Tracker","Plugin.UPnP.upnp.enable","Plugin.UPnP.natpmp.enable","IPV6 Enable Support"}){w::require(bool(settings->document().replaceValue(key,"i0e")),"Private disabled setting failed");}
@@ -69,6 +69,7 @@ void prepare(f::Profile& area,const std::string& url){
   w::require(bool(settings->document().replaceValue("Bind IP","9:127.0.0.1"))&&bool(settings->document().replaceValue("Enforce Bind IP","i1e"))&&bool(settings->save(*area.lease)),"Private networking isolation failed");
   w::require(bool(storage::ConfigFile::createMissing(*area.lease,"downloads.config","d9:downloadsle6:future3:rawe"))&&bool(storage::ConfigFile::createMissing(*area.lease,"tables.config","de")),"Private empty inventory failed");
   auto metadata=core::Document::parse(area.metadataRow.toStdString());w::require(bool(metadata),"Private signed metadata missing");const auto* old=metadata->find("history");w::require(old,"Private history missing");auto history=core::Document::parse(*core::encodeValue(*old));
+  if(explicitPublicNetwork){w::require(history&&history->replaceValue("nets","6:Public"),"Private Public subscription setup failed");}
   w::require(bool(history)&&bool(history->replaceValue("last_scan",f::integer(QDateTime::currentMSecsSinceEpoch()).toStdString()))&&bool(history->replaceValue("num_unread","i1e"))&&bool(metadata->replaceValue("history",history->serialize())),"Private history setup failed");
   area.metadataRow=QByteArray::fromStdString(metadata->serialize());area.configuration=f::dictionary({{"subs","l"+area.metadataRow+"e"}});w::write(area.path+"/subscriptions.config",area.configuration);
   const QJsonObject result{{"n","Owned"},{"lb","1"},{"s","4294967297"},{"p","2"},{"tf","1"},{"ts","0"},{"dl",QString::fromStdString(url)},{"future","retain-json"}};
@@ -96,7 +97,7 @@ void seedExisting(f::Profile& area,const QString& payload){
 
 int producer(const QString& checkpoint,bool existing=false){
   if(existing?!ExistingCheckpoints.contains(checkpoint):!Checkpoints.contains(checkpoint)&&!FreshExtraCheckpoints.contains(checkpoint)){return 2;}
-  w::Server server;server.body=metainfo();f::Profile area(server.url());prepare(area,server.url("/owned.torrent?recovery=1"));
+  w::Server server;server.body=metainfo();f::Profile area(server.url());prepare(area,server.url("/owned.torrent?recovery=1"),!existing);
   const auto payload=area.root.filePath("payload");w::require(QDir().mkpath(payload),"Cannot create recovery payload directory");
   if(existing){seedExisting(area,payload);}
   const auto receiptPath=area.root.filePath("producer-receipt.json");
@@ -330,14 +331,22 @@ bool recoverAutomatic(const AutomaticReceipt& receipt,bool review,bool queued,QS
   if(review){for(const auto& row:snapshot->items){if(row.actionMask!=0){diagnostic="Unknown automatic artifact was not read-only";return false;}}if(!automatic::notice(notices,"needs review")){diagnostic="Automatic review notice missing";return false;}}
   else if(queued){
     if(snapshot->items.size()!=1){diagnostic="Saved queued row not restored";return false;}
-    const auto& row=snapshot->items.front();
 #ifdef BIGLYBTC_EXPECT_QUALIFIED_ENGINE
     constexpr auto stop=1U<<static_cast<unsigned>(core::DownloadAction::Stop);
     constexpr auto start=1U<<static_cast<unsigned>(core::DownloadAction::Start);
-    if(!(row.actionMask&stop)||(row.actionMask&start)||row.state=="Error"){
-      diagnostic="Saved75 did not restore through actual engine admission";return false;
+    const auto admitted=[&]{
+      const auto latest=qvariant_cast<ui::Presentation>(snapshots.last()[0]);
+      if(!latest||latest->items.size()!=1){return false;}
+      const auto& row=latest->items.front();
+      diagnostic=QString("Saved75 engine admission: %1, actions %2").arg(row.state).arg(row.actionMask);
+      return (row.actionMask&stop)&&!(row.actionMask&start)&&row.state!="Error";
+    };
+    // Normal startup admits saved transfers on subsequent worker turns.
+    if(!until(admitted,5000)){
+      return false;
     }
 #else
+    const auto& row=snapshot->items.front();
     if(row.actionMask!=0||row.state!="Queued"){
       diagnostic=QString("Stock startup did not preserve the read-only queued intent: %1, actions %2")
           .arg(row.state).arg(row.actionMask);return false;
@@ -393,6 +402,8 @@ private slots:
       QCOMPARE(library->downloads.size(),std::size_t{1});const auto& added=library->downloads.front();QVERIFY(added.hash&&added.hash->bytes().size()==20&&added.persistent&&!added.forceStart&&added.originalState==70&&added.downloaded==0);QCOMPARE(QString::fromStdString(added.saveDirectory),receipt.payload);
       const auto expected=QCryptographicHash::hash(info(),QCryptographicHash::Sha1);const auto hash=QByteArray(reinterpret_cast<const char*>(added.hash->bytes().data()),20);QCOMPARE(hash,expected);
       const auto statePath=receipt.profile+"/active/"+QString::fromLatin1(hash.toHex().toUpper())+".dat";const auto state=core::Document::parse(bytes(statePath).toStdString());QVERIFY(state);const auto* attributes=state->find("attributes");QVERIFY(attributes&&attributes->find("scrapecache")&&attributes->find("scsrc")&&attributes->find("networks"));QCOMPARE(attributes->find("scrapecache")->integer,std::int64_t{4294967298});QCOMPARE(attributes->find("scsrc")->integer,std::int64_t{1});QCOMPARE(attributes->find("networks")->children.size(),std::size_t{1});QCOMPARE(attributes->find("networks")->children[0].bytes,std::string("Public"));
+      const auto* flags=attributes->find("flags");
+      QCOMPARE(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0,!existing);
       QVERIFY(hasSourceSid(bytes(statePath),receipt.sid));QVERIFY(optionalBytes(statePath+".bak")==receipt.initialStateBackup);if(receipt.initialStateBackup){QVERIFY(!hasSourceSid(*receipt.initialStateBackup,receipt.sid));}
       const auto* plugin=attributes->find("Plugin.<internal>.azsubs.subs_info");QVERIFY(plugin&&plugin->find("s"));const auto& members=plugin->find("s")->children;
       if(existing){

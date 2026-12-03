@@ -12,6 +12,7 @@ struct SubscriptionSavedRow {
   std::int64_t lastScan=0,lastNew=0,intervalOverride=0,maxResults=-1;
   std::int64_t intervalMinutes=0,defaultCheckMinutes=120,readCount=0,unreadCount=0;
   std::optional<SubscriptionValueError> issue;
+  bool explicitPublicNetwork=false;
 };
 struct SubscriptionIndex {
   std::shared_ptr<const core::Document> source;

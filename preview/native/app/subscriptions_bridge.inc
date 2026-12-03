@@ -106,7 +106,8 @@ bool SessionBridge::subscriptionCommand(ui::SubscriptionCommand command){
         if(subscriptionAcquisitionFactory_){factory=[chosen=subscriptionAcquisitionFactory_](const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,const search::SavedSubscriptionResultSelector& target,std::stop_token token){
           return chosen(lease,path,session,subscription_bridge_detail::key(target.subscription),QByteArray::fromStdString(target.resultKey),token);};}
         auto opened=SavedSubscriptionAcquisition::begin(host_->lease,profile,command.key.session,
-            {selected,command.resultKeys.front().toStdString()},std::filesystem::path(command.destination.toStdString()),command.receiver->get_token(),std::move(factory),
+            {selected,command.resultKeys.front().toStdString()},platform::pathFromUtf8(command.destination.toStdString()),
+            command.receiver->get_token(),std::move(factory),
             [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash);});
         if(!opened){packet->message=text(opened.error().message);}else{
           host_->subscriptionAcquisition=std::move(*opened);host_->acquisitionCommand=command;host_->acquisitionCommitted=receipt;

@@ -24,7 +24,7 @@ inline quint16 isolatedPort(const std::string& http){
   for(unsigned n=0;n<16;++n){w::Server tcp;QUdpSocket udp;const auto port=tcp.serverPort();if(port!=excluded&&udp.bind(QHostAddress::LocalHost,port,QAbstractSocket::DontShareAddress)){udp.close();tcp.close();return port;}}
   throw std::runtime_error("Cannot reserve automatic fixture listener");
 }
-struct Policy {bool start=true,defaultStopped=false,autoPause=false,hashNames=false;int minMiB=0,maxMiB=0;};
+struct Policy {bool start=true,defaultStopped=false,autoPause=false,hashNames=false;int minMiB=0,maxMiB=0;bool explicitPublicNetwork=false;};
 struct Paths {QString payload,torrents;};
 inline Paths prepare(f::Profile& area,const std::string& metainfoUrl,Policy policy={}){
   w::require(area.lease.has_value(),"Automatic setup needs its actual lease");Paths out{area.root.filePath("payload"),area.root.filePath("named-torrents")};w::require(QDir().mkpath(out.payload)&&QDir().mkpath(out.torrents),"Cannot create automatic owned scopes");
@@ -36,6 +36,7 @@ inline Paths prepare(f::Profile& area,const std::string& metainfoUrl,Policy poli
   w::require(bool(settings->document().replaceValue("Default save path",w::b(out.payload.toUtf8()).toStdString()))&&bool(settings->document().replaceValue("General_sDefaultTorrent_Directory",w::b(out.torrents.toUtf8()).toStdString()))&&bool(settings->document().replaceValue("Bind IP","9:127.0.0.1"))&&bool(settings->document().replaceValue("Enforce Bind IP","i1e"))&&bool(settings->save(*area.lease)),"Cannot save actual automatic paths/policy");
   w::require(bool(storage::ConfigFile::createMissing(*area.lease,"downloads.config","d9:downloadsle6:future3:rawe"))&&bool(storage::ConfigFile::createMissing(*area.lease,"tables.config","de")),"Cannot create automatic empty inventory");
   auto row=core::Document::parse(area.metadataRow.toStdString());w::require(bool(row),"Actual signed row missing");auto h=core::Document::parse(*core::encodeValue(*row->find("history")));w::require(bool(h),"Actual history missing");
+  if(policy.explicitPublicNetwork){w::require(bool(h->replaceValue("nets","6:Public")),"Cannot save automatic Public network policy");}
   for(const auto& [key,value]:std::vector<std::pair<std::string,qint64>>{{"auto_dl",1},{"last_scan",QDateTime::currentMSecsSinceEpoch()},{"num_read",1},{"num_unread",0}}){w::require(bool(h->replaceValue(key,f::integer(value).toStdString())),"Cannot prepare actual automatic read history");}
   w::require(bool(row->replaceValue("history",h->serialize())),"Cannot retain actual signed metadata");area.metadataRow=QByteArray::fromStdString(row->serialize());area.configuration=f::dictionary({{"subs","l"+area.metadataRow+"e"}});w::write(area.path+"/subscriptions.config",area.configuration);
   const auto json=QJsonDocument(QJsonObject{{"n","Owned"},{"lb","1"},{"s","4294967297"},{"p","2"},{"tf","1"},{"ts","0"},{"dl",QString::fromStdString(metainfoUrl)},{"future","retain-json"}}).toJson(QJsonDocument::Compact);
