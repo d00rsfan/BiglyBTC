@@ -107,6 +107,26 @@ std::array<core::tags::runtime::Membership,15> downloadStateMembers(const engine
   // the ten-second active timer or actual move/check/delete operation callbacks.
   return members;
 }
+bool originalOpened(const core::Document& document){
+  const auto* properties=document.find("azureus_properties");
+  const auto* content=properties?properties->find("Content"):nullptr;
+  const auto* opened=content?content->find("Opened"):nullptr;
+  if(!opened){return false;}
+  if(opened->type==core::Node::Type::Integer){return opened->integer>0;}
+  if(opened->type!=core::Node::Type::Bytes){return false;}
+
+  // PlatformTorrentUtils also accepts a decimal string or byte string.
+  const auto text=QString::fromUtf8(opened->bytes);
+  const auto digits=QStringView(text).sliced(text.startsWith(u'+')?1:0);
+  std::int64_t value=0;
+  for(QChar character:digits){
+    const int digit=character.digitValue();
+    if(character.category()!=QChar::Number_DecimalDigit||digit<0||
+        value>(std::numeric_limits<std::int64_t>::max()-digit)/10){return false;}
+    value=value*10+digit;
+  }
+  return value>0;
+}
 void original(c::Facts& out,const core::Document& document){
   if(const auto* info=document.find("info");info&&info->type==core::Node::Type::Dictionary){
     const auto* flag=info->find("private");
@@ -210,6 +230,20 @@ c::Result<ConstraintFactSnapshot> captureConstraintFacts(
       namespace tag = core::tags::download_state;
       if (const auto saved = tag::lastActiveStamp(input.original->document)) {
         put(facts, "lastactive", tag::lastActiveAge(*input.wallMilliseconds, *saved));
+      }
+    }
+  }
+  if(selected->assumedComplete==false){
+    put(facts,"predicate.isnew",false);
+  }else if(input.original){
+    const auto& document=input.original->document;
+    const auto* info=document.find("info");
+    if(info&&info->type==core::Node::Type::Dictionary){
+      const auto flags=core::originalDownloadFlags(document.find("attributes"));
+      if((flags&&(*flags&core::OriginalLowNoiseDownloadFlag)!=0)||originalOpened(document)){
+        put(facts,"predicate.isnew",false);
+      }else if(selected->assumedComplete==true&&flags){
+        put(facts,"predicate.isnew",true);
       }
     }
   }

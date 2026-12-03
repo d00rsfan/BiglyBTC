@@ -190,6 +190,32 @@ void savedDownloadFlags(){
     missing(facts,source.stamp,rule);
   }
 }
+void savedOpenedState(){
+  Source source;
+  auto& row=source.library->items.front();
+  const auto capture=[&](std::string_view bytes){
+    auto state=biglybtc::core::Document::parse(std::string(bytes));
+    check(bool(state),"Read the original Opened fixture");
+    source.input.original=a::ConstraintOriginalState{source.stamp,std::move(*state)};
+    auto facts=a::captureConstraintFacts(source.stamp,source.input);
+    check(bool(facts),"Capture the original completion and Opened state");
+    return std::move(*facts);
+  };
+  const auto unopened="d10:attributesde4:infodee";
+  const auto opened="d18:azureus_propertiesd7:Contentd6:Openedi1eee4:infodee";
+  row.assumedComplete.reset();
+  missing(capture(unopened),source.stamp,u"isNew()");
+  yes(capture(opened),source.stamp,u"!isNew()");
+  row.assumedComplete=false;
+  yes(capture(unopened),source.stamp,u"!isNew()");
+  row.assumedComplete=true;
+  yes(capture(unopened),source.stamp,u"isNew()");
+  yes(capture("d10:attributesd5:flagsi16ee4:infodee"),source.stamp,u"!isNew()");
+  yes(capture(opened),source.stamp,u"!isNew()");
+  yes(capture("d18:azureus_propertiesd7:Contentd6:Opened2:+1ee4:infodee"),source.stamp,u"!isNew()");
+  yes(capture("d18:azureus_propertiesd7:Contentd6:Opened19:9223372036854775808ee4:infodee"),source.stamp,u"isNew()");
+  missing(capture("d10:attributesd5:flags1:0e4:infodee"),source.stamp,u"isNew()");
+}
 void inactiveCachedDndAndPrivateOwner(){
   Source s;s.stamp.binding.providerAdmission=0;s.stamp.binding.providerGeneration=0;s.input.stamp=s.stamp;s.input.managed.reset();
   auto& row=s.library->items[0];row.providerAdmission=0;row.providerGeneration=0;row.sent=70;
@@ -338,6 +364,6 @@ void actualManualTagWitnessesAgeAndStaleSources(){
 }
 } // namespace
 int main(){
-  try{stockTagNamesRequireExplicitOriginalLocaleWithoutManagedProvider();actualSavedSwarmTagsNeverConferDownloadOrPeerMembership();canonicalIdentitiesAndMissingProviders();identitiesAndOwningSnapshots();lastActiveUsesCurrentProviderOrSavedOriginalState();originalPercentAndUnavailableRates();queueRatioAndSourceState();savedDownloadFlags();inactiveCachedDndAndPrivateOwner();actualManualTagWitnessesAgeAndStaleSources();}
+  try{stockTagNamesRequireExplicitOriginalLocaleWithoutManagedProvider();actualSavedSwarmTagsNeverConferDownloadOrPeerMembership();canonicalIdentitiesAndMissingProviders();identitiesAndOwningSnapshots();lastActiveUsesCurrentProviderOrSavedOriginalState();originalPercentAndUnavailableRates();queueRatioAndSourceState();savedDownloadFlags();savedOpenedState();inactiveCachedDndAndPrivateOwner();actualManualTagWitnessesAgeAndStaleSources();}
   catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}std::cout<<"PASS source-bound tag facts including runtime registry reuse, aliases, immutable plans and Swarm metadata\n";return 0;
 }
