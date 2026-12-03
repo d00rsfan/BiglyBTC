@@ -44,10 +44,10 @@ std::expected<std::optional<std::array<std::byte,20>>,E> expectedHash(const QJso
   for(char c:raw){if(c>='a'&&c<='z'){c=static_cast<char>(c-'a'+'A');}const int value=c>='A'&&c<='Z'?c-'A':c>='2'&&c<='7'?c-'2'+26:-1;if(value<0){return std::unexpected(E::Malformed);}pending=(pending<<5)|static_cast<unsigned>(value);bits+=5;if(bits>=8){bits-=8;result[at++]=std::byte((pending>>bits)&255);}}
   if(at!=20||bits){return std::unexpected(E::Malformed);}return std::optional{result};
 }
-std::expected<bool,E> preparation(const core::Node& metadata,bool explicitPublicNetwork){
+std::expected<bool,E> preparation(const core::Node& metadata,bool explicitNetwork){
   // These real Original prepareDownload effects have not been implemented here.
   if(metadata.find("cat")){return std::unexpected(E::Unsupported);}if(const auto* tag=metadata.find("tag")){if(tag->type!=core::Node::Type::Integer){return std::unexpected(E::Malformed);}if(tag->integer>=0){return std::unexpected(E::Unsupported);}}
-  const auto* history=metadata.find("history");if(history&&history->find("nets")&&!explicitPublicNetwork){return std::unexpected(E::Unsupported);}
+  const auto* history=metadata.find("history");if(history&&history->find("nets")&&!explicitNetwork){return std::unexpected(E::Unsupported);}
   // Original defaults Referer to true; its actual engine root is supported,
   // without accepting browser/custom/auth headers from a caller.
   const auto* referer=history?history->find("dl_with_ref"):nullptr;if(!referer){return true;}if(referer->type!=core::Node::Type::Integer||(referer->integer!=0&&referer->integer!=1)){return std::unexpected(E::Malformed);}return referer->integer==1;
@@ -75,7 +75,11 @@ std::expected<SavedSubscriptionResultSnapshot,E> SavedSubscriptionResultSnapshot
 std::expected<SavedSubscriptionResultSnapshot,E> SavedSubscriptionResultSnapshot::readAutomatic(const storage::ProfileLease& lease,const std::filesystem::path& profile,std::uint64_t session,SavedSubscriptionResultSelector selected){return readImpl(lease,profile,session,std::move(selected),Purpose::Automatic);}
 std::expected<SavedSubscriptionResultSnapshot,E> SavedSubscriptionResultSnapshot::readImpl(const storage::ProfileLease& lease,const std::filesystem::path& profile,std::uint64_t session,SavedSubscriptionResultSelector selected,Purpose purpose){try{
   if(selected.resultKey.size()!=10){return std::unexpected(E::Ambiguous);}auto parent=purpose==Purpose::Automatic?SavedSubscriptionSourceSnapshot::readAutomatic(lease,profile,session,selected.subscription):SavedSubscriptionSourceSnapshot::read(lease,profile,session,selected.subscription);if(!parent){return std::unexpected(parent.error());}
-  if(!parent->metadata().subscribed||!parent->metadata().enabled){return std::unexpected(E::Unsupported);}auto supported=preparation(parent->selectedSourceRow(),parent->metadata().explicitPublicNetwork);if(!supported){return std::unexpected(supported.error());}auto headers=parent->resultHeaderPolicy();if(!headers){return std::unexpected(headers.error());}
+  if(!parent->metadata().subscribed||!parent->metadata().enabled){return std::unexpected(E::Unsupported);}
+  const auto network=parent->metadata().downloadNetwork;
+  const bool privateResult=network==detail::SubscriptionDownloadNetwork::I2p;
+  if(privateResult&&purpose==Purpose::Automatic){return std::unexpected(E::Unsupported);}
+  auto supported=preparation(parent->selectedSourceRow(),network.has_value());if(!supported){return std::unexpected(supported.error());}
   const auto& rows=parent->results().rows;const auto found=std::ranges::find(rows,selected.resultKey,&SubscriptionResultValue::key);if(found==rows.end()||found->read||found->deleted){return std::unexpected(E::Unsupported);}
   // Parent already checked bounded UTF8/JSON and duplicate keys for this exact
   // owning saved row; this projection never serializes or edits that document.
@@ -91,10 +95,17 @@ std::expected<SavedSubscriptionResultSnapshot,E> SavedSubscriptionResultSnapshot
   // Original getDownloadLink: dbl first; magnet dbl chooses any nonnull dl;
   // null dbl falls back to dl. Empty/plugin/chosen magnet never tries pl/other.
   auto button=text(object,"dbl");auto download=text(object,"dl");if(!button||!download){return std::unexpected(E::Malformed);}std::optional<QString> link=*button;if(link&&link->startsWith(QLatin1String("magnet:"),Qt::CaseInsensitive)&&*download){link=*download;}if(!link){link=*download;}if(!link){return std::unexpected(E::Unsupported);}
-  const auto raw=link->toLatin1();if(QString::fromLatin1(raw)!=*link){return std::unexpected(E::Unsupported);}auto route=SavedSubscriptionSourceSnapshot::resultUrlContext(std::string_view(raw.constData(),static_cast<std::size_t>(raw.size())));if(!route){return std::unexpected(route.error());}
+  const auto raw=link->toLatin1();if(QString::fromLatin1(raw)!=*link){return std::unexpected(E::Unsupported);}
+  const std::string_view rawUrl(raw.constData(),static_cast<std::size_t>(raw.size()));
+  auto route=SavedSubscriptionSourceSnapshot::resultUrlContext(rawUrl,privateResult);
+  if(!route){return std::unexpected(route.error());}
+  auto proxy=parent->resultProxy(rawUrl,privateResult);
+  if(!proxy){return std::unexpected(proxy.error());}
   auto data=std::make_unique<Impl>(std::move(*parent));static_cast<RssGetDescription&>(data->description)=data->source.description();data->description.literalGetUrl=raw.toStdString();data->description.selected=std::move(selected);data->description.result=std::move(value);
-  if(*supported){const auto& root=data->source.description().context.rootPage;if(!root.isEmpty()){const auto referer=root.toLatin1();if(QString::fromLatin1(referer)!=root||referer.size()>2048||!std::ranges::all_of(referer,[](unsigned char c){return c>=33&&c<=126;})){return std::unexpected(E::Unsupported);}data->description.referer=referer.toStdString();}}
-  if(data->description.literalGetUrl.starts_with("https://")){auto trust=data->source.resultTrust(lease,session);if(!trust){return std::unexpected(trust.error());}data->description.trustAnchors=std::move(*trust);}
+  data->description.i2pProxy=std::move(*proxy);
+  // Private metainfo requests omit the Referer, matching the HTTP proxy transport.
+  if(*supported&&!privateResult){const auto& root=data->source.description().context.rootPage;if(!root.isEmpty()){const auto referer=root.toLatin1();if(QString::fromLatin1(referer)!=root||referer.size()>2048||!std::ranges::all_of(referer,[](unsigned char c){return c>=33&&c<=126;})){return std::unexpected(E::Unsupported);}data->description.referer=referer.toStdString();}}
+  if(webRequestUrl(rawUrl).starts_with("https://")){auto trust=data->source.resultTrust(lease,session);if(!trust){return std::unexpected(trust.error());}data->description.trustAnchors=std::move(*trust);}
   else{data->description.trustAnchors.reset();}
   auto current=data->source.current(lease,session);if(!current){return std::unexpected(current.error());}return SavedSubscriptionResultSnapshot(std::move(data));
 }catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}

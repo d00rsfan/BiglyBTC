@@ -70,8 +70,8 @@ private:
   std::expected<std::string,SavedRssSourceError> freezeAcquisitionSource(const storage::ProfileLease&,std::uint64_t)const;
   const SubscriptionNumericFilter* numericFilter()const noexcept;
   const SubscriptionLiteralFilter* literalFilter()const noexcept;
-  static std::expected<RssContext,SavedRssSourceError> resultUrlContext(std::string_view);
-  std::expected<void,SavedRssSourceError> resultHeaderPolicy()const;
+  static std::expected<RssContext,SavedRssSourceError> resultUrlContext(std::string_view,bool allowI2p);
+  std::expected<std::optional<I2pHttpProxy>,SavedRssSourceError> resultProxy(std::string_view,bool privateResult)const;
   std::expected<std::optional<QList<QSslCertificate>>,SavedRssSourceError> resultTrust(
       const storage::ProfileLease&,std::uint64_t)const;
   std::expected<SubscriptionHistoryCommit,SavedRssSourceError> prepareCheck(const RssDocument&,std::int64_t)const;

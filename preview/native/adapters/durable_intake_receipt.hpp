@@ -31,7 +31,7 @@ private:
       const ProfileLease&,const core::TorrentHash&)const;
   friend class biglybtc::app::SessionBridge;
   friend class DownloadHistoryStore;
-  friend class PreparedStoppedPublicIntake;
+  friend class PreparedStoppedSubscriptionIntake;
   friend std::expected<core::TorrentHash,Error> importTorrent(ProfileLease&,const std::filesystem::path&,const std::filesystem::path&,bool,void(*)(TorrentIntakeStage),bool,TorrentIntakeNetwork,IntakeHistoryOutcome*);
   friend std::expected<core::TorrentHash,Error> importTorrentWithFileOptions(ProfileLease&,const TorrentIntakeMetadata&,const std::filesystem::path&,bool,std::span<const compat::FilePolicy>,void(*)(TorrentIntakeStage),bool,std::stop_token,core::TorrentIntakeLimits,bool,bool,bool,std::optional<core::TorrentIntakeTrackerTiers>,std::optional<std::string>,bool,std::optional<core::TorrentIntakeFileDestinations>,core::ExistingVerificationGoal,core::TorrentAllocationMode,TorrentIntakeNetwork,IntakeHistoryOutcome*,const TagManagerStartupMode*);
   friend std::expected<core::TorrentHash,Error> importHybridAlias(ProfileLease&,const core::TorrentHash&,OriginalSelectedHash,std::span<const OriginalTorrentIdentity>,void(*)(TorrentIntakeStage),std::stop_token,IntakeHistoryOutcome*);

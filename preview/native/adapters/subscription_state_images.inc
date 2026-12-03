@@ -1,19 +1,28 @@
 // Included inside intake's private namespace. Fixed typed values, not authority.
+using search::detail::SubscriptionDownloadNetwork;
 std::string fixedPreparationBytes(const FixedSubscriptionDownloadPreparation& value){
   require(value.rawShortId.size()==10,ErrorCode::InvalidFormat,"Subscription preparation needs actual raw10 SID");std::map<std::string,std::string> fields{{"newAssociation",i(value.newAssociation?1:0)},{"sid",b(value.rawShortId)}};
-  if(value.explicitPublicNetwork){fields["explicitPublicNetwork"]="i1e";}
+  if(value.network==SubscriptionDownloadNetwork::Public){fields["explicitPublicNetwork"]="i1e";}
+  if(value.network==SubscriptionDownloadNetwork::I2p){fields["explicitI2pNetwork"]="i1e";}
   if(value.rawCounts.seeds){fields["seeds"]=i(*value.rawCounts.seeds);}if(value.rawCounts.peers){fields["peers"]=i(*value.rawCounts.peers);}std::string out="d";for(const auto& [key,encoded]:fields){out+=b(key)+encoded;}return out+'e';
 }
 FixedSubscriptionDownloadPreparation fixedPreparationValue(const Node& node){
   require(node.type==Node::Type::Dictionary,ErrorCode::InvalidFormat,"Malformed fixed subscription recipe");uniqueKeys(node);const auto* sid=node.find("sid"),*changed=node.find("newAssociation"),*seeds=node.find("seeds"),*peers=node.find("peers");
   const auto* publicNetwork=node.find("explicitPublicNetwork");
-  require(sid&&sid->type==Node::Type::Bytes&&sid->bytes.size()==10&&changed&&changed->type==Node::Type::Integer&&(changed->integer==0||changed->integer==1)&&node.children.size()==4U+(seeds?2U:0U)+(peers?2U:0U)+(publicNetwork?2U:0U),ErrorCode::InvalidFormat,"Unknown fixed subscription recipe field");
-  require(!publicNetwork||(publicNetwork->type==Node::Type::Integer&&publicNetwork->integer==1),
-      ErrorCode::InvalidFormat,"Invalid explicit Public network in subscription recipe");
-  FixedSubscriptionDownloadPreparation out;out.rawShortId=std::string(sid->bytes);out.newAssociation=changed->integer==1;if(seeds){require(seeds->type==Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid fixed subscription seeds");out.rawCounts.seeds=seeds->integer;}if(peers){require(peers->type==Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid fixed subscription peers");out.rawCounts.peers=peers->integer;}out.explicitPublicNetwork=publicNetwork!=nullptr;return out;
+  const auto* privateNetwork=node.find("explicitI2pNetwork");
+  require(!publicNetwork||!privateNetwork,ErrorCode::InvalidFormat,"Multiple fixed subscription download networks");
+  const auto* network=publicNetwork?publicNetwork:privateNetwork;
+  require(sid&&sid->type==Node::Type::Bytes&&sid->bytes.size()==10&&changed&&changed->type==Node::Type::Integer&&(changed->integer==0||changed->integer==1)&&node.children.size()==4U+(seeds?2U:0U)+(peers?2U:0U)+(network?2U:0U),ErrorCode::InvalidFormat,"Unknown fixed subscription recipe field");
+  require(!network||(network->type==Node::Type::Integer&&network->integer==1),
+      ErrorCode::InvalidFormat,"Invalid explicit network in subscription recipe");
+  FixedSubscriptionDownloadPreparation out;out.rawShortId=std::string(sid->bytes);out.newAssociation=changed->integer==1;if(seeds){require(seeds->type==Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid fixed subscription seeds");out.rawCounts.seeds=seeds->integer;}if(peers){require(peers->type==Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid fixed subscription peers");out.rawCounts.peers=peers->integer;}
+  if(network){out.network=publicNetwork?SubscriptionDownloadNetwork::Public:SubscriptionDownloadNetwork::I2p;}
+  return out;
 }
+constexpr std::string_view StoppedI2pSubscriptionSchema="BiglyBTC.StoppedI2pSubscriptionIntake.V1";
 std::string fixedFreshRecipe(std::string_view journal,const FixedSubscriptionDownloadPreparation& value){
-  return "d"+b("journal")+b(journal)+b("preparation")+fixedPreparationBytes(value)+b("schema")+b("BiglyBTC.StoppedPublicSubscriptionIntake.V2")+'e';
+  const auto schema=value.network==SubscriptionDownloadNetwork::I2p?StoppedI2pSubscriptionSchema:std::string_view("BiglyBTC.StoppedPublicSubscriptionIntake.V2");
+  return "d"+b("journal")+b(journal)+b("preparation")+fixedPreparationBytes(value)+b("schema")+b(schema)+'e';
 }
 struct SubscriptionStateImages {std::string base,prepared,associated;};
 std::string subscriptionStateAttributes(std::string_view bytes){
@@ -39,13 +48,14 @@ SubscriptionStateImages fixedSubscriptionStateImages(std::string base,const Fixe
   const auto original=subscriptionStateAttributes(base);const auto cached=cacheAlreadyPrepared?original:subscriptionAttributesValue(original,preparation,false,preparation.rawCounts);
   auto prepared=withSubscriptionStateAttributes(base,cached);
   auto callback=subscriptionAttributesValue(cached,preparation,preparation.newAssociation,{});
-  if(preparation.explicitPublicNetwork){
+  if(preparation.network){
     auto attributes=core::Document::parse(std::move(callback),compatibleConfigLimits());
     require(attributes.has_value(),ErrorCode::InvalidFormat,"Cannot read subscription network attributes");
     const auto* networks=attributes->find("networks");
+    const auto name=*preparation.network==SubscriptionDownloadNetwork::I2p?"I2P":"Public";
     require(networks&&networks->type==Node::Type::List&&networks->children.size()==1&&
-        networks->children.front().type==Node::Type::Bytes&&networks->children.front().bytes=="Public",
-        ErrorCode::Conflict,"Explicit Public subscription needs a Public intake target");
+        networks->children.front().type==Node::Type::Bytes&&networks->children.front().bytes==name,
+        ErrorCode::Conflict,"Subscription intake target differs from the explicit network");
     const auto flags=core::originalDownloadFlags(&attributes->root());
     // DownloadManagerState.FLAG_INITIAL_NETWORKS_SET preserves the explicit choice on Java reopen.
     require(flags.has_value(),ErrorCode::InvalidFormat,"Invalid download flags for subscription preparation");

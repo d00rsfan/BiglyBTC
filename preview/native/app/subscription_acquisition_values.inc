@@ -41,5 +41,5 @@ storage::FixedSubscriptionDownloadPreparation frozenPreparation(std::string conf
   require(capacity!=search::detail::SubscriptionAssociationCapacity::OriginalRandomEvictionRequired,
       storage::ErrorCode::Unsupported,"Association eviction is unsupported");
   return {selected.subscription.shortId,capacity!=search::detail::SubscriptionAssociationCapacity::AlreadyPresent,
-      std::move(counts),index->rows[position].explicitPublicNetwork};
+      std::move(counts),index->rows[position].downloadNetwork};
 }

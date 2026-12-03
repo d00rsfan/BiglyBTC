@@ -10,6 +10,6 @@ struct FixedSubscriptionDownloadPreparation {
   std::string rawShortId;
   bool newAssociation=false;
   search::detail::SubscriptionRawScrapeCounts rawCounts;
-  bool explicitPublicNetwork=false;
+  std::optional<search::detail::SubscriptionDownloadNetwork> network;
 };
 } // namespace biglybtc::storage

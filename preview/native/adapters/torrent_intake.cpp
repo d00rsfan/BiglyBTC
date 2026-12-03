@@ -604,7 +604,9 @@ Plan plan(std::string metadata, std::string destination, std::string profile,
   if(initialScrapeCache){require(*initialScrapeCache>=0&&(static_cast<std::uint64_t>(*initialScrapeCache)&~std::uint64_t{0x00ffffff00ffffff})==0,ErrorCode::InvalidFormat,"Invalid subscription scrape cache preparation");}
   require(!automaticGeometry||subscriptionAcquisition,ErrorCode::InvalidFormat,"Automatic geometry requires its private acquisition owner");
   if(subscriptionAcquisition){
-    require(stopped&&!forceStart&&!alias&&network==TorrentIntakeNetwork::Public&&addedTime.has_value(),ErrorCode::Unsupported,"Acquisition requires frozen new stopped Public intake");
+    require(stopped&&!forceStart&&!alias&&addedTime.has_value()&&
+        (network==TorrentIntakeNetwork::Public||(!automaticGeometry&&network==TorrentIntakeNetwork::I2p)),
+        ErrorCode::Unsupported,"Acquisition requires a stopped torrent on a supported network");
     require(options&&!options->verifyExisting&&options->allocation==core::TorrentAllocationMode::None&&!options->sequentialDownload&&!options->queued&&!options->paused&&!options->trackers&&(!options->saveName||automaticGeometry)&&options->destinations.empty()&&!options->limits.downloadBytesPerSecond&&!options->limits.uploadBytesPerSecond,ErrorCode::Unsupported,"Unsupported acquisition intake options");
   }
   require(network==TorrentIntakeNetwork::Public||network==TorrentIntakeNetwork::I2p||network==TorrentIntakeNetwork::Mixed,ErrorCode::InvalidFormat,"Invalid intake network context");
@@ -1276,7 +1278,7 @@ std::expected<TorrentIntakeMetadata,Error> inspectTorrentIntake(const fs::path& 
   } catch(const Failure& failure){return std::unexpected(failure.error);}
   catch(...){return std::unexpected(Error{ErrorCode::Io,"Cannot inspect torrent metadata"});}
 }
-struct PreparedStoppedPublicIntake::Data {
+struct PreparedStoppedSubscriptionIntake::Data {
   std::shared_ptr<const ProfileLease> lease;
   std::thread::id worker=std::this_thread::get_id();
   Plan plan;std::string journal,frozen,associationState,queued;std::optional<FixedSubscriptionDownloadPreparation> preparation;std::optional<AutomaticIntakeContext> automatic;Images view;
@@ -1285,6 +1287,9 @@ struct PreparedStoppedPublicIntake::Data {
   Data(std::shared_ptr<const ProfileLease> held,Plan value,std::optional<FixedSubscriptionDownloadPreparation> fixed={},std::optional<AutomaticIntakeContext> actualAutomatic={})
       :lease(std::move(held)),plan(std::move(value)),journal(journalBytes(plan)),frozen(journal),associationState(plan.state),preparation(std::move(fixed)),automatic(std::move(actualAutomatic)) {
     require(plan.automaticGeometry==automatic.has_value(),ErrorCode::Conflict,"Automatic intake requires its closed actual-settings context");
+    const bool privateNetwork=preparation&&preparation->network==SubscriptionDownloadNetwork::I2p;
+    require(plan.network==(privateNetwork?TorrentIntakeNetwork::I2p:TorrentIntakeNetwork::Public),
+        ErrorCode::Conflict,"Subscription journal network differs from its fixed preparation");
     if(preparation){
       require(search::detail::subscriptionRawScrapeCache(preparation->rawCounts)==plan.initialScrapeCache,ErrorCode::Conflict,"Legacy packed cache differs from actual raw subscription counts");
       auto images=fixedSubscriptionStateImages(plan.state,*preparation,true);require(images.prepared==plan.state,ErrorCode::Conflict,"Fresh S0 cache preparation changed");associationState=std::move(images.associated);frozen=fixedFreshRecipe(journal,*preparation);
@@ -1302,14 +1307,14 @@ struct PreparedStoppedPublicIntake::Data {
     }
   }
 };
-PreparedStoppedPublicIntake::PreparedStoppedPublicIntake(std::unique_ptr<Data> data)noexcept:data_(std::move(data)){}
-PreparedStoppedPublicIntake::PreparedStoppedPublicIntake(PreparedStoppedPublicIntake&&)noexcept=default;
-PreparedStoppedPublicIntake& PreparedStoppedPublicIntake::operator=(PreparedStoppedPublicIntake&&)noexcept=default;
-PreparedStoppedPublicIntake::~PreparedStoppedPublicIntake()=default;
-std::string_view PreparedStoppedPublicIntake::frozenJournal()const noexcept{return data_?std::string_view(data_->frozen):std::string_view{};}
-const FixedSubscriptionDownloadPreparation* PreparedStoppedPublicIntake::fixedPreparation()const noexcept{return data_&&data_->preparation?&*data_->preparation:nullptr;}
-const PreparedStoppedPublicIntake::Images& PreparedStoppedPublicIntake::images()const noexcept{return data_->view;}
-std::expected<PreparedStoppedPublicIntake,Error> PreparedStoppedPublicIntake::prepare(ProfileLease& lease,
+PreparedStoppedSubscriptionIntake::PreparedStoppedSubscriptionIntake(std::unique_ptr<Data> data)noexcept:data_(std::move(data)){}
+PreparedStoppedSubscriptionIntake::PreparedStoppedSubscriptionIntake(PreparedStoppedSubscriptionIntake&&)noexcept=default;
+PreparedStoppedSubscriptionIntake& PreparedStoppedSubscriptionIntake::operator=(PreparedStoppedSubscriptionIntake&&)noexcept=default;
+PreparedStoppedSubscriptionIntake::~PreparedStoppedSubscriptionIntake()=default;
+std::string_view PreparedStoppedSubscriptionIntake::frozenJournal()const noexcept{return data_?std::string_view(data_->frozen):std::string_view{};}
+const FixedSubscriptionDownloadPreparation* PreparedStoppedSubscriptionIntake::fixedPreparation()const noexcept{return data_&&data_->preparation?&*data_->preparation:nullptr;}
+const PreparedStoppedSubscriptionIntake::Images& PreparedStoppedSubscriptionIntake::images()const noexcept{return data_->view;}
+std::expected<PreparedStoppedSubscriptionIntake,Error> PreparedStoppedSubscriptionIntake::prepare(ProfileLease& lease,
     const TorrentIntakeMetadata& metadata,const fs::path& destination,
     std::optional<std::int64_t> initialScrapeCache,std::stop_token stop,std::optional<FixedSubscriptionDownloadPreparation> preparation) {
   try {
@@ -1318,7 +1323,9 @@ std::expected<PreparedStoppedPublicIntake,Error> PreparedStoppedPublicIntake::pr
     std::vector<compat::FilePolicy> policies;
     for(const auto& file:metadata.data_->layout.files){policies.push_back({file.padding,0});}
     std::optional<Plan> prepared;
-    auto result=importImpl(lease,metadata.data_->path,destination,true,nullptr,false,TorrentIntakeNetwork::Public,nullptr,
+    const auto network=preparation&&preparation->network==SubscriptionDownloadNetwork::I2p
+        ?TorrentIntakeNetwork::I2p:TorrentIntakeNetwork::Public;
+    auto result=importImpl(lease,metadata.data_->path,destination,true,nullptr,false,network,nullptr,
         std::span<const compat::FilePolicy>{policies},&metadata.data_->input,stop,{},false,false,false,{},{},false,
         &metadata.data_->filenameConversions,{},core::ExistingVerificationGoal::FullTorrent,
         &metadata.data_->decoderShowAll,core::TorrentAllocationMode::None,&prepared,initialScrapeCache);
@@ -1327,11 +1334,11 @@ std::expected<PreparedStoppedPublicIntake,Error> PreparedStoppedPublicIntake::pr
     auto data=std::make_unique<Data>(take(lease.retain()),std::move(*prepared),std::move(preparation));
     require(data->frozen.size()<=MaximumJournal,ErrorCode::Unsupported,"Frozen acquisition intake plan exceeds bounds");
     data->source=metadata.data_->path;data->input=metadata.data_->input;data->fresh=true;
-    return PreparedStoppedPublicIntake(std::move(data));
+    return PreparedStoppedSubscriptionIntake(std::move(data));
   }catch(const Failure& e){return std::unexpected(e.error);}
   catch(...){return std::unexpected(Error{ErrorCode::Io,"Cannot freeze stopped acquisition intake"});}
 }
-std::expected<PreparedStoppedPublicIntake,Error> PreparedStoppedPublicIntake::prepareAutomatic(ProfileLease& lease,
+std::expected<PreparedStoppedSubscriptionIntake,Error> PreparedStoppedSubscriptionIntake::prepareAutomatic(ProfileLease& lease,
     const TorrentIntakeMetadata& metadata,FixedSubscriptionDownloadPreparation preparation,std::stop_token stop){
   try{
     require(metadata.data_&&!stop.stop_requested(),ErrorCode::Cancelled,"Automatic intake requires current sealed metainfo");
@@ -1349,15 +1356,15 @@ std::expected<PreparedStoppedPublicIntake,Error> PreparedStoppedPublicIntake::pr
     auto value=plan(source->bytes,automatic.geometry.destinationDirectory,profile,contents(before),contents(backup),true,before?detail::stateWriteMode(before->info):0600,false,std::move(options),{},filename.conversions,filename.decoderShowAll,TorrentIntakeNetwork::Public,intakeAddedTime(),true,search::detail::subscriptionRawScrapeCache(preparation.rawCounts),true);
     checkSaveNameScope(lease,value);automatic.verify(lease,true);
     auto data=std::make_unique<Data>(take(lease.retain()),std::move(value),std::move(preparation),std::move(automatic));
-    require(data->frozen.size()<=MaximumJournal,ErrorCode::Unsupported,"Automatic frozen plan exceeds bound");data->source=metadata.data_->path;data->input=metadata.data_->input;data->fresh=true;return PreparedStoppedPublicIntake(std::move(data));
+    require(data->frozen.size()<=MaximumJournal,ErrorCode::Unsupported,"Automatic frozen plan exceeds bound");data->source=metadata.data_->path;data->input=metadata.data_->input;data->fresh=true;return PreparedStoppedSubscriptionIntake(std::move(data));
   }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Io,"Cannot prepare actual automatic intake"});}
 }
-const search::detail::SubscriptionAutomaticPolicyValues* PreparedStoppedPublicIntake::automaticPolicy()const noexcept{return data_&&data_->automatic?&data_->automatic->policy:nullptr;}
-const search::detail::SubscriptionAutomaticGeometry* PreparedStoppedPublicIntake::automaticGeometry()const noexcept{return data_&&data_->automatic?&data_->automatic->geometry:nullptr;}
-std::string_view PreparedStoppedPublicIntake::queuedInventory()const noexcept{return data_&&data_->automatic?std::string_view(data_->queued):std::string_view{};}
-std::optional<std::string_view> PreparedStoppedPublicIntake::automaticInventoryBackup()const noexcept{if(!data_||!data_->automatic){return {};}if(data_->automatic->queueBound){return data_->automatic->inventoryBackup?std::optional<std::string_view>{data_->automatic->inventoryBackup->bytes}:std::nullopt;}return data_->plan.before?std::optional<std::string_view>{*data_->plan.before}:data_->plan.oldBackup?std::optional<std::string_view>{*data_->plan.oldBackup}:std::nullopt;}
-fs::path PreparedStoppedPublicIntake::automaticInventoryPath()const{return data_&&data_->automatic?pathFromUtf8(data_->plan.profile)/"downloads.config":fs::path{};}
-std::expected<void,Error> PreparedStoppedPublicIntake::prepareAutomaticArtifacts(ProfileLease& lease,std::string_view owner){
+const search::detail::SubscriptionAutomaticPolicyValues* PreparedStoppedSubscriptionIntake::automaticPolicy()const noexcept{return data_&&data_->automatic?&data_->automatic->policy:nullptr;}
+const search::detail::SubscriptionAutomaticGeometry* PreparedStoppedSubscriptionIntake::automaticGeometry()const noexcept{return data_&&data_->automatic?&data_->automatic->geometry:nullptr;}
+std::string_view PreparedStoppedSubscriptionIntake::queuedInventory()const noexcept{return data_&&data_->automatic?std::string_view(data_->queued):std::string_view{};}
+std::optional<std::string_view> PreparedStoppedSubscriptionIntake::automaticInventoryBackup()const noexcept{if(!data_||!data_->automatic){return {};}if(data_->automatic->queueBound){return data_->automatic->inventoryBackup?std::optional<std::string_view>{data_->automatic->inventoryBackup->bytes}:std::nullopt;}return data_->plan.before?std::optional<std::string_view>{*data_->plan.before}:data_->plan.oldBackup?std::optional<std::string_view>{*data_->plan.oldBackup}:std::nullopt;}
+fs::path PreparedStoppedSubscriptionIntake::automaticInventoryPath()const{return data_&&data_->automatic?pathFromUtf8(data_->plan.profile)/"downloads.config":fs::path{};}
+std::expected<void,Error> PreparedStoppedSubscriptionIntake::prepareAutomaticArtifacts(ProfileLease& lease,std::string_view owner){
   try{
     require(data_&&data_->automatic&&take(inspect(lease,owner))==State::Committed,ErrorCode::Conflict,"Automatic artifact preparation requires actual committed intake");
     auto& context=*data_->automatic;context.stageOwned(lease,owner);
@@ -1366,35 +1373,38 @@ std::expected<void,Error> PreparedStoppedPublicIntake::prepareAutomaticArtifacts
     data_->refreshFrozen();require(data_->frozen.size()<=MaximumJournal,ErrorCode::Unsupported,"Automatic created-inode recipe exceeds bound");return {};
   }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Automatic artifact creation requires review"});}
 }
-std::expected<bool,Error> PreparedStoppedPublicIntake::automaticArtifactPresent(ProfileLease& lease,std::string_view owner)const{
+std::expected<bool,Error> PreparedStoppedSubscriptionIntake::automaticArtifactPresent(ProfileLease& lease,std::string_view owner)const{
   try{require(data_&&data_->automatic&&take(data_->inspectBound(lease,owner,false))==State::Committed,ErrorCode::Conflict,"Automatic artifact needs actual intake proof");return data_->automatic->artifactPresent(lease);}catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Cannot observe automatic artifact"});}
 }
-std::expected<void,Error> PreparedStoppedPublicIntake::publishAutomaticArtifact(ProfileLease& lease,std::string_view owner){
+std::expected<void,Error> PreparedStoppedSubscriptionIntake::publishAutomaticArtifact(ProfileLease& lease,std::string_view owner){
   try{require(data_&&data_->automatic&&take(inspect(lease,owner))==State::Committed,ErrorCode::Conflict,"Automatic artifact needs strict intake proof");automaticOwnerRecipe(owner,data_->frozen);data_->automatic->publish(lease,owner);return {};}catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Automatic artifact needs review"});}
 }
-std::expected<void,Error> PreparedStoppedPublicIntake::rollbackAutomaticArtifact(ProfileLease& lease,std::string_view owner){
+std::expected<void,Error> PreparedStoppedSubscriptionIntake::rollbackAutomaticArtifact(ProfileLease& lease,std::string_view owner){
   try{require(data_&&data_->automatic&&take(data_->inspectBound(lease,owner,false))==State::Committed,ErrorCode::Conflict,"Automatic artifact rollback needs actual intake proof");automaticOwnerRecipe(owner,data_->frozen);data_->automatic->rollback(lease,owner);return {};}catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Automatic artifact rollback needs review"});}
 }
-std::expected<void,Error> PreparedStoppedPublicIntake::publishAutomaticQueue(ProfileLease& lease,std::string_view owner,void(*observer)(SubscriptionDownloadStateStage)){
+std::expected<void,Error> PreparedStoppedSubscriptionIntake::publishAutomaticQueue(ProfileLease& lease,std::string_view owner,void(*observer)(SubscriptionDownloadStateStage)){
   try{require(data_&&data_->automatic&&data_->automatic->queueBound&&take(inspect(lease,owner))==State::Committed&&take(automaticArtifactPresent(lease,owner)),ErrorCode::Conflict,"Automatic queue requires complete strict artifact/intake proof");
     automaticOwnerRecipe(owner,data_->frozen);const auto& p=data_->plan;publishFixedSubscriptionState(lease,lease.directoryHandle(),"downloads.config",data_->automatic->inventoryBackup,{p.inventory,p.inventory,data_->queued},2,owner,observer);require(take(inspect(lease,owner))==State::Committed,ErrorCode::Conflict,"Queued intake proof changed");return {};
   }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Automatic queue publication needs review"});}
 }
-std::expected<void,Error> PreparedStoppedPublicIntake::rollbackAutomaticQueue(ProfileLease& lease,std::string_view owner){
+std::expected<void,Error> PreparedStoppedSubscriptionIntake::rollbackAutomaticQueue(ProfileLease& lease,std::string_view owner){
   try{require(data_&&data_->automatic&&take(data_->inspectBound(lease,owner,false))==State::Committed,ErrorCode::Conflict,"Automatic queue rollback requires actual intake proof");
     automaticOwnerRecipe(owner,data_->frozen);if(data_->automatic->queueBound){const auto& p=data_->plan;publishFixedSubscriptionState(lease,lease.directoryHandle(),"downloads.config",data_->automatic->inventoryBackup,{p.inventory,p.inventory,data_->queued},0,owner);}return {};
   }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Automatic queue rollback needs review"});}
 }
-std::expected<PreparedStoppedPublicIntake,Error> PreparedStoppedPublicIntake::restore(ProfileLease& lease,std::string journal) {
+std::expected<PreparedStoppedSubscriptionIntake,Error> PreparedStoppedSubscriptionIntake::restore(ProfileLease& lease,std::string journal) {
   try {
     require(!journal.empty()&&journal.size()<=MaximumJournal,ErrorCode::InvalidFormat,"Frozen acquisition plan exceeds bounds");
     std::string ordinary=journal;std::optional<FixedSubscriptionDownloadPreparation> preparation;std::optional<std::string> automaticBytes;
     const auto wrapper=parse(journal,MaximumJournal);uniqueKeys(wrapper.root());if(const auto* schema=wrapper.find("schema")){
       require(schema->type==Node::Type::Bytes,ErrorCode::InvalidFormat,"Unknown frozen subscription intake schema");
       const bool automatic=schema->bytes=="BiglyBTC.StoppedPublicSubscriptionIntake.V3";
-      require((automatic||schema->bytes=="BiglyBTC.StoppedPublicSubscriptionIntake.V2")&&wrapper.root().children.size()==(automatic?8U:6U),ErrorCode::InvalidFormat,"Unknown frozen subscription intake schema");
+      const bool privateNetwork=schema->bytes==StoppedI2pSubscriptionSchema;
+      require((automatic||privateNetwork||schema->bytes=="BiglyBTC.StoppedPublicSubscriptionIntake.V2")&&wrapper.root().children.size()==(automatic?8U:6U),ErrorCode::InvalidFormat,"Unknown frozen subscription intake schema");
       if(automatic){automaticBytes=text(wrapper.find("automatic"));}
       const auto* inner=wrapper.find("journal"),*fixed=wrapper.find("preparation");require(inner&&inner->type==Node::Type::Bytes&&fixed,ErrorCode::InvalidFormat,"Frozen subscription intake fields missing");ordinary=std::string(inner->bytes);preparation=fixedPreparationValue(*fixed);
+      require(privateNetwork==(preparation->network==SubscriptionDownloadNetwork::I2p),
+          ErrorCode::InvalidFormat,"Frozen subscription schema and network differ");
     }
     auto value=readJournal(ordinary,profilePath(lease),lease,true,automaticBytes.has_value());
     require(value.subscriptionAcquisition&&journalBytes(value)==ordinary,ErrorCode::InvalidFormat,"Only the canonical marked acquisition plan can be restored");
@@ -1402,14 +1412,14 @@ std::expected<PreparedStoppedPublicIntake,Error> PreparedStoppedPublicIntake::re
     if(automaticBytes){const auto subject=metadataSubject(value.metadata,value.filenameConversions?std::optional<std::string_view>{*value.filenameConversions}:std::nullopt,value.decoderShowAll.value_or(false));automatic=AutomaticIntakeContext::restore(lease,subject,value.archive,value.filenameConversions.value_or(std::string(compat::OriginalDefaultFilenameConversions)),*automaticBytes);}
     auto data=std::make_unique<Data>(take(lease.retain()),std::move(value),std::move(preparation),std::move(automatic));
     require(data->frozen==journal,ErrorCode::Conflict,"Frozen acquisition plan changed during restore");
-    return PreparedStoppedPublicIntake(std::move(data));
+    return PreparedStoppedSubscriptionIntake(std::move(data));
   }catch(const Failure& e){return std::unexpected(e.error);}
   catch(...){return std::unexpected(Error{ErrorCode::Io,"Cannot restore stopped acquisition intake"});}
 }
-std::expected<PreparedStoppedPublicIntake::State,Error> PreparedStoppedPublicIntake::inspect(ProfileLease& lease,std::string_view owner)const{
+std::expected<PreparedStoppedSubscriptionIntake::State,Error> PreparedStoppedSubscriptionIntake::inspect(ProfileLease& lease,std::string_view owner)const{
   if(!data_){return std::unexpected(Error{ErrorCode::Conflict,"Prepared intake was consumed"});}return data_->inspectBound(lease,owner,true);
 }
-std::expected<PreparedStoppedPublicIntake::State,Error> PreparedStoppedPublicIntake::Data::inspectBound(
+std::expected<PreparedStoppedSubscriptionIntake::State,Error> PreparedStoppedSubscriptionIntake::Data::inspectBound(
     ProfileLease& profileLease,std::string_view ownerIntent,bool strictSourceSettings)const {
   try {
     require(worker==std::this_thread::get_id()&&this->lease->sharesOwnership(profileLease),
@@ -1479,7 +1489,7 @@ std::expected<PreparedStoppedPublicIntake::State,Error> PreparedStoppedPublicInt
   }catch(const Failure& e){return std::unexpected(e.error);}
   catch(...){return std::unexpected(Error{ErrorCode::Io,"Cannot inspect stopped acquisition intake"});}
 }
-std::expected<core::TorrentHash,Error> PreparedStoppedPublicIntake::commit(ProfileLease& lease,
+std::expected<core::TorrentHash,Error> PreparedStoppedSubscriptionIntake::commit(ProfileLease& lease,
     std::string_view ownerIntent,std::stop_token stop,void(*observer)(TorrentIntakeStage),IntakeHistoryOutcome* history) {
   if(history){*history={};}
   try {
@@ -1523,7 +1533,7 @@ std::expected<core::TorrentHash,Error> PreparedStoppedPublicIntake::commit(Profi
   catch(...){return std::unexpected(Error{ErrorCode::Io,"Stopped acquisition intake requires explicit recovery"});}
 }
 
-std::expected<PreparedStoppedPublicIntake::AssociationStateObservation,Error> PreparedStoppedPublicIntake::inspectAssociationState(ProfileLease& lease,std::string_view owner)const{
+std::expected<PreparedStoppedSubscriptionIntake::AssociationStateObservation,Error> PreparedStoppedSubscriptionIntake::inspectAssociationState(ProfileLease& lease,std::string_view owner)const{
   try{
     require(data_&&take(data_->inspectBound(lease,owner,false))==State::Committed,ErrorCode::Conflict,"Association callback observation requires complete stopped intake");auto active=childDirectory(lease.directoryHandle(),"active",false);require(active.get() != InvalidStateHandle,ErrorCode::Conflict,"Callback state directory missing");
     const auto& p=data_->plan;const auto observed=observeFixedSubscriptionState(active.get(),p.hash.hex()+".dat",{}, {p.state,p.state,data_->associationState});
@@ -1531,14 +1541,14 @@ std::expected<PreparedStoppedPublicIntake::AssociationStateObservation,Error> Pr
     return AssociationStateObservation{matches(observed.primaryMatches),observed.savingMatches?std::optional<std::uint8_t>{matches(*observed.savingMatches)}:std::nullopt};
   }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Cannot inspect fixed subscription callback state"});}
 }
-std::expected<void,Error> PreparedStoppedPublicIntake::publishAssociationState(ProfileLease& lease,std::string_view owner,void(*observer)(SubscriptionDownloadStateStage)){
+std::expected<void,Error> PreparedStoppedSubscriptionIntake::publishAssociationState(ProfileLease& lease,std::string_view owner,void(*observer)(SubscriptionDownloadStateStage)){
   try{
     auto access=take(lease.sourceAccess(true));require(take(inspect(lease,owner))==State::Committed,ErrorCode::Conflict,"Callback forward publication needs strict stopped-intake proof");const auto phase=take(inspectAssociationState(lease,owner));require(!phase.savingMatches||phase.savingIs(AssociationStatePhase::Associated),ErrorCode::Conflict,"Callback forward publication crossed rollback staging");auto active=childDirectory(lease.directoryHandle(),"active",false);const auto& p=data_->plan;
     publishFixedSubscriptionState(lease,active.get(),p.hash.hex()+".dat",{}, {p.state,p.state,data_->associationState},2,owner,observer);
     require(take(inspect(lease,owner))==State::Committed,ErrorCode::Conflict,"Stopped intake proof changed after callback");return {};
   }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Subscription callback state requires review"});}
 }
-std::expected<void,Error> PreparedStoppedPublicIntake::rollbackAssociationState(ProfileLease& lease,std::string_view owner){
+std::expected<void,Error> PreparedStoppedSubscriptionIntake::rollbackAssociationState(ProfileLease& lease,std::string_view owner){
   try{
     auto access=take(lease.sourceAccess(true));require(data_&&take(data_->inspectBound(lease,owner,false))==State::Committed,ErrorCode::Conflict,"Callback rollback needs actual complete stopped intake");auto active=childDirectory(lease.directoryHandle(),"active",false);const auto& p=data_->plan;
     publishFixedSubscriptionState(lease,active.get(),p.hash.hex()+".dat",{}, {p.state,p.state,data_->associationState},0,owner);
@@ -1547,7 +1557,7 @@ std::expected<void,Error> PreparedStoppedPublicIntake::rollbackAssociationState(
 }
 
 // Private existing-target helpers and sealed Data live in the primary TU,
-// alongside PreparedStoppedPublicIntake::Data, not in a multiply includable file.
+// alongside PreparedStoppedSubscriptionIntake::Data, not in a multiply includable file.
 namespace {
 constexpr auto ExistingRootPending=std::array{Journal,JournalSaving,InventorySaving,BackupSaving,"BiglyBTC.file-operation","BiglyBTC.file-operation.BiglyBTC.fileop-saving",
   ".BiglyBTC.linear-to-compact",".BiglyBTC.linear-to-compact.saving","BiglyBTC.category-delete.config","BiglyBTC.category-delete.config.bak","BiglyBTC.category-delete.config.saving",

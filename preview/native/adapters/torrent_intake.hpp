@@ -59,7 +59,7 @@ private:
   struct Data;
   std::shared_ptr<const Data> data_;
   explicit TorrentIntakeMetadata(std::shared_ptr<const Data>);
-  friend class PreparedStoppedPublicIntake;
+  friend class PreparedStoppedSubscriptionIntake;
   friend class ExistingStoppedPublicSubscriptionTarget;
   friend std::expected<TorrentIntakeMetadata, Error> inspectTorrentIntake(const std::filesystem::path&, std::stop_token,std::string,bool);
   friend std::expected<core::TorrentHash, Error> importTorrentWithFileOptions(ProfileLease&,
@@ -72,13 +72,13 @@ std::expected<TorrentIntakeMetadata, Error> inspectTorrentIntake(
 // Storage-built frozen recipe for the one concrete acquisition coordinator.
 // It is never constructible from a public hash/receipt/description. Ordinary
 // imports and recovery refuse its owner marker or its marked journal section.
-class PreparedStoppedPublicIntake final {
+class PreparedStoppedSubscriptionIntake final {
 public:
-  PreparedStoppedPublicIntake(PreparedStoppedPublicIntake&&)noexcept;
-  PreparedStoppedPublicIntake& operator=(PreparedStoppedPublicIntake&&)noexcept;
-  ~PreparedStoppedPublicIntake();
-  PreparedStoppedPublicIntake(const PreparedStoppedPublicIntake&)=delete;
-  PreparedStoppedPublicIntake& operator=(const PreparedStoppedPublicIntake&)=delete;
+  PreparedStoppedSubscriptionIntake(PreparedStoppedSubscriptionIntake&&)noexcept;
+  PreparedStoppedSubscriptionIntake& operator=(PreparedStoppedSubscriptionIntake&&)noexcept;
+  ~PreparedStoppedSubscriptionIntake();
+  PreparedStoppedSubscriptionIntake(const PreparedStoppedSubscriptionIntake&)=delete;
+  PreparedStoppedSubscriptionIntake& operator=(const PreparedStoppedSubscriptionIntake&)=delete;
 private:
   friend class biglybtc::app::SavedSubscriptionAcquisition;
   enum class State { Before, Pending, Committed };
@@ -89,12 +89,12 @@ private:
     std::string_view afterAssociationState;
   };
   struct Data;std::unique_ptr<Data> data_;
-  explicit PreparedStoppedPublicIntake(std::unique_ptr<Data>)noexcept;
-  static std::expected<PreparedStoppedPublicIntake,Error> prepare(ProfileLease&,
+  explicit PreparedStoppedSubscriptionIntake(std::unique_ptr<Data>)noexcept;
+  static std::expected<PreparedStoppedSubscriptionIntake,Error> prepare(ProfileLease&,
       const TorrentIntakeMetadata&,const std::filesystem::path& destination,
       std::optional<std::int64_t> derivedScrapeCache,std::stop_token={},
       std::optional<FixedSubscriptionDownloadPreparation> preparation={});
-  static std::expected<PreparedStoppedPublicIntake,Error> prepareAutomatic(ProfileLease&,
+  static std::expected<PreparedStoppedSubscriptionIntake,Error> prepareAutomatic(ProfileLease&,
       const TorrentIntakeMetadata&,FixedSubscriptionDownloadPreparation,std::stop_token={});
   // Passive views of a storage-derived automatic plan. No caller may supply
   // replacement geometry, queue bytes or a permission flag.
@@ -110,7 +110,7 @@ private:
   std::expected<void,Error> publishAutomaticQueue(ProfileLease&,std::string_view exactOwnerIntent,
       void(*observer)(SubscriptionDownloadStateStage)=nullptr);
   std::expected<void,Error> rollbackAutomaticQueue(ProfileLease&,std::string_view exactOwnerIntent);
-  static std::expected<PreparedStoppedPublicIntake,Error> restore(ProfileLease&,
+  static std::expected<PreparedStoppedSubscriptionIntake,Error> restore(ProfileLease&,
       std::string frozenJournal);
   std::string_view frozenJournal()const noexcept;
   const FixedSubscriptionDownloadPreparation* fixedPreparation()const noexcept;

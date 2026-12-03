@@ -2,6 +2,7 @@
 #include "session_bridge.hpp"
 #include "torrent_intake.hpp"
 #include "subscription_metainfo_fetch.hpp"
+#include "saved_web_route.hpp"
 #include "library_window.hpp"
 #include "subscription_values.hpp"
 #include "torrent_state.hpp"
@@ -40,7 +41,7 @@ QByteArray metainfo(int kind=0){
 // Reservations are closed before the genuine Normal Host binds; any later
 // competing bind still fails through its unchanged owner/retention guards.
 quint16 isolatedNormalPort(const std::string& httpUrl){
-  const int httpPort=QUrl(QString::fromStdString(httpUrl)).port(-1);w::require(httpPort>0,"Private HTTP endpoint has no explicit port");
+  const int httpPort=QUrl(QString::fromStdString(std::string(s::webRequestUrl(httpUrl)))).port(-1);w::require(httpPort>0,"Private HTTP endpoint has no explicit port");
   for(unsigned attempt=0;attempt<16;++attempt){
     w::Server reservation;const auto port=reservation.serverPort();QUdpSocket udp;
     if(port!=httpPort&&udp.bind(QHostAddress::LocalHost,port,QAbstractSocket::DontShareAddress)){
@@ -50,7 +51,7 @@ quint16 isolatedNormalPort(const std::string& httpUrl){
   throw std::runtime_error("Cannot reserve isolated Normal Host TCP/UDP port");
 }
 
-void prepare(f::Profile& area,const std::string& url,bool wrongHash=false,bool historyEnabled=false,bool explicitPublicNetwork=false){
+void prepare(f::Profile& area,const std::string& url,bool wrongHash=false,bool historyEnabled=false,const QByteArray& network={}){
   const auto normalPort=isolatedNormalPort(url);
   auto settings=storage::ConfigFile::load(*area.lease,"biglybt.config");w::require(bool(settings),"Private settings missing");
   for(const auto* key:{"Download History Enabled","TCP.Listen.Port.Enable","peercontrol.udp.public.enable","Plugin.DHT.dht.enabled","Plugin.mldht.enable","PluginInfo.mldht.enabled","Peer Source Selection Default.DHT","Peer Source Selection Default.PeerExchange","Peer Source Selection Default.Tracker","Plugin.UPnP.upnp.enable","Plugin.UPnP.natpmp.enable","IPV6 Enable Support"}){w::require(bool(settings->document().replaceValue(key,"i0e")),"Private disabled setting failed");}
@@ -59,7 +60,7 @@ void prepare(f::Profile& area,const std::string& url,bool wrongHash=false,bool h
   w::require(bool(settings->document().replaceValue("Bind IP","9:127.0.0.1"))&&bool(settings->document().replaceValue("Enforce Bind IP","i1e"))&&bool(settings->save(*area.lease)),"Private networking isolation failed");
   w::require(bool(storage::ConfigFile::createMissing(*area.lease,"downloads.config","d9:downloadsle6:future3:rawe"))&&bool(storage::ConfigFile::createMissing(*area.lease,"tables.config","de")),"Private empty inventory failed");
   auto metadata=core::Document::parse(area.metadataRow.toStdString());w::require(bool(metadata),"Private signed metadata missing");const auto* old=metadata->find("history");w::require(old,"Private history missing");auto history=core::Document::parse(*core::encodeValue(*old));
-  if(explicitPublicNetwork){w::require(history&&history->replaceValue("nets","6:Public"),"Private Public subscription setup failed");}
+  if(!network.isEmpty()){w::require(history&&history->replaceValue("nets",w::b(network).toStdString()),"Private subscription network setup failed");}
   w::require(bool(history)&&bool(history->replaceValue("last_scan",f::integer(QDateTime::currentMSecsSinceEpoch()).toStdString()))&&bool(history->replaceValue("num_unread","i1e"))&&bool(metadata->replaceValue("history",history->serialize())),"Private history setup failed");area.metadataRow=QByteArray::fromStdString(metadata->serialize());area.configuration=f::dictionary({{"subs","l"+area.metadataRow+"e"}});w::write(area.path+"/subscriptions.config",area.configuration);
   QJsonObject result{{"n","Owned"},{"lb","1"},{"s","4294967297"},{"p","2"},{"tf","1"},{"ts","0"},{"dl",QString::fromStdString(url)},{"future","retain-json"}};if(wrongHash){result["h"]=QString(32,'A');}
   w::write(area.resultsPath,f::dictionary({{"future_results",w::b("retain-results")},{"results","l"+f::dictionary({{"key",w::b(Key)},{"read",f::integer(0)},{"future_row",w::b("retain-row")},{"result_json",w::b(QJsonDocument(result).toJson(QJsonDocument::Compact))},{"tz",f::integer(1)}})+"e"}}));area.lease.reset();
@@ -181,6 +182,50 @@ private slots:
   exportOriginalStateFixture(area,save,hash);
 #endif
  }
+ void stoppedI2pResultUsesSavedProxyAndNetwork(){
+  w::Server proxy;proxy.body=metainfo();
+  f::Profile area("http://feeds.i2p/subscription.xml",nullptr,false,{},true);
+  w::configureI2pProxy(area.path,proxy.serverPort());
+  const auto url="http://files.i2p:"+std::to_string(proxy.serverPort())+"/owned.torrent";
+  prepare(area,"i2p:"+url,false,false,"I2P");
+  const auto save=destination(area);
+  app::SessionBridge bridge;
+  ui::LibraryWindow window;wire(bridge,window);
+  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+  window.findChild<QAction*>("classic-subscriptions")->trigger();
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty()&&!packets.empty(),10000);
+  QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));
+  QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),15000);
+  QVERIFY2(last(packets)->state==ui::SubscriptionState::Ready,qPrintable(terminalDiagnostic(packets,0,proxy,notices)));
+  QVERIFY(last(packets)->committed);
+  QCOMPARE(proxy.requests.size(),qsizetype{1});
+  QVERIFY(proxy.requests.front().startsWith(QByteArray::fromStdString("GET "+url+" HTTP/1.1\r\n")));
+  QVERIFY(proxy.failure.isEmpty());
+  const auto inventory=core::Document::parse(bytes(area.path+"/downloads.config").toStdString());
+  QVERIFY(inventory);
+  const auto library=core::readLibrary(*inventory);
+  QVERIFY(library&&library->downloads.size()==1);
+  const auto& added=library->downloads.front();
+  QVERIFY(added.hash&&added.originalState==70&&!added.forceStart&&added.downloaded==0);
+  const auto state=core::Document::parse(bytes(area.path+"/active/"+QString::fromStdString(added.hash->hex())+".dat").toStdString());
+  QVERIFY(state&&state->find("attributes"));
+  const auto* attributes=state->find("attributes");
+  const auto* networks=attributes->find("networks"),*flags=attributes->find("flags");
+  QVERIFY(networks&&networks->type==core::Node::Type::List&&networks->children.size()==1);
+  QCOMPARE(networks->children.front().bytes,std::string("I2P"));
+  QVERIFY(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0);
+  const auto* callback=attributes->find("Plugin.<internal>.azsubs.subs_info");
+  QVERIFY(callback&&callback->find("s")&&callback->find("s")->children.size()==1);
+  QCOMPARE(callback->find("s")->children.front().bytes,area.shortId.toStdString());
+  const auto results=s::parseSubscriptionResults(bytes(area.resultsPath).toStdString());
+  QVERIFY(results&&results->rows.size()==1&&results->rows.front().read);
+  absentIntent(area);
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+  QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
+ }
  void cancelBeforeBodyCommitAndFreshAttemptRecovers(){
   w::Server server;server.body=metainfo();server.holdBody=true;f::Profile area(server.url());prepare(area,server.url("/owned.torrent"));const auto config=bytes(area.path+"/subscriptions.config"),results=bytes(area.resultsPath),inventory=bytes(area.path+"/downloads.config");
   const auto save=area.root.filePath(QStringLiteral("данные-下載"));
@@ -200,7 +245,7 @@ private slots:
  void previewAndDetachedReceiverDoNotAcquire(){QFETCH(int,mode);const bool preview=mode==0;w::Server server;server.body=metainfo();f::Profile area(server.url());prepare(area,server.url("/owned.torrent"));if(mode==1){auto values=core::Document::parse(bytes(area.resultsPath).toStdString());w::require(bool(values),"Private results missing");const auto* rows=values->find("results");auto original=core::encodeValue(rows->children[0]);w::require(bool(original),"Private result missing");auto second=core::Document::parse(*original);w::require(bool(second)&&bool(second->replaceValue("key",w::b(QByteArray(10,'q')).toStdString()))&&bool(values->replaceValue("results","l"+*original+second->serialize()+"e")),"Cannot save a second genuine unread result");w::write(area.resultsPath,QByteArray::fromStdString(values->serialize()));}const auto config=bytes(area.path+"/subscriptions.config"),results=bytes(area.resultsPath),inventory=bytes(area.path+"/downloads.config");const auto save=destination(area);std::atomic<int> made{0};app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made,mode==1?1:2));ui::LibraryWindow window;wire(bridge,window,preview);QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),closed(&bridge,&app::SessionBridge::sessionClosed);QVERIFY(preview?bridge.open(area.path.toStdString(),0):bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);window.findChild<QAction*>("classic-subscriptions")->trigger();QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty()&&!packets.empty(),10000);QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),10000);QCOMPARE(last(packets)->state,ui::SubscriptionState::Rejected);QCOMPARE(made.load(),preview?0:1);QCOMPARE(server.connections,0);QCOMPARE(bytes(area.path+"/downloads.config"),inventory);QCOMPARE(bytes(area.path+"/subscriptions.config"),config);QCOMPARE(bytes(area.resultsPath),results);absentIntent(area);QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));}
  void actualExistingStoppedTargetLinksWithoutImportOrNewHistory_data(){QTest::addColumn<int>("mode");QTest::newRow("new-association-new-download-sid")<<0;QTest::newRow("new-association-existing-download-sid")<<1;QTest::newRow("duplicate-sub-association-no-sid-repair")<<2;QTest::newRow("duplicate-sub-association-missing-counts-keeps-cache")<<3;}
  void actualExistingStoppedTargetLinksWithoutImportOrNewHistory(){
-  QFETCH(int,mode);w::Server server;server.body=metainfo();f::Profile area(server.url());prepare(area,server.url("/owned.torrent"),false,true,mode==1);const auto save=destination(area);const auto existing=existingStopped(area,save,mode);const auto body=bytes(area.bodyPath);std::atomic<int> made{0};app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made));ui::LibraryWindow window;wire(bridge,window);QSignalSpy notices(&bridge,&app::SessionBridge::messageReady);QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),closed(&bridge,&app::SessionBridge::sessionClosed);
+  QFETCH(int,mode);w::Server server;server.body=metainfo();f::Profile area(server.url());prepare(area,server.url("/owned.torrent"),false,true,mode==1?QByteArray("Public"):QByteArray{});const auto save=destination(area);const auto existing=existingStopped(area,save,mode);const auto body=bytes(area.bodyPath);std::atomic<int> made{0};app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made));ui::LibraryWindow window;wire(bridge,window);QSignalSpy notices(&bridge,&app::SessionBridge::messageReady);QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),closed(&bridge,&app::SessionBridge::sessionClosed);
   QVERIFY(bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);window.findChild<QAction*>("classic-subscriptions")->trigger();QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty()&&!packets.empty(),10000);QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),15000);QVERIFY2(last(packets)->state==ui::SubscriptionState::Ready,qPrintable(terminalDiagnostic(packets,made.load(),server,notices)));QVERIFY(last(packets)->committed);QVERIFY(last(packets)->message.startsWith("Already present; linked and marked read."));QCOMPARE(made.load(),1);QCOMPARE(server.requests.size(),qsizetype{1});QCOMPARE(bytes(area.path+"/downloads.config"),existing.inventory);QCOMPARE(bytes(existing.archivePath),existing.archive);QCOMPARE(bytes(area.bodyPath),body);QVERIFY(!QFile::exists(area.path+"/dlhistorya.config"));QVERIFY(QDir(save).entryList(QDir::AllEntries|QDir::NoDotAndDotDot).empty());
   auto state=storage::EncodedDocument::parse(bytes(existing.statePath).toStdString());QVERIFY(state);const auto* attrs=state->document().find("attributes");QVERIFY(attrs&&attrs->find("fixture_existing_unknown"));QCOMPARE(core::encodeValue(*attrs->find("fixture_existing_unknown")).value(),std::string("li17e3:rawe"));const auto* map=attrs->find("Plugin.<internal>.azsubs.subs_info");
   if(mode==1){const auto* flags=attrs->find("flags");QVERIFY(flags&&flags->type==core::Node::Type::Integer);QCOMPARE(flags->integer,std::int64_t{0x3000});}

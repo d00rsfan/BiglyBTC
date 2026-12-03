@@ -7,6 +7,7 @@
 #include <string_view>
 namespace biglybtc::search::detail {
 inline constexpr std::string_view SubscriptionDownloadMapAttribute="Plugin.<internal>.azsubs.subs_info";
+enum class SubscriptionDownloadNetwork { Public, I2p };
 enum class SubscriptionDownloadValueError {Malformed,Limit,Memory};
 struct SubscriptionRawScrapeCounts {std::optional<std::int64_t> seeds,peers;};
 // Raw saved Long values BEFORE missing/negative UI normalization/int narrowing.

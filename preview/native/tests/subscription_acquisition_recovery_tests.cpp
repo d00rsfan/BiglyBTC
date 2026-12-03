@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "session_bridge.hpp"
+#include "saved_web_route.hpp"
 #include "subscription_metainfo_fetch.hpp"
 #include "subscription_values.hpp"
 #include "subscription_rss_http_fixture.hpp"
@@ -51,7 +52,7 @@ template<class Predicate>bool until(Predicate ready,int milliseconds){QElapsedTi
 // Reservations are closed before the genuine Normal Host binds; any later
 // competing bind still fails through its unchanged owner/retention guards.
 quint16 isolatedNormalPort(const std::string& httpUrl){
-  const int httpPort=QUrl(QString::fromStdString(httpUrl)).port(-1);w::require(httpPort>0,"Private HTTP endpoint has no explicit port");
+  const int httpPort=QUrl(QString::fromStdString(std::string(s::webRequestUrl(httpUrl)))).port(-1);w::require(httpPort>0,"Private HTTP endpoint has no explicit port");
   for(unsigned attempt=0;attempt<16;++attempt){
     w::Server reservation;const auto port=reservation.serverPort();QUdpSocket udp;
     if(port!=httpPort&&udp.bind(QHostAddress::LocalHost,port,QAbstractSocket::DontShareAddress)){
@@ -61,7 +62,7 @@ quint16 isolatedNormalPort(const std::string& httpUrl){
   throw std::runtime_error("Cannot reserve isolated Normal Host TCP/UDP port");
 }
 
-void prepare(f::Profile& area,const std::string& url,bool explicitPublicNetwork){
+void prepare(f::Profile& area,const std::string& url,const QByteArray& network){
   const auto normalPort=isolatedNormalPort(url);
   auto settings=storage::ConfigFile::load(*area.lease,"biglybt.config");w::require(bool(settings),"Private settings missing");
   for(const auto* key:{"Download History Enabled","TCP.Listen.Port.Enable","peercontrol.udp.public.enable","Plugin.DHT.dht.enabled","Plugin.mldht.enable","PluginInfo.mldht.enabled","Peer Source Selection Default.DHT","Peer Source Selection Default.PeerExchange","Peer Source Selection Default.Tracker","Plugin.UPnP.upnp.enable","Plugin.UPnP.natpmp.enable","IPV6 Enable Support"}){w::require(bool(settings->document().replaceValue(key,"i0e")),"Private disabled setting failed");}
@@ -69,7 +70,7 @@ void prepare(f::Profile& area,const std::string& url,bool explicitPublicNetwork)
   w::require(bool(settings->document().replaceValue("Bind IP","9:127.0.0.1"))&&bool(settings->document().replaceValue("Enforce Bind IP","i1e"))&&bool(settings->save(*area.lease)),"Private networking isolation failed");
   w::require(bool(storage::ConfigFile::createMissing(*area.lease,"downloads.config","d9:downloadsle6:future3:rawe"))&&bool(storage::ConfigFile::createMissing(*area.lease,"tables.config","de")),"Private empty inventory failed");
   auto metadata=core::Document::parse(area.metadataRow.toStdString());w::require(bool(metadata),"Private signed metadata missing");const auto* old=metadata->find("history");w::require(old,"Private history missing");auto history=core::Document::parse(*core::encodeValue(*old));
-  if(explicitPublicNetwork){w::require(history&&history->replaceValue("nets","6:Public"),"Private Public subscription setup failed");}
+  if(!network.isEmpty()){w::require(history&&history->replaceValue("nets",w::b(network).toStdString()),"Private subscription network setup failed");}
   w::require(bool(history)&&bool(history->replaceValue("last_scan",f::integer(QDateTime::currentMSecsSinceEpoch()).toStdString()))&&bool(history->replaceValue("num_unread","i1e"))&&bool(metadata->replaceValue("history",history->serialize())),"Private history setup failed");
   area.metadataRow=QByteArray::fromStdString(metadata->serialize());area.configuration=f::dictionary({{"subs","l"+area.metadataRow+"e"}});w::write(area.path+"/subscriptions.config",area.configuration);
   const QJsonObject result{{"n","Owned"},{"lb","1"},{"s","4294967297"},{"p","2"},{"tf","1"},{"ts","0"},{"dl",QString::fromStdString(url)},{"future","retain-json"}};
@@ -95,9 +96,13 @@ void seedExisting(f::Profile& area,const QString& payload){
   w::require(QFile::exists(area.path+"/active/"+targetStem()+".dat.bak"),"Genuine state write did not retain ordinary backup");
 }
 
-int producer(const QString& checkpoint,bool existing=false){
+int producer(const QString& checkpoint,bool existing=false,bool privateNetwork=false){
   if(existing?!ExistingCheckpoints.contains(checkpoint):!Checkpoints.contains(checkpoint)&&!FreshExtraCheckpoints.contains(checkpoint)){return 2;}
-  w::Server server;server.body=metainfo();f::Profile area(server.url());prepare(area,server.url("/owned.torrent?recovery=1"),!existing);
+  w::Server server;server.body=metainfo();
+  f::Profile area(privateNetwork?"http://feeds.i2p/subscription.xml":server.url(),nullptr,false,{},privateNetwork);
+  if(privateNetwork){w::configureI2pProxy(area.path,server.serverPort());}
+  const auto resultUrl=privateNetwork?"i2p:http://files.i2p:"+std::to_string(server.serverPort())+"/owned.torrent":server.url("/owned.torrent?recovery=1");
+  prepare(area,resultUrl,privateNetwork?QByteArray("I2P"):existing?QByteArray{}:QByteArray("Public"));
   const auto payload=area.root.filePath("payload");w::require(QDir().mkpath(payload),"Cannot create recovery payload directory");
   if(existing){seedExisting(area,payload);}
   const auto receiptPath=area.root.filePath("producer-receipt.json");
@@ -107,9 +112,10 @@ int producer(const QString& checkpoint,bool existing=false){
   const auto encoded=QJsonDocument(receipt).toJson(QJsonDocument::Compact);w::write(receiptPath,encoded);const auto output=ReceiptPrefix+encoded+'\n';
   if(std::fwrite(output.constData(),1,static_cast<std::size_t>(output.size()),stdout)!=static_cast<std::size_t>(output.size())||std::fflush(stdout)!=0){return 3;}
   std::atomic<int> made{0};
-  app::SessionBridge::SubscriptionAcquisitionFactory factory=[&](const storage::ProfileLease& lease,const std::filesystem::path& path,quint64 session,const ui::SubscriptionKey& key,const QByteArray& result,std::stop_token stop){
+  app::SessionBridge::SubscriptionAcquisitionFactory factory;
+  if(!privateNetwork){factory=[&](const storage::ProfileLease& lease,const std::filesystem::path& path,quint64 session,const ui::SubscriptionKey& key,const QByteArray& result,std::stop_token stop){
     ++made;const s::SavedSubscriptionSelector selected{static_cast<std::size_t>(key.sourceIndex),key.sid.toStdString(),key.publicKey.toStdString(),key.singleton?std::optional{key.singletonKey.toStdString()}:std::nullopt,key.version};
-    auto opened=s::SubscriptionMetainfoFetch::openFixture(lease,path,session,selected,result.toStdString(),area.endpoint(),stop);return opened?std::move(*opened):std::unique_ptr<s::SubscriptionMetainfoFetch>{};};
+    auto opened=s::SubscriptionMetainfoFetch::openFixture(lease,path,session,selected,result.toStdString(),area.endpoint(),stop);return opened?std::move(*opened):std::unique_ptr<s::SubscriptionMetainfoFetch>{};};}
   app::SessionBridge bridge(nullptr,{},{},{},{},{},{},std::move(factory));ui::LibraryWindow window;wire(bridge,window);
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady);
   if(!bridge.openNormal(area.path.toStdString())||!until([&]{return !bridge.busy()&&sessions.size()==1;},12000)||made.load()!=0){return 4;}
@@ -136,10 +142,10 @@ int producer(const QString& checkpoint,bool existing=false){
 }
 
 struct Receipt {QString profile,body,results,payload;QByteArray initialBody,initialConfiguration,initialResults,initialInventory,sid;bool existing=false;std::optional<QByteArray> initialState,initialStateBackup,initialArchive,initialInventoryBackup,initialArchiveBackup;QJsonObject initialStateBackupIdentity;};
-std::expected<Receipt,QString> produce(const QString& ownedRoot,const QString& checkpoint,bool existing=false){
+std::expected<Receipt,QString> produce(const QString& ownedRoot,const QString& checkpoint,bool existing=false,bool privateNetwork=false){
   const auto temporary=ownedRoot+"/tmp";if(!QDir().mkpath(temporary)){return std::unexpected("Cannot create owned child TMPDIR");}
   auto environment=QProcessEnvironment::systemEnvironment();environment.remove("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");environment.insert("TMPDIR",temporary);environment.insert("QT_QPA_PLATFORM","offscreen");
-  QElapsedTimer lifetime;lifetime.start();QProcess child;child.setProcessEnvironment(environment);child.setProgram(QCoreApplication::applicationFilePath());child.setArguments({"--acquisition-crash-child",existing?"existing":"fresh",checkpoint});child.start();
+  QElapsedTimer lifetime;lifetime.start();QProcess child;child.setProcessEnvironment(environment);child.setProgram(QCoreApplication::applicationFilePath());child.setArguments({"--acquisition-crash-child",privateNetwork?"i2p":existing?"existing":"fresh",checkpoint});child.start();
   if(!child.waitForStarted(3000)){return std::unexpected("Owned recovery child did not start");}
   const bool ended=until([&]{return child.state()==QProcess::NotRunning;},std::max(0,30000-static_cast<int>(lifetime.elapsed())));if(!ended){child.kill();child.waitForFinished(3000);}
   const auto output=child.readAllStandardOutput(),errors=child.readAllStandardError();
@@ -362,17 +368,21 @@ class SubscriptionAcquisitionRecoveryTests final:public QObject {
   Q_OBJECT
 private slots:
   void actualNormalStartupRecoversOwnedProcessCheckpoints_data(){
-    QTest::addColumn<QString>("checkpoint");QTest::addColumn<bool>("existing");QTest::addColumn<QString>("fault");for(const auto& phase:Checkpoints){QTest::newRow(qPrintable(phase))<<phase<<false<<QString("none");}
-    QTest::newRow("FinalPublished-impossible-F-beforeResults")<<QString("FinalPublished")<<false<<QString("sub-pair");
-    for(const auto& phase:FreshExtraCheckpoints){QTest::newRow(qPrintable("fresh-"+phase))<<phase<<false<<QString("none");}
-    for(const auto& phase:ExistingCheckpoints){QTest::newRow(qPrintable("existing-"+phase))<<phase<<true<<QString("none");}
-    QTest::newRow("fresh-proxy-revoked-after-S1")<<QString("DownloadStatePublished")<<false<<QString("proxy");
-    QTest::newRow("existing-proxy-revoked-after-S1")<<QString("DownloadStatePublished")<<true<<QString("proxy");
-    QTest::newRow("existing-foreign-state-after-S1")<<QString("DownloadStatePublished")<<true<<QString("foreign-state");
+    QTest::addColumn<QString>("checkpoint");QTest::addColumn<bool>("existing");QTest::addColumn<QString>("fault");QTest::addColumn<bool>("privateNetwork");
+    for(const auto& phase:Checkpoints){QTest::newRow(qPrintable(phase))<<phase<<false<<QString("none")<<false;}
+    QTest::newRow("FinalPublished-impossible-F-beforeResults")<<QString("FinalPublished")<<false<<QString("sub-pair")<<false;
+    for(const auto& phase:FreshExtraCheckpoints){QTest::newRow(qPrintable("fresh-"+phase))<<phase<<false<<QString("none")<<false;}
+    for(const auto& phase:ExistingCheckpoints){QTest::newRow(qPrintable("existing-"+phase))<<phase<<true<<QString("none")<<false;}
+    QTest::newRow("fresh-proxy-revoked-after-S1")<<QString("DownloadStatePublished")<<false<<QString("proxy")<<false;
+    QTest::newRow("existing-proxy-revoked-after-S1")<<QString("DownloadStatePublished")<<true<<QString("proxy")<<false;
+    QTest::newRow("existing-foreign-state-after-S1")<<QString("DownloadStatePublished")<<true<<QString("foreign-state")<<false;
+    QTest::newRow("i2p-state-saving")<<QString("DownloadStateSavingSynced")<<false<<QString("none")<<true;
+    QTest::newRow("i2p-state-published")<<QString("DownloadStatePublished")<<false<<QString("none")<<true;
   }
   void actualNormalStartupRecoversOwnedProcessCheckpoints(){
     QFETCH(QString,checkpoint);QFETCH(bool,existing);QFETCH(QString,fault);const bool conflict=fault=="sub-pair"||fault=="foreign-state";QTemporaryDir owned;QVERIFY(owned.isValid());
-    const auto produced=produce(owned.path(),checkpoint,existing);QVERIFY2(produced.has_value(),qPrintable(produced?QString{}:produced.error()));const auto& receipt=*produced;
+    QFETCH(bool,privateNetwork);
+    const auto produced=produce(owned.path(),checkpoint,existing,privateNetwork);QVERIFY2(produced.has_value(),qPrintable(produced?QString{}:produced.error()));const auto& receipt=*produced;
     ExternalTemporary temporary;QVERIFY(temporary.capture(receipt));const auto owner=bytes(receipt.profile+"/BiglyBTC.subscription-acquire");
     if(checkpoint=="DownloadStateSavingSynced"){
       QVERIFY(QFile::exists(statePath(receipt)+".saving"));QVERIFY(!hasSourceSid(bytes(statePath(receipt)),receipt.sid));QVERIFY(hasSourceSid(bytes(statePath(receipt)+".saving"),receipt.sid));QVERIFY(frozenExistingFiles(receipt));QCOMPARE(bytes(receipt.results),receipt.initialResults);
@@ -401,7 +411,7 @@ private slots:
     }else{
       QCOMPARE(library->downloads.size(),std::size_t{1});const auto& added=library->downloads.front();QVERIFY(added.hash&&added.hash->bytes().size()==20&&added.persistent&&!added.forceStart&&added.originalState==70&&added.downloaded==0);QCOMPARE(QString::fromStdString(added.saveDirectory),receipt.payload);
       const auto expected=QCryptographicHash::hash(info(),QCryptographicHash::Sha1);const auto hash=QByteArray(reinterpret_cast<const char*>(added.hash->bytes().data()),20);QCOMPARE(hash,expected);
-      const auto statePath=receipt.profile+"/active/"+QString::fromLatin1(hash.toHex().toUpper())+".dat";const auto state=core::Document::parse(bytes(statePath).toStdString());QVERIFY(state);const auto* attributes=state->find("attributes");QVERIFY(attributes&&attributes->find("scrapecache")&&attributes->find("scsrc")&&attributes->find("networks"));QCOMPARE(attributes->find("scrapecache")->integer,std::int64_t{4294967298});QCOMPARE(attributes->find("scsrc")->integer,std::int64_t{1});QCOMPARE(attributes->find("networks")->children.size(),std::size_t{1});QCOMPARE(attributes->find("networks")->children[0].bytes,std::string("Public"));
+      const auto statePath=receipt.profile+"/active/"+QString::fromLatin1(hash.toHex().toUpper())+".dat";const auto state=core::Document::parse(bytes(statePath).toStdString());QVERIFY(state);const auto* attributes=state->find("attributes");QVERIFY(attributes&&attributes->find("scrapecache")&&attributes->find("scsrc")&&attributes->find("networks"));QCOMPARE(attributes->find("scrapecache")->integer,std::int64_t{4294967298});QCOMPARE(attributes->find("scsrc")->integer,std::int64_t{1});QCOMPARE(attributes->find("networks")->children.size(),std::size_t{1});QCOMPARE(attributes->find("networks")->children[0].bytes,std::string(privateNetwork?"I2P":"Public"));
       const auto* flags=attributes->find("flags");
       QCOMPARE(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0,!existing);
       QVERIFY(hasSourceSid(bytes(statePath),receipt.sid));QVERIFY(optionalBytes(statePath+".bak")==receipt.initialStateBackup);if(receipt.initialStateBackup){QVERIFY(!hasSourceSid(*receipt.initialStateBackup,receipt.sid));}
@@ -469,7 +479,7 @@ int main(int argc,char** argv){
   if(application.arguments().size()==2&&application.arguments()[1]=="--legacy-upgrade"){try{return legacyUpgrade();}catch(const std::exception& error){std::fprintf(stderr,"Local legacy upgrade failed: %.256s\n",error.what());return 12;}}
   if(application.arguments().contains("--legacy-upgrade")){return 2;}
   const auto arguments=application.arguments();if(arguments.size()==3&&arguments[1]=="--acquisition-crash-child"){try{return producer(arguments[2]);}catch(const std::exception& error){std::fprintf(stderr,"Owned acquisition producer failed: %.256s\n",error.what());return 9;}}
-  if(arguments.size()==4&&arguments[1]=="--acquisition-crash-child"&&(arguments[2]=="fresh"||arguments[2]=="existing")){try{return producer(arguments[3],arguments[2]=="existing");}catch(const std::exception& error){std::fprintf(stderr,"Owned acquisition producer failed: %.256s\n",error.what());return 9;}}
+  if(arguments.size()==4&&arguments[1]=="--acquisition-crash-child"&&(arguments[2]=="fresh"||arguments[2]=="existing"||arguments[2]=="i2p")){try{return producer(arguments[3],arguments[2]=="existing",arguments[2]=="i2p");}catch(const std::exception& error){std::fprintf(stderr,"Owned acquisition producer failed: %.256s\n",error.what());return 9;}}
   if(arguments.contains("--acquisition-crash-child")){return 2;}SubscriptionAcquisitionRecoveryTests tests;return QTest::qExec(&tests,argc,argv);
 }
 #include "subscription_acquisition_recovery_tests.moc"

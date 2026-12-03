@@ -76,7 +76,7 @@ struct SavedSubscriptionAcquisition::Impl {
   std::unique_ptr<search::SubscriptionMetainfoFetch> fetch;
   std::shared_ptr<std::stop_source> stopped=std::make_shared<std::stop_source>();
   std::optional<std::stop_callback<std::function<void()>>> receiver;
-  std::optional<storage::PreparedStoppedPublicIntake> plan;
+  std::optional<storage::PreparedStoppedSubscriptionIntake> plan;
   std::optional<storage::ExistingStoppedPublicSubscriptionTarget> existing;
   std::optional<storage::TorrentIntakeMetadata> metadata;
   std::string preparedSource;bool newAssociation=false;
@@ -109,7 +109,7 @@ struct SavedSubscriptionAcquisition::Impl {
       const auto* preparation=plan?plan->fixedPreparation():existing->fixedPreparation();
       require(preparation&&preparation->rawShortId==fixed.rawShortId&&preparation->newAssociation==fixed.newAssociation&&
           intent->newAssociation==fixed.newAssociation&&preparation->rawCounts.seeds==fixed.rawCounts.seeds&&
-          preparation->rawCounts.peers==fixed.rawCounts.peers&&preparation->explicitPublicNetwork==fixed.explicitPublicNetwork,
+          preparation->rawCounts.peers==fixed.rawCounts.peers&&preparation->network==fixed.network,
           storage::ErrorCode::Conflict,"Storage recipe differs from the frozen subscription result and policy");
     }
     if(automaticMode(intent->mode)){
@@ -120,7 +120,7 @@ struct SavedSubscriptionAcquisition::Impl {
   }
   // Called only after storage independently proves all three exact postimages.
   Outcome settleLegacy(storage::ProfileLease& caller,bool allowNewValues) {
-    require(plan&&intent&&take(plan->inspect(caller,ownerBytes))==storage::PreparedStoppedPublicIntake::State::Committed,storage::ErrorCode::Conflict,"Stopped intake completion is not proven");
+    require(plan&&intent&&take(plan->inspect(caller,ownerBytes))==storage::PreparedStoppedSubscriptionIntake::State::Committed,storage::ErrorCode::Conflict,"Stopped intake completion is not proven");
     result.imported=true;result.hash=plan->images().hash;hash=result.hash;
     auto frozen=document(intent->source);validateValues(frozen.root());
     auto child=sourceDirectory(caller,frozen.root());
@@ -292,9 +292,13 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   auto fixed=frozenPreparation(field(before.root(),"configuration"),impl_->selected,metadata.hash(),
       impl_->automatic?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
       impl_->source->description().result.rawScrapeCounts);
+  const bool privateNetwork=fixed.network==search::detail::SubscriptionDownloadNetwork::I2p;
+  require(privateNetwork==impl_->source->description().i2pProxy.has_value(),storage::ErrorCode::Conflict,
+      "Subscription torrent network differs from the held metadata route");
   impl_->newAssociation=fixed.newAssociation;
-  auto fresh=impl_->automatic?storage::PreparedStoppedPublicIntake::prepareAutomatic(caller,metadata,fixed,impl_->stopped->get_token()):storage::PreparedStoppedPublicIntake::prepare(caller,metadata,impl_->destination,impl_->source->description().result.initialScrapeCache,impl_->stopped->get_token(),fixed);
+  auto fresh=impl_->automatic?storage::PreparedStoppedSubscriptionIntake::prepareAutomatic(caller,metadata,fixed,impl_->stopped->get_token()):storage::PreparedStoppedSubscriptionIntake::prepare(caller,metadata,impl_->destination,impl_->source->description().result.initialScrapeCache,impl_->stopped->get_token(),fixed);
   if(fresh){impl_->plan.emplace(std::move(*fresh));}else{
+    if(privateNetwork){throw AcquisitionFailure{fresh.error()};}
     auto target=impl_->automatic?storage::ExistingStoppedPublicSubscriptionTarget::captureAutomatic(caller,metadata,session,impl_->stopped->get_token()):storage::ExistingStoppedPublicSubscriptionTarget::capture(caller,metadata,impl_->destination,session,impl_->stopped->get_token());if(!target){if(target.error().code==storage::ErrorCode::Missing){throw AcquisitionFailure{fresh.error()};}throw AcquisitionFailure{target.error()};}if(impl_->automatic){take(target->prepareAutomatic(std::move(fixed)));}else{take(target->prepare(std::move(fixed)));}impl_->existing.emplace(std::move(*target));
   }
   if(impl_->automatic){impl_->destination=impl_->plan?platform::pathFromUtf8(impl_->plan->automaticGeometry()->destinationDirectory):impl_->existing->images().destination;const auto* storagePolicy=impl_->plan?impl_->plan->automaticPolicy():impl_->existing->automaticPolicy();require(storagePolicy&&impl_->source->automaticPolicy()&&*storagePolicy==*impl_->source->automaticPolicy(),storage::ErrorCode::Conflict,"Automatic policy changed before private plan");}
@@ -325,20 +329,20 @@ std::expected<void,storage::Error> SavedSubscriptionAcquisition::saveIntake(stor
     {committed=impl_->plan->commit(caller,impl_->ownerBytes,impl_->stopped->get_token(),nullptr,history);}
   }
   if(!committed){
-    const auto state=take(impl_->plan->inspect(caller,impl_->ownerBytes));if(state==storage::PreparedStoppedPublicIntake::State::Committed){impl_->result.imported=true;impl_->result.hash=impl_->plan->images().hash;}
-    if(state==storage::PreparedStoppedPublicIntake::State::Before){cleanupTemporary(*impl_->intent);impl_->tempDirectory.clear();auto access=take(caller.sourceAccess(true));require(access.observationsAllowed(),storage::ErrorCode::Conflict,"Nested acquisition abort");removeIntent(caller.directoryHandle(),impl_->ownerBytes);impl_->intent.reset();impl_->ownerBytes.clear();impl_->result.needsReview=false;}
+    const auto state=take(impl_->plan->inspect(caller,impl_->ownerBytes));if(state==storage::PreparedStoppedSubscriptionIntake::State::Committed){impl_->result.imported=true;impl_->result.hash=impl_->plan->images().hash;}
+    if(state==storage::PreparedStoppedSubscriptionIntake::State::Before){cleanupTemporary(*impl_->intent);impl_->tempDirectory.clear();auto access=take(caller.sourceAccess(true));require(access.observationsAllowed(),storage::ErrorCode::Conflict,"Nested acquisition abort");removeIntent(caller.directoryHandle(),impl_->ownerBytes);impl_->intent.reset();impl_->ownerBytes.clear();impl_->result.needsReview=false;}
     return std::unexpected(committed.error());
   }
-  require(take(impl_->plan->inspect(caller,impl_->ownerBytes))==storage::PreparedStoppedPublicIntake::State::Committed,storage::ErrorCode::Conflict,"Stopped intake postimages are incomplete");impl_->result.imported=true;impl_->result.hash=*committed;impl_->hash=*committed;return {};
+  require(take(impl_->plan->inspect(caller,impl_->ownerBytes))==storage::PreparedStoppedSubscriptionIntake::State::Committed,storage::ErrorCode::Conflict,"Stopped intake postimages are incomplete");impl_->result.imported=true;impl_->result.hash=*committed;impl_->hash=*committed;return {};
 }catch(const AcquisitionFailure& error){impl_->result.needsReview=!impl_->ownerBytes.empty();return std::unexpected(error.error);}catch(const std::bad_alloc&){impl_->result.needsReview=!impl_->ownerBytes.empty();return std::unexpected(storage::Error{storage::ErrorCode::Io,"Acquisition intent allocation failed"});}}
 std::expected<SavedSubscriptionAcquisition::Outcome,storage::Error> SavedSubscriptionAcquisition::finishSubscription(storage::ProfileLease& caller,std::uint64_t session){try{impl_->guard(caller,session);take(impl_->runtimeTargetCheck(*impl_->hash));require(impl_->intent.has_value(),storage::ErrorCode::Conflict,"Acquisition intake has no owned intent");const bool current=impl_->source&&impl_->source->current(caller,session).has_value();return impl_->settle(caller,current);}catch(const AcquisitionFailure& error){impl_->result.needsReview=!impl_->ownerBytes.empty();return std::unexpected(error.error);}catch(const std::bad_alloc&){impl_->result.needsReview=true;return std::unexpected(storage::Error{storage::ErrorCode::Io,"Acquisition completion allocation failed"});}}
 std::expected<void,storage::Error> SavedSubscriptionAcquisition::abort(storage::ProfileLease& caller,std::uint64_t session){try{
   impl_->guard(caller,session);cancel();impl_->closeFetch();
   if(impl_->terminal){return {};}
   if(!impl_->intent){impl_->cleanupTemp();impl_->result.cancelled=true;impl_->ready=false;impl_->terminal=true;return {};}
-  if(impl_->plan){const bool committed=impl_->plan->inspectAssociationState(caller,impl_->ownerBytes).has_value();const auto phase=committed?storage::PreparedStoppedPublicIntake::State::Committed:take(impl_->plan->inspect(caller,impl_->ownerBytes));
-    if(phase==storage::PreparedStoppedPublicIntake::State::Before){cleanupTemporary(*impl_->intent);auto access=take(caller.sourceAccess(true));removeIntent(caller.directoryHandle(),impl_->ownerBytes);impl_->intent.reset();impl_->ownerBytes.clear();impl_->result.cancelled=true;impl_->result.needsReview=false;impl_->terminal=true;impl_->ready=false;return {};}
-    if(phase==storage::PreparedStoppedPublicIntake::State::Pending){take(impl_->plan->commit(caller,impl_->ownerBytes));}
+  if(impl_->plan){const bool committed=impl_->plan->inspectAssociationState(caller,impl_->ownerBytes).has_value();const auto phase=committed?storage::PreparedStoppedSubscriptionIntake::State::Committed:take(impl_->plan->inspect(caller,impl_->ownerBytes));
+    if(phase==storage::PreparedStoppedSubscriptionIntake::State::Before){cleanupTemporary(*impl_->intent);auto access=take(caller.sourceAccess(true));removeIntent(caller.directoryHandle(),impl_->ownerBytes);impl_->intent.reset();impl_->ownerBytes.clear();impl_->result.cancelled=true;impl_->result.needsReview=false;impl_->terminal=true;impl_->ready=false;return {};}
+    if(phase==storage::PreparedStoppedSubscriptionIntake::State::Pending){take(impl_->plan->commit(caller,impl_->ownerBytes));}
   }
   (void)impl_->settle(caller,false);return {};
 }catch(const AcquisitionFailure& error){impl_->result.needsReview=!impl_->ownerBytes.empty();return std::unexpected(error.error);}catch(...){impl_->result.needsReview=!impl_->ownerBytes.empty();return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Cancelled acquisition requires owned recovery"});}}
@@ -366,7 +370,7 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
     value->session=attemptSession(*value->intent);const auto hash=intentTarget(*value->intent);if(runtimeTargetCheck){take(runtimeTargetCheck(hash));}
     const auto archive=profile/"torrents"/(hash.hex()+".torrent");auto metadata=take(storage::inspectTorrentIntake(archive,{},value->intent->filenameConversions,value->intent->decoderShowAll));
     value->existing.emplace(take(storage::ExistingStoppedPublicSubscriptionTarget::restore(caller,metadata,platform::pathFromUtf8(value->intent->destination),value->session,value->intent->plan,value->ownerBytes)));value->metadata.emplace(std::move(metadata));
-  }else{value->plan.emplace(take(storage::PreparedStoppedPublicIntake::restore(caller,value->intent->plan)));if(runtimeTargetCheck){take(runtimeTargetCheck(value->plan->images().hash));}}
+  }else{value->plan.emplace(take(storage::PreparedStoppedSubscriptionIntake::restore(caller,value->intent->plan)));if(runtimeTargetCheck){take(runtimeTargetCheck(value->plan->images().hash));}}
   auto frozen=document(value->intent->source);value->validateValues(frozen.root());auto child=sourceDirectory(caller,frozen.root());(void)child;
   if (saving.present) {
     auto access = take(caller.sourceAccess(true));
@@ -386,9 +390,9 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   value->ownerBytes=encodeIntent(*value->intent);
   if(value->plan){
     const bool callbackComplete=value->intent->mode!=IntentMode::LegacyFresh&&value->plan->inspectAssociationState(caller,value->ownerBytes).has_value();
-    const auto state=callbackComplete?storage::PreparedStoppedPublicIntake::State::Committed:take(value->plan->inspect(caller,value->ownerBytes));
-    if(state==storage::PreparedStoppedPublicIntake::State::Before){require(!value->intent->done&&(value->intent->mode!=IntentMode::LegacyFresh||!value->intent->values),storage::ErrorCode::Conflict,"Unimported acquisition has committed subscription values");cleanupTemporary(*value->intent);auto access=take(caller.sourceAccess(true));require(access.observationsAllowed(),storage::ErrorCode::Conflict,"Nested acquisition abort");removeIntent(caller.directoryHandle(),value->ownerBytes);Outcome outcome;outcome.cancelled=true;return std::optional{outcome};}
-    if(state==storage::PreparedStoppedPublicIntake::State::Pending){take(value->plan->commit(caller,value->ownerBytes));}
+    const auto state=callbackComplete?storage::PreparedStoppedSubscriptionIntake::State::Committed:take(value->plan->inspect(caller,value->ownerBytes));
+    if(state==storage::PreparedStoppedSubscriptionIntake::State::Before){require(!value->intent->done&&(value->intent->mode!=IntentMode::LegacyFresh||!value->intent->values),storage::ErrorCode::Conflict,"Unimported acquisition has committed subscription values");cleanupTemporary(*value->intent);auto access=take(caller.sourceAccess(true));require(access.observationsAllowed(),storage::ErrorCode::Conflict,"Nested acquisition abort");removeIntent(caller.directoryHandle(),value->ownerBytes);Outcome outcome;outcome.cancelled=true;return std::optional{outcome};}
+    if(state==storage::PreparedStoppedSubscriptionIntake::State::Pending){take(value->plan->commit(caller,value->ownerBytes));}
   }
   // No receiver, source policy grant, or history receipt is reconstructed.
   // Exact frozen source/preimages decide only this already-owned attempt.

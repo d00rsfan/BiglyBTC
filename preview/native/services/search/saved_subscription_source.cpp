@@ -780,11 +780,16 @@ std::expected<std::string,E> SavedSubscriptionSourceSnapshot::freezeAcquisitionS
   const auto append=[&](std::string key,const File* file){fields[std::move(key)]=file&&file->present?bString(file->bytes):"i0e";};append("configuration",findFile(impl_->rootFiles,"subscriptions.config"));append("configuration_backup",findFile(impl_->rootFiles,"subscriptions.config.bak"));append("results",findFile(impl_->subFiles,impl_->resultsName));append("results_backup",findFile(impl_->subFiles,impl_->resultsName+".bak"));return bDictionary(fields);
 }catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
 
-std::expected<RssContext,E> SavedSubscriptionSourceSnapshot::resultUrlContext(std::string_view value){return context(value);}
-std::expected<void,E> SavedSubscriptionSourceSnapshot::resultHeaderPolicy()const{
-  if (metadata().anonymous || impl_->description.i2pProxy) { return std::unexpected(E::Unsupported); }
+std::expected<RssContext,E> SavedSubscriptionSourceSnapshot::resultUrlContext(std::string_view value,bool allowI2p){return context(value,allowI2p);}
+std::expected<std::optional<I2pHttpProxy>,E> SavedSubscriptionSourceSnapshot::resultProxy(
+    std::string_view link,bool privateResult)const{
+  if(!privateResult&&(metadata().anonymous||impl_->description.i2pProxy)){return std::unexpected(E::Unsupported);}
   const auto* file=findFile(impl_->rootFiles,"biglybt.config");auto settings=core::Document::parse(file&&file->present?file->bytes:"de",{SettingsBytes,SettingsBytes,65536,64});if(!settings){return std::unexpected(E::Malformed);}
-  if(const auto* headers=settings->find("metasearch.web.last.headers")){if(headers->type!=core::Node::Type::Bytes){return std::unexpected(E::Malformed);}if(!headers->bytes.empty()){return std::unexpected(E::Unsupported);}}return {};
+  if(const auto* headers=settings->find("metasearch.web.last.headers")){if(headers->type!=core::Node::Type::Bytes){return std::unexpected(E::Malformed);}if(!headers->bytes.empty()){return std::unexpected(E::Unsupported);}}
+  if(!privateResult){return std::nullopt;}
+  auto proxy=savedI2pHttpProxy(settings->root(),link);
+  if(!proxy||!*proxy){return std::unexpected(E::Unsupported);}
+  return *proxy;
 }
 
 std::expected<std::optional<QList<QSslCertificate>>,E> SavedSubscriptionSourceSnapshot::resultTrust(const storage::ProfileLease& caller,std::uint64_t session)const{

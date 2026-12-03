@@ -30,6 +30,32 @@ private slots:
    if(policy==5){rss_fixture::write(area.path+"/biglybt.config",subscription_http_fixture::dictionary({{"metasearch.web.last.headers",rss_fixture::b("WC1UZXN0OiBvd25lZA==")}}));}
    const auto before=area.sourceBytes();auto source=s::SavedSubscriptionResultSnapshot::read(*area.lease,area.path.toStdString(),72,area.resultSelector());if(policy==0||policy==4){QVERIFY(source);QCOMPARE(source->description().referer.has_value(),policy==4);}else{QVERIFY(!source);QCOMPARE(source.error(),s::SavedRssSourceError::Unsupported);}QVERIFY(area.sourceBytes()==before);
  }
+ void explicitI2pBindsTheSavedResultProxy_data(){
+   QTest::addColumn<QString>("link");QTest::addColumn<bool>("proxyConfigured");QTest::addColumn<bool>("accepted");
+   QTest::newRow("i2p-route")<<QString("i2p:http://files.i2p/owned.torrent")<<true<<true;
+   QTest::newRow("i2p-host")<<QString("http://files.i2p/owned.torrent")<<true<<true;
+   QTest::newRow("missing-proxy")<<QString("http://files.i2p/owned.torrent")<<false<<false;
+   QTest::newRow("direct-public-link")<<QString("http://files.example.org/owned.torrent")<<true<<false;
+ }
+ void explicitI2pBindsTheSavedResultProxy(){
+   QFETCH(QString,link);QFETCH(bool,proxyConfigured);QFETCH(bool,accepted);
+   f::Profile area({{"n","Owned"},{"dl",link}});
+   auto metadata=core::Document::parse(area.metadataRow.toStdString());
+   QVERIFY(metadata&&metadata->find("history"));
+   auto history=core::Document::parse(*core::encodeValue(*metadata->find("history")));
+   QVERIFY(history&&history->replaceValue("nets","3:I2P")&&metadata->replaceValue("history",history->serialize()));
+   rss_fixture::write(area.path+"/subscriptions.config",subscription_http_fixture::dictionary({{"subs","l"+QByteArray::fromStdString(metadata->serialize())+"e"}}));
+   if(proxyConfigured){rss_fixture::configureI2pProxy(area.path,31888);}
+   const auto before=area.sourceBytes();
+   auto source=s::SavedSubscriptionResultSnapshot::read(*area.lease,area.path.toStdString(),74,area.resultSelector());
+   QCOMPARE(source.has_value(),accepted);
+   if(source){
+     QVERIFY(source->description().i2pProxy);
+     QVERIFY(!source->description().referer);
+     QCOMPARE(QString::fromStdString(source->description().literalGetUrl),link);
+   }else{QCOMPARE(source.error(),s::SavedRssSourceError::Unsupported);}
+   QVERIFY(area.sourceBytes()==before);
+ }
  void malformedPropertyMapsCannotIssuePartialPreparation_data(){QTest::addColumn<int>("field");QTest::newRow("bad-rank")<<0;QTest::newRow("bad-category")<<1;QTest::newRow("bad-contenttype")<<2;QTest::newRow("bad-detailslink")<<3;QTest::newRow("bad-tags")<<4;}
  void malformedPropertyMapsCannotIssuePartialPreparation(){
    QFETCH(int,field);QJsonObject row{{"n","A"},{"dl","https://files.example.org/owned.torrent"},{"s","3"},{"p","4"}};if(field==0){row.insert("r","bad");}else if(field==1){row.insert("c",3);}else if(field==2){row.insert("ct",3);}else if(field==3){row.insert("cdp",3);}else{row.insert("tgs",QJsonArray{1});}f::Profile area(row);const auto before=area.sourceBytes();auto source=s::SavedSubscriptionResultSnapshot::read(*area.lease,area.path.toStdString(),76,area.resultSelector());QVERIFY(!source);QVERIFY(area.sourceBytes()==before);
