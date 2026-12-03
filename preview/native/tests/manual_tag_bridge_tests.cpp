@@ -762,6 +762,13 @@ private slots:
   }
   void allTrackersSelectionPersistsOnlyItsOriginalAttributes(){
     test::OwnedEngineFixture fixture(false);
+    const auto inventoryPath=fixture.profile+"/downloads.config";
+    auto inventory=core::Document::parse(test::read(inventoryPath).toStdString());
+    QVERIFY(inventory&&inventory->find("downloads")&&inventory->find("downloads")->children.size()==1);
+    auto savedDownload=core::Document::parse(*core::encodeValue(inventory->find("downloads")->children.front()));
+    QVERIFY(savedDownload&&savedDownload->setInteger("state",70));
+    QVERIFY(inventory->replaceValue("downloads","l"+savedDownload->serialize()+"e"));
+    test::write(inventoryPath,QByteArray::fromStdString(inventory->serialize()));
     auto state=core::Document::parse(test::read(fixture.stateFile).toStdString());
     QVERIFY(state);
     QVERIFY(state->replaceValue("announce",test::encoded(libtorrent::entry("udp://owned.test/announce"))));
@@ -821,7 +828,7 @@ private slots:
     QVERIFY(second!=first&&!bridge.allTrackers(first,3,true,{"udp://owned.test:80"}));
     QVERIFY(bridge.allTrackers(second,1,true,{"udp://owned.test:80"}));
     QTRY_COMPARE_WITH_TIMEOUT(replies.count(),3,10000);
-    QVERIFY(reply()&&reply()->failure.isEmpty()&&reply()->selectionActive);
+    QVERIFY2(reply()&&reply()->failure.isEmpty()&&reply()->selectionActive,qPrintable(reply()?reply()->failure:QString{}));
     QVERIFY(reply()->members.isEmpty());
 
     QVERIFY(bridge.allTrackers(second,2,true,{"udp://outside.test:80"}));
