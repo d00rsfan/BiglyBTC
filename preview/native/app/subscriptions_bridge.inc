@@ -296,6 +296,21 @@ void SessionBridge::finishWorkerSubscriptionAcquisition(QString failure){
   if(!host_||!host_->subscriptionAcquisition){return;}
   const auto closed=host_->subscriptionAcquisition->close();
   const auto outcome=host_->subscriptionAcquisition->outcome();if(!closed&&failure.isEmpty()){failure=text(closed.error().message);}
+  // While this journal remains, idle maintenance exits before polling the
+  // owners. End their transport now without writing to the pending profile.
+  if((host_->i2p||host_->mixed)&&!storage::requireNoPendingSubscriptionAcquisition(host_->lease)){
+    if(host_->i2p){host_->i2p->revoke();}
+    if(host_->mixed){host_->mixed->revoke();}
+    const auto mixedStopped=host_->stopMixed(true);
+    const auto privateStopped=host_->stopI2p(true);
+    for(const auto* stopped:{&mixedStopped,&privateStopped}){
+      if(!*stopped){
+        if(!failure.isEmpty()){failure+=' ';}
+        failure+=text(stopped->error().message);
+      }
+    }
+    publishI2p();
+  }
   const auto command=host_->acquisitionCommand;
   if((outcome.imported||outcome.alreadyPresent||outcome.needsReview)&&host_->acquisitionCommitted){host_->acquisitionCommitted->store(true);}
   host_->subscriptionAcquisition.reset();host_->acquisitionCommand.reset();host_->acquisitionCommitted.reset();
@@ -397,9 +412,10 @@ void SessionBridge::pollSubscriptionAcquisition(){
         if(host_->automaticCandidate){if(const char* wanted=std::getenv("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");wanted&&std::string_view(wanted)=="AutomaticHistoryConsumed"){::_exit(86);}}
 #endif
       };
-      const auto settle=[&]{
+      const auto settle=[&]() -> std::expected<void,storage::Error> {
         auto finished=host_->subscriptionAcquisition->finishSubscription(host_->lease,host_->columnLayoutSession,withOwnerBarrier);
-        if(!finished){if(!warning.isEmpty()){warning+=' ';}warning+=text(finished.error().message);}
+        if(!finished){return std::unexpected(finished.error());}
+        return {};
       };
       const auto save=[&]{auto result=host_->subscriptionAcquisition->saveIntake(host_->lease,host_->columnLayoutSession,&history,withOwnerBarrier);
         if((host_->subscriptionAcquisition->outcome().imported||host_->subscriptionAcquisition->outcome().needsReview)&&host_->acquisitionCommitted){host_->acquisitionCommitted->store(true);}
@@ -417,7 +433,7 @@ void SessionBridge::pollSubscriptionAcquisition(){
         if(result){
           consumeHistory();
           historyCheckpoint();
-          settle();
+          return settle();
         }
         return result;
       });
@@ -425,7 +441,10 @@ void SessionBridge::pollSubscriptionAcquisition(){
       if(!withOwnerBarrier){historyCheckpoint();}
       if(!imported){if(!warning.isEmpty()){warning+=' ';}warning+=text(imported.error().message);finishWorkerSubscriptionAcquisition(std::move(warning));return;}
       if(!host_->automaticCandidate&&host_->subscriptionAcquisition->outcome().imported){host_->noteDonationIntake(hash);}
-      if(!withOwnerBarrier){settle();}
+      if(!withOwnerBarrier){
+        const auto settled=settle();
+        if(!settled){if(!warning.isEmpty()){warning+=' ';}warning+=text(settled.error().message);}
+      }
       if(host_->subscriptionAcquisition->tagPublicationPending()){
         auto finished=host_->subscriptionAcquisition->finishTagPublication(host_->lease,host_->columnLayoutSession,
             [this](const auto& write){return host_->publishSubscriptionTag(write);});

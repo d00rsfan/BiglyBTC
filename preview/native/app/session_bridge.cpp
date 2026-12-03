@@ -675,9 +675,15 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       }
     }
   }
-  std::expected<void,storage::Error> stopMixed(){
-    if(!mixed){mixedStatus.clear();return {};}auto result=mixed->close();
-    const auto final=mixed->observations();mixedJoined=std::ranges::all_of(final,[](const auto& row){return row.joined;});mixed.reset();
+  std::expected<void,storage::Error> stopMixed(bool withoutCheckpoint=false){
+    if(!mixed){mixedStatus.clear();return {};}
+    auto result=withoutCheckpoint?mixed->closeWithoutCheckpoint():mixed->close();
+    mixedJoined=mixed->joined();
+    if(!mixedJoined){
+      if(!result){return result;}
+      return std::unexpected(storage::Error{storage::ErrorCode::Busy,"Mixed I2P drain did not join; retained graph requires review"});
+    }
+    mixed.reset();
     mixedStatus.clear();mixedBindingTargets.clear();return result;
   }
   std::expected<void,storage::Error> publishSettings(services::i2p::provider::ProfileSettingsUpdate scope,
@@ -750,8 +756,15 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       case OwnedI2pService::Phase::Withdrawn:return SessionBridge::tr("Error — I2P");
     }return {};
   }
-  std::expected<void,storage::Error> stopI2p(){
-    if(!i2p){return {};}auto stopped=i2p->close();i2pJoined=i2p->observation().joined;coexistQueue.privateOwnerChanged();i2p.reset();i2pPackets.clear();i2pFacts.clear();
+  std::expected<void,storage::Error> stopI2p(bool withoutCheckpoint=false){
+    if(!i2p){return {};}
+    auto stopped=withoutCheckpoint?i2p->closeWithoutCheckpoint():i2p->close();
+    i2pJoined=i2p->joined();
+    if(!i2pJoined){
+      if(!stopped){return stopped;}
+      return std::unexpected(storage::Error{storage::ErrorCode::Busy,"Private I2P drain did not join; retained owner requires review"});
+    }
+    coexistQueue.privateOwnerChanged();i2p.reset();i2pPackets.clear();i2pFacts.clear();
     i2pPacket.state=SessionBridge::tr("Stopped — I2P");i2pPacket.downloadRate=0;i2pPacket.uploadRate=0;i2pPacket.peers=0;i2pPacket.torrents.clear();
     if(!stopped){i2pPacket.failure=text(stopped.error().message);return std::unexpected(stopped.error());}return {};
   }
@@ -5687,20 +5700,13 @@ bool SessionBridge::closeSessionImpl(bool withoutCheckpoint,quint64 expectedSess
       if(host_->constraintWorker){host_->constraintWorker->close();}
       if(host_->internalTagNamespace){(void)host_->internalTagNamespace->close();host_->internalTagNamespace.reset();}
       host_->tagManagerAtOpen.reset(); // Release the startup observation with this closing profile.
-      std::expected<void,storage::Error> mixedStopped;
-      if(withoutCheckpoint&&host_->mixed){
-        mixedStopped=host_->mixed->closeWithoutCheckpoint();
-        host_->mixedJoined=host_->mixed->joined();
-        if(!host_->mixedJoined){throw Failure{{storage::ErrorCode::Busy,"Mixed I2P drain did not join; retained graph requires review"}};}
-        host_->mixed.reset();host_->mixedStatus.clear();host_->mixedBindingTargets.clear();
-      }else{mixedStopped=host_->stopMixed();}joined=joined&&host_->mixedJoined;
+      const auto mixedStopped=host_->stopMixed(withoutCheckpoint);
+      if(host_->mixed&&!host_->mixedJoined){throw Failure{mixedStopped.error()};}
+      joined=joined&&host_->mixedJoined;
       if(!mixedStopped){checkpointFailure=text(mixedStopped.error().message);}
-      std::expected<void,storage::Error> stopped;
-      if(withoutCheckpoint&&host_->i2p){
-        stopped=host_->i2p->closeWithoutCheckpoint();host_->i2pJoined=host_->i2p->joined();
-        if(!host_->i2pJoined){throw Failure{{storage::ErrorCode::Busy,"Private I2P drain did not join; retained owner requires review"}};}
-        host_->i2p.reset();host_->i2pPackets.clear();host_->i2pFacts.clear();host_->coexistQueue.privateOwnerChanged();
-      }else{stopped=host_->stopI2p();}joined=joined&&host_->i2pJoined;
+      const auto stopped=host_->stopI2p(withoutCheckpoint);
+      if(host_->i2p&&!host_->i2pJoined){throw Failure{stopped.error()};}
+      joined=joined&&host_->i2pJoined;
       if(!stopped){checkpointFailure=text(stopped.error().message);}publishI2p();
     }
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS

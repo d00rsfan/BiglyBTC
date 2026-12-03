@@ -28,12 +28,14 @@ namespace biglybtc::app {
 namespace {
 #include "subscription_acquisition_values.inc"
 #include "subscription_acquisition_io.inc"
-// Closed crash-only seam in the separately compiled fixture Host. It cannot
+// Closed fault seam in the separately compiled fixture Host. It cannot
 // construct a source/plan or alter production admission. Production has no env
 // lookup and always passes a null storage observer.
 void crashCheckpoint(std::string_view stage){
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
   const char* wanted=std::getenv("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");if(wanted&&stage==wanted){std::_Exit(86);}
+  const char* failed=std::getenv("BIGLYBTC_SUBSCRIPTION_ACQUISITION_FAIL_AT");
+  require(!failed||stage!=failed,storage::ErrorCode::Io,"Injected subscription publication failure");
 #else
   (void)stage;
 #endif

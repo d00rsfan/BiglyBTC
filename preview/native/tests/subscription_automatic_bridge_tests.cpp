@@ -14,6 +14,7 @@
 #include <QtTest>
 #include <sys/stat.h>
 #include <QPointer>
+#include <QScopeGuard>
 using namespace biglybtc;namespace a=subscription_automatic_host_fixture;
 namespace {
 #if BIGLYBTC_HOST_I2P_OWNER
@@ -142,25 +143,29 @@ private slots:
   QTest::addColumn<bool>("publicResult");
   QTest::addColumn<bool>("manual");
   QTest::addColumn<bool>("coexistence");
-  QTest::newRow("restart-pending-private-owner")<<true<<false<<false<<false<<false<<false<<false;
-  QTest::newRow("saved-stopped")<<false<<false<<false<<false<<false<<false<<false;
+  QTest::addColumn<QByteArray>("injectedFailure");
+  QTest::newRow("restart-pending-private-owner")<<true<<false<<false<<false<<false<<false<<false<<QByteArray{};
+  QTest::newRow("saved-stopped")<<false<<false<<false<<false<<false<<false<<false<<QByteArray{};
 #if BIGLYBTC_HOST_I2P_OWNER
-  QTest::newRow("restart-with-private-owner")<<true<<true<<false<<false<<false<<false<<false;
-  QTest::newRow("stopped-with-private-owner")<<false<<true<<false<<false<<false<<false<<false;
-  QTest::newRow("restart-with-mixed-owner")<<true<<true<<true<<false<<false<<false<<true;
-  QTest::newRow("stopped-with-mixed-owner")<<false<<true<<true<<false<<false<<false<<true;
-  QTest::newRow("tagged-with-private-owner")<<true<<true<<false<<true<<false<<false<<false;
-  QTest::newRow("tagged-with-mixed-owner")<<true<<true<<true<<true<<false<<false<<true;
-  QTest::newRow("automatic-public-with-mixed-owner")<<true<<true<<true<<false<<true<<false<<true;
-  QTest::newRow("manual-public-with-mixed-owner")<<false<<true<<true<<false<<true<<true<<true;
-  QTest::newRow("automatic-tagged-public-with-pure-i2p-neighbor")<<true<<true<<false<<true<<true<<false<<true;
-  QTest::newRow("automatic-public-refused-by-private-only-owner")<<true<<true<<false<<false<<true<<false<<false;
-  QTest::newRow("manual-public-refused-by-private-only-owner")<<false<<true<<false<<false<<true<<true<<false;
+  QTest::newRow("restart-with-private-owner")<<true<<true<<false<<false<<false<<false<<false<<QByteArray{};
+  QTest::newRow("stopped-with-private-owner")<<false<<true<<false<<false<<false<<false<<false<<QByteArray{};
+  QTest::newRow("restart-with-mixed-owner")<<true<<true<<true<<false<<false<<false<<true<<QByteArray{};
+  QTest::newRow("stopped-with-mixed-owner")<<false<<true<<true<<false<<false<<false<<true<<QByteArray{};
+  QTest::newRow("tagged-with-private-owner")<<true<<true<<false<<true<<false<<false<<false<<QByteArray{};
+  QTest::newRow("tagged-with-mixed-owner")<<true<<true<<true<<true<<false<<false<<true<<QByteArray{};
+  QTest::newRow("automatic-public-with-mixed-owner")<<true<<true<<true<<false<<true<<false<<true<<QByteArray{};
+  QTest::newRow("manual-public-with-mixed-owner")<<false<<true<<true<<false<<true<<true<<true<<QByteArray{};
+  QTest::newRow("automatic-tagged-public-with-pure-i2p-neighbor")<<true<<true<<false<<true<<true<<false<<true<<QByteArray{};
+  QTest::newRow("automatic-public-refused-by-private-only-owner")<<true<<true<<false<<false<<true<<false<<false<<QByteArray{};
+  QTest::newRow("manual-public-refused-by-private-only-owner")<<false<<true<<false<<false<<true<<true<<false<<QByteArray{};
+  QTest::newRow("settle-error-retires-private-owner")<<false<<true<<false<<false<<false<<false<<false<<QByteArray("Done");
+  QTest::newRow("tag-error-retires-mixed-owner")<<true<<true<<true<<true<<true<<false<<true<<QByteArray("TagMembershipStaged");
 #endif
  }
  void subscriptionIntakeKeepsItsRouteAndStartPolicy(){
   QFETCH(bool,start);QFETCH(bool,privateOwner);QFETCH(bool,mixedNeighbor);QFETCH(bool,tagged);
   QFETCH(bool,publicResult);QFETCH(bool,manual);QFETCH(bool,coexistence);
+  QFETCH(QByteArray,injectedFailure);
 #if BIGLYBTC_HOST_I2P_OWNER
   if(coexistence&&!engine::PersistentSession::mixedNetworksAvailable()){
     QSKIP("Qualified mixed I2P runtime unavailable");
@@ -182,6 +187,7 @@ private slots:
     a::w::write(area.path+"/tag.config",a::f::subscriptionTagDefinition("d4:pp.2i1ee"));
   }
   QTcpServer router;
+  QList<QPointer<QTcpSocket>> routerConnections;
   std::optional<app::I2pServiceOptions> options;
   std::optional<core::TorrentHash> neighbor;
   if(privateOwner){
@@ -190,6 +196,7 @@ private slots:
     QObject::connect(&router,&QTcpServer::newConnection,&router,[&]{
       while(router.hasPendingConnections()){
         auto* socket=router.nextPendingConnection();
+        routerConnections.push_back(socket);
 #if BIGLYBTC_HOST_I2P_OWNER
         if(mixedNeighbor){answerI2cpHandshake(socket);continue;}
 #endif
@@ -258,7 +265,7 @@ private slots:
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),
       catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),
       notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed),
-      snapshots(&bridge,&app::SessionBridge::snapshotReady);
+      snapshots(&bridge,&app::SessionBridge::snapshotReady),recoveryClose(&bridge,&app::SessionBridge::recoveryCloseOffered);
   QVERIFY(bridge.openNormal(area.path.toStdString()));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
   std::optional<ui::I2pTorrentPacket> priorAdmission;
@@ -279,6 +286,16 @@ private slots:
   }
   QVERIFY(bridge.subscriptionCatalog({sessions.front().front().toULongLong(),1,1}));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty(),10000);
+  const char* failureKey="BIGLYBTC_SUBSCRIPTION_ACQUISITION_FAIL_AT";
+  const auto previousFailure=qgetenv(failureKey);
+  const auto restoreFailure=qScopeGuard([&]{
+    if(injectedFailure.isEmpty()){return;}
+    if(previousFailure.isNull()){qunsetenv(failureKey);}else{qputenv(failureKey,previousFailure);}
+  });
+  if(!injectedFailure.isEmpty()){
+    QTRY_VERIFY_WITH_TIMEOUT(!routerConnections.isEmpty(),5000);
+    QVERIFY(qputenv(failureKey,injectedFailure));
+  }
   QVERIFY(bridge.subscriptionCommand(a::command(catalogs)));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!packets.empty(),10000);
   const bool refused=publicResult&&!coexistence;
@@ -297,7 +314,8 @@ private slots:
     if(refused){QVERIFY2(result->message.contains("requires an I2P result route"),qPrintable(result->message));}
   }else{
     QTRY_VERIFY2_WITH_TIMEOUT(automaticTerminal(notices),qPrintable(a::diagnostic(notices,made.load())),20000);
-    const auto expectedNotice=refused?"requires an I2P result route":start
+    const auto expectedNotice=!injectedFailure.isEmpty()?"Automatic subscription addition needs review"
+        :refused?"requires an I2P result route":start
         ?(tagged?"added to the download queue":privateOwner?"start requested":"saved for start; engine admission was deferred")
         :"saved stopped";
     QVERIFY2(a::notice(notices,QLatin1String(expectedNotice)),qPrintable(a::diagnostic(notices,made.load())));
@@ -313,6 +331,25 @@ private slots:
     QCOMPARE(server.connections,0);
   }
   const auto inventory=a::library(area);
+  if(!injectedFailure.isEmpty()){
+    QVERIFY2(a::notice(notices,"Injected subscription publication failure"),qPrintable(a::diagnostic(notices,made.load())));
+    const auto journalPath=area.path+"/BiglyBTC.subscription-acquire";
+    const auto journal=a::bytes(journalPath);
+    QVERIFY(!journal.isEmpty());
+    QCOMPARE(inventory.downloads.size(),std::size_t{2});
+    QTRY_VERIFY_WITH_TIMEOUT(std::ranges::all_of(routerConnections,[](const auto& socket){
+      return !socket||socket->state()==QAbstractSocket::UnconnectedState;
+    }),8000);
+    QVERIFY(bridge.closeSession());
+    QTRY_VERIFY_WITH_TIMEOUT(!closed.empty()||!recoveryClose.empty(),15000);
+    if(closed.empty()){
+      QVERIFY(bridge.closeSessionWithoutCheckpoint(sessions.front().front().toULongLong()));
+      QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+    }
+    QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
+    QCOMPARE(a::bytes(journalPath),journal);
+    return;
+  }
   const auto results=search::parseSubscriptionResults(a::bytes(area.resultsPath).toStdString());
   QVERIFY(results&&results->rows.size()==1);
   QCOMPARE(results->rows.front().read,!refused);
