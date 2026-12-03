@@ -60,35 +60,86 @@ private slots:
  }
  void automaticI2pIntakeKeepsTheSavedStartPolicy_data(){
   QTest::addColumn<bool>("start");
-  QTest::newRow("queued-pending-private-owner")<<true;
-  QTest::newRow("saved-stopped")<<false;
+  QTest::addColumn<bool>("privateOwner");
+  QTest::newRow("queued-pending-private-owner")<<true<<false;
+  QTest::newRow("saved-stopped")<<false<<false;
+#if BIGLYBTC_HOST_I2P_OWNER
+  QTest::newRow("queued-with-private-owner")<<true<<true;
+  QTest::newRow("stopped-with-private-owner")<<false<<true;
+#endif
  }
  void automaticI2pIntakeKeepsTheSavedStartPolicy(){
-  QFETCH(bool,start);
+  QFETCH(bool,start);QFETCH(bool,privateOwner);
   a::w::Server proxy;proxy.body=a::metainfo();
   a::f::Profile area("http://feeds.i2p/subscription.xml",nullptr,true,{},true);
   a::w::configureI2pProxy(area.path,proxy.serverPort());
   const auto url="http://files.i2p:"+std::to_string(proxy.serverPort())+"/owned.torrent";
   a::Policy policy;policy.start=start;policy.network="I2P";
   const auto paths=a::prepare(area,url,policy);
-  app::SessionBridge bridge;
+  QTcpServer router;
+  std::optional<app::I2pServiceOptions> options;
+  std::optional<core::TorrentHash> neighbor;
+  if(privateOwner){
+    QVERIFY(QFile::setPermissions(area.path,QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner));
+    QVERIFY(router.listen(QHostAddress::LocalHost,0));
+    QObject::connect(&router,&QTcpServer::newConnection,&router,[&]{
+      while(router.hasPendingConnections()){router.nextPendingConnection()->setReadBufferSize(4096);}
+    });
+    options.emplace();
+    options->routerPort=router.serverPort();
+    auto held=storage::ProfileLease::acquire(area.path.toStdString());
+    QVERIFY(held);
+    auto settings=storage::ConfigFile::load(*held,"biglybt.config");
+    QVERIFY(settings);
+    for(const auto* key:{"PluginInfo.azneti2phelper.enabled","Plugin.azneti2phelper.enable","Plugin.azneti2phelper.azi2phelper.pure.enabled"}){
+      QVERIFY(settings->document().replaceValue(key,"i1e"));
+    }
+    QVERIFY(settings->document().replaceValue("tagmanager.enable","i0e"));
+    QVERIFY(settings->save(*held));
+    const auto announce=a::w::b("http://"+QByteArray(52,'a')+".b32.i2p:80/announce");
+    auto incoming=core::Document::parse(proxy.body.toStdString());
+    QVERIFY(incoming&&incoming->replaceValue("announce",announce.toStdString()));
+    proxy.body=QByteArray::fromStdString(incoming->serialize());
+    const auto input=area.root.filePath("neighbor.torrent");
+    const auto info=a::f::dictionary({{"length",a::f::integer(1)},{"name",a::w::b("Neighbor")},
+        {"piece length",a::f::integer(16384)},{"pieces",a::w::b(QByteArray(20,'y'))}});
+    a::w::write(input,a::f::dictionary({{"announce",announce},{"info",info}}));
+    const auto imported=storage::importTorrent(*held,input.toStdString(),paths.payload.toStdString(),true,
+        nullptr,false,storage::TorrentIntakeNetwork::I2p);
+    QVERIFY2(imported,imported?"":imported.error().message.c_str());
+    QVERIFY(storage::applyLibraryCommand(*held,*imported,core::DownloadAction::Queue,{}));
+    neighbor=*imported;
+  }
+  app::SessionBridge bridge(nullptr,{},{},{},options);
+  ui::I2pPresentation i2p;
+  QObject::connect(&bridge,&app::SessionBridge::i2pReady,&bridge,[&](ui::I2pPresentation value){i2p=std::move(value);});
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),
       catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),
       notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed);
   QVERIFY(bridge.openNormal(area.path.toStdString()));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+  std::optional<ui::I2pTorrentPacket> priorAdmission;
+  if(neighbor){
+    QTRY_VERIFY_WITH_TIMEOUT(i2p&&i2p->torrents.size()==1&&i2p->torrents.front().admission,10000);
+    priorAdmission=i2p->torrents.front();
+    QCOMPARE(priorAdmission->hash,QString::fromStdString(neighbor->hex()));
+  }
   QVERIFY(bridge.subscriptionCatalog({sessions.front().front().toULongLong(),1,1}));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty(),10000);
   QVERIFY(bridge.subscriptionCommand(a::command(catalogs)));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!packets.empty(),10000);
   QTRY_VERIFY2_WITH_TIMEOUT(automaticTerminal(notices),qPrintable(a::diagnostic(notices,0)),20000);
-  QVERIFY2(a::notice(notices,start?QString("saved queued; engine admission was deferred"):QString("saved stopped")),
-      qPrintable(a::diagnostic(notices,0)));
+  const auto expectedNotice=start
+      ?(privateOwner?"added to the download queue":"saved queued; engine admission was deferred")
+      :"saved stopped";
+  QVERIFY2(a::notice(notices,QLatin1String(expectedNotice)),qPrintable(a::diagnostic(notices,0)));
   QCOMPARE(proxy.requests.size(),qsizetype{1});
   QVERIFY(proxy.requests.front().startsWith(QByteArray::fromStdString("GET "+url+" HTTP/1.1\r\n")));
   const auto inventory=a::library(area);
-  QCOMPARE(inventory.downloads.size(),std::size_t{1});
-  const auto& row=inventory.downloads.front();
+  QCOMPARE(inventory.downloads.size(),privateOwner?2U:1U);
+  const auto added=std::ranges::find_if(inventory.downloads,[&](const auto& row){return row.hash!=neighbor;});
+  QVERIFY(added!=inventory.downloads.end());
+  const auto& row=*added;
   QVERIFY(row.hash&&row.persistent&&!row.forceStart);
   QCOMPARE(row.originalState,std::int64_t{start?75:70});
   const auto state=core::Document::parse(a::bytes(area.path+"/active/"+QString::fromStdString(row.hash->hex())+".dat").toStdString());
@@ -102,6 +153,18 @@ private slots:
   const auto results=search::parseSubscriptionResults(a::bytes(area.resultsPath).toStdString());
   QVERIFY(results&&results->rows.size()==1&&results->rows.front().read);
   a::noPending(area);
+  if(priorAdmission){
+    const auto sequence=i2p->sequence;
+    QTRY_VERIFY_WITH_TIMEOUT(i2p&&i2p->sequence>sequence&&i2p->torrents.size()==(start?2U:1U),5000);
+    const auto retained=std::ranges::find(i2p->torrents,priorAdmission->hash,&ui::I2pTorrentPacket::hash);
+    QVERIFY(retained!=i2p->torrents.end());
+    QCOMPARE(retained->admission,priorAdmission->admission);
+    QCOMPARE(retained->generation,priorAdmission->generation);
+    if(start){
+      const auto admitted=std::ranges::find(i2p->torrents,QString::fromStdString(row.hash->hex()),&ui::I2pTorrentPacket::hash);
+      QVERIFY(admitted!=i2p->torrents.end()&&admitted->admission);
+    }
+  }
   QVERIFY(bridge.closeSession());
   QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
   QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));

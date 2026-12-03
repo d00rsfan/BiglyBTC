@@ -183,10 +183,10 @@ struct SavedSubscriptionAcquisition::Impl {
   }
   void automaticArtifacts(storage::ProfileLease& caller,bool sourceCurrent){
     if(!intent||!automaticMode(intent->mode)){return;}
-    if(intent->done){auto access=take(caller.sourceAccess());require(access.observationsAllowed(),storage::ErrorCode::Conflict,"Nested completed artifact observation");require(plan?take(plan->automaticArtifactPresent(caller,ownerBytes)):take(existing->automaticArtifactPresent(caller,session,ownerBytes)),storage::ErrorCode::Conflict,"Done automatic artifact changed");return;}
+    if(intent->done){auto access=take(caller.sourceAccess());require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested completed artifact observation");require(plan?take(plan->automaticArtifactPresent(caller,ownerBytes)):take(existing->automaticArtifactPresent(caller,session,ownerBytes)),storage::ErrorCode::Conflict,"Done automatic artifact changed");return;}
     if(intent->stopped||stopped->stop_requested()||!sourceCurrent){return;}
     auto frozen=document(intent->source);auto child=sourceDirectory(caller,frozen.root());
-    auto access=take(caller.sourceAccess(true));require(access.observationsAllowed(),storage::ErrorCode::Conflict,"Nested automatic artifact publication");if(!staticBindings(caller.directoryHandle(),child.get(),frozen.root())){return;}
+    auto access=take(caller.sourceAccess(true));require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested automatic artifact publication");if(!staticBindings(caller.directoryHandle(),child.get(),frozen.root())){return;}
     if(plan){take(plan->prepareAutomaticArtifacts(caller,ownerBytes));intent->plan=plan->frozenJournal();}
     else{take(existing->prepareAutomaticArtifacts(caller,session,ownerBytes));intent->plan=existing->frozenRecipe();}
     if(encodeIntent(*intent)!=ownerBytes){crashCheckpoint("AutomaticArtifactStaged");publishIntent(caller.directoryHandle(),ownerBytes,*intent);ownerBytes=encodeIntent(*intent);}crashCheckpoint("AutomaticArtifactRecorded");
@@ -343,8 +343,8 @@ catch(const std::bad_alloc&){return std::unexpected(storage::Error{storage::Erro
 std::expected<void,storage::Error> SavedSubscriptionAcquisition::saveIntake(storage::ProfileLease& caller,std::uint64_t session,storage::IntakeHistoryOutcome* history,bool privateOwnerPublication){try{
   impl_->guard(caller,session);require(impl_->ready&&(impl_->plan||impl_->existing)&&impl_->source&&impl_->metadata&&!impl_->intent,storage::ErrorCode::Conflict,"Acquisition is not ready for stopped intake");require(!impl_->stopped->stop_requested(),storage::ErrorCode::Cancelled,"Acquisition cancelled before intake");
   take(impl_->runtimeTargetCheck(*impl_->hash));
-  require(!privateOwnerPublication||(!impl_->automatic&&impl_->source->description().i2pProxy),
-      storage::ErrorCode::Conflict,"Private owner publication requires a manual I2P result");
+  require(!privateOwnerPublication||impl_->source->description().i2pProxy,
+      storage::ErrorCode::Conflict,"Private owner publication requires a proxied I2P result");
   if(!privateOwnerPublication){take(verifySourceBeforeIntake(caller,session));}
   const QScopedValueRollback boundary(impl_->privateOwnerPublication,privateOwnerPublication);
   Intent intent;intent.source=impl_->preparedSource;intent.selection=selectedBytes(impl_->selected);intent.mode=impl_->automatic?(impl_->plan?IntentMode::AutomaticFresh:IntentMode::AutomaticExisting):(impl_->plan?IntentMode::Fresh:IntentMode::Existing);intent.plan=impl_->plan?impl_->plan->frozenJournal():impl_->existing->frozenRecipe();intent.destination=platform::pathToUtf8(impl_->destination);intent.ownerSession=std::to_string(session);const auto key=impl_->target().bytes();intent.targetHash.assign(reinterpret_cast<const char*>(key.data()),key.size());intent.filenameConversions=impl_->metadata->filenameConversions();intent.decoderShowAll=impl_->metadata->decoderShowAll();intent.newAssociation=impl_->newAssociation;intent.stateBaseSha256=digest(impl_->plan?impl_->plan->images().afterState:impl_->existing->images().state);intent.nonce=std::to_string(QRandomGenerator::system()->generate64());intent.tempDirectory=impl_->tempDirectory;intent.tempScope=impl_->tempScope;intent.tempHash=impl_->tempHash;impl_->intent=std::move(intent);

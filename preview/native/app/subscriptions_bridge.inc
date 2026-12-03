@@ -215,7 +215,7 @@ void SessionBridge::enqueueAutomaticSubscriptions(const std::vector<search::Save
 void SessionBridge::pollAutomaticSubscriptionQueue(){
   if(host_&&automaticSubscriptionQueueCancelled_.exchange(false)){host_->automaticCandidates.clear();if(host_->automaticCandidate){host_->automaticCandidateKeys={host_->automaticCandidate->subscription.shortId+host_->automaticCandidate->resultKey};}else{host_->automaticCandidateKeys.clear();}if(host_->automaticReceiver){host_->automaticReceiver->request_stop();}}
   if(!host_||host_->subscriptionAcquisition||host_->automaticCandidates.empty()||host_->rssFetch||host_->subscriptionCommand||(host_->subscriptions&&host_->subscriptions->active())){return;}
-  if(!host_->rssFetchAllowed()||host_->i2p||host_->mixed){return;}
+  if(!host_->rssFetchAllowed()||host_->mixed){return;}
   auto selected=std::move(host_->automaticCandidates.front());host_->automaticCandidates.pop_front();host_->automaticCandidate=selected;host_->automaticReceiver=std::make_shared<std::stop_source>();automaticSubscriptionCancellation_.store(host_->automaticReceiver);if(automaticSubscriptionQueueCancelled_.load()){host_->automaticReceiver->request_stop();}
   std::error_code ec;const auto profile=std::filesystem::canonical(host_->profile,ec);
   SavedSubscriptionAcquisition::Factory factory;
@@ -223,7 +223,7 @@ void SessionBridge::pollAutomaticSubscriptionQueue(){
   auto opened=ec?std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error>{std::unexpected(storage::Error{storage::ErrorCode::UnsafePath,"Automatic profile path changed"})}
       :SavedSubscriptionAcquisition::beginAutomatic(host_->lease,profile,host_->columnLayoutSession,
           selected,host_->automaticReceiver->get_token(),host_->i2pOptions.has_value(),std::move(factory),
-          [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash);});
+          [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash,true);});
   if(!opened){host_->automaticCandidateKeys.erase(selected.subscription.shortId+selected.resultKey);host_->automaticCandidate.reset();automaticSubscriptionCancellation_.store({});host_->automaticReceiver.reset();automaticSubscriptionNotice(tr("Automatic subscription addition refused; the result stays unread. ")+text(opened.error().message));return;}
   host_->subscriptionAcquisition=std::move(*opened);automaticSubscriptionNotice(tr("Fetching an unread automatic subscription result…"));
 }
@@ -350,6 +350,11 @@ void SessionBridge::pollSubscriptionAcquisition(){
       const auto consumeHistory=[&]{
         if(history.receipt||history.warning){warning=host_->consumeHistoryIntake(std::exchange(history,{}),{});}
       };
+      const auto historyCheckpoint=[&]{
+#if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
+        if(host_->automaticCandidate){if(const char* wanted=std::getenv("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");wanted&&std::string_view(wanted)=="AutomaticHistoryConsumed"){::_exit(86);}}
+#endif
+      };
       const auto settle=[&]{
         auto finished=host_->subscriptionAcquisition->finishSubscription(host_->lease,host_->columnLayoutSession,privatePublication);
         if(!finished){if(!warning.isEmpty()){warning+=' ';}warning+=text(finished.error().message);}
@@ -369,14 +374,13 @@ void SessionBridge::pollSubscriptionAcquisition(){
         auto result=save();
         if(result){
           consumeHistory();
+          historyCheckpoint();
           settle();
         }
         return result;
       });
       consumeHistory();
-#if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
-      if(host_->automaticCandidate){if(const char* wanted=std::getenv("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");wanted&&std::string_view(wanted)=="AutomaticHistoryConsumed"){::_exit(86);}}
-#endif
+      if(!privatePublication){historyCheckpoint();}
       if(!imported){if(!warning.isEmpty()){warning+=' ';}warning+=text(imported.error().message);finishWorkerSubscriptionAcquisition(std::move(warning));return;}
       if(!host_->automaticCandidate&&host_->subscriptionAcquisition->outcome().imported){host_->noteDonationIntake(hash);}
       if(!privatePublication){settle();}
