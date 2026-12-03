@@ -8,6 +8,7 @@
 #include "persistent_session.hpp"
 #include "../services/i2cp_leaseset/leaseset.hpp"
 #endif
+#include <map>
 #include <ranges>
 #include <QCryptographicHash>
 #include <QtTest>
@@ -65,7 +66,7 @@ void answerI2cpHandshake(QTcpSocket* socket){
 // are excluded explicitly when a test checks genuine cancel/recovery.
 bool automaticTerminal(const QSignalSpy& notices,qsizetype begin=0){
   for(qsizetype n=begin;n<notices.size();++n){const auto message=notices.at(n).at(0).toString();
-    if(message.contains("added to the download queue")||message.contains("Automatic subscription torrent saved")||message.contains("Automatic result linked")||message.contains("Automatic subscription addition refused")||message.contains("Automatic subscription addition needs review")||message.contains("Automatic addition cancelled")||message.contains("Automatic addition ended")){return true;}}
+    if(message.contains("added to the download queue")||message.contains("Automatic subscription torrent start requested")||message.contains("Automatic subscription torrent saved")||message.contains("Automatic result linked")||message.contains("Automatic subscription addition refused")||message.contains("Automatic subscription addition needs review")||message.contains("Automatic addition cancelled")||message.contains("Automatic addition ended")){return true;}}
   return false;
 }
 }
@@ -81,15 +82,25 @@ private slots:
   QTest::newRow("hash-single-file")<<6;QTest::newRow("hash-multifile-inner-root")<<7;QTest::newRow("hash-single-existing-container")<<8;QTest::newRow("exact-preexisting-named-file-preserved")<<9;
   QTest::newRow("missing-subscription-tag")<<10;
   QTest::newRow("queued-with-subscription-tag-rate")<<11;
+  QTest::newRow("tag-start-with-auto-start-disabled")<<12;
+  QTest::newRow("tag-resume-with-auto-pause")<<13;
+  QTest::newRow("force-tag-with-pause-and-auto-start-disabled")<<14;
+  QTest::newRow("stop-tag-before-explicit-auto-restart")<<15;
+  QTest::newRow("resume-tag-without-pause")<<16;
  }
  void changedUnreadEventUsesActualPolicyAndRealAdmission(){
   QFETCH(int,mode);a::w::Server server;server.body=a::metainfo(mode==7);a::f::Profile area(server.url(),nullptr,true);
   a::Policy policy;policy.defaultStopped=mode==1||mode==4;policy.start=mode!=2;policy.minMiB=mode==3?1:0;policy.autoPause=mode==4||mode==5;policy.hashNames=mode>=6&&mode<=8;
+  if(mode>=12){policy.start=mode==15;policy.defaultStopped=mode==13||mode==15;policy.autoPause=policy.defaultStopped;}
   if(mode==0){policy.network="Public";}
   const auto paths=a::prepare(area,server.url("/owned.torrent"),policy);const auto signedBody=a::bytes(area.bodyPath);
-  if(mode==10||mode==11){a::f::configureTag(area,(std::int64_t{3}<<32)|7);}
-  if(mode==11){
-    a::w::write(area.path+"/tag.config",a::f::subscriptionTagDefinition("d7:rl.downi8192ee"));
+  if(mode>=10){a::f::configureTag(area,(std::int64_t{3}<<32)|7);}
+  QByteArray tagBefore;
+  if(mode>=11){
+    const std::map<int,QByteArray> settings{{11,"d7:rl.downi8192ee"},{12,"d4:pp.2i1ee"},
+        {13,"d6:pp.128i1ee"},{14,"d5:pp.64i1e4:pp.8i1ee"},{15,"d4:pp.4i1ee"},{16,"d6:pp.128i1ee"}};
+    tagBefore=a::f::subscriptionTagDefinition(settings.at(mode));
+    a::w::write(area.path+"/tag.config",tagBefore);
   }
   const auto info=core::Document::parse(server.body.toStdString());QVERIFY(info);const auto rawInfo=core::encodeValue(*info->find("info"));QVERIFY(rawInfo);const auto fullHash=QCryptographicHash::hash(QByteArray::fromStdString(*rawInfo),QCryptographicHash::Sha1);const auto suffix="_"+QString::fromLatin1(fullHash.toHex().toUpper().left(8));
   if(mode==8){QVERIFY(QDir().mkpath(paths.payload+"/Owned"+suffix));}
@@ -99,19 +110,21 @@ private slots:
   QVERIFY(bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);QCOMPARE(made.load(),0);
   QVERIFY(bridge.subscriptionCatalog({sessions.front().front().toULongLong(),1,1}));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty(),10000);QCOMPARE(made.load(),0);
   QVERIFY(bridge.subscriptionCommand(a::command(catalogs)));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!packets.empty(),10000);
-  const bool queued=policy.start&&!policy.defaultStopped&&!policy.minMiB;
-  QTRY_VERIFY2_WITH_TIMEOUT(automaticTerminal(notices),qPrintable(a::diagnostic(notices,made.load())),20000);QVERIFY2(a::notice(notices,queued?QString("added to the download queue"):QString("saved stopped")),qPrintable(a::diagnostic(notices,made.load())));
+  const bool queued=mode==12||mode==13||(policy.start&&!policy.defaultStopped&&!policy.minMiB);
+  const bool waiting=mode==14||mode==15;
+  QTRY_VERIFY2_WITH_TIMEOUT(automaticTerminal(notices),qPrintable(a::diagnostic(notices,made.load())),20000);QVERIFY2(a::notice(notices,queued?QString("added to the download queue"):waiting?QString("start requested"):QString("saved stopped")),qPrintable(a::diagnostic(notices,made.load())));
   QCOMPARE(made.load(),1);QCOMPARE(server.requests.size(),qsizetype{1});QVERIFY(server.requests.front().startsWith("GET /owned.torrent HTTP/1.1\r\n"));
-  const auto inventory=a::library(area);QCOMPARE(inventory.downloads.size(),std::size_t{1});const auto& row=inventory.downloads.front();QVERIFY(row.hash&&row.persistent&&row.saveFile&&!row.forceStart);QCOMPARE(row.originalState,std::int64_t{queued?75:70});QCOMPARE(inventory.paused.size(),std::size_t{mode==4?1U:0U});
+  const auto inventory=a::library(area);QCOMPARE(inventory.downloads.size(),std::size_t{1});const auto& row=inventory.downloads.front();QVERIFY(row.hash&&row.persistent&&row.saveFile);
+  QCOMPARE(row.forceStart,mode==14);QCOMPARE(row.originalState,std::int64_t{queued?75:waiting?0:70});QCOMPARE(inventory.paused.size(),std::size_t{mode==4?1U:0U});
   if(mode==4){QVERIFY(!inventory.paused.front().forceStart);QCOMPARE(inventory.paused.front().owner,std::int64_t{1});}
   const auto expectedDirectory=(mode==7||mode==8)?paths.payload+"/Owned"+suffix:paths.payload;QCOMPARE(QString::fromStdString(row.saveDirectory),expectedDirectory);QCOMPARE(QString::fromStdString(*row.saveFile),(mode==6)?"Owned"+suffix:QString("Owned"));
   QCOMPARE(a::bytes(paths.torrents+"/Owned"+(policy.hashNames?suffix:QString{})+".torrent"),server.body);QCOMPARE(a::bytes(area.bodyPath),signedBody);a::noPending(area);if(mode==9){struct stat after{};QVERIFY(::lstat((paths.torrents+"/Owned.torrent").toLocal8Bit().constData(),&after)==0);QCOMPARE(after.st_dev,preexisting.st_dev);QCOMPARE(after.st_ino,preexisting.st_ino);QCOMPARE(after.st_mtim.tv_sec,preexisting.st_mtim.tv_sec);QCOMPARE(after.st_mtim.tv_nsec,preexisting.st_mtim.tv_nsec);}
   auto result=search::parseSubscriptionResults(a::bytes(area.resultsPath).toStdString());QVERIFY(result&&result->rows.size()==1&&result->rows.front().read);
   if(mode==10){QVERIFY(!QFile::exists(area.path+"/tag.config"));}
-  if(mode==11){
+  if(mode>=11){
     const auto tags=core::readSavedDownloadTags(a::bytes(area.path+"/tag.config").toStdString());
     QVERIFY(tags&&tags->tags.size()==2&&tags->tags.front().id==7&&tags->tags.front().uniqueHashes==std::vector{*row.hash});
-    QCOMPARE(a::bytes(area.path+"/tag.config.bak"),a::f::subscriptionTagDefinition("d7:rl.downi8192ee"));
+    QCOMPARE(a::bytes(area.path+"/tag.config.bak"),tagBefore);
   }
   const auto state=core::Document::parse(a::bytes(area.path+"/active/"+QString::fromStdString(row.hash->hex())+".dat").toStdString());
   QVERIFY(state&&state->find("attributes"));
@@ -154,7 +167,7 @@ private slots:
   if(createCategory){a::f::configureCategory(area);}
   if(tagged){
     a::f::configureTag(area,(std::int64_t{3}<<32)|7);
-    a::w::write(area.path+"/tag.config",a::f::subscriptionTagDefinition());
+    a::w::write(area.path+"/tag.config",a::f::subscriptionTagDefinition("d4:pp.2i1ee"));
   }
   QTcpServer router;
   std::optional<app::I2pServiceOptions> options;
@@ -256,7 +269,7 @@ private slots:
   if(tagged){
     const auto tags=core::readSavedDownloadTags(a::bytes(area.path+"/tag.config").toStdString());
     QVERIFY(tags&&tags->tags.size()==2&&tags->tags.front().id==7&&tags->tags.front().uniqueHashes==std::vector{*row.hash});
-    QCOMPARE(a::bytes(area.path+"/tag.config.bak"),a::f::subscriptionTagDefinition());
+    QCOMPARE(a::bytes(area.path+"/tag.config.bak"),a::f::subscriptionTagDefinition("d4:pp.2i1ee"));
   }
   QCOMPARE(a::bytes(paths.torrents+"/Owned.torrent"),proxy.body);
   const auto results=search::parseSubscriptionResults(a::bytes(area.resultsPath).toStdString());

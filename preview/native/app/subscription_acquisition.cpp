@@ -9,6 +9,7 @@
 #include "saved_search_profile.hpp"
 #include "original_filename_policy.hpp"
 #include "biglybtc/saved_download_tags.hpp"
+#include "biglybtc/tag_assignment_actions.hpp"
 #include <QCryptographicHash>
 #include <QRandomGenerator>
 #include <QScopedValueRollback>
@@ -213,11 +214,16 @@ void automaticCancelAt(std::stop_source& receiver,std::string_view stage){
 #endif
 }
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
-void automaticQueueStage(storage::SubscriptionDownloadStateStage stage){if(stage==storage::SubscriptionDownloadStateStage::SavingSynced){crashCheckpoint("AutomaticQueueSavingSynced");}}
+void subscriptionAdmissionStage(storage::SubscriptionDownloadStateStage stage){
+  if(stage==storage::SubscriptionDownloadStateStage::SavingSynced){
+    crashCheckpoint("AutomaticQueueSavingSynced");crashCheckpoint("TagAdmissionSavingSynced");
+  }
+}
 #endif
-DownloadStateObserver automaticQueueObserver()noexcept{
+DownloadStateObserver admissionObserver()noexcept{
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
-  const char* wanted=std::getenv("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");if(wanted&&std::string_view(wanted)=="AutomaticQueueSavingSynced"){return automaticQueueStage;}
+  const char* wanted=std::getenv("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");
+  if(wanted&&(std::string_view(wanted)=="AutomaticQueueSavingSynced"||std::string_view(wanted)=="TagAdmissionSavingSynced")){return subscriptionAdmissionStage;}
 #endif
   return nullptr;
 }
@@ -283,7 +289,7 @@ struct SavedSubscriptionAcquisition::Impl {
       require(preparation&&preparation->rawShortId==fixed.rawShortId&&preparation->newAssociation==fixed.newAssociation&&
           intent->newAssociation==fixed.newAssociation&&preparation->rawCounts.seeds==fixed.rawCounts.seeds&&
           preparation->rawCounts.peers==fixed.rawCounts.peers&&preparation->network==fixed.network&&
-          preparation->category==fixed.category,
+          preparation->category==fixed.category&&preparation->tagActions==fixed.tagActions,
           storage::ErrorCode::Conflict,"Storage recipe differs from the frozen subscription result and policy");
       tag=std::move(resolvedTag);
     }
@@ -382,7 +388,7 @@ struct SavedSubscriptionAcquisition::Impl {
     const auto configBefore=field(frozen.root(),"configuration"),resultsBefore=field(frozen.root(),"results"),name=resultsName(selected),stateName=target().hex()+".dat";
     const auto configBackup=optionalField(frozen.root(),"configuration_backup"),resultsBackup=optionalField(frozen.root(),"results_backup");
     const bool oldTarget=existing.has_value();const auto stateBase=plan?plan->images().afterState:existing->images().state;const auto prepared=plan?plan->images().afterState:existing->images().statePrepared;const auto associated=plan?plan->images().afterAssociationState:existing->images().stateAfterAssociation;const auto backup=plan?std::optional<std::string_view>{}:existing->images().stateBackup;
-    const std::optional<AutomaticQueueImages> queue=automaticMode(intent->mode)&&plan?std::optional<AutomaticQueueImages>{AutomaticQueueImages{plan->images().afterInventory,plan->queuedInventory(),plan->automaticInventoryBackup()}}:std::nullopt;
+    const auto inventoryChange=plan?plan->inventoryChange():existing->inventoryChange();
     if(!intent->values){
       // Only source membership is sealed before intake/cache. Freeze w and the
       // read/retention values once at the actual association commit boundary.
@@ -393,12 +399,16 @@ struct SavedSubscriptionAcquisition::Impl {
     }
     {
       auto access=take(caller.sourceAccess(true));require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested V2 acquisition write");if(runtimeTargetCheck&&!publishingTag){take(runtimeTargetCheck(target()));}storageCurrent(caller);
-      const auto progress=logicalCallbackProgress(caller.directoryHandle(),child.get(),active.get(),name,stateName,configBefore,configBackup,resultsBefore,resultsBackup,stateBase,prepared,associated,backup,*intent->values,oldTarget,intent->stopped,intent->done,queue);
+      const auto progress=logicalCallbackProgress(caller.directoryHandle(),child.get(),active.get(),name,stateName,configBefore,configBackup,resultsBefore,resultsBackup,stateBase,prepared,associated,backup,*intent->values,oldTarget,intent->stopped,intent->done,inventoryChange);
       const auto persistHere=[&]{publishIntent(caller.directoryHandle(),ownerBytes,*intent);ownerBytes=encodeIntent(*intent);};
       const auto revoked=[&]{if(runtimeTargetCheck){take(runtimeTargetCheck(target()));}return stopped->stop_requested()||!sourceCurrent||!staticBindings(caller.directoryHandle(),child.get(),frozen.root());};
       const auto artifactCurrent=[&]{if(automaticMode(intent->mode)){require(plan?take(plan->automaticArtifactPresent(caller,ownerBytes)):take(existing->automaticArtifactPresent(caller,session,ownerBytes)),storage::ErrorCode::Conflict,"Automatic named artifact changed before durable completion");}};
-      const auto rollback=[&]{intent->stopped=true;persistHere();if(automaticMode(intent->mode)){crashCheckpoint("AutomaticCancellationRecorded");}if(queue){take(plan->rollbackAutomaticQueue(caller,ownerBytes));}writeValue(caller.directoryHandle(),"subscriptions.config",configBefore);writeValue(child.get(),name,resultsBefore);if(plan){take(plan->rollbackAssociationState(caller,ownerBytes));}else{take(existing->rollbackState(caller,session,ownerBytes));}storageCurrent(caller);require(logicalCallbackProgress(caller.directoryHandle(),child.get(),active.get(),name,stateName,configBefore,configBackup,resultsBefore,resultsBackup,stateBase,prepared,associated,backup,*intent->values,oldTarget,true,false,queue)==0&&readFile(caller.directoryHandle(),"subscriptions.config").bytes==configBefore&&readFile(child.get(),name).bytes==resultsBefore&&readFile(active.get(),stateName,16*1024*1024).bytes==stateBase,storage::ErrorCode::Conflict,"V2 rollback remains incomplete");if(automaticMode(intent->mode)){if(plan){take(plan->rollbackAutomaticArtifact(caller,ownerBytes));}else{take(existing->rollbackAutomaticArtifact(caller,session,ownerBytes));}}};
-      const auto actions=callbackActions(oldTarget,queue.has_value());
+      const auto publishAdmission=[&](bool forward,DownloadStateObserver observer=nullptr){
+        if(plan){take(plan->publishAdmissionState(caller,ownerBytes,forward,observer));}
+        else{take(existing->publishAdmissionState(caller,session,ownerBytes,forward,observer));}
+      };
+      const auto rollback=[&]{intent->stopped=true;persistHere();if(automaticMode(intent->mode)){crashCheckpoint("AutomaticCancellationRecorded");}if(inventoryChange){publishAdmission(false);}writeValue(caller.directoryHandle(),"subscriptions.config",configBefore);writeValue(child.get(),name,resultsBefore);if(plan){take(plan->rollbackAssociationState(caller,ownerBytes));}else{take(existing->rollbackState(caller,session,ownerBytes));}storageCurrent(caller);require(logicalCallbackProgress(caller.directoryHandle(),child.get(),active.get(),name,stateName,configBefore,configBackup,resultsBefore,resultsBackup,stateBase,prepared,associated,backup,*intent->values,oldTarget,true,false,inventoryChange)==0&&readFile(caller.directoryHandle(),"subscriptions.config").bytes==configBefore&&readFile(child.get(),name).bytes==resultsBefore&&readFile(active.get(),stateName,16*1024*1024).bytes==stateBase,storage::ErrorCode::Conflict,"V2 rollback remains incomplete");if(automaticMode(intent->mode)){if(plan){take(plan->rollbackAutomaticArtifact(caller,ownerBytes));}else{take(existing->rollbackAutomaticArtifact(caller,session,ownerBytes));}}};
+      const auto actions=callbackActions(oldTarget,inventoryChange.has_value());
       if(!intent->done){
         if(intent->stopped||revoked()){rollback();}
         else{
@@ -409,12 +419,18 @@ struct SavedSubscriptionAcquisition::Impl {
               case CallbackAction::Association:writeValue(caller.directoryHandle(),"subscriptions.config",intent->values->association);crashCheckpoint("AssociationPublished");break;
               case CallbackAction::DownloadState:if(plan){take(plan->publishAssociationState(caller,ownerBytes,downloadStateObserver()));}else{take(existing->publishAssociationState(caller,session,ownerBytes,downloadStateObserver()));}crashCheckpoint("DownloadStatePublished");break;
               case CallbackAction::Read:writeValue(child.get(),name,intent->values->results);crashCheckpoint("ReadPublished");break;
-              case CallbackAction::Queue:take(plan->publishAutomaticQueue(caller,ownerBytes,automaticQueueObserver()));automaticCancelAt(*stopped,"AutomaticQueuedPublished");crashCheckpoint("AutomaticQueuedPublished");break;
+              case CallbackAction::Admission:
+                publishAdmission(true,admissionObserver());
+                if(automaticMode(intent->mode)){
+                  automaticCancelAt(*stopped,"AutomaticQueuedPublished");crashCheckpoint("AutomaticQueuedPublished");
+                }
+                crashCheckpoint("TagAdmissionPublished");
+                break;
               case CallbackAction::Final:writeValue(caller.directoryHandle(),"subscriptions.config",intent->values->finalConfiguration);crashCheckpoint("FinalPublished");break;
             }
             storageCurrent(caller);
           }
-          if(!intent->stopped){if(revoked()){rollback();}else{artifactCurrent();require(logicalCallbackProgress(caller.directoryHandle(),child.get(),active.get(),name,stateName,configBefore,configBackup,resultsBefore,resultsBackup,stateBase,prepared,associated,backup,*intent->values,oldTarget,false,true,queue)==actions.size(),storage::ErrorCode::Conflict,"V2 final postimages changed");intent->done=true;persistHere();crashCheckpoint("Done");}}
+          if(!intent->stopped){if(revoked()){rollback();}else{artifactCurrent();require(logicalCallbackProgress(caller.directoryHandle(),child.get(),active.get(),name,stateName,configBefore,configBackup,resultsBefore,resultsBackup,stateBase,prepared,associated,backup,*intent->values,oldTarget,false,true,inventoryChange)==actions.size(),storage::ErrorCode::Conflict,"V2 final postimages changed");intent->done=true;persistHere();crashCheckpoint("Done");}}
         }
       }else{artifactCurrent();require(progress==actions.size(),storage::ErrorCode::Conflict,"V2 Done lacks its final postimages");}
       if(intent->done&&tag&&!tag->alreadyMember){
@@ -444,7 +460,12 @@ struct SavedSubscriptionAcquisition::Impl {
           result.categoryCreation.emplace(CategoryCreation{category.name,category.definitions,std::string(*created)});
         }
       }
-      result.automatic=automaticMode(intent->mode);result.queued=result.automatic&&plan&&plan->automaticGeometry()->queued&&intent->done;result.paused=result.automatic&&plan&&plan->automaticGeometry()->paused&&intent->done;result.associated=intent->done;result.read=intent->done;result.alreadyPresent=oldTarget&&intent->done;result.cancelled=intent->stopped&&stopped->stop_requested();
+      const auto admission=plan?plan->admission():existing->admission();
+      result.automatic=automaticMode(intent->mode);
+      result.start=intent->done&&!admission.paused&&admission.startup!=core::StartupState::Stopped;
+      result.queued=result.start&&admission.startup==core::StartupState::Queued;
+      result.forceStart=result.start&&admission.force;result.paused=intent->done&&admission.paused;
+      result.associated=intent->done;result.read=intent->done;result.alreadyPresent=oldTarget&&intent->done;result.cancelled=intent->stopped&&stopped->stop_requested();
       if(intent->stopped){result.warning=plan?QStringLiteral("Torrent saved stopped; the subscription result remains unread."):QStringLiteral("The existing torrent and subscription result were left unchanged.");}
       cleanupTemporary(*intent);tempDirectory.clear();intent->tempRetired=true;persistHere();crashCheckpoint("TemporaryRetired");removeIntent(caller.directoryHandle(),ownerBytes);
     }

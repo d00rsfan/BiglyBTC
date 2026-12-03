@@ -100,16 +100,14 @@ private:
   // replacement geometry, queue bytes or a permission flag.
   const search::detail::SubscriptionAutomaticPolicyValues* automaticPolicy()const noexcept;
   const search::detail::SubscriptionAutomaticGeometry* automaticGeometry()const noexcept;
-  std::string_view queuedInventory()const noexcept;
-  std::optional<std::string_view> automaticInventoryBackup()const noexcept;
+  SubscriptionAdmission admission()const noexcept;
+  std::optional<SubscriptionInventoryChange> inventoryChange()const noexcept;
   std::expected<bool,Error> automaticArtifactPresent(ProfileLease&,std::string_view)const;
   std::expected<void,Error> prepareAutomaticArtifacts(ProfileLease&,std::string_view exactOwnerIntent);
   std::expected<void,Error> publishAutomaticArtifact(ProfileLease&,std::string_view exactOwnerIntent);
   std::expected<void,Error> rollbackAutomaticArtifact(ProfileLease&,std::string_view exactOwnerIntent);
-  std::filesystem::path automaticInventoryPath()const;
-  std::expected<void,Error> publishAutomaticQueue(ProfileLease&,std::string_view exactOwnerIntent,
+  std::expected<void,Error> publishAdmissionState(ProfileLease&,std::string_view exactOwnerIntent,bool forward,
       void(*observer)(SubscriptionDownloadStateStage)=nullptr);
-  std::expected<void,Error> rollbackAutomaticQueue(ProfileLease&,std::string_view exactOwnerIntent);
   static std::expected<PreparedStoppedSubscriptionIntake,Error> restore(ProfileLease&,
       std::string frozenJournal);
   std::string_view frozenJournal()const noexcept;

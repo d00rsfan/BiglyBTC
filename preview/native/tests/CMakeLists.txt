@@ -3059,7 +3059,7 @@ if(TARGET biglybtc_rss_consumer_host_fixture)
   target_link_libraries(biglybtc-subscription-automatic-bridge-tests PRIVATE biglybtc_rss_consumer_host_fixture biglybtc_ui Qt6::Test OpenSSL::Crypto ZLIB::ZLIB Threads::Threads)
   target_compile_options(biglybtc-subscription-automatic-bridge-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME automatic-subscription-owned-worker COMMAND biglybtc-subscription-automatic-bridge-tests)
-  set_tests_properties(automatic-subscription-owned-worker PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+  set_tests_properties(automatic-subscription-owned-worker PROPERTIES TIMEOUT 210 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
 

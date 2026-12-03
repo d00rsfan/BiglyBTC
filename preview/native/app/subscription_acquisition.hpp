@@ -17,7 +17,7 @@ public:
     bool imported=false,associated=false,read=false,cancelled=false,needsReview=false;
     std::optional<core::TorrentHash> hash;
     QString warning;
-    bool alreadyPresent=false,automatic=false,queued=false,paused=false;
+    bool alreadyPresent=false,automatic=false,start=false,queued=false,forceStart=false,paused=false;
     bool categoryPrepared=false;
     std::optional<CategoryCreation> categoryCreation;
     std::optional<TagMembership> tagMembership;

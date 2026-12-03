@@ -10,6 +10,7 @@
 #include "selected_existing_scope.hpp"
 #include "queue_positions.hpp"
 #include "file_operations.hpp"
+#include "library_commands.hpp"
 #include "linear_to_compact.hpp"
 #include "original_torrent_identity_lt.hpp"
 #include "encoded_document.hpp"
@@ -1282,7 +1283,8 @@ std::expected<TorrentIntakeMetadata,Error> inspectTorrentIntake(const fs::path& 
 struct PreparedStoppedSubscriptionIntake::Data {
   std::shared_ptr<const ProfileLease> lease;
   std::thread::id worker=std::this_thread::get_id();
-  Plan plan;std::string journal,frozen,associationState,queued;std::optional<FixedSubscriptionDownloadPreparation> preparation;std::optional<AutomaticIntakeContext> automatic;Images view;
+  Plan plan;std::string journal,frozen,associationState,admissionInventory;std::optional<FixedSubscriptionDownloadPreparation> preparation;std::optional<AutomaticIntakeContext> automatic;Images view;
+  SubscriptionAdmission admission;
   std::optional<std::string> createdCategoryDefinitions;
   fs::path source;std::optional<File> input;bool fresh=false;
   std::expected<State,Error> inspectBound(ProfileLease&,std::string_view,bool strictSourceSettings)const;
@@ -1296,6 +1298,10 @@ struct PreparedStoppedSubscriptionIntake::Data {
       require(search::detail::subscriptionRawScrapeCache(preparation->rawCounts)==plan.initialScrapeCache,ErrorCode::Conflict,"Legacy packed cache differs from actual raw subscription counts");
       auto images=fixedSubscriptionStateImages(plan.state,*preparation,true);require(images.prepared==plan.state,ErrorCode::Conflict,"Fresh S0 cache preparation changed");associationState=std::move(images.associated);createdCategoryDefinitions=std::move(images.createdCategoryDefinitions);frozen=fixedFreshRecipe(journal,*preparation);
     }
+    admission=subscriptionAdmission(preparation?&*preparation:nullptr,automatic?&automatic->geometry:nullptr,true);
+    if(automatic||(preparation&&preparation->tagActions)){
+      admissionInventory=subscriptionAdmissionInventory(plan.inventory,plan.hash,admission);
+    }
     refreshFrozen();
     view={plan.hash,plan.before?std::optional<std::string_view>{*plan.before}:std::nullopt,
           plan.oldBackup?std::optional<std::string_view>{*plan.oldBackup}:std::nullopt,
@@ -1304,7 +1310,6 @@ struct PreparedStoppedSubscriptionIntake::Data {
   void refreshFrozen(){
     if(automatic){
       require(preparation.has_value()&&plan.options&&plan.destination==automatic->geometry.destinationDirectory&&effectiveSaveName(metadataSubject(plan.metadata,*plan.filenameConversions,plan.decoderShowAll.value_or(false)).layout,*plan.options)==automatic->geometry.saveName,ErrorCode::Conflict,"Automatic geometry differs from actual saved plan");
-      queued=automaticAdmissionInventory(plan,automatic->geometry.queued,automatic->geometry.paused);
       const auto schema=preparation->network==SubscriptionDownloadNetwork::I2p
           ?AutomaticI2pSubscriptionSchema:std::string_view("BiglyBTC.StoppedPublicSubscriptionIntake.V3");
       frozen=existingDictionary({{"schema",b(schema)},{"journal",b(journal)},{"preparation",fixedPreparationBytes(*preparation)},{"automatic",b(automatic->encoded())}});
@@ -1369,9 +1374,14 @@ std::expected<PreparedStoppedSubscriptionIntake,Error> PreparedStoppedSubscripti
 }
 const search::detail::SubscriptionAutomaticPolicyValues* PreparedStoppedSubscriptionIntake::automaticPolicy()const noexcept{return data_&&data_->automatic?&data_->automatic->policy:nullptr;}
 const search::detail::SubscriptionAutomaticGeometry* PreparedStoppedSubscriptionIntake::automaticGeometry()const noexcept{return data_&&data_->automatic?&data_->automatic->geometry:nullptr;}
-std::string_view PreparedStoppedSubscriptionIntake::queuedInventory()const noexcept{return data_&&data_->automatic?std::string_view(data_->queued):std::string_view{};}
-std::optional<std::string_view> PreparedStoppedSubscriptionIntake::automaticInventoryBackup()const noexcept{if(!data_||!data_->automatic){return {};}if(data_->automatic->queueBound){return data_->automatic->inventoryBackup?std::optional<std::string_view>{data_->automatic->inventoryBackup->bytes}:std::nullopt;}return data_->plan.before?std::optional<std::string_view>{*data_->plan.before}:data_->plan.oldBackup?std::optional<std::string_view>{*data_->plan.oldBackup}:std::nullopt;}
-fs::path PreparedStoppedSubscriptionIntake::automaticInventoryPath()const{return data_&&data_->automatic?pathFromUtf8(data_->plan.profile)/"downloads.config":fs::path{};}
+SubscriptionAdmission PreparedStoppedSubscriptionIntake::admission()const noexcept{return data_?data_->admission:SubscriptionAdmission{};}
+std::optional<SubscriptionInventoryChange> PreparedStoppedSubscriptionIntake::inventoryChange()const noexcept{
+  if(!data_||(!data_->automatic&&(data_->admissionInventory.empty()||data_->admissionInventory==data_->plan.inventory))){return {};}
+  const auto& p=data_->plan;
+  const auto expected=p.before?std::optional<std::string_view>{*p.before}:
+      p.oldBackup?std::optional<std::string_view>{*p.oldBackup}:std::nullopt;
+  return SubscriptionInventoryChange{p.inventory,data_->admissionInventory,expected};
+}
 std::expected<void,Error> PreparedStoppedSubscriptionIntake::prepareAutomaticArtifacts(ProfileLease& lease,std::string_view owner){
   try{
     require(data_&&data_->automatic&&take(inspect(lease,owner))==State::Committed,ErrorCode::Conflict,"Automatic artifact preparation requires actual committed intake");
@@ -1390,15 +1400,31 @@ std::expected<void,Error> PreparedStoppedSubscriptionIntake::publishAutomaticArt
 std::expected<void,Error> PreparedStoppedSubscriptionIntake::rollbackAutomaticArtifact(ProfileLease& lease,std::string_view owner){
   try{require(data_&&data_->automatic&&take(data_->inspectBound(lease,owner,false))==State::Committed,ErrorCode::Conflict,"Automatic artifact rollback needs actual intake proof");automaticOwnerRecipe(owner,data_->frozen);data_->automatic->rollback(lease,owner);return {};}catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Automatic artifact rollback needs review"});}
 }
-std::expected<void,Error> PreparedStoppedSubscriptionIntake::publishAutomaticQueue(ProfileLease& lease,std::string_view owner,void(*observer)(SubscriptionDownloadStateStage)){
-  try{require(data_&&data_->automatic&&data_->automatic->queueBound&&take(inspect(lease,owner))==State::Committed&&take(automaticArtifactPresent(lease,owner)),ErrorCode::Conflict,"Automatic queue requires complete strict artifact/intake proof");
-    automaticOwnerRecipe(owner,data_->frozen);const auto& p=data_->plan;publishFixedSubscriptionState(lease,lease.directoryHandle(),"downloads.config",data_->automatic->inventoryBackup,{p.inventory,p.inventory,data_->queued},2,owner,observer);require(take(inspect(lease,owner))==State::Committed,ErrorCode::Conflict,"Queued intake proof changed");return {};
-  }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Automatic queue publication needs review"});}
-}
-std::expected<void,Error> PreparedStoppedSubscriptionIntake::rollbackAutomaticQueue(ProfileLease& lease,std::string_view owner){
-  try{require(data_&&data_->automatic&&take(data_->inspectBound(lease,owner,false))==State::Committed,ErrorCode::Conflict,"Automatic queue rollback requires actual intake proof");
-    automaticOwnerRecipe(owner,data_->frozen);if(data_->automatic->queueBound){const auto& p=data_->plan;publishFixedSubscriptionState(lease,lease.directoryHandle(),"downloads.config",data_->automatic->inventoryBackup,{p.inventory,p.inventory,data_->queued},0,owner);}return {};
-  }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Automatic queue rollback needs review"});}
+std::expected<void,Error> PreparedStoppedSubscriptionIntake::publishAdmissionState(ProfileLease& lease,
+    std::string_view owner,bool forward,void(*observer)(SubscriptionDownloadStateStage)){
+  try{
+    const auto change=inventoryChange();
+    require(change&&take(data_->inspectBound(lease,owner,forward))==State::Committed,
+        ErrorCode::Conflict,"Subscription admission requires complete stopped-intake proof");
+    const auto intent=parse(std::string(owner),MaximumJournal);
+    require(text(intent.find("plan"))==data_->frozen,ErrorCode::Conflict,"Subscription admission requires its exact owner recipe");
+    const auto root=lease.directoryHandle();
+    auto backup=read(root,"downloads.config.bak",MaximumInventory);
+    if(data_->automatic){
+      if(!forward&&!data_->automatic->queueBound){return {};}
+      require(data_->automatic->queueBound&&(!forward||take(automaticArtifactPresent(lease,owner))),
+          ErrorCode::Conflict,"Automatic admission requires its owned named artifact");
+      backup=data_->automatic->inventoryBackup;
+    }
+    require(contents(backup)==(change->backup?std::optional{std::string(*change->backup)}:std::nullopt),
+        ErrorCode::Conflict,"Subscription admission backup differs from intake");
+    publishFixedSubscriptionState(lease,root,"downloads.config",backup,
+        {change->before,change->before,change->after},forward?2U:0U,owner,observer);
+    require(take(data_->inspectBound(lease,owner,forward))==State::Committed,
+        ErrorCode::Conflict,"Subscription admission postimage changed");
+    return {};
+  }catch(const Failure& error){return std::unexpected(error.error);}
+  catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Subscription admission publication needs review"});}
 }
 std::expected<PreparedStoppedSubscriptionIntake,Error> PreparedStoppedSubscriptionIntake::restore(ProfileLease& lease,std::string journal) {
   try {
@@ -1439,17 +1465,21 @@ std::expected<PreparedStoppedSubscriptionIntake::State,Error> PreparedStoppedSub
     require((!journalPrimary||journalPrimary->bytes==this->journal)&&(!journalSaving||journalSaving->bytes==this->journal),
         ErrorCode::Conflict,"Another intake journal conflicts with the acquisition");
     const bool pending=journalPrimary.has_value()||journalSaving.has_value();
-    if(this->automatic){
+    const bool derivesAdmission=this->automatic||(!this->admissionInventory.empty()&&this->admissionInventory!=p.inventory);
+    if(derivesAdmission){
       const auto primary=contents(read(root,"downloads.config",MaximumInventory));const auto staging=contents(read(root,"downloads.config.saving",MaximumInventory));
-      require(primary==p.before||primary==std::optional{p.inventory}||primary==std::optional{this->queued},ErrorCode::Conflict,"Automatic inventory has unknown bytes");
-      require(!staging||*staging==p.inventory||*staging==this->queued,ErrorCode::Conflict,"Automatic inventory has foreign staging");
-      const auto backup=contents(read(root,"downloads.config.bak",MaximumInventory));require(backup==p.oldBackup||(p.before&&backup==p.before),ErrorCode::Conflict,"Automatic inventory backup changed");
-      this->automatic->verify(profileLease,strictSourceSettings);
+      require(primary==p.before||primary==std::optional{p.inventory}||primary==std::optional{this->admissionInventory},ErrorCode::Conflict,"Subscription inventory has unknown bytes");
+      require(!staging||(!pending&&primary&&(*primary==p.inventory||*primary==this->admissionInventory)
+          &&(*staging==p.inventory||*staging==this->admissionInventory)),ErrorCode::Conflict,"Subscription inventory has foreign staging");
+      require(!pending||primary!=std::optional{this->admissionInventory}||this->admissionInventory==p.inventory,
+          ErrorCode::Conflict,"Admission state appeared before stopped intake");
+      const auto backup=contents(read(root,"downloads.config.bak",MaximumInventory));require(backup==p.oldBackup||(p.before&&backup==p.before),ErrorCode::Conflict,"Subscription inventory backup changed");
+      if(this->automatic){this->automatic->verify(profileLease,strictSourceSettings);}
     }else{inventoryCurrent(root,p);}
     if(this->automatic){
       const auto& context=*this->automatic;const auto backup=read(root,"downloads.config.bak",MaximumInventory);
       if(context.queueBound){require(bool(backup)==bool(context.inventoryBackup)&&(!backup||(backup->bytes==context.inventoryBackup->bytes&&unchanged(backup->info,context.inventoryBackup->info))),ErrorCode::Conflict,"Frozen automatic inventory backup changed");}
-      else{require(contents(read(root,"downloads.config",MaximumInventory))!=std::optional{this->queued}||this->queued==p.inventory,ErrorCode::Conflict,"Queued inventory appeared before its closed witness");absent(root,"downloads.config.saving");}
+      else{require(contents(read(root,"downloads.config",MaximumInventory))!=std::optional{this->admissionInventory}||this->admissionInventory==p.inventory,ErrorCode::Conflict,"Queued inventory appeared before its closed witness");absent(root,"downloads.config.saving");}
     }
     if(strictSourceSettings){checkSaveNameScope(profileLease,p);}cacheAbsent(root,p.hash);
     auto active=childDirectory(root,"active",false),archive=childDirectory(root,"torrents",false);
@@ -1476,7 +1506,7 @@ std::expected<PreparedStoppedSubscriptionIntake::State,Error> PreparedStoppedSub
     const auto inventoryStage=read(root,InventorySaving,MaximumInventory),backupStage=read(root,BackupSaving,MaximumInventory);
     require((!inventoryStage||inventoryStage->bytes==p.inventory)
         &&(!backupStage||(p.before&&backupStage->bytes==*p.before)),ErrorCode::Conflict,"Acquisition intake staging bytes changed");
-    const bool committedInventory=contents(inventory)==std::optional{p.inventory}||(this->automatic&&contents(inventory)==std::optional{this->queued});
+    const bool committedInventory=contents(inventory)==std::optional{p.inventory}||(derivesAdmission&&contents(inventory)==std::optional{this->admissionInventory});
     if(committedInventory){
       require(state&&archiveFile&&contents(backup)==(p.before?p.before:p.oldBackup),ErrorCode::Conflict,"Inventory postimage lacks the matching state/archive/backup");
     }
@@ -1601,7 +1631,10 @@ struct ExistingStoppedSubscriptionTarget::Data {
   fs::path statePath,archivePath;
   std::optional<FixedSubscriptionDownloadPreparation> preparation;
   SubscriptionStateImages states;std::string recipe;std::optional<AutomaticIntakeContext> automatic;
+  SubscriptionAdmission admission;
+  std::string admissionInventory;
   Images view{};
+  bool changesAdmission()const noexcept{return !admissionInventory.empty()&&admissionInventory!=view.inventory;}
   std::set<fs::path> expectedPaths()const{
     std::set<fs::path> out;for(const auto* name:ExistingRootPending){out.insert(profile/name);}for(const auto* name:ExistingSettings){out.insert(profile/name);}for(const auto* name:ExistingSettingsPending){out.insert(profile/name);}
     out.insert(profile/"downloads.config");out.insert(profile/"downloads.config.bak");
@@ -1615,6 +1648,10 @@ struct ExistingStoppedSubscriptionTarget::Data {
     const auto& inventory=inputs.at(profile/"downloads.config"),&archive=inputs.at(archivePath),&state=inputs.at(statePath);require(inventory&&archive&&state,ErrorCode::InvalidFormat,"Existing-target primary images missing");attributes=subscriptionStateAttributes(state->bytes);
     view.rawInfo=rawInfo;view.inventory=inventory->bytes;view.archive=archive->bytes;view.state=state->bytes;view.attributes=attributes;view.inventoryBackup=viewFile(inputs.at(profile/"downloads.config.bak"));view.archiveBackup=viewFile(inputs.at(withSuffix(archivePath, ".bak")));view.stateBackup=viewFile(inputs.at(withSuffix(statePath, ".bak")));
     view.statePrepared=preparation?std::string_view(states.prepared):view.state;view.stateAfterAssociation=preparation?std::string_view(states.associated):view.state;
+    if(preparation&&preparation->tagActions){
+      admission=subscriptionAdmission(&*preparation,nullptr,false);
+      admissionInventory=subscriptionAdmissionInventory(view.inventory,view.hash,admission);
+    }
   }
   std::string encodeRecipe()const{
     require(preparation.has_value(),ErrorCode::Conflict,"Existing-target fixed preparation is absent");std::map<std::string,std::string> files,scopes;
@@ -1649,9 +1686,21 @@ struct ExistingStoppedSubscriptionTarget::Data {
     if(path.parent_path()!=profile){return false;}const auto leaf=pathToUtf8(path.filename());return leaf=="biglybt.config"||leaf=="biglybt.config.bak"||leaf=="biglybt.config.saving"||leaf=="biglybt.config.saving.bak"||leaf=="azureus.config"||leaf=="azureus.config.bak"||leaf=="azureus.config.saving"||leaf=="azureus.config.saving.bak";
   }
   void checkInputs(bool strictSettings,bool fixedState)const{
+    const bool admissionPhase=fixedState&&changesAdmission();
+    const auto inventory=profile/"downloads.config";
     for(const auto& [path,before]:inputs){
-      if((!strictSettings&&sourceSetting(path))||(fixedState&&(path==statePath||path==withSuffix(statePath, ".saving")))){continue;}auto parent=directory(path.parent_path());auto now=read(parent.get(),path.filename(),std::max(DocumentBytes,before?before->bytes.size():std::size_t{}));
+      if((!strictSettings&&sourceSetting(path))||(fixedState&&(path==statePath||path==withSuffix(statePath, ".saving")))
+          ||(admissionPhase&&(path==inventory||path==withSuffix(inventory,".saving")))){continue;}auto parent=directory(path.parent_path());auto now=read(parent.get(),path.filename(),std::max(DocumentBytes,before?before->bytes.size():std::size_t{}));
       require(bool(now)==bool(before)&&(!before||(now->bytes==before->bytes&&unchanged(now->info,before->info))),ErrorCode::Conflict,"Existing target candidate changed");}
+    if(admissionPhase){
+      auto root=directory(profile);
+      const auto observed=observeFixedSubscriptionState(root.get(),"downloads.config",
+          inputs.at(withSuffix(inventory,".bak")),{view.inventory,view.inventory,admissionInventory});
+      const auto& original=*inputs.at(inventory);
+      require(detail::stateWriteMode(observed.primary.info)==detail::stateWriteMode(original.info)
+          &&observed.primary.info.group==original.info.group,
+          ErrorCode::Conflict,"Existing admission inventory permissions changed");
+    }
   }
   void verify(const ProfileLease& caller,std::uint64_t currentSession,std::string_view owner,bool strictSettings=true,bool fixedState=false)const{
     require(lease&&lease->sharesOwnership(caller)&&worker==std::this_thread::get_id()&&session&&session==currentSession,ErrorCode::Conflict,"Existing target worker/session/SAMEOFD changed");

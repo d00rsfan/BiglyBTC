@@ -65,6 +65,10 @@ private:
   std::expected<void,Error> publishAssociationState(const ProfileLease&,std::uint64_t session,std::string_view exactOwnerIntent,
       void(*observer)(SubscriptionDownloadStateStage)=nullptr);
   std::expected<void,Error> rollbackState(const ProfileLease&,std::uint64_t session,std::string_view exactOwnerIntent);
+  SubscriptionAdmission admission()const noexcept;
+  std::optional<SubscriptionInventoryChange> inventoryChange()const noexcept;
+  std::expected<void,Error> publishAdmissionState(const ProfileLease&,std::uint64_t session,
+      std::string_view exactOwnerIntent,bool forward,void(*observer)(SubscriptionDownloadStateStage)=nullptr);
   const Images& images() const noexcept;
   std::expected<void,Error> current(const ProfileLease&,std::uint64_t session,
       std::string_view exactOwnerIntent={}) const;

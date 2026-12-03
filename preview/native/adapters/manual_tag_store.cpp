@@ -613,7 +613,7 @@ std::expected<core::SavedDownloadTags,Error> ManualTagStore::planSubscriptionMem
     const core::SavedDownloadTags& before,const core::SavedTagAddMember& edit){
   const auto* type=before.source->find("3");
   const auto* record=type?type->find(std::to_string(edit.id)):nullptr;
-  if(!record||!core::rateOnlySavedTagMembershipEffects(before,*record)){
+  if(!record||!core::rateReadyLifecycleSavedTagMembershipEffects(before,*record)){
     return std::unexpected(Error{ErrorCode::Unsupported,"Subscription tag requires unsupported assignment effects"});
   }
   auto prepared=core::editSavedDownloadTags(before.source->originalBytes(),edit);

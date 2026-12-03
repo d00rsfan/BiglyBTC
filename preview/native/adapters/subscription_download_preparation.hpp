@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "biglybtc/library.hpp"
 #include "subscription_download_values.hpp"
 #include <string>
 #include <string_view>
@@ -12,6 +13,19 @@ struct SubscriptionCategoryPreparation {
   std::string definitions;
   bool operator==(const SubscriptionCategoryPreparation&) const = default;
 };
+struct SubscriptionTagActions {
+  std::uint32_t enabled;
+  bool pauseFresh;
+  bool operator==(const SubscriptionTagActions&) const = default;
+};
+struct SubscriptionAdmission {
+  core::StartupState startup=core::StartupState::Stopped;
+  bool force=false,paused=false;
+};
+struct SubscriptionInventoryChange {
+  std::string_view before,after;
+  std::optional<std::string_view> backup;
+};
 // Pure fixed recipe inputs; this value grants no source/write/target authority.
 struct FixedSubscriptionDownloadPreparation {
   std::string rawShortId;
@@ -19,5 +33,6 @@ struct FixedSubscriptionDownloadPreparation {
   search::detail::SubscriptionRawScrapeCounts rawCounts;
   std::optional<search::detail::SubscriptionDownloadNetwork> network;
   std::optional<SubscriptionCategoryPreparation> category;
+  std::optional<SubscriptionTagActions> tagActions={};
 };
 } // namespace biglybtc::storage

@@ -1,40 +1,4 @@
 // Included only in intake's private implementation after Plan is complete.
-// This one derivative changes the actual newly saved stopped row to Queued75.
-// It is never an arbitrary inventory postimage supplied by a caller.
-std::string automaticAdmissionInventory(const Plan& plan,bool queued,bool paused){
-  require(!(queued&&paused),ErrorCode::Conflict,"Automatic outcome cannot be queued and paused");if(!queued&&!paused){return plan.inventory;}
-  auto source=parse(plan.inventory,MaximumInventory);
-  const auto library=core::readLibrary(source);
-  require(library&&library->issues.empty(),ErrorCode::InvalidFormat,"Automatic queue inventory is malformed");
-  const core::SavedDownload* selected=nullptr;
-  for(const auto& row:library->downloads){
-    if(row.hash&&*row.hash==plan.hash){require(!selected,ErrorCode::Conflict,"Automatic queue target is not unique");selected=&row;}
-  }
-  require(selected&&selected->persistent&&selected->startup==core::StartupState::Stopped
-      &&selected->originalState==70&&!selected->forceStart,ErrorCode::Conflict,"Automatic queue needs its genuine new stopped row");
-  for(const auto& pause:library->paused){require(pause.hash!=plan.hash,ErrorCode::Conflict,"Automatic queue cannot clear a saved pause");}
-  const auto* rows=source.find("downloads");
-  const Node& row=library->legacyMap?source.root().children.at(selected->sourceIndex*2+1):rows->children.at(selected->sourceIndex);
-  auto changed=parse(raw(source,row));put(changed,"state",i(queued?75:70));if(changed.find("stopped")){put(changed,"stopped",i(queued?0:1));}
-  if(library->legacyMap){put(source,source.root().children.at(selected->sourceIndex*2).bytes,changed.serialize());}
-  else{
-    require(rows&&rows->type==Node::Type::List,ErrorCode::InvalidFormat,"Automatic queue rows missing");
-    std::string list="l";for(std::size_t n=0;n<rows->children.size();++n){list+=n==selected->sourceIndex?changed.serialize():raw(source,rows->children[n]);}
-    put(source,"downloads",list+'e');
-  }
-  if(paused){
-    const auto* previous=source.find("pause_data");require(!previous||previous->type==Node::Type::List,ErrorCode::InvalidFormat,"Automatic pause list is malformed");std::string list=previous?raw(source,*previous):"le";
-    const auto bytes=plan.hash.bytes();list.insert(list.size()-1,"d4:hash"+b(std::string_view(reinterpret_cast<const char*>(bytes.data()),bytes.size()))+"5:forcei0e5:owneri1ee");put(source,"pause_data",std::move(list));
-  }
-  const auto encoded=source.serialize();const auto checked=core::readLibrary(parse(encoded,MaximumInventory));
-  require(checked&&checked->issues.empty(),ErrorCode::InvalidFormat,"Cannot recheck automatic queued inventory");
-  const auto found=std::ranges::find_if(checked->downloads,[&](const auto& value){return value.hash&&*value.hash==plan.hash;});
-  require(found!=checked->downloads.end()&&found->startup==(queued?core::StartupState::Queued:core::StartupState::Stopped)&&found->originalState==(queued?75:70)
-      &&!found->forceStart,ErrorCode::Conflict,"Automatic queued inventory is not the fixed derivative");
-  const auto pause=std::ranges::find_if(checked->paused,[&](const auto& value){return value.hash==plan.hash;});require((pause!=checked->paused.end())==paused&&checked->paused.size()==library->paused.size()+(paused?1U:0U)&&(!paused||(!pause->forceStart&&pause->owner==1)),ErrorCode::Conflict,"Automatic pause is not the fixed general-pause derivative");
-  return encoded;
-}
-
 // Exact directory scopes omit mtime/ctime: creating the owned metainfo file may
 // legitimately change its parent, while inode/owner/mode/group must stay bound.
 bool automaticScopeEqual(const StateStamp& now,const StateStamp& before){

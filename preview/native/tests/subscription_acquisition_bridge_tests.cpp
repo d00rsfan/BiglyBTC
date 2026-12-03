@@ -30,6 +30,9 @@
 #include <QUdpSocket>
 #include <QUrl>
 #include <QtTest>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 namespace {
 using namespace biglybtc;namespace f=subscription_http_fixture;namespace w=rss_fixture;namespace s=search;
 const QByteArray Key="result-key";
@@ -306,6 +309,13 @@ private slots:
   QTest::newRow("saved-member-without-download")<<7;
   QTest::newRow("assign-existing-stopped-torrent")<<8;
   QTest::newRow("assignment-action-needs-executor")<<9;
+  QTest::newRow("start-tag-queues-fresh-torrent")<<10;
+  QTest::newRow("force-tag-starts-existing-torrent")<<11;
+  QTest::newRow("resume-tag-clears-fresh-auto-pause")<<12;
+  QTest::newRow("pause-tag-sees-stopped-torrent")<<13;
+#ifndef _WIN32
+  QTest::newRow("force-tag-retains-existing-inventory-access-mode")<<14;
+#endif
  }
  void subscriptionTagLookupUsesSavedUidAndMembership(){
   QFETCH(int,mode);
@@ -315,18 +325,32 @@ private slots:
   const auto save=destination(area);
   const auto uid=(std::int64_t{mode==5?2:3}<<32)|7;
   f::configureTag(area,uid);
-  if(mode==4){
+  if(mode==4||mode==12){
     auto lease=storage::ProfileLease::acquire(area.path.toStdString());
     QVERIFY(lease);
     auto settings=storage::ConfigFile::load(*lease,"biglybt.config");
-    QVERIFY(settings&&settings->document().replaceValue("tagmanager.enable","i0e")&&settings->save(*lease));
+    QVERIFY(settings&&settings->document().replaceValue(
+        mode==4?"tagmanager.enable":"Default Start Torrents Stopped Auto Pause",mode==4?"i0e":"i1e")
+        &&settings->save(*lease));
   }
   const auto tagPath=area.path+"/tag.config";
-  if(mode==8){(void)existingStopped(area,save,0);}
+  const bool forceTag=mode==11||mode==14;
+  if(mode==8||forceTag){(void)existingStopped(area,save,0);}
+#ifndef _WIN32
+  const auto inventoryPath=QFile::encodeName(area.path+"/downloads.config");
+  struct stat inventoryBefore{};
+  if(mode==14){
+    QCOMPARE(::chmod(inventoryPath.constData(),02640),0);
+    QCOMPARE(::stat(inventoryPath.constData(),&inventoryBefore),0);
+    QCOMPARE(inventoryBefore.st_mode&07777,mode_t{02640});
+  }
+#endif
   QByteArray tags;
   if(mode!=0){
+    const std::map<int,QByteArray> configured{{9,"d7:pp.1024i1ee"},{10,"d4:pp.2i1ee"},
+        {11,"d4:pp.8i1ee"},{12,"d6:pp.128i1ee"},{13,"d5:pp.64i1ee"},{14,"d4:pp.8i1ee"}};
     tags=mode==1?f::dictionary({{"3",f::dictionary({{"8",f::dictionary({{"n",w::b("Feed tag")},{"o","le"}})}})}})
-        :f::subscriptionTagDefinition(mode==9?"d4:pp.2i1ee":"d6:rl.fpsi1ee");
+        :f::subscriptionTagDefinition(configured.contains(mode)?configured.at(mode):"d6:rl.fpsi1ee");
     if(mode==2||mode==7){
       if(mode==2){(void)existingStopped(area,save,0);}
       const auto input=area.root.filePath("tagged-input.torrent");
@@ -385,8 +409,8 @@ private slots:
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&catalogs.size()==1,10000);
   QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));
   QTRY_VERIFY2_WITH_TIMEOUT(terminal(packets),qPrintable(terminalDiagnostic(packets,made.load(),server,notices)),15000);
-  const bool assigned=mode==3||mode==8;
-  const bool accepted=mode<=4||mode==8;
+  const bool assigned=mode==3||mode==8||mode>=10;
+  const bool accepted=mode<=4||assigned;
   std::optional<core::TorrentHash> hash;
   QVERIFY2(last(packets)->state==(accepted?ui::SubscriptionState::Ready:ui::SubscriptionState::Rejected),
       qPrintable(terminalDiagnostic(packets,made.load(),server,notices)));
@@ -397,7 +421,20 @@ private slots:
     const auto library=core::readLibrary(*inventory);
     QVERIFY(library&&library->downloads.size()==1&&library->downloads.front().hash);
     hash=library->downloads.front().hash;
+    if(mode>=10){
+      QCOMPARE(library->downloads.front().originalState,std::int64_t{forceTag?0:mode==13?70:75});
+      QCOMPARE(library->downloads.front().forceStart,forceTag);
+      QVERIFY(library->paused.empty());
+    }
   }
+#ifndef _WIN32
+  if(mode==14){
+    struct stat inventoryAfter{};
+    QCOMPARE(::stat(inventoryPath.constData(),&inventoryAfter),0);
+    QCOMPARE(inventoryAfter.st_mode&0777,mode_t{0640});
+    QCOMPARE(inventoryAfter.st_gid,inventoryBefore.st_gid);
+  }
+#endif
   const auto results=s::parseSubscriptionResults(bytes(area.resultsPath).toStdString());
   QVERIFY(results&&results->rows.size()==1);
   QCOMPARE(results->rows.front().read,accepted);

@@ -303,18 +303,29 @@ void SessionBridge::finishWorkerSubscriptionAcquisition(QString failure){
   }catch(const std::bad_alloc&){
     if(failure.isEmpty()){failure=tr("Refresh Categories to review the saved subscription category.");}
   }
+  std::optional<storage::Error> admissionFailure;
+  if(outcome.start&&outcome.hash){
+#if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
+    if(!command){if(const char* wanted=std::getenv("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");wanted&&std::string_view(wanted)=="AutomaticBeforeAdmission"){::_exit(86);}}
+#endif
+    try{
+      const auto admitted=host_->startSaved(*outcome.hash,outcome.forceStart,outcome.queued);
+      if(!admitted){admissionFailure=admitted.error();}
+    }catch(const Failure& error){admissionFailure=error.error;}
+    catch(...){admissionFailure=storage::Error{storage::ErrorCode::Io,"The download owner could not start the saved torrent"};}
+  }
   if(!command){
     if(host_->automaticCandidate){const auto selected=*host_->automaticCandidate;host_->automaticCandidateKeys.erase(selected.subscription.shortId+selected.resultKey);host_->automaticCandidate.reset();automaticSubscriptionCancellation_.store({});host_->automaticReceiver.reset();
       QString notice;
       if(outcome.associated&&outcome.read){
-        if(outcome.queued&&outcome.hash){
-#if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
-          if(const char* wanted=std::getenv("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");wanted&&std::string_view(wanted)=="AutomaticBeforeAdmission"){::_exit(86);}
-#endif
-          // Done is durable and the owner has been acknowledged/removed. The
-          // real engine applies its existing queued/rate/retention admission.
-          const auto admitted=host_->startSaved(*outcome.hash,false,true);
-          notice=admitted?tr("Automatic subscription torrent added to the download queue."):tr("Automatic subscription torrent saved queued; engine admission was deferred. ")+text(admitted.error().message);
+        if(outcome.start){
+          if(admissionFailure){
+            notice=(outcome.queued?tr("Automatic subscription torrent saved queued; engine admission was deferred. ")
+                :tr("Automatic subscription torrent saved for start; engine admission was deferred. "))+text(admissionFailure->message);
+          }else{
+            notice=outcome.queued?tr("Automatic subscription torrent added to the download queue.")
+                :tr("Automatic subscription torrent start requested.");
+          }
         }else{notice=outcome.alreadyPresent?tr("Automatic result linked to the existing stopped torrent; it was not restarted."):outcome.paused?tr("Automatic subscription torrent saved stopped and paused by the global start policy."):tr("Automatic subscription torrent saved stopped by the start policy.");}
       }else if(outcome.needsReview){notice=tr("Automatic subscription addition needs review; saved files were retained.");}
       else{notice=outcome.imported?tr("Automatic addition cancelled; the new torrent remains stopped and the result unread."):tr("Automatic addition ended; the result remains unread.");}
@@ -329,6 +340,12 @@ void SessionBridge::finishWorkerSubscriptionAcquisition(QString failure){
     packet->message=outcome.alreadyPresent?tr("Already present; linked and marked read.")
         :outcome.associated&&outcome.read?tr("Torrent added stopped; the subscription result was marked read.")
         :tr("Torrent added stopped. Review the subscription update before retrying.");
+    if(outcome.start){
+      packet->message=admissionFailure
+          ?tr("Subscription result marked read; engine admission was deferred. ")+text(admissionFailure->message)
+          :outcome.queued?tr("Torrent added to the download queue; the subscription result was marked read.")
+          :tr("Torrent start requested; the subscription result was marked read.");
+    }
     if(host_->subscriptions&&storage::requireNoPendingSubscriptionAcquisition(host_->lease)){
       auto values=host_->subscriptions->results(host_->lease,host_->columnLayoutSession,subscription_bridge_detail::selector(command->key.target));
       if(values){subscription_bridge_detail::rows(*packet,*values);packet->state=ui::SubscriptionState::Ready;}

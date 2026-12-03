@@ -159,6 +159,11 @@ std::expected<void,Error> ExistingStoppedSubscriptionTarget::prepare(FixedSubscr
 }
 std::string_view ExistingStoppedSubscriptionTarget::frozenRecipe()const noexcept{return data_?std::string_view(data_->recipe):std::string_view{};}
 const FixedSubscriptionDownloadPreparation* ExistingStoppedSubscriptionTarget::fixedPreparation()const noexcept{return data_&&data_->preparation?&*data_->preparation:nullptr;}
+SubscriptionAdmission ExistingStoppedSubscriptionTarget::admission()const noexcept{return data_?data_->admission:SubscriptionAdmission{};}
+std::optional<SubscriptionInventoryChange> ExistingStoppedSubscriptionTarget::inventoryChange()const noexcept{
+  if(!data_||!data_->changesAdmission()){return {};}
+  return SubscriptionInventoryChange{data_->view.inventory,data_->admissionInventory,data_->view.inventoryBackup};
+}
 std::optional<std::string_view> ExistingStoppedSubscriptionTarget::createdCategoryDefinitions()const noexcept{
   return data_&&data_->states.createdCategoryDefinitions?std::optional<std::string_view>{*data_->states.createdCategoryDefinitions}:std::nullopt;
 }
@@ -190,6 +195,26 @@ std::expected<void,Error> ExistingStoppedSubscriptionTarget::rollbackState(const
     publishFixedSubscriptionState(lease,active.get(),pathToUtf8(data_->statePath.filename()),data_->inputs.at(withSuffix(data_->statePath, ".bak")),{data_->states.base,data_->states.prepared,data_->states.associated},0,owner);
     data_->verify(lease,session,owner,false,true);static_cast<void>(take(inspectState(lease,session,owner)));return {};
   }catch(const Failure& error){return std::unexpected(error.error);}catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Existing target rollback needs preserved review"});}
+}
+
+std::expected<void,Error> ExistingStoppedSubscriptionTarget::publishAdmissionState(
+    const ProfileLease& lease,std::uint64_t session,std::string_view owner,bool forward,
+    void(*observer)(SubscriptionDownloadStateStage)){
+  try{
+    const auto change=inventoryChange();
+    require(change&&!owner.empty(),ErrorCode::Conflict,"Existing subscription admission requires its owned recipe");
+    auto access=take(lease.sourceAccess(true));
+    data_->verify(lease,session,owner,forward,true);
+    const auto intent=parse(std::string(owner),MaximumJournal);
+    require(text(intent.find("plan"))==data_->recipe,ErrorCode::Conflict,
+        "Existing subscription admission requires its exact owner recipe");
+    publishFixedSubscriptionState(lease,lease.directoryHandle(),"downloads.config",
+        data_->inputs.at(data_->profile/"downloads.config.bak"),{change->before,change->before,change->after},
+        forward?2U:0U,owner,observer);
+    data_->verify(lease,session,owner,forward,true);
+    return {};
+  }catch(const Failure& error){return std::unexpected(error.error);}
+  catch(...){return std::unexpected(Error{ErrorCode::Conflict,"Existing subscription admission publication needs review"});}
 }
 
 

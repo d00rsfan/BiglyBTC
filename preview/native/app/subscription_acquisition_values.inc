@@ -84,6 +84,27 @@ FrozenPreparation frozenPreparation(const core::Node& source,
       !index->rows[position].issue&&hash.bytes().size()==20,storage::ErrorCode::Conflict,"Acquisition association source invalid");
   const auto& row=index->source->find("subs")->children[position];
   auto tag=resolveSubscriptionTag(source,row,hash);
+  std::optional<storage::SubscriptionTagActions> tagActions;
+  if(tag&&!tag->alreadyMember){
+    const auto* record=tag->before.source->find("3")->find(std::to_string(tag->id));
+    require(record,storage::ErrorCode::Conflict,"Subscription tag record is not canonical");
+    const auto actions=core::tags::assignment::readSaved(*record,3);
+    require(actions.lifecycleOnly(),storage::ErrorCode::Unsupported,"Subscription tag requires other assignment effects");
+    if(actions.enabled){
+      bool pauseFresh=false;
+      const auto* roots=source.find("roots");
+      require(roots&&roots->type==core::Node::Type::Dictionary,storage::ErrorCode::Conflict,"Subscription settings witness is missing");
+      const auto* settings=roots->find("biglybt.config");
+      if(settings&&settings->type==core::Node::Type::Dictionary){
+        const auto config=document(field(*settings,"bytes"),4*1024*1024);
+        if(const auto* pause=config.find("Default Start Torrents Stopped Auto Pause")){
+          require(pause->type==core::Node::Type::Integer,storage::ErrorCode::InvalidFormat,"Invalid default pause for subscription tag actions");
+          pauseFresh=pause->integer!=0;
+        }
+      }
+      tagActions=storage::SubscriptionTagActions{actions.enabled,pauseFresh};
+    }
+  }
   auto values=search::detail::parseSubscriptionAssociations(index->source->originalBytes().substr(row.begin,row.end-row.begin));
   require(bool(values),storage::ErrorCode::InvalidFormat,"Acquisition association values malformed");
   search::detail::SubscriptionAssociationHash actual{};
@@ -111,5 +132,5 @@ FrozenPreparation frozenPreparation(const core::Node& source,
         present(primary)?field(*primary,"bytes"):std::string("de")});
   }
   return {{selected.subscription.shortId,capacity!=search::detail::SubscriptionAssociationCapacity::AlreadyPresent,
-      std::move(counts),metadata.downloadNetwork,std::move(category)},std::move(tag)};
+      std::move(counts),metadata.downloadNetwork,std::move(category),tagActions},std::move(tag)};
 }

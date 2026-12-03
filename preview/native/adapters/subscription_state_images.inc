@@ -11,6 +11,9 @@ std::string fixedPreparationBytes(const FixedSubscriptionDownloadPreparation& va
   if(value.network==SubscriptionDownloadNetwork::Public){fields["explicitPublicNetwork"]="i1e";}
   if(value.network==SubscriptionDownloadNetwork::I2p){fields["explicitI2pNetwork"]="i1e";}
   if(value.category){fields["category"]="d"+b("definitions")+b(value.category->definitions)+b("name")+b(value.category->name)+'e';}
+  if(value.tagActions){
+    fields["tagActions"]="d"+b("enabled")+i(value.tagActions->enabled)+b("pauseFresh")+i(value.tagActions->pauseFresh?1:0)+'e';
+  }
   if(value.rawCounts.seeds){fields["seeds"]=i(*value.rawCounts.seeds);}if(value.rawCounts.peers){fields["peers"]=i(*value.rawCounts.peers);}std::string out="d";for(const auto& [key,encoded]:fields){out+=b(key)+encoded;}return out+'e';
 }
 FixedSubscriptionDownloadPreparation fixedPreparationValue(const Node& node){
@@ -20,7 +23,8 @@ FixedSubscriptionDownloadPreparation fixedPreparationValue(const Node& node){
   require(!publicNetwork||!privateNetwork,ErrorCode::InvalidFormat,"Multiple fixed subscription download networks");
   const auto* network=publicNetwork?publicNetwork:privateNetwork;
   const auto* category=node.find("category");
-  require(sid&&sid->type==Node::Type::Bytes&&sid->bytes.size()==10&&changed&&changed->type==Node::Type::Integer&&(changed->integer==0||changed->integer==1)&&node.children.size()==4U+(seeds?2U:0U)+(peers?2U:0U)+(network?2U:0U)+(category?2U:0U),ErrorCode::InvalidFormat,"Unknown fixed subscription recipe field");
+  const auto* actions=node.find("tagActions");
+  require(sid&&sid->type==Node::Type::Bytes&&sid->bytes.size()==10&&changed&&changed->type==Node::Type::Integer&&(changed->integer==0||changed->integer==1)&&node.children.size()==4U+(seeds?2U:0U)+(peers?2U:0U)+(network?2U:0U)+(category?2U:0U)+(actions?2U:0U),ErrorCode::InvalidFormat,"Unknown fixed subscription recipe field");
   require(!network||(network->type==Node::Type::Integer&&network->integer==1),
       ErrorCode::InvalidFormat,"Invalid explicit network in subscription recipe");
   FixedSubscriptionDownloadPreparation out;out.rawShortId=std::string(sid->bytes);out.newAssociation=changed->integer==1;if(seeds){require(seeds->type==Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid fixed subscription seeds");out.rawCounts.seeds=seeds->integer;}if(peers){require(peers->type==Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid fixed subscription peers");out.rawCounts.peers=peers->integer;}
@@ -35,6 +39,15 @@ FixedSubscriptionDownloadPreparation fixedPreparationValue(const Node& node){
         ErrorCode::InvalidFormat,"Subscription category recipe exceeds bounds");
     out.category=SubscriptionCategoryPreparation{std::string(name->bytes),std::string(definitions->bytes)};
   }
+  if(actions){
+    const auto* enabled=actions->find("enabled"),*pause=actions->find("pauseFresh");
+    require(actions->type==Node::Type::Dictionary&&actions->children.size()==4U
+        &&enabled&&enabled->type==Node::Type::Integer&&enabled->integer>0
+        &&(static_cast<std::uint64_t>(enabled->integer)&~std::uint64_t{core::tags::assignment::LifecycleMask})==0
+        &&pause&&pause->type==Node::Type::Integer&&(pause->integer==0||pause->integer==1),
+        ErrorCode::InvalidFormat,"Invalid fixed subscription tag actions");
+    out.tagActions=SubscriptionTagActions{static_cast<std::uint32_t>(enabled->integer),pause->integer==1};
+  }
   return out;
 }
 constexpr std::string_view StoppedI2pSubscriptionSchema="BiglyBTC.StoppedI2pSubscriptionIntake.V1";
@@ -42,6 +55,71 @@ std::string fixedFreshRecipe(std::string_view journal,const FixedSubscriptionDow
   const auto schema=value.network==SubscriptionDownloadNetwork::I2p?StoppedI2pSubscriptionSchema:std::string_view("BiglyBTC.StoppedPublicSubscriptionIntake.V2");
   return "d"+b("journal")+b(journal)+b("preparation")+fixedPreparationBytes(value)+b("schema")+b(schema)+'e';
 }
+
+SubscriptionAdmission subscriptionAdmission(const FixedSubscriptionDownloadPreparation* fixed,
+    const search::detail::SubscriptionAutomaticGeometry* automatic,bool fresh){
+  using State=core::StartupState;
+  if(!fixed||!fixed->tagActions){
+    return {automatic&&automatic->queued?State::Queued:State::Stopped,false,automatic&&automatic->paused};
+  }
+  using namespace core::tags::assignment;
+  const auto actions=*fixed->tagActions;
+  const bool restart=automatic&&automatic->autoStart;
+  detail::ArchiveTagLifecycle lifecycle{restart?State::Waiting:State::Stopped,false,
+      fresh&&!restart&&actions.pauseFresh?std::optional{false}:std::nullopt};
+  // The will-be-added hook sees Stopped. Then the scheduler's explicit
+  // restart and the already-dispatched tag actions determine the saved intent.
+  // Resolve the asynchronous actions after restart to give one replayable order.
+  const auto planned=plan(actions.enabled,70,false,false);
+  require(planned.has_value(),ErrorCode::Unsupported,"Unsupported subscription tag lifecycle");
+  for(auto task:planned->tasks()){
+    const auto effects=resolve(task,actions.enabled);
+    require(effects.has_value(),ErrorCode::Unsupported,"Unsupported subscription tag action");
+    for(auto effect:effects->effects()){lifecycle.apply(effect);}
+  }
+  return {lifecycle.startup,lifecycle.forceStart,lifecycle.pausedForceStart.has_value()};
+}
+
+std::string subscriptionAdmissionInventory(std::string_view inventory,const core::TorrentHash& target,
+    const SubscriptionAdmission& desired){
+  using State=core::StartupState;
+  if(desired.startup==State::Stopped&&!desired.force&&!desired.paused){return std::string(inventory);}
+  auto source=parse(std::string(inventory),MaximumInventory);
+  const auto library=core::readLibrary(source);
+  require(library&&library->issues.empty(),ErrorCode::InvalidFormat,"Subscription admission inventory is malformed");
+  const core::SavedDownload* selected=nullptr;
+  for(const auto& row:library->downloads){
+    if(row.hash!=target){continue;}
+    require(!selected,ErrorCode::Conflict,"Subscription admission target is not unique");selected=&row;
+  }
+  require(selected&&selected->persistent&&selected->startup==State::Stopped&&selected->originalState==70
+      &&!selected->forceStart,ErrorCode::Conflict,"Subscription admission needs its genuine stopped row");
+  require(std::ranges::none_of(library->paused,[&](const auto& pause){return pause.hash==target;}),
+      ErrorCode::Conflict,"Subscription admission cannot replace a saved pause");
+  const auto* rows=source.find("downloads");
+  const Node& row=library->legacyMap?source.root().children.at(selected->sourceIndex*2+1):rows->children.at(selected->sourceIndex);
+  auto changed=parse(raw(source,row));
+  take(detail::writeArchiveTagLifecycle(changed,*selected,{desired.startup,desired.force,std::nullopt}));
+  if(library->legacyMap){put(source,source.root().children.at(selected->sourceIndex*2).bytes,changed.serialize());}
+  else{
+    require(rows&&rows->type==Node::Type::List,ErrorCode::InvalidFormat,"Subscription admission rows are missing");
+    std::string list="l";
+    for(std::size_t n=0;n<rows->children.size();++n){list+=n==selected->sourceIndex?changed.serialize():raw(source,rows->children[n]);}
+    put(source,"downloads",list+'e');
+  }
+  if(desired.paused){take(detail::writeArchiveTagPause(source,target,false));}
+  const auto encoded=source.serialize();
+  const auto checked=core::readLibrary(parse(encoded,MaximumInventory));
+  require(checked&&checked->issues.empty(),ErrorCode::InvalidFormat,"Cannot recheck subscription admission inventory");
+  const auto found=std::ranges::find_if(checked->downloads,[&](const auto& value){return value.hash==target;});
+  require(found!=checked->downloads.end()&&found->startup==desired.startup&&found->forceStart==desired.force,
+      ErrorCode::Conflict,"Subscription admission derivative failed validation");
+  const auto pause=std::ranges::find_if(checked->paused,[&](const auto& value){return value.hash==target;});
+  require((pause!=checked->paused.end())==desired.paused&&checked->paused.size()==library->paused.size()+(desired.paused?1U:0U)
+      &&(!desired.paused||(!pause->forceStart&&pause->owner==1)),ErrorCode::Conflict,"Subscription admission pause failed validation");
+  return encoded;
+}
+
 struct SubscriptionStateImages {
   std::string base,prepared,associated;
   std::optional<std::string> createdCategoryDefinitions;
