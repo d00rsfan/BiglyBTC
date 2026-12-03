@@ -5,6 +5,7 @@
 #include <biglybtc/download_state_tags.hpp>
 #include <biglybtc/stock_tag_names.hpp>
 #include <biglybtc/tag_named_metrics.hpp>
+#include <biglybtc/torrent_intake_options.hpp>
 #include <QByteArray>
 #include <bit>
 #include <charconv>
@@ -114,6 +115,11 @@ void original(c::Facts& out,const core::Document& document){
     put(out,"predicate.isprivate",priv);
   }
   const auto* attributes=document.find("attributes");
+  if(const auto flags=core::originalDownloadFlags(attributes)){
+    put(out,"predicate.ismagnet",(*flags&core::OriginalMetadataDownloadFlag)!=0);
+    put(out,"predicate.islownoise",(*flags&core::OriginalLowNoiseDownloadFlag)!=0);
+    put(out,"predicate.issequential",(*flags&core::OriginalSequentialDownloadFlag)!=0);
+  }
   if(!attributes||attributes->type!=core::Node::Type::Dictionary){return;}
   const auto* networks=attributes->find("networks");
   if(!networks||networks->type!=core::Node::Type::List||networks->children.size()>3){return;}

@@ -529,6 +529,8 @@ private slots:
     rule(7,"unknownFunction()","",true);rule(8,"true","",false);
     definitions["3"]["8"]["c"]["unimplemented.action"]=1;
     rule(9,"true","",false);definitions["3"]["9"]["c"]["pp.enabled.constraint"]=0;
+    rule(10,"isLowNoise() && isSequential() && !isMagnet()","",false);
+    rule(11,"isMagnet()","",true);
     definitions["3"]["c"]["opaque"]=std::string("\0\xffT",3);
     definitions["unknown-root"]=std::string("\0\xffR",3);
     test::write(tagPath,QByteArray::fromStdString(test::encoded(definitions)));
@@ -537,6 +539,12 @@ private slots:
     auto row=core::Document::parse(inventory->originalBytes().substr(first->begin,first->end-first->begin));QVERIFY(row);
     QVERIFY(row->setInteger("state",70));QVERIFY(inventory->replaceValue("downloads","l"+row->serialize()+"e"));
     const auto originalInventory=QByteArray::fromStdString(inventory->serialize());test::write(fixture.profile+"/downloads.config",originalInventory);
+    auto state=core::Document::parse(test::read(fixture.stateFile).toStdString());QVERIFY(state);
+    const auto* attributes=state->find("attributes");QVERIFY(attributes);
+    auto flags=core::Document::parse(state->originalBytes().substr(attributes->begin,attributes->end-attributes->begin));
+    QVERIFY(flags&&flags->replaceValue("flags","i8208e"));
+    QVERIFY(state->replaceValue("attributes",flags->serialize()));
+    test::write(fixture.stateFile,QByteArray::fromStdString(state->serialize()));
     const auto originalState=test::read(fixture.stateFile),originalPayload=test::read(fixture.payload+"/sample.bin");
     libtorrent::entry settings(libtorrent::entry::dictionary_type{});settings["Bind IP"]="127.0.0.1";settings["Enforce Bind IP"]=1;
     settings["TCP.Listen.Port"]=6881;settings["UDP.Listen.Port"]=6881;settings["IPV6 Enable Support"]=0;
@@ -556,6 +564,8 @@ private slots:
     QTRY_COMPARE_WITH_TIMEOUT(count(2),std::size_t{0},10000);
     QCOMPARE(count(3),std::size_t{1});QCOMPARE(count(4),std::size_t{0});QCOMPARE(count(5),std::size_t{1});
     QCOMPARE(count(6),std::size_t{0});QCOMPARE(count(7),std::size_t{1});QCOMPARE(count(8),std::size_t{0});QCOMPARE(count(9),std::size_t{0});
+    QTRY_COMPARE_WITH_TIMEOUT(count(10),std::size_t{1},10000);
+    QTRY_COMPARE_WITH_TIMEOUT(count(11),std::size_t{0},10000);
     QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.count(),1,15000);
     QVERIFY(closed.last()[1].toBool()&&closed.last()[2].toBool());
     const auto saved=core::readSavedDownloadTags(test::read(tagPath).toStdString());QVERIFY(saved);

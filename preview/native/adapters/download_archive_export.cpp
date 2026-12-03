@@ -151,8 +151,7 @@ std::expected<DownloadArchiveExportRecord, Error> prepareArchiveExportRecord(con
   if (!validated) { return std::unexpected(validated.error()); }
   const auto& attributes = field(document.root(), "attributes", Node::Type::Dictionary);
   const auto flags = core::originalDownloadFlags(&attributes);
-  // Download.FLAG_LOW_NOISE and Download.FLAG_METADATA_DOWNLOAD.
-  constexpr auto archiveExcludedFlags = 0x10 | 0x200;
+  constexpr auto archiveExcludedFlags = core::OriginalLowNoiseDownloadFlag | core::OriginalMetadataDownloadFlag;
   require(flags && (*flags & archiveExcludedFlags) == 0, ErrorCode::Conflict, "This saved download cannot be archived");
   const auto layout = take(readOriginalLayout(lease, document));
   const auto mapping = take(resolveOriginalSaveRoot(*selected, layout));

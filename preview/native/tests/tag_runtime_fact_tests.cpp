@@ -167,6 +167,29 @@ void queueRatioAndSourceState(){
   missing(*out,s.stamp,u"shareratio>0");
   s.input.queue->rows[0].binding.admission=92;check(!a::captureConstraintFacts(s.stamp,s.input),"Stale queue row accepted");
 }
+void savedDownloadFlags(){
+  Source source;
+  const auto capture=[&](std::string_view bytes){
+    auto state=biglybtc::core::Document::parse(std::string(bytes));
+    check(bool(state),"Read the original download flags fixture");
+    source.input.original=a::ConstraintOriginalState{source.stamp,std::move(*state)};
+    auto facts=a::captureConstraintFacts(source.stamp,source.input);
+    check(bool(facts),"Read the original download flags from the current target");
+    return std::move(*facts);
+  };
+  auto facts=capture("d10:attributesdee");
+  yes(facts,source.stamp,u"!isMagnet() && !isLowNoise() && !isSequential()");
+  facts=capture("d10:attributesd5:flagsi512eee");
+  yes(facts,source.stamp,u"isMagnet() && !isLowNoise() && !isSequential()");
+  facts=capture("d10:attributesd5:flagsi8208eee");
+  yes(facts,source.stamp,u"!isMagnet() && isLowNoise() && isSequential()");
+  facts=capture("d10:attributesd5:flagsi-1eee");
+  yes(facts,source.stamp,u"isMagnet() && isLowNoise() && isSequential()");
+  facts=capture("d10:attributesd5:flags1:0ee");
+  for(const auto* rule:{u"isMagnet()",u"isLowNoise()",u"isSequential()"}){
+    missing(facts,source.stamp,rule);
+  }
+}
 void inactiveCachedDndAndPrivateOwner(){
   Source s;s.stamp.binding.providerAdmission=0;s.stamp.binding.providerGeneration=0;s.input.stamp=s.stamp;s.input.managed.reset();
   auto& row=s.library->items[0];row.providerAdmission=0;row.providerGeneration=0;row.sent=70;
@@ -315,6 +338,6 @@ void actualManualTagWitnessesAgeAndStaleSources(){
 }
 } // namespace
 int main(){
-  try{stockTagNamesRequireExplicitOriginalLocaleWithoutManagedProvider();actualSavedSwarmTagsNeverConferDownloadOrPeerMembership();canonicalIdentitiesAndMissingProviders();identitiesAndOwningSnapshots();lastActiveUsesCurrentProviderOrSavedOriginalState();originalPercentAndUnavailableRates();queueRatioAndSourceState();inactiveCachedDndAndPrivateOwner();actualManualTagWitnessesAgeAndStaleSources();}
+  try{stockTagNamesRequireExplicitOriginalLocaleWithoutManagedProvider();actualSavedSwarmTagsNeverConferDownloadOrPeerMembership();canonicalIdentitiesAndMissingProviders();identitiesAndOwningSnapshots();lastActiveUsesCurrentProviderOrSavedOriginalState();originalPercentAndUnavailableRates();queueRatioAndSourceState();savedDownloadFlags();inactiveCachedDndAndPrivateOwner();actualManualTagWitnessesAgeAndStaleSources();}
   catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}std::cout<<"PASS source-bound tag facts including runtime registry reuse, aliases, immutable plans and Swarm metadata\n";return 0;
 }
