@@ -14,6 +14,8 @@ std::string fixedPreparationBytes(const FixedSubscriptionDownloadPreparation& va
   if(value.tagActions){
     fields["tagActions"]="d"+b("enabled")+i(value.tagActions->enabled)+b("pauseFresh")+i(value.tagActions->pauseFresh?1:0)+'e';
   }
+  if(value.stoppedForPreparation){fields["stoppedForPreparation"]=i(*value.stoppedForPreparation?1:0);}
+  if(value.manualAutoPause){fields["manualAutoPause"]=i(*value.manualAutoPause?1:0);}
   if(value.rawCounts.seeds){fields["seeds"]=i(*value.rawCounts.seeds);}if(value.rawCounts.peers){fields["peers"]=i(*value.rawCounts.peers);}std::string out="d";for(const auto& [key,encoded]:fields){out+=b(key)+encoded;}return out+'e';
 }
 FixedSubscriptionDownloadPreparation fixedPreparationValue(const Node& node){
@@ -24,7 +26,9 @@ FixedSubscriptionDownloadPreparation fixedPreparationValue(const Node& node){
   const auto* network=publicNetwork?publicNetwork:privateNetwork;
   const auto* category=node.find("category");
   const auto* actions=node.find("tagActions");
-  require(sid&&sid->type==Node::Type::Bytes&&sid->bytes.size()==10&&changed&&changed->type==Node::Type::Integer&&(changed->integer==0||changed->integer==1)&&node.children.size()==4U+(seeds?2U:0U)+(peers?2U:0U)+(network?2U:0U)+(category?2U:0U)+(actions?2U:0U),ErrorCode::InvalidFormat,"Unknown fixed subscription recipe field");
+  const auto* stoppedForPreparation=node.find("stoppedForPreparation");
+  const auto* manualAutoPause=node.find("manualAutoPause");
+  require(sid&&sid->type==Node::Type::Bytes&&sid->bytes.size()==10&&changed&&changed->type==Node::Type::Integer&&(changed->integer==0||changed->integer==1)&&node.children.size()==4U+(seeds?2U:0U)+(peers?2U:0U)+(network?2U:0U)+(category?2U:0U)+(actions?2U:0U)+(stoppedForPreparation?2U:0U)+(manualAutoPause?2U:0U),ErrorCode::InvalidFormat,"Unknown fixed subscription recipe field");
   require(!network||(network->type==Node::Type::Integer&&network->integer==1),
       ErrorCode::InvalidFormat,"Invalid explicit network in subscription recipe");
   FixedSubscriptionDownloadPreparation out;out.rawShortId=std::string(sid->bytes);out.newAssociation=changed->integer==1;if(seeds){require(seeds->type==Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid fixed subscription seeds");out.rawCounts.seeds=seeds->integer;}if(peers){require(peers->type==Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid fixed subscription peers");out.rawCounts.peers=peers->integer;}
@@ -48,6 +52,18 @@ FixedSubscriptionDownloadPreparation fixedPreparationValue(const Node& node){
         ErrorCode::InvalidFormat,"Invalid fixed subscription tag actions");
     out.tagActions=SubscriptionTagActions{static_cast<std::uint32_t>(enabled->integer),pause->integer==1};
   }
+  if(stoppedForPreparation){
+    require(stoppedForPreparation->type==Node::Type::Integer
+        &&(stoppedForPreparation->integer==0||stoppedForPreparation->integer==1),
+        ErrorCode::InvalidFormat,"Invalid stopped preparation flag in subscription recipe");
+    out.stoppedForPreparation=stoppedForPreparation->integer==1;
+  }
+  if(manualAutoPause){
+    require(!stoppedForPreparation&&manualAutoPause->type==Node::Type::Integer
+        &&(manualAutoPause->integer==0||manualAutoPause->integer==1),
+        ErrorCode::InvalidFormat,"Invalid manual pause in subscription recipe");
+    out.manualAutoPause=manualAutoPause->integer==1;
+  }
   return out;
 }
 constexpr std::string_view StoppedI2pSubscriptionSchema="BiglyBTC.StoppedI2pSubscriptionIntake.V1";
@@ -59,12 +75,16 @@ std::string fixedFreshRecipe(std::string_view journal,const FixedSubscriptionDow
 SubscriptionAdmission subscriptionAdmission(const FixedSubscriptionDownloadPreparation* fixed,
     const search::detail::SubscriptionAutomaticGeometry* automatic,bool fresh){
   using State=core::StartupState;
+  const bool restart=automatic&&automatic->autoStart&&fixed
+      &&fixed->stoppedForPreparation.value_or(fresh&&fixed->tagActions.has_value());
   if(!fixed||!fixed->tagActions){
-    return {automatic&&automatic->queued?State::Queued:State::Stopped,false,automatic&&automatic->paused};
+    if(restart){return {State::Waiting,false,false};}
+    if(!fresh){return {};}
+    if(automatic){return {automatic->queued?State::Queued:State::Stopped,false,automatic->paused};}
+    return {State::Stopped,false,fixed&&fixed->manualAutoPause.value_or(false)};
   }
   using namespace core::tags::assignment;
   const auto actions=*fixed->tagActions;
-  const bool restart=automatic&&automatic->autoStart;
   detail::ArchiveTagLifecycle lifecycle{restart?State::Waiting:State::Stopped,false,
       fresh&&!restart&&actions.pauseFresh?std::optional{false}:std::nullopt};
   // The will-be-added hook sees Stopped. Then the scheduler's explicit

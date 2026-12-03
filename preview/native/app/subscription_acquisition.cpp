@@ -276,20 +276,23 @@ struct SavedSubscriptionAcquisition::Impl {
           storage::ErrorCode::Conflict,"Fixed preparation does not match its storage base");
       auto rows=search::parseSubscriptionResults(field(frozen,"results"));require(rows.has_value(),storage::ErrorCode::InvalidFormat,"Frozen subscription results malformed");const auto row=std::ranges::find(rows->rows,selected.resultKey,&search::SubscriptionResultValue::key);require(row!=rows->rows.end()&&!row->read&&!row->deleted,storage::ErrorCode::Conflict,"Frozen selected result is not unread/live");
       auto raw=search::SavedSubscriptionResultSnapshot::frozenRawScrapeCounts(row->json);require(raw.has_value(),storage::ErrorCode::InvalidFormat,"Frozen saved raw scrape counts malformed");
+      const auto* preparation=plan?plan->fixedPreparation():existing->fixedPreparation();
+      require(preparation,storage::ErrorCode::Conflict,"Storage recipe has no fixed preparation");
+      const bool currentAdmissionPolicy=preparation->manualAutoPause.has_value()||preparation->stoppedForPreparation.has_value();
       auto [fixed,resolvedTag]=frozenPreparation(frozen,selected,target(),
           automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
-          std::move(*raw));
+          std::move(*raw),currentAdmissionPolicy);
       require(!resolvedTag||!resolvedTag->alreadyMember||existing,storage::ErrorCode::Conflict,
           "A saved subscription tag member has no existing download");
       if(resolvedTag&&!resolvedTag->alreadyMember&&!intent->stopped&&!intent->done){
         const auto seconds=intent->when?*intent->when/1000:1;
         take(storage::ManualTagStore::planSubscriptionMembership(resolvedTag->before,{resolvedTag->id,target(),seconds}));
       }
-      const auto* preparation=plan?plan->fixedPreparation():existing->fixedPreparation();
-      require(preparation&&preparation->rawShortId==fixed.rawShortId&&preparation->newAssociation==fixed.newAssociation&&
+      require(preparation->rawShortId==fixed.rawShortId&&preparation->newAssociation==fixed.newAssociation&&
           intent->newAssociation==fixed.newAssociation&&preparation->rawCounts.seeds==fixed.rawCounts.seeds&&
           preparation->rawCounts.peers==fixed.rawCounts.peers&&preparation->network==fixed.network&&
-          preparation->category==fixed.category&&preparation->tagActions==fixed.tagActions,
+          preparation->category==fixed.category&&preparation->tagActions==fixed.tagActions&&
+          preparation->manualAutoPause==fixed.manualAutoPause&&preparation->stoppedForPreparation==fixed.stoppedForPreparation,
           storage::ErrorCode::Conflict,"Storage recipe differs from the frozen subscription result and policy");
       tag=std::move(resolvedTag);
     }
@@ -554,7 +557,7 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   require(bool(frozen),storage::ErrorCode::Conflict,"Source changed before fixed preparation");impl_->preparedSource=std::move(*frozen);auto before=document(impl_->preparedSource);
   auto [fixed,tag]=frozenPreparation(before.root(),impl_->selected,metadata.hash(),
       impl_->automatic?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
-      impl_->source->description().result.rawScrapeCounts);
+      impl_->source->description().result.rawScrapeCounts,true);
   const bool privateNetwork=fixed.network==search::detail::SubscriptionDownloadNetwork::I2p;
   require(privateNetwork==impl_->source->description().i2pProxy.has_value(),storage::ErrorCode::Conflict,
       "Subscription torrent network differs from the held metadata route");

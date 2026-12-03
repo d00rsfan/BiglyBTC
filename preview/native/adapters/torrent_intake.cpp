@@ -1299,7 +1299,7 @@ struct PreparedStoppedSubscriptionIntake::Data {
       auto images=fixedSubscriptionStateImages(plan.state,*preparation,true);require(images.prepared==plan.state,ErrorCode::Conflict,"Fresh S0 cache preparation changed");associationState=std::move(images.associated);createdCategoryDefinitions=std::move(images.createdCategoryDefinitions);frozen=fixedFreshRecipe(journal,*preparation);
     }
     admission=subscriptionAdmission(preparation?&*preparation:nullptr,automatic?&automatic->geometry:nullptr,true);
-    if(automatic||(preparation&&preparation->tagActions)){
+    if(automatic||(preparation&&(preparation->tagActions||preparation->manualAutoPause.value_or(false)))){
       admissionInventory=subscriptionAdmissionInventory(plan.inventory,plan.hash,admission);
     }
     refreshFrozen();
@@ -1648,8 +1648,10 @@ struct ExistingStoppedSubscriptionTarget::Data {
     const auto& inventory=inputs.at(profile/"downloads.config"),&archive=inputs.at(archivePath),&state=inputs.at(statePath);require(inventory&&archive&&state,ErrorCode::InvalidFormat,"Existing-target primary images missing");attributes=subscriptionStateAttributes(state->bytes);
     view.rawInfo=rawInfo;view.inventory=inventory->bytes;view.archive=archive->bytes;view.state=state->bytes;view.attributes=attributes;view.inventoryBackup=viewFile(inputs.at(profile/"downloads.config.bak"));view.archiveBackup=viewFile(inputs.at(withSuffix(archivePath, ".bak")));view.stateBackup=viewFile(inputs.at(withSuffix(statePath, ".bak")));
     view.statePrepared=preparation?std::string_view(states.prepared):view.state;view.stateAfterAssociation=preparation?std::string_view(states.associated):view.state;
-    if(preparation&&preparation->tagActions){
-      admission=subscriptionAdmission(&*preparation,nullptr,false);
+    if(preparation){
+      admission=subscriptionAdmission(&*preparation,automatic?&automatic->geometry:nullptr,false);
+    }
+    if(admission.startup!=core::StartupState::Stopped||admission.force||admission.paused){
       admissionInventory=subscriptionAdmissionInventory(view.inventory,view.hash,admission);
     }
   }

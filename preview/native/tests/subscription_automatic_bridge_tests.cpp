@@ -76,12 +76,12 @@ class SubscriptionAutomaticBridgeTests final:public QObject {
 private slots:
  void changedUnreadEventUsesActualPolicyAndRealAdmission_data(){
   QTest::addColumn<int>("mode");
-  QTest::newRow("effective-queued-real-handle")<<0;QTest::newRow("global-default-stopped")<<1;
+  QTest::newRow("explicit-public-network-restarts-real-handle")<<0;QTest::newRow("global-default-stopped")<<1;
   QTest::newRow("manager-autostart-disabled")<<2;QTest::newRow("payload-below-minimum")<<3;
   QTest::newRow("stopped-with-global-general-pause")<<4;QTest::newRow("queued-ignores-global-auto-pause")<<5;
   QTest::newRow("hash-single-file")<<6;QTest::newRow("hash-multifile-inner-root")<<7;QTest::newRow("hash-single-existing-container")<<8;QTest::newRow("exact-preexisting-named-file-preserved")<<9;
-  QTest::newRow("missing-subscription-tag")<<10;
-  QTest::newRow("queued-with-subscription-tag-rate")<<11;
+  QTest::newRow("missing-subscription-tag-still-restarts")<<10;
+  QTest::newRow("restart-with-subscription-tag-rate")<<11;
   QTest::newRow("tag-start-with-auto-start-disabled")<<12;
   QTest::newRow("tag-resume-with-auto-pause")<<13;
   QTest::newRow("force-tag-with-pause-and-auto-start-disabled")<<14;
@@ -90,7 +90,7 @@ private slots:
  }
  void changedUnreadEventUsesActualPolicyAndRealAdmission(){
   QFETCH(int,mode);a::w::Server server;server.body=a::metainfo(mode==7);a::f::Profile area(server.url(),nullptr,true);
-  a::Policy policy;policy.defaultStopped=mode==1||mode==4;policy.start=mode!=2;policy.minMiB=mode==3?1:0;policy.autoPause=mode==4||mode==5;policy.hashNames=mode>=6&&mode<=8;
+  a::Policy policy;policy.defaultStopped=mode==0||mode==1||mode==4||mode==10;policy.start=mode!=2;policy.minMiB=mode==3?1:0;policy.autoPause=mode==0||mode==4||mode==5||mode==10;policy.hashNames=mode>=6&&mode<=8;
   if(mode>=12){policy.start=mode==15;policy.defaultStopped=mode==13||mode==15;policy.autoPause=policy.defaultStopped;}
   if(mode==0){policy.network="Public";}
   const auto paths=a::prepare(area,server.url("/owned.torrent"),policy);const auto signedBody=a::bytes(area.bodyPath);
@@ -110,8 +110,8 @@ private slots:
   QVERIFY(bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);QCOMPARE(made.load(),0);
   QVERIFY(bridge.subscriptionCatalog({sessions.front().front().toULongLong(),1,1}));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty(),10000);QCOMPARE(made.load(),0);
   QVERIFY(bridge.subscriptionCommand(a::command(catalogs)));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!packets.empty(),10000);
-  const bool queued=mode==12||mode==13||(policy.start&&!policy.defaultStopped&&!policy.minMiB);
-  const bool waiting=mode==14||mode==15;
+  const bool waiting=mode==0||mode==10||mode==11||mode==14||mode==15;
+  const bool queued=mode==12||mode==13||(!waiting&&policy.start&&!policy.defaultStopped&&!policy.minMiB);
   QTRY_VERIFY2_WITH_TIMEOUT(automaticTerminal(notices),qPrintable(a::diagnostic(notices,made.load())),20000);QVERIFY2(a::notice(notices,queued?QString("added to the download queue"):waiting?QString("start requested"):QString("saved stopped")),qPrintable(a::diagnostic(notices,made.load())));
   QCOMPARE(made.load(),1);QCOMPARE(server.requests.size(),qsizetype{1});QVERIFY(server.requests.front().startsWith("GET /owned.torrent HTTP/1.1\r\n"));
   const auto inventory=a::library(area);QCOMPARE(inventory.downloads.size(),std::size_t{1});const auto& row=inventory.downloads.front();QVERIFY(row.hash&&row.persistent&&row.saveFile);
@@ -131,7 +131,7 @@ private slots:
   const auto* flags=state->find("attributes")->find("flags");
   QCOMPARE(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0,!policy.network.isEmpty());
   QTRY_VERIFY_WITH_TIMEOUT(a::oneSnapshot(snapshots),10000);const auto snapshot=qvariant_cast<ui::Presentation>(snapshots.last()[0]);QVERIFY(snapshot&&snapshot->items.size()==1);
-  if(queued){const auto mask=snapshot->items.front().actionMask;QVERIFY((mask&(1U<<static_cast<unsigned>(core::DownloadAction::Stop)))!=0);QVERIFY((mask&(1U<<static_cast<unsigned>(core::DownloadAction::Start)))==0);QVERIFY(snapshot->items.front().state!="Error");}
+  if(queued||waiting){const auto mask=snapshot->items.front().actionMask;QVERIFY((mask&(1U<<static_cast<unsigned>(core::DownloadAction::Stop)))!=0);QVERIFY((mask&(1U<<static_cast<unsigned>(core::DownloadAction::Start)))==0);QVERIFY(snapshot->items.front().state!="Error");}
   QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));QVERIFY(server.failure.isEmpty());
  }
  void automaticI2pIntakeKeepsTheSavedStartPolicy_data(){
@@ -139,12 +139,12 @@ private slots:
   QTest::addColumn<bool>("privateOwner");
   QTest::addColumn<bool>("mixedNeighbor");
   QTest::addColumn<bool>("tagged");
-  QTest::newRow("queued-pending-private-owner")<<true<<false<<false<<false;
+  QTest::newRow("restart-pending-private-owner")<<true<<false<<false<<false;
   QTest::newRow("saved-stopped")<<false<<false<<false<<false;
 #if BIGLYBTC_HOST_I2P_OWNER
-  QTest::newRow("queued-with-private-owner")<<true<<true<<false<<false;
+  QTest::newRow("restart-with-private-owner")<<true<<true<<false<<false;
   QTest::newRow("stopped-with-private-owner")<<false<<true<<false<<false;
-  QTest::newRow("queued-with-mixed-owner")<<true<<true<<true<<false;
+  QTest::newRow("restart-with-mixed-owner")<<true<<true<<true<<false;
   QTest::newRow("stopped-with-mixed-owner")<<false<<true<<true<<false;
   QTest::newRow("tagged-with-private-owner")<<true<<true<<false<<true;
   QTest::newRow("tagged-with-mixed-owner")<<true<<true<<true<<true;
@@ -162,6 +162,7 @@ private slots:
   a::w::configureI2pProxy(area.path,proxy.serverPort());
   const auto url="http://files.i2p:"+std::to_string(proxy.serverPort())+"/owned.torrent";
   a::Policy policy;policy.start=start;policy.network="I2P";
+  policy.defaultStopped=start;policy.autoPause=start;
   const auto paths=a::prepare(area,url,policy);
   const bool createCategory=mixedNeighbor&&start;
   if(createCategory){a::f::configureCategory(area);}
@@ -243,7 +244,7 @@ private slots:
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!packets.empty(),10000);
   QTRY_VERIFY2_WITH_TIMEOUT(automaticTerminal(notices),qPrintable(a::diagnostic(notices,0)),20000);
   const auto expectedNotice=start
-      ?(privateOwner?"added to the download queue":"saved queued; engine admission was deferred")
+      ?(tagged?"added to the download queue":privateOwner?"start requested":"saved for start; engine admission was deferred")
       :"saved stopped";
   QVERIFY2(a::notice(notices,QLatin1String(expectedNotice)),qPrintable(a::diagnostic(notices,0)));
   QCOMPARE(proxy.requests.size(),qsizetype{1});
@@ -254,7 +255,8 @@ private slots:
   QVERIFY(added!=inventory.downloads.end());
   const auto& row=*added;
   QVERIFY(row.hash&&row.persistent&&!row.forceStart);
-  QCOMPARE(row.originalState,std::int64_t{start?75:70});
+  QCOMPARE(row.originalState,std::int64_t{start?(tagged?75:0):70});
+  QVERIFY(inventory.paused.empty());
   const auto state=core::Document::parse(a::bytes(area.path+"/active/"+QString::fromStdString(row.hash->hex())+".dat").toStdString());
   QVERIFY(state&&state->find("attributes"));
   const auto* attributes=state->find("attributes");
@@ -319,15 +321,38 @@ private slots:
   QTest::qWait(2300);QCOMPARE(made.load(),1);QCOMPARE(server.requests.size(),qsizetype{1});
   server.release();server.holdBody=false;const auto recoveryNotices=notices.size();QVERIFY(bridge.subscriptionCommand(a::command(catalogs,ui::SubscriptionAction::MarkRead,3)));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(),10000);QVERIFY(bridge.subscriptionCommand(a::command(catalogs,ui::SubscriptionAction::MarkUnread,4)));QTRY_VERIFY2_WITH_TIMEOUT(automaticTerminal(notices,recoveryNotices),qPrintable(a::diagnostic(notices,made.load())),20000);QVERIFY2(a::notice(notices,"added to the download queue"),qPrintable(a::diagnostic(notices,made.load())));QCOMPARE(made.load(),2);a::noPending(area);QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
  }
- void existingAutomaticTargetKeepsActualLocationAndNeverRestarts(){
-  a::w::Server server;server.body=a::metainfo();a::f::Profile area(server.url(),nullptr,true);const auto paths=a::prepare(area,server.url("/owned.torrent"));
+ void existingAutomaticTargetKeepsActualLocationAndUsesRestartPolicy_data(){
+  QTest::addColumn<int>("mode");
+  QTest::newRow("preserves-stopped-without-preparation")<<0;
+  QTest::newRow("restarts-for-explicit-network")<<1;
+  QTest::newRow("restarts-for-rate-tag")<<2;
+  QTest::newRow("restarts-for-stop-tag")<<3;
+ }
+ void existingAutomaticTargetKeepsActualLocationAndUsesRestartPolicy(){
+  QFETCH(int,mode);
+  a::w::Server server;server.body=a::metainfo();a::f::Profile area(server.url(),nullptr,true);
+  a::Policy policy;
+  if(mode==1){policy.network="Public";}
+  const auto paths=a::prepare(area,server.url("/owned.torrent"),policy);
+  if(mode>=2){
+    a::f::configureTag(area,(std::int64_t{3}<<32)|7);
+    a::w::write(area.path+"/tag.config",a::f::subscriptionTagDefinition(mode==2?"d7:rl.downi8192ee":"d4:pp.4i1ee"));
+  }
   const auto retained=area.root.filePath("retained-location");QVERIFY(QDir().mkpath(retained));const auto input=area.root.filePath("genuine-prior.torrent");a::w::write(input,server.body);
   {auto lease=storage::ProfileLease::acquire(area.path.toStdString());QVERIFY(lease);QVERIFY(storage::importTorrent(*lease,input.toStdString(),retained.toStdString(),true));}
   const auto before=a::library(area);QCOMPARE(before.downloads.size(),std::size_t{1});const auto hash=before.downloads.front().hash;QVERIFY(hash);const auto inventory=a::bytes(area.path+"/downloads.config"),archive=a::bytes(QString::fromStdString(before.downloads.front().torrentFile));
   std::atomic<int> made{0};app::SessionBridge bridge(nullptr,{},{},{},{},{},{},{},{},a::factory(area,made));QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),notices(&bridge,&app::SessionBridge::messageReady),snapshots(&bridge,&app::SessionBridge::snapshotReady),closed(&bridge,&app::SessionBridge::sessionClosed);
-  QVERIFY(bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);QVERIFY(bridge.subscriptionCatalog({sessions.front().front().toULongLong(),1,1}));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty(),10000);QVERIFY(bridge.subscriptionCommand(a::command(catalogs)));QTRY_VERIFY2_WITH_TIMEOUT(automaticTerminal(notices),qPrintable(a::diagnostic(notices,made.load())),20000);QVERIFY2(a::notice(notices,"not restarted"),qPrintable(a::diagnostic(notices,made.load())));
-  QCOMPARE(made.load(),1);QCOMPARE(a::bytes(area.path+"/downloads.config"),inventory);QCOMPARE(a::bytes(QString::fromStdString(before.downloads.front().torrentFile)),archive);QCOMPARE(a::bytes(paths.torrents+"/Owned.torrent"),archive);const auto after=a::library(area);QCOMPARE(after.downloads.size(),std::size_t{1});QCOMPARE(QString::fromStdString(after.downloads.front().saveDirectory),retained);QCOMPARE(after.downloads.front().originalState,std::int64_t{70});QVERIFY(after.paused.empty());QVERIFY(!QFile::exists(area.path+"/dlhistorya.config"));
-  QTRY_VERIFY_WITH_TIMEOUT(a::oneSnapshot(snapshots),10000);const auto snapshot=qvariant_cast<ui::Presentation>(snapshots.last()[0]);QVERIFY(snapshot&&snapshot->items.size()==1);QVERIFY((snapshot->items.front().actionMask&(1U<<static_cast<unsigned>(core::DownloadAction::Start)))!=0);QVERIFY((snapshot->items.front().actionMask&(1U<<static_cast<unsigned>(core::DownloadAction::Stop)))==0);a::noPending(area);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);QVERIFY(bridge.subscriptionCatalog({sessions.front().front().toULongLong(),1,1}));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty(),10000);QVERIFY(bridge.subscriptionCommand(a::command(catalogs)));QTRY_VERIFY2_WITH_TIMEOUT(automaticTerminal(notices),qPrintable(a::diagnostic(notices,made.load())),20000);
+  const bool restart=mode!=0;
+  QVERIFY2(a::notice(notices,restart?"start requested":"not restarted"),qPrintable(a::diagnostic(notices,made.load())));
+  QCOMPARE(made.load(),1);
+  if(!restart){QCOMPARE(a::bytes(area.path+"/downloads.config"),inventory);}
+  QCOMPARE(a::bytes(QString::fromStdString(before.downloads.front().torrentFile)),archive);QCOMPARE(a::bytes(paths.torrents+"/Owned.torrent"),archive);const auto after=a::library(area);QCOMPARE(after.downloads.size(),std::size_t{1});QCOMPARE(QString::fromStdString(after.downloads.front().saveDirectory),retained);QCOMPARE(after.downloads.front().originalState,std::int64_t{restart?0:70});QVERIFY(after.paused.empty());QVERIFY(!QFile::exists(area.path+"/dlhistorya.config"));
+  QTRY_VERIFY_WITH_TIMEOUT(a::oneSnapshot(snapshots),10000);const auto snapshot=qvariant_cast<ui::Presentation>(snapshots.last()[0]);QVERIFY(snapshot&&snapshot->items.size()==1);
+  const auto actions=snapshot->items.front().actionMask;
+  QCOMPARE((actions&(1U<<static_cast<unsigned>(core::DownloadAction::Start)))!=0,!restart);
+  QCOMPARE((actions&(1U<<static_cast<unsigned>(core::DownloadAction::Stop)))!=0,restart);
+  a::noPending(area);
   QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
  }
 

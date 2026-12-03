@@ -316,6 +316,9 @@ private slots:
 #ifndef _WIN32
   QTest::newRow("force-tag-retains-existing-inventory-access-mode")<<14;
 #endif
+  QTest::newRow("fresh-manual-pause-without-tag")<<15;
+  QTest::newRow("fresh-manual-pause-with-stop-tag")<<16;
+  QTest::newRow("manual-pause-uses-java-int-width")<<17;
  }
  void subscriptionTagLookupUsesSavedUidAndMembership(){
   QFETCH(int,mode);
@@ -324,13 +327,15 @@ private slots:
   prepare(area,server.url("/owned.torrent"));
   const auto save=destination(area);
   const auto uid=(std::int64_t{mode==5?2:3}<<32)|7;
-  f::configureTag(area,uid);
-  if(mode==4||mode==12){
+  const bool configuredTag=mode!=15&&mode!=17;
+  if(configuredTag){f::configureTag(area,uid);}
+  if(mode==4||mode==12||mode>=15){
     auto lease=storage::ProfileLease::acquire(area.path.toStdString());
     QVERIFY(lease);
     auto settings=storage::ConfigFile::load(*lease,"biglybt.config");
     QVERIFY(settings&&settings->document().replaceValue(
-        mode==4?"tagmanager.enable":"Default Start Torrents Stopped Auto Pause",mode==4?"i0e":"i1e")
+        mode==4?"tagmanager.enable":"Default Start Torrents Stopped Auto Pause",
+        mode==4?"i0e":mode==17?"i4294967296e":"i1e")
         &&settings->save(*lease));
   }
   const auto tagPath=area.path+"/tag.config";
@@ -346,9 +351,9 @@ private slots:
   }
 #endif
   QByteArray tags;
-  if(mode!=0){
+  if(mode!=0&&configuredTag){
     const std::map<int,QByteArray> configured{{9,"d7:pp.1024i1ee"},{10,"d4:pp.2i1ee"},
-        {11,"d4:pp.8i1ee"},{12,"d6:pp.128i1ee"},{13,"d5:pp.64i1ee"},{14,"d4:pp.8i1ee"}};
+        {11,"d4:pp.8i1ee"},{12,"d6:pp.128i1ee"},{13,"d5:pp.64i1ee"},{14,"d4:pp.8i1ee"},{16,"d4:pp.4i1ee"}};
     tags=mode==1?f::dictionary({{"3",f::dictionary({{"8",f::dictionary({{"n",w::b("Feed tag")},{"o","le"}})}})}})
         :f::subscriptionTagDefinition(configured.contains(mode)?configured.at(mode):"d6:rl.fpsi1ee");
     if(mode==2||mode==7){
@@ -409,8 +414,8 @@ private slots:
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&catalogs.size()==1,10000);
   QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));
   QTRY_VERIFY2_WITH_TIMEOUT(terminal(packets),qPrintable(terminalDiagnostic(packets,made.load(),server,notices)),15000);
-  const bool assigned=mode==3||mode==8||mode>=10;
-  const bool accepted=mode<=4||assigned;
+  const bool assigned=mode==3||mode==8||(mode>=10&&configuredTag);
+  const bool accepted=mode<=4||assigned||!configuredTag;
   std::optional<core::TorrentHash> hash;
   QVERIFY2(last(packets)->state==(accepted?ui::SubscriptionState::Ready:ui::SubscriptionState::Rejected),
       qPrintable(terminalDiagnostic(packets,made.load(),server,notices)));
@@ -422,9 +427,15 @@ private slots:
     QVERIFY(library&&library->downloads.size()==1&&library->downloads.front().hash);
     hash=library->downloads.front().hash;
     if(mode>=10){
-      QCOMPARE(library->downloads.front().originalState,std::int64_t{forceTag?0:mode==13?70:75});
+      QCOMPARE(library->downloads.front().originalState,std::int64_t{forceTag?0:(mode==13||mode>=15)?70:75});
       QCOMPARE(library->downloads.front().forceStart,forceTag);
-      QVERIFY(library->paused.empty());
+      const bool expectedPaused=mode==15||mode==16;
+      QCOMPARE(library->paused.size(),std::size_t{expectedPaused?1U:0U});
+      if(expectedPaused){
+        QCOMPARE(library->paused.front().hash,*hash);
+        QVERIFY(!library->paused.front().forceStart);
+        QCOMPARE(library->paused.front().owner,std::int64_t{1});
+      }
     }
   }
 #ifndef _WIN32
@@ -440,7 +451,7 @@ private slots:
   QCOMPARE(results->rows.front().read,accepted);
   if(!accepted||mode==2||mode==8){QCOMPARE(bytes(area.path+"/downloads.config"),before);}
   if(!accepted){QCOMPARE(bytes(area.resultsPath),resultsBefore);}
-  if(mode==0){
+  if(mode==0||!configuredTag){
     QVERIFY(!QFile::exists(tagPath));
     QVERIFY(!QFile::exists(tagPath+".bak"));
   }else if(assigned){

@@ -34,5 +34,8 @@ struct FixedSubscriptionDownloadPreparation {
   std::optional<search::detail::SubscriptionDownloadNetwork> network;
   std::optional<SubscriptionCategoryPreparation> category;
   std::optional<SubscriptionTagActions> tagActions={};
+  // Absent in older automatic recipes, which replay their original decision.
+  std::optional<bool> stoppedForPreparation={};
+  std::optional<bool> manualAutoPause={};
 };
 } // namespace biglybtc::storage

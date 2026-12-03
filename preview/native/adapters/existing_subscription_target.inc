@@ -222,16 +222,15 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
     const ProfileLease& lease,const TorrentIntakeMetadata& metadata,const fs::path& destination,std::uint64_t session,std::string recipe,std::string_view owner){
   try{
     require(session&&metadata.data_&&!recipe.empty()&&recipe.size()<=MaximumJournal,ErrorCode::InvalidFormat,"Existing target recovery inputs are missing or unbounded");auto access=take(lease.sourceAccess());existingReadonlyOwner(lease,owner);
-    const auto wrapper=parse(recipe,MaximumJournal);uniqueKeys(wrapper.root());
-    if(const auto* schema=wrapper.find("schema");schema&&schema->type==Node::Type::Bytes&&schema->bytes=="BiglyBTC.ExistingStoppedSubscriptionTarget.V2"){
-      require(wrapper.root().children.size()==6,ErrorCode::InvalidFormat,"Unknown automatic existing target wrapper");
-      const auto ordinary=text(wrapper.find("target")),context=text(wrapper.find("automatic"));
-      auto target=take(restore(lease,metadata,destination,session,ordinary,owner));
-      const auto subject=metadataSubject(target.data_->independence.metadata,target.data_->independence.filenameConversions?std::optional<std::string_view>{*target.data_->independence.filenameConversions}:std::nullopt,target.data_->independence.decoderShowAll.value_or(false));
-      target.data_->automatic=AutomaticIntakeContext::restore(lease,subject,std::string(target.images().archive),target.data_->independence.filenameConversions.value_or(std::string(compat::OriginalDefaultFilenameConversions)),context);
-      target.data_->recipe=target.data_->encodeRecipe();require(target.data_->recipe==recipe,ErrorCode::InvalidFormat,"Automatic existing target recipe is not canonical");return target;
+    auto record=parse(recipe,MaximumJournal);uniqueKeys(record.root());
+    std::optional<std::string> automaticContext;
+    if(const auto* schema=record.find("schema");schema&&schema->type==Node::Type::Bytes&&schema->bytes=="BiglyBTC.ExistingStoppedSubscriptionTarget.V2"){
+      require(record.root().children.size()==6,ErrorCode::InvalidFormat,"Unknown automatic existing target wrapper");
+      automaticContext=text(record.find("automatic"));
+      record=parse(text(record.find("target")),MaximumJournal);
+      uniqueKeys(record.root());
     }
-    const auto& record=wrapper;require(record.root().children.size()==18,ErrorCode::InvalidFormat,"Unknown existing target recipe field");
+    require(record.root().children.size()==18,ErrorCode::InvalidFormat,"Unknown existing target recipe field");
     const auto textField=[&](std::string_view key){const auto* value=record.find(key);require(value&&value->type==Node::Type::Bytes,ErrorCode::InvalidFormat,"Existing target recipe field missing");return std::string(value->bytes);};
     require(textField("schema")=="BiglyBTC.ExistingStoppedSubscriptionTarget.V1",ErrorCode::Unsupported,"Unknown existing-target recipe version");
     auto data=std::make_unique<Data>();data->lease=take(lease.retain());data->session=session;data->profile=pathFromUtf8(profilePath(lease));require(textField("profile")==pathToUtf8(data->profile)&&textField("destination")==pathToUtf8(destination),ErrorCode::Conflict,"Existing target recovery path changed");pathShape(destination);std::error_code pathError;require(fs::canonical(destination,pathError)==destination&&!pathError,ErrorCode::Conflict,"Existing target destination changed");
@@ -265,6 +264,18 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
     const std::set<fs::path> expectedScopes{data->profile,data->profile/"active",data->profile/"torrents",destination};std::set<fs::path> actualScopes;for(std::size_t n=0;n<scopes->children.size();n+=2){auto path = pathFromUtf8(std::string(scopes->children[n].bytes));require(expectedScopes.contains(path)&&actualScopes.insert(path).second,ErrorCode::InvalidFormat,"Unknown existing recovery directory scope");auto saved=existingStampValue(scopes->children[n+1]);require(saved.directory&&saved.owned,ErrorCode::InvalidFormat,"Existing recovery directory ownership invalid");auto held=directory(path);data->directories.push_back({path,std::move(held),saved});}require(actualScopes==expectedScopes,ErrorCode::InvalidFormat,"Missing existing recovery directory scope");
     auto otherInventory=source;if(library->legacyMap){std::string encoded="d";for(std::size_t n=0;n<source.root().children.size();n+=2){if(n/2!=selected->sourceIndex){encoded+=raw(source,source.root().children[n])+raw(source,source.root().children[n+1]);}}data->independence.before=encoded+'e';}else{const auto* rows=source.find("downloads");std::string encoded="l";for(std::size_t n=0;n<rows->children.size();++n){if(n!=selected->sourceIndex){encoded+=raw(source,rows->children[n]);}}put(otherInventory,"downloads",encoded+'e');data->independence.before=otherInventory.serialize();}
     require(subject.layout.files.size()<=4096,ErrorCode::Unsupported,"Existing recovery file count exceeds bound");data->independence.hash=subject.hash;data->independence.metadata=fetched;data->independence.destination=pathToUtf8(destination);data->independence.profile=pathToUtf8(data->profile);data->independence.filenameConversions=conversions;data->independence.decoderShowAll=decoderShowAll;IntakeFileOptions aliasCheck{};const auto paths=physicalIntakePaths(subject.layout,destination,subject.layout.name,{},conversions);for(std::size_t n=0;n<paths.size();++n){if(!subject.layout.files[n].padding&&!paths[n].empty()){aliasCheck.destinations.push_back({static_cast<std::uint32_t>(n),pathToUtf8(paths[n])});}}require(!aliasCheck.destinations.empty(),ErrorCode::Unsupported,"Existing recovery has no payload leaf");data->independence.options=std::move(aliasCheck);
+    if(automaticContext){
+      data->automatic=AutomaticIntakeContext::restore(lease,subject,archive->bytes,conversions,*automaticContext);
+      if(data->preparation->stoppedForPreparation){
+        const auto& primary=data->inputs.at(data->profile/"biglybt.config");
+        const auto& backup=data->inputs.at(data->profile/"biglybt.config.bak");
+        const auto& context=*data->automatic;
+        require(primary&&primary->bytes==context.settings.bytes&&unchanged(primary->info,context.settings.info)
+            &&bool(backup)==bool(context.settingsBackup)
+            &&(!backup||(backup->bytes==context.settingsBackup->bytes&&unchanged(backup->info,context.settingsBackup->info))),
+            ErrorCode::Conflict,"Existing automatic recovery settings witnesses differ");
+      }
+    }
     data->states=fixedSubscriptionStateImages(base->bytes,*data->preparation,false);data->bindViews();data->recipe=data->encodeRecipe();require(data->recipe==recipe,ErrorCode::InvalidFormat,"Existing recipe is not closed/canonical");
     // Readonly owner-candidate validation precedes coordinator promotion. This
     // constructs no forward policy grant and accepts no generic state override.

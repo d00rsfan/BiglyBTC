@@ -77,7 +77,8 @@ struct FrozenPreparation {
 };
 FrozenPreparation frozenPreparation(const core::Node& source,
     const search::SavedSubscriptionResultSelector& selected,const core::TorrentHash& hash,
-    search::SubscriptionIndexPurpose purpose,search::detail::SubscriptionRawScrapeCounts counts){
+    search::SubscriptionIndexPurpose purpose,search::detail::SubscriptionRawScrapeCounts counts,
+    bool currentAdmissionPolicy){
   auto index=search::parseSubscriptionIndex(field(source,"configuration"),purpose);
   const auto position=selected.subscription.sourceIndex;
   require(index&&position<index->rows.size()&&index->rows[position].selected==selected.subscription&&
@@ -90,20 +91,36 @@ FrozenPreparation frozenPreparation(const core::Node& source,
     require(record,storage::ErrorCode::Conflict,"Subscription tag record is not canonical");
     const auto actions=core::tags::assignment::readSaved(*record,3);
     require(actions.lifecycleOnly(),storage::ErrorCode::Unsupported,"Subscription tag requires other assignment effects");
-    if(actions.enabled){
-      bool pauseFresh=false;
-      const auto* roots=source.find("roots");
-      require(roots&&roots->type==core::Node::Type::Dictionary,storage::ErrorCode::Conflict,"Subscription settings witness is missing");
-      const auto* settings=roots->find("biglybt.config");
-      if(settings&&settings->type==core::Node::Type::Dictionary){
-        const auto config=document(field(*settings,"bytes"),4*1024*1024);
-        if(const auto* pause=config.find("Default Start Torrents Stopped Auto Pause")){
-          require(pause->type==core::Node::Type::Integer,storage::ErrorCode::InvalidFormat,"Invalid default pause for subscription tag actions");
-          pauseFresh=pause->integer!=0;
-        }
-      }
-      tagActions=storage::SubscriptionTagActions{actions.enabled,pauseFresh};
+    if(actions.enabled){tagActions=storage::SubscriptionTagActions{actions.enabled,false};}
+  }
+  const bool manual=purpose==search::SubscriptionIndexPurpose::Manual;
+  bool pauseFresh=false;
+  if(currentAdmissionPolicy||tagActions){
+    const auto* roots=source.find("roots");
+    require(roots&&roots->type==core::Node::Type::Dictionary,storage::ErrorCode::Conflict,"Subscription settings witness is missing");
+    const auto* settings=roots->find("biglybt.config");
+    constexpr std::size_t settingsBytes=1024*1024;
+    if(currentAdmissionPolicy){
+      const auto absent=[](const core::Node* node){return node&&node->type==core::Node::Type::Integer&&node->integer==0;};
+      const auto present=[](const core::Node* node){
+        if(!node||node->type!=core::Node::Type::Dictionary||node->children.size()!=4U){return false;}
+        const auto* bytes=node->find("bytes"),*stamp=node->find("stamp");
+        return bytes&&bytes->type==core::Node::Type::Bytes&&bytes->bytes.size()<=settingsBytes
+            &&stamp&&stamp->type==core::Node::Type::Bytes&&!stamp->bytes.empty();
+      };
+      const auto* backup=roots->find("biglybt.config.bak");
+      require((present(settings)||absent(settings))&&(present(backup)||absent(backup))
+          &&(present(settings)||absent(backup))&&absent(roots->find("biglybt.config.saving")),
+          storage::ErrorCode::Conflict,"Invalid frozen settings for subscription admission");
     }
+    if(settings&&settings->type==core::Node::Type::Dictionary){
+      const auto config=document(field(*settings,"bytes"),currentAdmissionPolicy?settingsBytes:4*1024*1024);
+      if(const auto* pause=config.find("Default Start Torrents Stopped Auto Pause")){
+        require(pause->type==core::Node::Type::Integer,storage::ErrorCode::InvalidFormat,"Invalid default pause for subscription acquisition");
+        pauseFresh=currentAdmissionPolicy?static_cast<std::uint32_t>(pause->integer)!=0:pause->integer!=0;
+      }
+    }
+    if(tagActions){tagActions->pauseFresh=pauseFresh;}
   }
   auto values=search::detail::parseSubscriptionAssociations(index->source->originalBytes().substr(row.begin,row.end-row.begin));
   require(bool(values),storage::ErrorCode::InvalidFormat,"Acquisition association values malformed");
@@ -131,6 +148,13 @@ FrozenPreparation frozenPreparation(const core::Node& source,
     category.emplace(storage::SubscriptionCategoryPreparation{*metadata.category,
         present(primary)?field(*primary,"bytes"):std::string("de")});
   }
+  std::optional<bool> stoppedForPreparation;
+  if(currentAdmissionPolicy&&!manual){
+    // The scheduler selects the stopped-add path before looking up the tag.
+    const auto* configuredTag=row.find("tag");
+    stoppedForPreparation=(configuredTag&&configuredTag->integer>=0)||metadata.downloadNetwork.has_value();
+  }
   return {{selected.subscription.shortId,capacity!=search::detail::SubscriptionAssociationCapacity::AlreadyPresent,
-      std::move(counts),metadata.downloadNetwork,std::move(category),tagActions},std::move(tag)};
+      std::move(counts),metadata.downloadNetwork,std::move(category),tagActions,stoppedForPreparation,
+      currentAdmissionPolicy&&manual?std::optional{pauseFresh}:std::nullopt},std::move(tag)};
 }
