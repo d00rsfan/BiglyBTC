@@ -114,6 +114,7 @@ private:
       std::string frozenJournal);
   std::string_view frozenJournal()const noexcept;
   const FixedSubscriptionDownloadPreparation* fixedPreparation()const noexcept;
+  std::optional<std::string_view> createdCategoryDefinitions()const noexcept;
   const Images& images()const noexcept;
   std::expected<State,Error> inspect(ProfileLease&,std::string_view exactOwnerIntent)const;
   enum class AssociationStatePhase : std::uint8_t { Base=1,Associated=2 };

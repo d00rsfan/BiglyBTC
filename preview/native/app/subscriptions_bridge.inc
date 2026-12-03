@@ -258,13 +258,6 @@ std::expected<bool,storage::Error> SessionBridge::recoverSubscriptionAcquisition
   if(!recovered){return std::unexpected(recovered.error());}
   return recovered->has_value()&&(**recovered).needsReview;
 }
-std::expected<bool,storage::Error> SessionBridge::recoverSubscriptionAcquisition(storage::ProfileLease& lease,const std::filesystem::path& path,SubscriptionTargetCheck check){
-  std::error_code ec;const auto canonical=std::filesystem::canonical(path,ec);
-  if(ec){return std::unexpected(storage::Error{storage::ErrorCode::UnsafePath,"Subscription profile directory changed"});}
-  auto recovered=SavedSubscriptionAcquisition::recover(lease,canonical,std::move(check));
-  if(!recovered){return std::unexpected(recovered.error());}
-  return recovered->has_value()&&(**recovered).needsReview;
-}
 std::expected<bool,storage::Error> SessionBridge::recoverTorrentIntakeBeforeHost(storage::ProfileLease& lease,const std::filesystem::path& path){
   const auto recovered=recoverSubscriptionAcquisitionBeforeHost(lease,path);
   if(!recovered){return std::unexpected(recovered.error());}
@@ -273,21 +266,33 @@ std::expected<bool,storage::Error> SessionBridge::recoverTorrentIntakeBeforeHost
   if(!intake){return std::unexpected(intake.error());}
   return intake->has_value();
 }
-std::expected<bool,storage::Error> SessionBridge::recoverTorrentIntakeAfterSubscription(storage::ProfileLease& lease,const std::filesystem::path& path,SubscriptionTargetCheck check){
-  const auto recovered=recoverSubscriptionAcquisition(lease,path,std::move(check));
+std::expected<bool,storage::Error> SessionBridge::recoverTorrentIntakeAfterSubscription(Host& owner){
+  std::error_code ec;const auto canonical=std::filesystem::canonical(owner.profile,ec);
+  if(ec){return std::unexpected(storage::Error{storage::ErrorCode::UnsafePath,"Subscription profile directory changed"});}
+  const auto recovered=SavedSubscriptionAcquisition::recover(owner.lease,canonical,
+      [&owner](const core::TorrentHash& hash){return owner.subscriptionTargetAvailable(hash);});
   if(!recovered){return std::unexpected(recovered.error());}
-  if(*recovered){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Subscription addition needs review before inventory recovery"});}
-  const auto intake=storage::recoverTorrentIntake(lease);
+  if(*recovered){
+    if((**recovered).needsReview){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Subscription addition needs review before inventory recovery"});}
+    try{owner.noteSubscriptionCategory(**recovered);}catch(const Failure&){/* The next category read reloads the saved source. */}
+    catch(const std::bad_alloc&){/* Recovery has already committed. */}
+  }
+  const auto intake=storage::recoverTorrentIntake(owner.lease);
   if(!intake){return std::unexpected(intake.error());}
   return intake->has_value();
 }
 void SessionBridge::finishWorkerSubscriptionAcquisition(QString failure){
   if(!host_||!host_->subscriptionAcquisition){return;}
-  auto outcome=host_->subscriptionAcquisition->outcome();const auto closed=host_->subscriptionAcquisition->close();
-  outcome=host_->subscriptionAcquisition->outcome();if(!closed&&failure.isEmpty()){failure=text(closed.error().message);}
+  const auto closed=host_->subscriptionAcquisition->close();
+  const auto outcome=host_->subscriptionAcquisition->outcome();if(!closed&&failure.isEmpty()){failure=text(closed.error().message);}
   const auto command=host_->acquisitionCommand;
   if((outcome.imported||outcome.alreadyPresent||outcome.needsReview)&&host_->acquisitionCommitted){host_->acquisitionCommitted->store(true);}
   host_->subscriptionAcquisition.reset();host_->acquisitionCommand.reset();host_->acquisitionCommitted.reset();
+  try{host_->noteSubscriptionCategory(outcome);}catch(const Failure& note){
+    if(failure.isEmpty()){failure=text(note.error.message);}
+  }catch(const std::bad_alloc&){
+    if(failure.isEmpty()){failure=tr("Refresh Categories to review the saved subscription category.");}
+  }
   if(!command){
     if(host_->automaticCandidate){const auto selected=*host_->automaticCandidate;host_->automaticCandidateKeys.erase(selected.subscription.shortId+selected.resultKey);host_->automaticCandidate.reset();automaticSubscriptionCancellation_.store({});host_->automaticReceiver.reset();
       QString notice;

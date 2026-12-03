@@ -11,7 +11,15 @@ class SessionBridge;
 // to the actual bridge; no URL/hash/receipt/serialized-plan grant is accepted.
 class SavedSubscriptionAcquisition final {
 public:
-  struct Outcome {bool imported=false,associated=false,read=false,cancelled=false,needsReview=false;std::optional<core::TorrentHash> hash;QString warning;bool alreadyPresent=false,automatic=false,queued=false,paused=false;};
+  struct CategoryCreation {std::string name,before,after;};
+  struct Outcome {
+    bool imported=false,associated=false,read=false,cancelled=false,needsReview=false;
+    std::optional<core::TorrentHash> hash;
+    QString warning;
+    bool alreadyPresent=false,automatic=false,queued=false,paused=false;
+    bool categoryPrepared=false;
+    std::optional<CategoryCreation> categoryCreation;
+  };
   ~SavedSubscriptionAcquisition();
   SavedSubscriptionAcquisition(const SavedSubscriptionAcquisition&)=delete;
   void cancel()noexcept;

@@ -73,6 +73,7 @@ public:
   bool deletionSupported()const noexcept{return true;}
   std::expected<CategorySnapshot,Error> snapshot()const;
   std::expected<CategorySnapshot,Error> reload(std::stop_token={},Deadline=Deadline::max());
+  std::expected<CategorySnapshot,Error> reloadAfterCreation(std::string_view previous,std::string_view name);
   std::expected<CategoryCommit,Error> create(const CategorySnapshot&,std::string name,
       std::stop_token={},Deadline=Deadline::max());
   // One current-target slot. Fresh inventory/full-hash/state/cache preimages

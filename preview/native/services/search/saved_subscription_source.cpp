@@ -777,6 +777,19 @@ std::expected<std::string,E> SavedSubscriptionSourceSnapshot::freezeAcquisitionS
   for(const auto& file:impl_->rootFiles){if(!file.name.starts_with("subscriptions.config")){roots[file.name]=entry(file);}}
   for(const auto& file:impl_->subFiles){if(!file.name.starts_with(impl_->resultsName)){children[file.name]=entry(file);}}
   std::map<std::string,std::string> fields{{"schema",bString("BiglyBTC.Subscription.Acquisition.Source.V1")},{"profile",bString(platform::pathToUtf8(impl_->profile))},{"root_scope",bString(profile_files::scope(impl_->directoryIdentity))},{"subs_scope",bString(profile_files::scope(impl_->subsIdentity))},{"roots",bDictionary(roots)},{"children",bDictionary(children)}};
+  if(metadata().category){
+    std::map<std::string,std::string> definitions;
+    for(const auto* name:{"categories.config","categories.config.bak","categories.config.new","categories.config.saving"}){
+      auto file=profile_files::named(caller.directoryHandle(),name,4*1024*1024);
+      if(!file){return std::unexpected(file.error());}
+      definitions[name]=entry(*file);
+    }
+    if(definitions.at("categories.config.new")!="i0e"||definitions.at("categories.config.saving")!="i0e"
+        ||(definitions.at("categories.config")=="i0e"&&definitions.at("categories.config.bak")!="i0e")){
+      return std::unexpected(E::SourceChanged);
+    }
+    fields["category_files"]=bDictionary(definitions);
+  }
   const auto append=[&](std::string key,const File* file){fields[std::move(key)]=file&&file->present?bString(file->bytes):"i0e";};append("configuration",findFile(impl_->rootFiles,"subscriptions.config"));append("configuration_backup",findFile(impl_->rootFiles,"subscriptions.config.bak"));append("results",findFile(impl_->subFiles,impl_->resultsName));append("results_backup",findFile(impl_->subFiles,impl_->resultsName+".bak"));return bDictionary(fields);
 }catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
 

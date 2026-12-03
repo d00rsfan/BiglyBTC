@@ -14,6 +14,7 @@ struct SubscriptionSavedRow {
   std::int64_t intervalMinutes=0,defaultCheckMinutes=120,readCount=0,unreadCount=0;
   std::optional<SubscriptionValueError> issue;
   std::optional<detail::SubscriptionDownloadNetwork> downloadNetwork;
+  std::optional<std::string> category;
 };
 struct SubscriptionIndex {
   std::shared_ptr<const core::Document> source;

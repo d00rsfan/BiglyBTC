@@ -2,6 +2,7 @@
 #include "subscription_automatic_host_fixture.hpp"
 #include "torrent_intake.hpp"
 #include "subscription_values.hpp"
+#include "biglybtc/saved_categories.hpp"
 #if BIGLYBTC_HOST_I2P_OWNER
 #include "persistent_session.hpp"
 #include "../services/i2cp_leaseset/leaseset.hpp"
@@ -133,6 +134,8 @@ private slots:
   const auto url="http://files.i2p:"+std::to_string(proxy.serverPort())+"/owned.torrent";
   a::Policy policy;policy.start=start;policy.network="I2P";
   const auto paths=a::prepare(area,url,policy);
+  const bool createCategory=mixedNeighbor&&start;
+  if(createCategory){a::f::configureCategory(area);}
   QTcpServer router;
   std::optional<app::I2pServiceOptions> options;
   std::optional<core::TorrentHash> neighbor;
@@ -226,6 +229,10 @@ private slots:
   QVERIFY(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0);
   QVERIFY(networks&&networks->type==core::Node::Type::List&&networks->children.size()==1);
   QCOMPARE(networks->children.front().bytes,std::string("I2P"));
+  if(createCategory){
+    const auto assigned=core::readSavedCategoryAssignment(a::bytes(area.path+"/categories.config").toStdString(),state->originalBytes());
+    QVERIFY(assigned&&assigned->resolved&&assigned->declaredName==a::f::SubscriptionCategory.toStdString());
+  }
   QCOMPARE(a::bytes(paths.torrents+"/Owned.torrent"),proxy.body);
   const auto results=search::parseSubscriptionResults(a::bytes(area.resultsPath).toStdString());
   QVERIFY(results&&results->rows.size()==1&&results->rows.front().read);

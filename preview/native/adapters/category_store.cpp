@@ -220,6 +220,30 @@ std::expected<CategorySnapshot,Error> CategoryStore::snapshot()const{auto valid=
 std::expected<CategorySnapshot,Error> CategoryStore::reload(std::stop_token stop,Deadline end){
   try{auto valid=impl_->current();if(!valid){return std::unexpected(valid.error());}valid=budget(stop,end);if(!valid){return std::unexpected(valid.error());}if(impl_->generation==std::numeric_limits<std::uint64_t>::max()){return fail(ErrorCode::Conflict,"Category generations exhausted");}auto access=impl_->lease->sourceAccess();if(!access){return std::unexpected(access.error());}valid=impl_->roots();if(!valid){return std::unexpected(valid.error());}auto loaded=definitions(*impl_->lease);if(!loaded){return std::unexpected(loaded.error());}valid=budget(stop,end);if(!valid){return std::unexpected(valid.error());}impl_->publish(std::move(*loaded));return CategorySnapshot(impl_->latest);}catch(const std::bad_alloc&){return fail(ErrorCode::Io,"Insufficient memory reading category store");}
 }
+std::expected<CategorySnapshot,Error> CategoryStore::reloadAfterCreation(std::string_view previous,std::string_view name){
+  try{
+    auto valid=impl_->current();if(!valid){return std::unexpected(valid.error());}
+    if(!impl_->basis||impl_->basis->value.source->originalBytes()!=previous
+        ||impl_->generation==std::numeric_limits<std::uint64_t>::max()){
+      return fail(ErrorCode::Conflict,"Category creation did not extend the retained definitions");
+    }
+    auto access=impl_->lease->sourceAccess();if(!access){return std::unexpected(access.error());}
+    valid=impl_->roots();if(!valid){return std::unexpected(valid.error());}
+    const auto expected=core::editSavedCategories(previous,core::SavedCategoryCreate{std::string(name)});
+    if(!expected||!expected->changed){return fail(ErrorCode::Conflict,"Category creation could not be reconstructed");}
+    auto actual=definitions(*impl_->lease);if(!actual){return std::unexpected(actual.error());}
+    if(!actual->writable||actual->value.source->originalBytes()!=expected->value.source->originalBytes()){
+      return fail(ErrorCode::Conflict,"Saved category creation differs from its expected definition");
+    }
+    for(std::size_t index=1;index<CategoryNames.size();++index){
+      if(!impl_->basis->inputs[index].matches(actual->inputs[index])){
+        return fail(ErrorCode::Conflict,"Category creation changed an unrelated category file");
+      }
+    }
+    impl_->publish(std::move(*actual),true);
+    return CategorySnapshot(impl_->latest);
+  }catch(const std::bad_alloc&){return fail(ErrorCode::Io,"Insufficient memory reading the new category");}
+}
 std::expected<CategoryCommit,Error> CategoryStore::create(const CategorySnapshot& expected,std::string name,std::stop_token stop,Deadline end){
   bool attempted=false;
   try{auto valid=impl_->current();if(!valid){return std::unexpected(valid.error());}valid=requireNoPendingSubscriptionAcquisition(*impl_->lease);if(!valid){return std::unexpected(valid.error());}if(!impl_->deleting&&categoryJournalPending(impl_->lease->directoryHandle())){return fail(ErrorCode::Conflict,"Pending category deletion requires explicit recovery/review");}valid=budget(stop,end);if(!valid){return std::unexpected(valid.error());}if(impl_->generation==std::numeric_limits<std::uint64_t>::max()){return fail(ErrorCode::Conflict,"Category generations exhausted");}auto access=impl_->lease->sourceAccess();if(!access){return std::unexpected(access.error());}auto loaded=impl_->fresh(expected);if(!loaded){return std::unexpected(loaded.error());}

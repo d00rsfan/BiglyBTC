@@ -96,4 +96,14 @@ private:
     QByteArray result(static_cast<qsizetype>(size),'\0');wire::require(EVP_DigestSignFinal(context.get(),reinterpret_cast<unsigned char*>(result.data()),&size)==1,"Cannot sign subscription fixture");result.resize(static_cast<qsizetype>(size));return result;
   }
 };
+
+inline const QString SubscriptionCategory=QStringLiteral("Подписка 測試");
+inline void configureCategory(Profile& area,const QString& name=SubscriptionCategory){
+  auto row=biglybtc::core::Document::parse(area.metadataRow.toStdString());
+  wire::require(row&&row->replaceValue("cat",wire::b(name.toUtf8()).toStdString()),
+      "Cannot prepare subscription category");
+  area.metadataRow=QByteArray::fromStdString(row->serialize());
+  area.configuration=dictionary({{"subs","l"+area.metadataRow+"e"}});
+  wire::write(area.path+"/subscriptions.config",area.configuration);
+}
 } // namespace subscription_http_fixture

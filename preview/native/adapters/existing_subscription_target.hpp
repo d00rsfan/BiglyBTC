@@ -50,6 +50,7 @@ private:
   std::expected<void,Error> prepare(FixedSubscriptionDownloadPreparation);
   std::string_view frozenRecipe()const noexcept;
   const FixedSubscriptionDownloadPreparation* fixedPreparation()const noexcept;
+  std::optional<std::string_view> createdCategoryDefinitions()const noexcept;
   static std::expected<ExistingStoppedSubscriptionTarget,Error> restore(
       const ProfileLease&,const TorrentIntakeMetadata&,const std::filesystem::path& chosenDestination,
       std::uint64_t session,std::string frozenRecipe,std::string_view exactOwnerIntent);

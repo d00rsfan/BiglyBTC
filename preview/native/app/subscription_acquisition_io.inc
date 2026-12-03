@@ -166,6 +166,24 @@ state::StateDescriptor sourceDirectory(const storage::ProfileLease& lease, const
   return opened;
 }
 
+bool matchesFrozenFile(const FileValue& actual,const core::Node& expected){
+  if(expected.type==core::Node::Type::Integer&&expected.integer==0){return !actual.present;}
+  require(expected.type==core::Node::Type::Dictionary,storage::ErrorCode::InvalidFormat,"Acquisition binding type invalid");
+  return actual.present&&actual.bytes==field(expected,"bytes")
+      &&stamp(*actual.witness.stamp)==field(expected,"stamp");
+}
+
+bool frozenFilesCurrent(StateHandle dir,const core::Node* entries){
+  require(entries&&entries->type==core::Node::Type::Dictionary,storage::ErrorCode::InvalidFormat,"Acquisition bindings missing");
+  for(std::size_t index=0;index<entries->children.size();index+=2){
+    const std::string name(entries->children[index].bytes);
+    require(!name.empty()&&name.find('/')==name.npos&&name!="."&&name!="..",
+        storage::ErrorCode::InvalidFormat,"Acquisition binding name invalid");
+    if(!matchesFrozenFile(readFile(dir,name,4*1024*1024),entries->children[index+1])){return false;}
+  }
+  return true;
+}
+
 bool staticBindings(StateHandle root, StateHandle child, const core::Node& source) {
   const auto labels = [&] {
     const auto path = platform::pathFromUtf8(field(source, "profile"));
@@ -179,26 +197,10 @@ bool staticBindings(StateHandle root, StateHandle child, const core::Node& sourc
         && namedChild && heldChild.owned && scope(heldChild) == field(source, "subs_scope")
         && state::sameStateDirectory(heldChild, *namedChild);
   };
-  const auto check = [](StateHandle dir, const core::Node* entries) {
-    require(entries && entries->type == core::Node::Type::Dictionary, storage::ErrorCode::InvalidFormat, "Acquisition bindings missing");
-    for (std::size_t index = 0; index < entries->children.size(); index += 2) {
-      const std::string name(entries->children[index].bytes);
-      require(!name.empty() && name.find('/') == name.npos && name != "." && name != "..",
-          storage::ErrorCode::InvalidFormat, "Acquisition binding name invalid");
-      const auto actual = readFile(dir, name, 4 * 1024 * 1024);
-      const auto& expected = entries->children[index + 1];
-      if (expected.type == core::Node::Type::Integer && expected.integer == 0) {
-        if (actual.present) { return false; }
-      } else {
-        require(expected.type == core::Node::Type::Dictionary, storage::ErrorCode::InvalidFormat, "Acquisition binding type invalid");
-        if (!actual.present || actual.bytes != field(expected, "bytes")
-            || stamp(*actual.witness.stamp) != field(expected, "stamp")) { return false; }
-      }
-    }
-    return true;
-  };
   require(labels(), storage::ErrorCode::Conflict, "Acquisition directory labels changed");
-  const bool unchanged = check(root, source.find("roots")) && check(child, source.find("children"));
+  const auto* categories=source.find("category_files");
+  const bool unchanged=frozenFilesCurrent(root,source.find("roots"))&&frozenFilesCurrent(child,source.find("children"))
+      &&(!categories||frozenFilesCurrent(root,categories));
   require(labels(), storage::ErrorCode::Conflict, "Acquisition directory labels changed");
   return unchanged;
 }

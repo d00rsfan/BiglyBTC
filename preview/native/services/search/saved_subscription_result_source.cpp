@@ -45,8 +45,8 @@ std::expected<std::optional<std::array<std::byte,20>>,E> expectedHash(const QJso
   if(at!=20||bits){return std::unexpected(E::Malformed);}return std::optional{result};
 }
 std::expected<bool,E> preparation(const core::Node& metadata,bool explicitNetwork){
-  // These real Original prepareDownload effects have not been implemented here.
-  if(metadata.find("cat")){return std::unexpected(E::Unsupported);}if(const auto* tag=metadata.find("tag")){if(tag->type!=core::Node::Type::Integer){return std::unexpected(E::Malformed);}if(tag->integer>=0){return std::unexpected(E::Unsupported);}}
+  // Manual-tag preparation still needs the saved membership owner.
+  if(const auto* tag=metadata.find("tag")){if(tag->type!=core::Node::Type::Integer){return std::unexpected(E::Malformed);}if(tag->integer>=0){return std::unexpected(E::Unsupported);}}
   const auto* history=metadata.find("history");if(history&&history->find("nets")&&!explicitNetwork){return std::unexpected(E::Unsupported);}
   // Original defaults Referer to true; its actual engine root is supported,
   // without accepting browser/custom/auth headers from a caller.

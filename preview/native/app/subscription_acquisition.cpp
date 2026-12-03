@@ -3,6 +3,7 @@
 #include "subscription_acquisition.hpp"
 #include "subscription_association_values.hpp"
 #include "existing_subscription_target.hpp"
+#include "category_store.hpp"
 #include "subscription_values.hpp"
 #include "saved_search_profile.hpp"
 #include "original_filename_policy.hpp"
@@ -33,6 +34,75 @@ void crashCheckpoint(std::string_view stage){
 #else
   (void)stage;
 #endif
+}
+
+void finishCategoryDefinition(storage::ProfileLease& lease,const core::Node& files,
+    std::optional<std::string_view> desired){
+  const auto root=lease.directoryHandle();
+  require(!storage::hasPendingCategoryDeletion(lease),storage::ErrorCode::Conflict,
+      "Category removal requires review before completing the subscription");
+  if(!desired){
+    require(frozenFilesCurrent(root,&files),storage::ErrorCode::Conflict,
+        "Subscription category definitions changed before completion");
+    return;
+  }
+
+  constexpr std::size_t limit=4*1024*1024;
+  const auto read=[&](const char* name){return readFile(root,name,limit);};
+  const auto unchanged=[&](const FileValue& file){return matchesFrozenFile(file,*files.find(file.name));};
+  const auto companionsCurrent=[&]{
+    return unchanged(read("categories.config.bak"))&&unchanged(read("categories.config.saving"));
+  };
+  require(desired->size()<=limit&&companionsCurrent(),storage::ErrorCode::Conflict,
+      "Subscription category definition or recovery files changed");
+  auto primary=read("categories.config");
+  auto stage=read("categories.config.new");
+  if(primary.present&&primary.bytes==*desired){
+    require(!stage.present,storage::ErrorCode::Conflict,"Unexpected stage after subscription category publication");
+    return;
+  }
+  require(unchanged(primary)&&(!stage.present||stage.bytes==*desired),storage::ErrorCode::Conflict,
+      "Subscription category definition is outside its owned publication states");
+  const auto mode=primary.present?state::stateWriteMode(*primary.witness.stamp):0600U;
+  if(!stage.present){
+    const auto identity=[&]{
+      const auto created=take(state::stageStateFile(root,stage.name,*desired,mode));
+      return take(state::stateStamp(created.get()));
+    }();
+    stage=read("categories.config.new");
+    require(stage.present&&state::sameStateIdentity(identity,*stage.witness.stamp),
+        storage::ErrorCode::Conflict,"Subscription category stage identity changed");
+  }
+  {
+#ifdef _WIN32
+    const auto held=take(state::openWritableStateFile(root,stage.name,false));
+#else
+    const auto held=take(state::openStateFile(root,stage.name));
+#endif
+    const auto identity=take(state::stateStamp(held.get()));
+    require(stage.bytes==*desired&&state::sameStateSnapshot(identity,*stage.witness.stamp),storage::ErrorCode::Conflict,
+        "Subscription category stage differs from the owned definition");
+#ifndef _WIN32
+    require(state::stateWriteMode(identity)==mode,storage::ErrorCode::Conflict,
+        "Subscription category stage permissions changed");
+#endif
+    take(state::syncStateFile(held.get()));
+  }
+  synchronize(root);
+  crashCheckpoint("CategoryDefinitionStaged");
+  require(named(root,primary)&&companionsCurrent(),storage::ErrorCode::Conflict,
+      "Subscription category preimages changed before publication");
+  const auto* previous=primary.present?&*primary.witness.stamp:nullptr;
+#ifdef _WIN32
+  primary.witness.releaseWitness();
+#endif
+  publishOwned(root,stage,primary.name,previous);
+  synchronize(root);
+  const auto published=read("categories.config");
+  require(published.present&&published.bytes==*desired&&state::sameStateIdentity(*stage.witness.stamp,*published.witness.stamp)
+      &&!read("categories.config.new").present&&companionsCurrent(),storage::ErrorCode::Conflict,
+      "Subscription category postimage was not verified");
+  crashCheckpoint("CategoryDefinitionPublished");
 }
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
 void crashIntakeStage(storage::TorrentIntakeStage stage){switch(stage){case storage::TorrentIntakeStage::JournalSynced:crashCheckpoint("JournalSynced");break;case storage::TorrentIntakeStage::StatePublished:crashCheckpoint("StatePublished");break;case storage::TorrentIntakeStage::ArchivePublished:crashCheckpoint("ArchivePublished");break;case storage::TorrentIntakeStage::InventoryPublished:crashCheckpoint("InventoryPublished");break;}}
@@ -108,13 +178,14 @@ struct SavedSubscriptionAcquisition::Impl {
           storage::ErrorCode::Conflict,"Fixed preparation does not match its storage base");
       auto rows=search::parseSubscriptionResults(field(frozen,"results"));require(rows.has_value(),storage::ErrorCode::InvalidFormat,"Frozen subscription results malformed");const auto row=std::ranges::find(rows->rows,selected.resultKey,&search::SubscriptionResultValue::key);require(row!=rows->rows.end()&&!row->read&&!row->deleted,storage::ErrorCode::Conflict,"Frozen selected result is not unread/live");
       auto raw=search::SavedSubscriptionResultSnapshot::frozenRawScrapeCounts(row->json);require(raw.has_value(),storage::ErrorCode::InvalidFormat,"Frozen saved raw scrape counts malformed");
-      const auto fixed=frozenPreparation(field(frozen,"configuration"),selected,target(),
+      const auto fixed=frozenPreparation(frozen,selected,target(),
           automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
           std::move(*raw));
       const auto* preparation=plan?plan->fixedPreparation():existing->fixedPreparation();
       require(preparation&&preparation->rawShortId==fixed.rawShortId&&preparation->newAssociation==fixed.newAssociation&&
           intent->newAssociation==fixed.newAssociation&&preparation->rawCounts.seeds==fixed.rawCounts.seeds&&
-          preparation->rawCounts.peers==fixed.rawCounts.peers&&preparation->network==fixed.network,
+          preparation->rawCounts.peers==fixed.rawCounts.peers&&preparation->network==fixed.network&&
+          preparation->category==fixed.category,
           storage::ErrorCode::Conflict,"Storage recipe differs from the frozen subscription result and policy");
     }
     if(automaticMode(intent->mode)){
@@ -241,6 +312,18 @@ struct SavedSubscriptionAcquisition::Impl {
           if(!intent->stopped){if(revoked()){rollback();}else{artifactCurrent();require(logicalCallbackProgress(caller.directoryHandle(),child.get(),active.get(),name,stateName,configBefore,configBackup,resultsBefore,resultsBackup,stateBase,prepared,associated,backup,*intent->values,oldTarget,false,true,queue)==actions.size(),storage::ErrorCode::Conflict,"V2 final postimages changed");intent->done=true;persistHere();crashCheckpoint("Done");}}
         }
       }else{artifactCurrent();require(progress==actions.size(),storage::ErrorCode::Conflict,"V2 Done lacks its final postimages");}
+      if(const auto* categoryFiles=frozen.find("category_files");intent->done&&categoryFiles){
+        // Definition creation is irrevocable only after Done. Until the
+        // owner retires, recovery completes it before engines can admit the
+        // already associated torrent or other writers can use the profile.
+        const auto created=plan?plan->createdCategoryDefinitions():existing->createdCategoryDefinitions();
+        finishCategoryDefinition(caller,*categoryFiles,created);
+        result.categoryPrepared=true;
+        if(created){
+          const auto& category=*(plan?plan->fixedPreparation():existing->fixedPreparation())->category;
+          result.categoryCreation.emplace(CategoryCreation{category.name,category.definitions,std::string(*created)});
+        }
+      }
       result.automatic=automaticMode(intent->mode);result.queued=result.automatic&&plan&&plan->automaticGeometry()->queued&&intent->done;result.paused=result.automatic&&plan&&plan->automaticGeometry()->paused&&intent->done;result.associated=intent->done;result.read=intent->done;result.alreadyPresent=oldTarget&&intent->done;result.cancelled=intent->stopped&&stopped->stop_requested();
       if(intent->stopped){result.warning=plan?QStringLiteral("Torrent saved stopped; the subscription result remains unread."):QStringLiteral("The existing torrent and subscription result were left unchanged.");}
       cleanupTemporary(*intent);tempDirectory.clear();intent->tempRetired=true;persistHere();crashCheckpoint("TemporaryRetired");removeIntent(caller.directoryHandle(),ownerBytes);
@@ -308,7 +391,7 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   const auto expected=impl_->source->description().result.expectedV1Hash;if(expected){require(metadata.hash().bytes().size()==expected->size()&&std::equal(expected->begin(),expected->end(),metadata.hash().bytes().begin()),storage::ErrorCode::Conflict,"Fetched metainfo does not match the saved result hash");}
   take(impl_->runtimeTargetCheck(metadata.hash()));
   auto frozen=impl_->source->freezeAcquisitionSource(caller,session);require(bool(frozen),storage::ErrorCode::Conflict,"Source changed before fixed preparation");impl_->preparedSource=std::move(*frozen);auto before=document(impl_->preparedSource);
-  auto fixed=frozenPreparation(field(before.root(),"configuration"),impl_->selected,metadata.hash(),
+  auto fixed=frozenPreparation(before.root(),impl_->selected,metadata.hash(),
       impl_->automatic?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
       impl_->source->description().result.rawScrapeCounts);
   const bool privateNetwork=fixed.network==search::detail::SubscriptionDownloadNetwork::I2p;

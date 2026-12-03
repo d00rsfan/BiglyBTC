@@ -59,6 +59,39 @@
     schedulerMemberships.clear();schedulerTagsLoaded=false;schedulerTagsAvailable=false;schedulerLastTick={};
     manualResolvedLibrary=0;manualMembership.reset();
   }
+  void noteSubscriptionCategory(const SavedSubscriptionAcquisition::Outcome& outcome){
+    if(!outcome.associated||!outcome.categoryPrepared){return;}
+    invalidateCategoryCaches();
+    categoryAssignment={};categorySelection={};
+    if(!outcome.categoryCreation){return;}
+    const auto& creation=*outcome.categoryCreation;
+    if(categoryStore){
+#ifdef BIGLYBTC_HOST_GENERAL_CHATS
+      const auto before=categorySnapshot;
+#endif
+      auto holder=std::make_shared<storage::CategorySnapshot>();
+      invalidateCategoryRead();
+      if(auto refreshed=categoryStore->reloadAfterCreation(creation.before,creation.name)){
+        acceptCategories(std::move(*refreshed),holder);
+        categoryRecovery=take(categoryStore->inspectRemove(categorySnapshot));
+#ifdef BIGLYBTC_HOST_GENERAL_CHATS
+        if(chats&&before.valid()){
+          chats->observeCategoryDefinitionChange(lease,before,categorySnapshot,creation.name,true);
+        }
+#endif
+      }
+    }
+    if(normalNetwork&&constraintNormalReady&&tagManagerAtOpen&&tagManagerAtOpen->enabled()){
+      const auto before=core::readSavedCategories(creation.before);
+      const auto after=core::readSavedCategories(creation.after);
+      if(before&&after){
+        if(!constraintWorker){
+          constraintWorker=take(TagConstraintWorker::activate(lease,columnLayoutSession,*tagManagerAtOpen));
+        }
+        constraintWorker->recordCategoryDefinitionChange(*before,*after,creation.name,true);
+      }
+    }
+  }
   std::expected<void,storage::Error> rebaseCategoryOwners(const core::TorrentHash& hash){
     // Both APIs are FS/pure only, selecting their real retained admission.
     // In particular the I2P facade must not dispatch Qt inside publication.

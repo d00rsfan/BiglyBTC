@@ -6,6 +6,7 @@
 #include "subscription_rss_http_fixture.hpp"
 #include "subscription_automatic_host_fixture.hpp"
 #include "biglybtc/saved_download_history.hpp"
+#include "biglybtc/saved_categories.hpp"
 #include "library_window.hpp"
 #include "biglybtc/library.hpp"
 #include "torrent_intake.hpp"
@@ -268,7 +269,7 @@ int legacyV2Upgrade(){
 // Automatic V3 uses genuine committed MarkUnread hints and the real typed owner.
 namespace automatic=subscription_automatic_host_fixture;
 const QByteArray AutomaticReceiptPrefix="AUTOMATIC_SUBSCRIPTION_PRODUCER ";
-const QStringList AutomaticCheckpoints{"AutomaticArtifactStaged","AutomaticArtifactRecorded","AutomaticArtifactPublished","InventoryPublished","AutomaticHistoryConsumed","AssociationPublished","DownloadStatePublished","ReadPublished","FinalPublished","AutomaticQueueSavingSynced","AutomaticQueuedPublished","Done","TemporaryRetired","AutomaticBeforeAdmission","AutomaticCancellationRecorded"};
+const QStringList AutomaticCheckpoints{"AutomaticArtifactStaged","AutomaticArtifactRecorded","AutomaticArtifactPublished","InventoryPublished","AutomaticHistoryConsumed","AssociationPublished","DownloadStatePublished","ReadPublished","FinalPublished","AutomaticQueueSavingSynced","AutomaticQueuedPublished","Done","CategoryDefinitionStaged","CategoryDefinitionPublished","TemporaryRetired","AutomaticBeforeAdmission","AutomaticCancellationRecorded"};
 enum class AutomaticArtifactPhase {Absent,Staged,Published};
 struct AutomaticPhaseExpectation {const char* checkpoint;AutomaticArtifactPhase artifact;int history;};
 const AutomaticPhaseExpectation* automaticPhaseExpectation(const QString& checkpoint){
@@ -287,6 +288,8 @@ const AutomaticPhaseExpectation* automaticPhaseExpectation(const QString& checkp
     {"AutomaticQueueSavingSynced",AutomaticArtifactPhase::Published,1},
     {"AutomaticQueuedPublished",AutomaticArtifactPhase::Published,1},
     {"Done",AutomaticArtifactPhase::Published,1},
+    {"CategoryDefinitionStaged",AutomaticArtifactPhase::Published,1},
+    {"CategoryDefinitionPublished",AutomaticArtifactPhase::Published,1},
     {"TemporaryRetired",AutomaticArtifactPhase::Published,1},
     {"AutomaticBeforeAdmission",AutomaticArtifactPhase::Published,1},
     {"AutomaticCancellationRecorded",AutomaticArtifactPhase::Published,1}};
@@ -300,6 +303,9 @@ int automaticProducer(const QString& checkpoint,bool paused,bool privateNetwork)
   if(privateNetwork){policy.network="I2P";w::configureI2pProxy(area.path,server.serverPort());}
   const auto metainfoUrl=privateNetwork?"http://files.i2p:"+std::to_string(server.serverPort())+"/automatic.torrent":server.url("/automatic.torrent?recovery=1");
   const auto paths=automatic::prepare(area,metainfoUrl,policy);
+  if(checkpoint.startsWith("CategoryDefinition")||checkpoint=="AutomaticCancellationRecorded"){
+    f::configureCategory(area);
+  }
   {auto held=storage::ProfileLease::acquire(area.path.toStdString());w::require(bool(held),"Cannot enable actual recovery history");auto settings=storage::ConfigFile::load(*held,"biglybt.config");w::require(bool(settings)&&bool(settings->document().replaceValue("Download History Enabled","i1e"))&&bool(settings->save(*held)),"Cannot save actual enabled history");}
   const auto receiptPath=area.root.filePath("automatic-receipt.json");
   const QJsonObject initial{{"body",QString::fromLatin1(bytes(area.bodyPath).toBase64())},{"configuration",QString::fromLatin1(bytes(area.path+"/subscriptions.config").toBase64())},{"results",QString::fromLatin1(bytes(area.resultsPath).toBase64())},{"inventory",QString::fromLatin1(bytes(area.path+"/downloads.config").toBase64())}};
@@ -455,11 +461,20 @@ private slots:
     QTest::newRow("paused-source-proxy-revoked")<<QString("AutomaticQueuedPublished")<<QString("proxy")<<true<<false;
     QTest::newRow("actual-cancellation-persisted-before-rollback")<<QString("AutomaticCancellationRecorded")<<QString("cancel")<<false<<false;
     QTest::newRow("foreign-same-byte-named-artifact")<<QString("AutomaticArtifactPublished")<<QString("foreign")<<false<<false;
+    QTest::newRow("foreign-category-stage")<<QString("CategoryDefinitionStaged")<<QString("foreign-category")<<false<<false;
     QTest::newRow("i2p-queued-artifact-recorded")<<QString("AutomaticArtifactRecorded")<<QString{}<<false<<true;
   }
   void actualAutomaticV3ProcessCutsRestoreOrReview(){
     QFETCH(QString,checkpoint);QFETCH(QString,fault);QFETCH(bool,paused);QFETCH(bool,privateNetwork);QTemporaryDir root;QVERIFY(root.isValid());auto produced=produceAutomatic(root.path(),checkpoint,paused,privateNetwork);QVERIFY2(produced,qPrintable(produced?QString{}:produced.error()));const auto& receipt=*produced;const auto& r=receipt.source;
-    const auto marker=r.profile+"/BiglyBTC.subscription-acquire",stage=receipt.artifact+".BiglyBTC.auto-saving";const bool acknowledged=checkpoint=="AutomaticBeforeAdmission",review=checkpoint=="AutomaticArtifactStaged"||fault=="foreign",rollback=fault=="proxy"||fault=="cancel";const bool queued=!paused&&!rollback&&!review;
+    const auto marker=r.profile+"/BiglyBTC.subscription-acquire",stage=receipt.artifact+".BiglyBTC.auto-saving";const bool acknowledged=checkpoint=="AutomaticBeforeAdmission",review=checkpoint=="AutomaticArtifactStaged"||fault=="foreign"||fault=="foreign-category",rollback=fault=="proxy"||fault=="cancel";const bool queued=!paused&&!rollback&&!review;
+    const bool categoryCase=checkpoint.startsWith("CategoryDefinition");
+    const auto definitions=r.profile+"/categories.config",categoryStage=definitions+".new";
+    const QByteArray foreignDefinition="d6:future7:foreigne";
+    if(categoryCase){
+      QCOMPARE(QFile::exists(definitions),checkpoint=="CategoryDefinitionPublished");
+      QCOMPARE(QFile::exists(categoryStage),checkpoint=="CategoryDefinitionStaged");
+      if(fault=="foreign-category"){w::write(categoryStage,foreignDefinition);}
+    }
     QByteArray owner;if(!acknowledged){QVERIFY(QFile::exists(marker));owner=bytes(marker);const auto value=core::Document::parse(owner.toStdString());QVERIFY(value&&value->find("schema")&&value->find("schema")->bytes=="BiglyBTC.Subscription.Acquisition.V3"&&value->find("mode")&&value->find("mode")->bytes=="fresh");if(fault=="cancel"){QVERIFY(value->find("stop_subscription")&&value->find("stop_subscription")->integer==1);}}
     else{QVERIFY(!QFile::exists(marker));}
     ExternalTemporary temporary;if(!acknowledged){QVERIFY(temporary.capture(r));}else{temporary.alreadyGone=true;}
@@ -475,12 +490,24 @@ private slots:
     }
     const auto beforeConfig=bytes(r.profile+"/subscriptions.config"),beforeResults=bytes(r.results),beforeInventory=bytes(r.profile+"/downloads.config");QString diagnostic;
     QVERIFY2(recoverAutomatic(receipt,review,queued&&!privateNetwork,diagnostic),qPrintable(diagnostic));QCOMPARE(bytes(r.body),r.initialBody);QCOMPARE(historyCount(r.profile),observedHistory);
+    if(fault=="foreign-category"){
+      QCOMPARE(bytes(categoryStage),foreignDefinition);
+      QVERIFY(!QFile::exists(definitions));
+    }
     if(review){
       QCOMPARE(bytes(marker),owner);QCOMPARE(bytes(r.profile+"/subscriptions.config"),beforeConfig);QCOMPARE(bytes(r.results),beforeResults);QCOMPARE(bytes(r.profile+"/downloads.config"),beforeInventory);QCOMPARE(bytes(heldPath),metainfo());QCOMPARE(fileIdentity(heldPath),artifactIdentity);diagnostic.clear();QVERIFY2(recoverAutomatic(receipt,true,false,diagnostic),qPrintable(diagnostic));QCOMPARE(bytes(marker),owner);QCOMPARE(bytes(r.profile+"/subscriptions.config"),beforeConfig);QCOMPARE(bytes(r.results),beforeResults);QCOMPARE(bytes(heldPath),metainfo());QCOMPARE(fileIdentity(heldPath),artifactIdentity);QCOMPARE(historyCount(r.profile),observedHistory);QVERIFY(temporary.remove());return;
     }
     QVERIFY(absentIntent(r));QVERIFY(!QFile::exists(stage));QVERIFY(!QFile::exists(r.profile+"/downloads.config.saving"));QVERIFY(temporary.path.isEmpty()||!QFile::exists(temporary.path));
     const auto inventory=core::Document::parse(bytes(r.profile+"/downloads.config").toStdString());QVERIFY(inventory);const auto library=core::readLibrary(*inventory);QVERIFY(library&&library->issues.empty()&&library->downloads.size()==1);const auto& row=library->downloads.front();QVERIFY(row.hash&&row.hash->hex()==targetStem().toStdString()&&row.persistent&&!row.forceStart&&row.downloaded==0);QCOMPARE(QString::fromStdString(row.saveDirectory),r.payload);QCOMPARE(row.originalState,std::int64_t{queued?75:70});QCOMPARE(library->paused.size(),std::size_t{!rollback&&paused?1U:0U});if(!rollback&&paused){QVERIFY(!library->paused.front().forceStart);QCOMPARE(library->paused.front().owner,std::int64_t{1});}
     const auto currentState=bytes(statePath(r));const auto state=core::Document::parse(currentState.toStdString());QVERIFY(state&&state->find("attributes"));const auto* attributes=state->find("attributes");QVERIFY(attributes->find("scsrc")&&attributes->find("scrapecache"));QCOMPARE(attributes->find("scsrc")->integer,std::int64_t{1});QCOMPARE(attributes->find("scrapecache")->integer,std::int64_t{4294967298});QCOMPARE(bytes(r.profile+"/torrents/"+targetStem()+".torrent"),metainfo());
+    if(categoryCase){
+      const auto assigned=core::readSavedCategoryAssignment(bytes(definitions).toStdString(),currentState.toStdString());
+      QVERIFY(assigned&&assigned->resolved&&assigned->declaredName==f::SubscriptionCategory.toStdString());
+      QVERIFY(!QFile::exists(categoryStage));
+    }
+    if(fault=="cancel"){
+      QVERIFY(!QFile::exists(definitions)&&!QFile::exists(categoryStage)&&!attributes->find("category"));
+    }
     if(privateNetwork){
       const auto* flags=attributes->find("flags"),*networks=attributes->find("networks");
       QVERIFY(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0);

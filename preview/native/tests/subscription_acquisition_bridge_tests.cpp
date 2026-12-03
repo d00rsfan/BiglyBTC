@@ -7,6 +7,7 @@
 #include "library_commands.hpp"
 #include "subscription_values.hpp"
 #include "torrent_state.hpp"
+#include "category_store.hpp"
 #include "subscription_rss_http_fixture.hpp"
 #include "biglybtc/library.hpp"
 #include "biglybtc/saved_download_history.hpp"
@@ -182,6 +183,105 @@ private slots:
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
   exportOriginalStateFixture(area,save,hash);
 #endif
+ }
+ void subscriptionCategoryFillsOnlyUncategorizedTargets_data(){
+  QTest::addColumn<int>("mode");
+  QTest::newRow("fresh-creates-missing-definition")<<0;
+  QTest::newRow("fresh-reuses-definition")<<1;
+  QTest::newRow("existing-creates-missing-definition")<<2;
+  QTest::newRow("existing-preserves-category")<<3;
+  QTest::newRow("fresh-extends-existing-definitions")<<4;
+ }
+ void subscriptionCategoryFillsOnlyUncategorizedTargets(){
+  QFETCH(int,mode);
+  w::Server server;server.body=metainfo();
+  f::Profile area(server.url());
+  prepare(area,server.url("/owned.torrent"));
+  f::configureCategory(area);
+  const auto save=destination(area);
+  const auto categoryFile=area.path+"/categories.config";
+  const std::string display=mode==3?"Previously assigned":f::SubscriptionCategory.toStdString();
+  const auto initialDefinitions=core::editSavedCategories("d6:future3:rawe",
+      core::SavedCategoryCreate{mode==4?"Other definition":display});
+  QVERIFY(initialDefinitions);
+  const auto seeded=QByteArray::fromStdString(initialDefinitions->value.source->originalBytes());
+  const bool haveDefinition=mode==1||mode==3||mode==4;
+  if(haveDefinition){
+    w::write(categoryFile,seeded);
+    w::write(categoryFile+".bak","d6:future3:olde");
+  }
+  std::optional<ExistingFiles> existing;
+  if(mode==2||mode==3){existing=existingStopped(area,save,0);}
+  if(mode==3){
+    auto lease=storage::ProfileLease::acquire(area.path.toStdString());
+    QVERIFY(lease);
+    auto categories=storage::CategoryStore::open(*lease);
+    QVERIFY(categories);
+    const auto snapshot=(*categories)->snapshot();
+    QVERIFY(snapshot);
+    const auto target=(*categories)->readTarget(*snapshot,existing->hash);
+    QVERIFY(target);
+    QVERIFY((*categories)->assign(*snapshot,*target,display));
+  }
+
+  std::atomic<int> made{0};
+  app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made));
+  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),
+      catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),
+      notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed),
+      categories(&bridge,&app::SessionBridge::categoryCommandFinished);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+  const auto session=sessions.front().front().toULongLong();
+  ui::CategoryCommand categoryCommand;
+  categoryCommand.session=session;categoryCommand.request=1;
+  QVERIFY(bridge.categoryCommand(categoryCommand));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&categories.size()==1,5000);
+  QVERIFY(bridge.subscriptionCatalog({session,1,1}));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&catalogs.size()==1,10000);
+  QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));
+  QTRY_VERIFY2_WITH_TIMEOUT(terminal(packets),qPrintable(terminalDiagnostic(packets,made.load(),server,notices)),15000);
+  QVERIFY2(last(packets)->state==ui::SubscriptionState::Ready,qPrintable(terminalDiagnostic(packets,made.load(),server,notices)));
+  QVERIFY(last(packets)->committed);
+  QCOMPARE(made.load(),1);
+  const auto inventory=core::Document::parse(bytes(area.path+"/downloads.config").toStdString());
+  QVERIFY(inventory);
+  const auto library=core::readLibrary(*inventory);
+  QVERIFY(library&&library->downloads.size()==1&&library->downloads.front().hash);
+  if(existing){
+    QCOMPARE(bytes(area.path+"/downloads.config"),existing->inventory);
+    QCOMPARE(bytes(existing->archivePath),existing->archive);
+  }
+  const auto definitions=bytes(categoryFile);
+  if(haveDefinition){
+    QCOMPARE(bytes(categoryFile+".bak"),QByteArray("d6:future3:olde"));
+    if(mode==4){
+      const auto extended=core::editSavedCategories(seeded.toStdString(),core::SavedCategoryCreate{display});
+      QVERIFY(extended&&extended->changed);
+      QCOMPARE(definitions.toStdString(),extended->value.source->originalBytes());
+    }else{QCOMPARE(definitions,seeded);}
+  }else{
+    QVERIFY(!QFile::exists(categoryFile+".bak"));
+  }
+  const auto key=QString::fromStdString(library->downloads.front().hash->hex());
+  const auto assignment=core::readSavedCategoryAssignment(definitions.toStdString(),
+      bytes(area.path+"/active/"+key+".dat").toStdString());
+  QVERIFY(assignment&&assignment->resolved&&assignment->declaredName==display);
+  categoryCommand.request=2;
+  QVERIFY(bridge.categoryCommand(categoryCommand));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&categories.size()==2,5000);
+  const auto displayed=qvariant_cast<ui::CategoryCommandPresentation>(categories.last().front());
+  QVERIFY(displayed&&displayed->status==ui::CategoryCommandStatus::Loaded&&displayed->categories);
+  QCOMPARE(std::ranges::count_if(displayed->categories->categories,[](const auto& value){
+    return value.kind==core::SavedCategoryKind::User;
+  }),mode==4?2:1);
+  const auto results=s::parseSubscriptionResults(bytes(area.resultsPath).toStdString());
+  QVERIFY(results&&results->rows.size()==1&&results->rows.front().read);
+  QVERIFY(!QFile::exists(categoryFile+".new"));
+  absentIntent(area);
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+  QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
  }
  void stoppedI2pResultUsesSavedProxyAndNetwork_data(){
   QTest::addColumn<QString>("existingNetwork");

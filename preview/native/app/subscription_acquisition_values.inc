@@ -25,10 +25,10 @@ struct AssociationReadValues {std::string association,results,finalConfiguration
 std::string applyAssociation(std::string configuration,std::size_t index,const std::string& list){auto root=document(std::move(configuration),4*1024*1024);const auto* rows=root.find("subs");require(rows&&rows->type==core::Node::Type::List&&index<rows->children.size(),storage::ErrorCode::InvalidFormat,"Acquisition subscription list changed");const auto& selected=rows->children[index];auto row=document(root.originalBytes().substr(selected.begin,selected.end-selected.begin),4*1024*1024);require(bool(row.replaceValue("assoc",list)),storage::ErrorCode::InvalidFormat,"Cannot prepare association values");std::string values="l";for(std::size_t i=0;i<rows->children.size();++i){const auto& value=rows->children[i];values+=i==index?row.serialize():root.originalBytes().substr(value.begin,value.end-value.begin);}values+='e';require(bool(root.replaceValue("subs",values)),storage::ErrorCode::InvalidFormat,"Cannot prepare subscription values");return root.serialize();}
 AssociationReadValues associationRead(std::string configuration,std::string results,const search::SavedSubscriptionResultSelector& selected,const core::TorrentHash& hash,std::int64_t when,search::SubscriptionIndexPurpose purpose=search::SubscriptionIndexPurpose::Manual){auto index=search::parseSubscriptionIndex(configuration,purpose);auto prior=search::parseSubscriptionResults(std::move(results));require(index&&prior&&selected.subscription.sourceIndex<index->rows.size()&&index->rows[selected.subscription.sourceIndex].selected==selected.subscription&&!index->rows[selected.subscription.sourceIndex].issue&&hash.bytes().size()==20,storage::ErrorCode::InvalidFormat,"Acquisition before values invalid");const auto found=std::ranges::find(prior->rows,selected.resultKey,&search::SubscriptionResultValue::key);require(found!=prior->rows.end()&&!found->read&&!found->deleted,storage::ErrorCode::Conflict,"Acquisition result no longer unread");const auto* rows=index->source->find("subs");const auto& selectedRow=rows->children[selected.subscription.sourceIndex];auto associations=search::detail::parseSubscriptionAssociations(index->source->originalBytes().substr(selectedRow.begin,selectedRow.end-selectedRow.begin));require(bool(associations),storage::ErrorCode::InvalidFormat,"Association values malformed");search::detail::SubscriptionAssociationHash full{};std::copy(hash.bytes().begin(),hash.bytes().end(),full.begin());auto added=search::detail::planSubscriptionAssociationValue(*associations,full,when);require(bool(added),storage::ErrorCode::Unsupported,"Association eviction is unsupported");auto read=search::changeSubscriptionResultState(*index,selected.subscription.sourceIndex,*prior,{selected.resultKey},true,false,when);require(bool(read),storage::ErrorCode::Conflict,"Cannot prepare result read values");return {applyAssociation(configuration,selected.subscription.sourceIndex,added->encodedList),std::move(read->results),applyAssociation(std::move(read->configuration),selected.subscription.sourceIndex,added->encodedList),added->changed};}
 
-storage::FixedSubscriptionDownloadPreparation frozenPreparation(std::string configuration,
+storage::FixedSubscriptionDownloadPreparation frozenPreparation(const core::Node& source,
     const search::SavedSubscriptionResultSelector& selected,const core::TorrentHash& hash,
     search::SubscriptionIndexPurpose purpose,search::detail::SubscriptionRawScrapeCounts counts){
-  auto index=search::parseSubscriptionIndex(std::move(configuration),purpose);
+  auto index=search::parseSubscriptionIndex(field(source,"configuration"),purpose);
   const auto position=selected.subscription.sourceIndex;
   require(index&&position<index->rows.size()&&index->rows[position].selected==selected.subscription&&
       !index->rows[position].issue&&hash.bytes().size()==20,storage::ErrorCode::Conflict,"Acquisition association source invalid");
@@ -40,6 +40,25 @@ storage::FixedSubscriptionDownloadPreparation frozenPreparation(std::string conf
   const auto capacity=search::detail::subscriptionAssociationCapacity(*values,actual);
   require(capacity!=search::detail::SubscriptionAssociationCapacity::OriginalRandomEvictionRequired,
       storage::ErrorCode::Unsupported,"Association eviction is unsupported");
+  const auto& metadata=index->rows[position];
+  const auto* definitions=source.find("category_files");
+  require(bool(definitions)==metadata.category.has_value(),storage::ErrorCode::Conflict,
+      "Frozen subscription category source is absent or unexpected");
+  std::optional<storage::SubscriptionCategoryPreparation> category;
+  if(definitions){
+    require(definitions->type==core::Node::Type::Dictionary&&definitions->children.size()==8U,
+        storage::ErrorCode::InvalidFormat,"Frozen subscription category files are invalid");
+    const auto* primary=definitions->find("categories.config");
+    const auto* backup=definitions->find("categories.config.bak");
+    const auto absent=[](const core::Node* node){return node&&node->type==core::Node::Type::Integer&&node->integer==0;};
+    const auto present=[](const core::Node* node){return node&&node->type==core::Node::Type::Dictionary&&node->children.size()==4U;};
+    require((present(primary)||absent(primary))&&(present(backup)||absent(backup))
+        &&(present(primary)||absent(backup))&&absent(definitions->find("categories.config.new"))
+        &&absent(definitions->find("categories.config.saving")),storage::ErrorCode::Conflict,
+        "Frozen subscription category recovery inputs are invalid");
+    category.emplace(storage::SubscriptionCategoryPreparation{*metadata.category,
+        present(primary)?field(*primary,"bytes"):std::string("de")});
+  }
   return {selected.subscription.shortId,capacity!=search::detail::SubscriptionAssociationCapacity::AlreadyPresent,
-      std::move(counts),index->rows[position].downloadNetwork};
+      std::move(counts),metadata.downloadNetwork,std::move(category)};
 }

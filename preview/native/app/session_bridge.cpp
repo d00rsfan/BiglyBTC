@@ -2906,7 +2906,7 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
     throw Failure{{storage::ErrorCode::Unsupported, "No managed engine is available"}};
   }
   if (host_->fileRecoveryRequired || guardedLibraryRecovery(host_->lease) || storage::hasPendingOriginalCompaction(host_->lease)) { throw Failure{{storage::ErrorCode::Conflict, "Restart to recover the interrupted file operation before changing the profile"}}; }
-  if (take(recoverTorrentIntakeAfterSubscription(host_->lease,host_->profile,[owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash);}))) {
+  if (take(recoverTorrentIntakeAfterSubscription(*host_))) {
     throw Failure{{storage::ErrorCode::Conflict, "Recovered a pending torrent import; library refreshed"}};
   }
   // Validate the entire UI selection before any saved intent or engine effect.
@@ -3039,7 +3039,7 @@ bool SessionBridge::torrentImport(QString metadata, QString destination, bool st
     }
     checkpoint(stop);
     if (host_->fileRecoveryRequired || guardedLibraryRecovery(host_->lease) || storage::hasPendingOriginalCompaction(host_->lease)) { throw Failure{{storage::ErrorCode::Conflict, "Restart to recover the interrupted file operation before changing the profile"}}; }
-    static_cast<void>(take(recoverTorrentIntakeAfterSubscription(host_->lease,host_->profile,[owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash);})));
+    static_cast<void>(take(recoverTorrentIntakeAfterSubscription(*host_)));
     const auto metadataPath=platform::pathFromUtf8(metadata.toUtf8().toStdString());
     const auto filenameContext=take(storage::readOriginalFilenameContext(host_->lease));
     const auto inspected=take(storage::inspectTorrentIntake(metadataPath,stop,filenameContext.conversions,filenameContext.decoderShowAll));
@@ -3244,7 +3244,7 @@ bool SessionBridge::magnetImport(QString uri, QString destination) {
     }
     checkpoint(stop);
     if (host_->fileRecoveryRequired || guardedLibraryRecovery(host_->lease) || storage::hasPendingOriginalCompaction(host_->lease)) { throw Failure{{storage::ErrorCode::Conflict, "Restart to recover the interrupted file operation before changing the profile"}}; }
-    static_cast<void>(take(recoverTorrentIntakeAfterSubscription(host_->lease,host_->profile,[owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash);})));
+    static_cast<void>(take(recoverTorrentIntakeAfterSubscription(*host_)));
     const auto intent = take(engine::parseMagnetIntent(uri.toUtf8().toStdString(),
         std::filesystem::path(destination.toUtf8().toStdString()), false, host_->networkPolicy,host_->magnetContext()));
     const auto library = take(storage::readLibraryView(host_->lease));
@@ -3293,7 +3293,7 @@ bool SessionBridge::filePolicy(ui::Target target, ui::FileIndices selected, int 
       throw Failure{{storage::ErrorCode::Unsupported, "No managed engine is available"}};
     }
     if (host_->fileRecoveryRequired || guardedLibraryRecovery(host_->lease) || storage::hasPendingOriginalCompaction(host_->lease)) { throw Failure{{storage::ErrorCode::Conflict, "Restart to recover the interrupted file operation before changing the profile"}}; }
-    if (take(recoverTorrentIntakeAfterSubscription(host_->lease,host_->profile,[owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash);}))) {
+    if (take(recoverTorrentIntakeAfterSubscription(*host_))) {
       throw Failure{{storage::ErrorCode::Conflict, "Recovered a pending torrent import; library refreshed"}};
     }
     host_->accepts(target);

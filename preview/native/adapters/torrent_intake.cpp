@@ -20,6 +20,7 @@
 #include "original_filename_policy.hpp"
 #include "torrent_state.hpp"
 #include "biglybtc/original_file_links.hpp"
+#include "biglybtc/saved_categories.hpp"
 
 #include "biglybtc/state_cache.hpp"
 #include "biglybtc/torrent_layout.hpp"
@@ -1282,6 +1283,7 @@ struct PreparedStoppedSubscriptionIntake::Data {
   std::shared_ptr<const ProfileLease> lease;
   std::thread::id worker=std::this_thread::get_id();
   Plan plan;std::string journal,frozen,associationState,queued;std::optional<FixedSubscriptionDownloadPreparation> preparation;std::optional<AutomaticIntakeContext> automatic;Images view;
+  std::optional<std::string> createdCategoryDefinitions;
   fs::path source;std::optional<File> input;bool fresh=false;
   std::expected<State,Error> inspectBound(ProfileLease&,std::string_view,bool strictSourceSettings)const;
   Data(std::shared_ptr<const ProfileLease> held,Plan value,std::optional<FixedSubscriptionDownloadPreparation> fixed={},std::optional<AutomaticIntakeContext> actualAutomatic={})
@@ -1292,7 +1294,7 @@ struct PreparedStoppedSubscriptionIntake::Data {
         ErrorCode::Conflict,"Subscription journal network differs from its fixed preparation");
     if(preparation){
       require(search::detail::subscriptionRawScrapeCache(preparation->rawCounts)==plan.initialScrapeCache,ErrorCode::Conflict,"Legacy packed cache differs from actual raw subscription counts");
-      auto images=fixedSubscriptionStateImages(plan.state,*preparation,true);require(images.prepared==plan.state,ErrorCode::Conflict,"Fresh S0 cache preparation changed");associationState=std::move(images.associated);frozen=fixedFreshRecipe(journal,*preparation);
+      auto images=fixedSubscriptionStateImages(plan.state,*preparation,true);require(images.prepared==plan.state,ErrorCode::Conflict,"Fresh S0 cache preparation changed");associationState=std::move(images.associated);createdCategoryDefinitions=std::move(images.createdCategoryDefinitions);frozen=fixedFreshRecipe(journal,*preparation);
     }
     refreshFrozen();
     view={plan.hash,plan.before?std::optional<std::string_view>{*plan.before}:std::nullopt,
@@ -1315,6 +1317,9 @@ PreparedStoppedSubscriptionIntake& PreparedStoppedSubscriptionIntake::operator=(
 PreparedStoppedSubscriptionIntake::~PreparedStoppedSubscriptionIntake()=default;
 std::string_view PreparedStoppedSubscriptionIntake::frozenJournal()const noexcept{return data_?std::string_view(data_->frozen):std::string_view{};}
 const FixedSubscriptionDownloadPreparation* PreparedStoppedSubscriptionIntake::fixedPreparation()const noexcept{return data_&&data_->preparation?&*data_->preparation:nullptr;}
+std::optional<std::string_view> PreparedStoppedSubscriptionIntake::createdCategoryDefinitions()const noexcept{
+  return data_&&data_->createdCategoryDefinitions?std::optional<std::string_view>{*data_->createdCategoryDefinitions}:std::nullopt;
+}
 const PreparedStoppedSubscriptionIntake::Images& PreparedStoppedSubscriptionIntake::images()const noexcept{return data_->view;}
 std::expected<PreparedStoppedSubscriptionIntake,Error> PreparedStoppedSubscriptionIntake::prepare(ProfileLease& lease,
     const TorrentIntakeMetadata& metadata,const fs::path& destination,

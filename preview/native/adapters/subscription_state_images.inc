@@ -10,6 +10,7 @@ std::string fixedPreparationBytes(const FixedSubscriptionDownloadPreparation& va
   require(value.rawShortId.size()==10,ErrorCode::InvalidFormat,"Subscription preparation needs actual raw10 SID");std::map<std::string,std::string> fields{{"newAssociation",i(value.newAssociation?1:0)},{"sid",b(value.rawShortId)}};
   if(value.network==SubscriptionDownloadNetwork::Public){fields["explicitPublicNetwork"]="i1e";}
   if(value.network==SubscriptionDownloadNetwork::I2p){fields["explicitI2pNetwork"]="i1e";}
+  if(value.category){fields["category"]="d"+b("definitions")+b(value.category->definitions)+b("name")+b(value.category->name)+'e';}
   if(value.rawCounts.seeds){fields["seeds"]=i(*value.rawCounts.seeds);}if(value.rawCounts.peers){fields["peers"]=i(*value.rawCounts.peers);}std::string out="d";for(const auto& [key,encoded]:fields){out+=b(key)+encoded;}return out+'e';
 }
 FixedSubscriptionDownloadPreparation fixedPreparationValue(const Node& node){
@@ -18,11 +19,22 @@ FixedSubscriptionDownloadPreparation fixedPreparationValue(const Node& node){
   const auto* privateNetwork=node.find("explicitI2pNetwork");
   require(!publicNetwork||!privateNetwork,ErrorCode::InvalidFormat,"Multiple fixed subscription download networks");
   const auto* network=publicNetwork?publicNetwork:privateNetwork;
-  require(sid&&sid->type==Node::Type::Bytes&&sid->bytes.size()==10&&changed&&changed->type==Node::Type::Integer&&(changed->integer==0||changed->integer==1)&&node.children.size()==4U+(seeds?2U:0U)+(peers?2U:0U)+(network?2U:0U),ErrorCode::InvalidFormat,"Unknown fixed subscription recipe field");
+  const auto* category=node.find("category");
+  require(sid&&sid->type==Node::Type::Bytes&&sid->bytes.size()==10&&changed&&changed->type==Node::Type::Integer&&(changed->integer==0||changed->integer==1)&&node.children.size()==4U+(seeds?2U:0U)+(peers?2U:0U)+(network?2U:0U)+(category?2U:0U),ErrorCode::InvalidFormat,"Unknown fixed subscription recipe field");
   require(!network||(network->type==Node::Type::Integer&&network->integer==1),
       ErrorCode::InvalidFormat,"Invalid explicit network in subscription recipe");
   FixedSubscriptionDownloadPreparation out;out.rawShortId=std::string(sid->bytes);out.newAssociation=changed->integer==1;if(seeds){require(seeds->type==Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid fixed subscription seeds");out.rawCounts.seeds=seeds->integer;}if(peers){require(peers->type==Node::Type::Integer,ErrorCode::InvalidFormat,"Invalid fixed subscription peers");out.rawCounts.peers=peers->integer;}
   if(network){out.network=publicNetwork?SubscriptionDownloadNetwork::Public:SubscriptionDownloadNetwork::I2p;}
+  if(category){
+    require(category->type==Node::Type::Dictionary&&category->children.size()==4U,
+        ErrorCode::InvalidFormat,"Invalid category fields in subscription recipe");
+    const auto* name=category->find("name");
+    const auto* definitions=category->find("definitions");
+    require(name&&name->type==Node::Type::Bytes&&name->bytes.size()<=4096
+        &&definitions&&definitions->type==Node::Type::Bytes&&definitions->bytes.size()<=4*1024*1024,
+        ErrorCode::InvalidFormat,"Subscription category recipe exceeds bounds");
+    out.category=SubscriptionCategoryPreparation{std::string(name->bytes),std::string(definitions->bytes)};
+  }
   return out;
 }
 constexpr std::string_view StoppedI2pSubscriptionSchema="BiglyBTC.StoppedI2pSubscriptionIntake.V1";
@@ -30,7 +42,10 @@ std::string fixedFreshRecipe(std::string_view journal,const FixedSubscriptionDow
   const auto schema=value.network==SubscriptionDownloadNetwork::I2p?StoppedI2pSubscriptionSchema:std::string_view("BiglyBTC.StoppedPublicSubscriptionIntake.V2");
   return "d"+b("journal")+b(journal)+b("preparation")+fixedPreparationBytes(value)+b("schema")+b(schema)+'e';
 }
-struct SubscriptionStateImages {std::string base,prepared,associated;};
+struct SubscriptionStateImages {
+  std::string base,prepared,associated;
+  std::optional<std::string> createdCategoryDefinitions;
+};
 std::string subscriptionStateAttributes(std::string_view bytes){
   auto envelope=EncodedDocument::parse(std::string(bytes),compatibleConfigLimits());require(envelope.has_value(),ErrorCode::InvalidFormat,"Cannot decode subscription state");
   uniqueKeys(envelope->document().root());const auto* node=envelope->document().find("attributes");require(!node||node->type==Node::Type::Dictionary,ErrorCode::InvalidFormat,"Subscription state attributes are malformed");return node?raw(envelope->document(),*node):std::string("de");
@@ -65,8 +80,25 @@ SubscriptionStateImages fixedSubscriptionStateImages(std::string base,const Fixe
     put(*attributes,"flags",i(*flags|0x1000));
     callback=attributes->serialize();
   }
+  std::optional<std::string> createdCategoryDefinitions;
+  if(preparation.category){
+    const auto& category=*preparation.category;
+    const auto state="d10:attributes"+callback+"e";
+    const auto assignment=core::readSavedCategoryAssignment(category.definitions,state);
+    require(assignment.has_value(),ErrorCode::InvalidFormat,"Cannot read the existing subscription target category");
+    if(!assignment->resolved){
+      const auto definition=core::editSavedCategories(category.definitions,core::SavedCategoryCreate{category.name});
+      require(definition.has_value(),ErrorCode::Unsupported,"Invalid subscription category definition");
+      const auto& definitions=definition->value.source->originalBytes();
+      require(definitions.size()<=4*1024*1024,ErrorCode::Unsupported,"Subscription category definitions exceed bounds");
+      const auto edited=core::assignSavedCategory(definitions,state,category.name);
+      require(edited.has_value(),ErrorCode::InvalidFormat,"Cannot prepare subscription target category");
+      if(edited->encodedAttributes){callback=*edited->encodedAttributes;}
+      if(definition->changed){createdCategoryDefinitions=definitions;}
+    }
+  }
   auto associated=withSubscriptionStateAttributes(prepared,callback);
-  return {std::move(base),std::move(prepared),std::move(associated)};
+  return {std::move(base),std::move(prepared),std::move(associated),std::move(createdCategoryDefinitions)};
 }
 struct FixedStateObservation {File primary;std::optional<File> saving;std::uint8_t primaryMatches=0;std::optional<std::uint8_t> savingMatches;};
 std::uint8_t fixedStateMatches(std::string_view bytes,const std::array<std::string_view,3>& images){

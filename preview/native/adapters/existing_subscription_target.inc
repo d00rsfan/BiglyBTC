@@ -159,6 +159,9 @@ std::expected<void,Error> ExistingStoppedSubscriptionTarget::prepare(FixedSubscr
 }
 std::string_view ExistingStoppedSubscriptionTarget::frozenRecipe()const noexcept{return data_?std::string_view(data_->recipe):std::string_view{};}
 const FixedSubscriptionDownloadPreparation* ExistingStoppedSubscriptionTarget::fixedPreparation()const noexcept{return data_&&data_->preparation?&*data_->preparation:nullptr;}
+std::optional<std::string_view> ExistingStoppedSubscriptionTarget::createdCategoryDefinitions()const noexcept{
+  return data_&&data_->states.createdCategoryDefinitions?std::optional<std::string_view>{*data_->states.createdCategoryDefinitions}:std::nullopt;
+}
 std::expected<ExistingStoppedSubscriptionTarget::StateObservation,Error> ExistingStoppedSubscriptionTarget::inspectState(const ProfileLease& lease,std::uint64_t session,std::string_view owner)const{
   try{
     require(data_&&data_->preparation&&!data_->recipe.empty()&&!owner.empty(),ErrorCode::Conflict,"Existing-target owned recipe is not sealed");auto access=take(lease.sourceAccess());data_->verify(lease,session,owner,false,true);auto active=directory(data_->statePath.parent_path());
