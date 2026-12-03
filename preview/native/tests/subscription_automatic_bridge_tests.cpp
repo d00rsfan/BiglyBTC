@@ -2,6 +2,10 @@
 #include "subscription_automatic_host_fixture.hpp"
 #include "torrent_intake.hpp"
 #include "subscription_values.hpp"
+#if BIGLYBTC_HOST_I2P_OWNER
+#include "persistent_session.hpp"
+#include "../services/i2cp_leaseset/leaseset.hpp"
+#endif
 #include <ranges>
 #include <QCryptographicHash>
 #include <QtTest>
@@ -9,6 +13,51 @@
 #include <QPointer>
 using namespace biglybtc;namespace a=subscription_automatic_host_fixture;
 namespace {
+#if BIGLYBTC_HOST_I2P_OWNER
+// Bring up an actual client I2CP session using a loopback router fixture.
+void answerI2cpHandshake(QTcpSocket* socket){
+  namespace cp=services::i2p::i2cp;
+  socket->setReadBufferSize(cp::MaximumFrameBytes);
+  const auto consume=[socket,decoder=cp::FrameDecoder{},greeted=false]() mutable {
+    const auto data=socket->readAll();
+    if(data.isEmpty()){return;}
+    auto input=cp::View(reinterpret_cast<const cp::Byte*>(data.constData()),data.size());
+    if(!greeted){
+      if(input.front()!=cp::ClientGreeting.front()){socket->abort();return;}
+      greeted=true;
+      input=input.subspan(1);
+    }
+    const auto send=[socket](const auto& message){
+      return message&&socket->write(reinterpret_cast<const char*>(message->data()),message->size())
+          ==static_cast<qint64>(message->size());
+    };
+    while(!input.empty()){
+      const auto decoded=decoder.consume(input);
+      if(!decoded){socket->abort();return;}
+      input=input.subspan(decoded->consumed);
+      if(!decoded->frame){continue;}
+      const auto& frame=*decoded->frame;
+      const auto now=static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+      if(frame.type==cp::GetDateType){
+        if(!send(cp::encodeMessage(cp::SetDate{now,std::string("2.13.0")}))){socket->abort();return;}
+      }else if(frame.type==cp::CreateSessionType){
+        const auto message=cp::decodeSessionMessage(frame);
+        const auto* creation=message?std::get_if<cp::CreateSession>(&*message):nullptr;
+        constexpr std::uint16_t session=7;
+        cp::RequestedLease tunnel;
+        tunnel.gateway.fill(0x51);
+        tunnel.tunnelId=33;
+        tunnel.expiresMilliseconds=now+600000;
+        if(!creation||!cp::verifySessionConfigSignature(creation->config)
+            ||!send(cp::encodeMessage(cp::SessionStatus{session,cp::SessionState::Created}))
+            ||!send(cp::encodeLeaseRequest({session,{tunnel}}))){socket->abort();return;}
+      }
+    }
+  };
+  QObject::connect(socket,&QTcpSocket::readyRead,socket,consume);
+}
+#endif
+
 // A real terminal refusal is an immediate assertion failure, not a reason to
 // wait the whole positive budget again for every data row. Earlier attempts
 // are excluded explicitly when a test checks genuine cancel/recovery.
@@ -61,15 +110,23 @@ private slots:
  void automaticI2pIntakeKeepsTheSavedStartPolicy_data(){
   QTest::addColumn<bool>("start");
   QTest::addColumn<bool>("privateOwner");
-  QTest::newRow("queued-pending-private-owner")<<true<<false;
-  QTest::newRow("saved-stopped")<<false<<false;
+  QTest::addColumn<bool>("mixedNeighbor");
+  QTest::newRow("queued-pending-private-owner")<<true<<false<<false;
+  QTest::newRow("saved-stopped")<<false<<false<<false;
 #if BIGLYBTC_HOST_I2P_OWNER
-  QTest::newRow("queued-with-private-owner")<<true<<true;
-  QTest::newRow("stopped-with-private-owner")<<false<<true;
+  QTest::newRow("queued-with-private-owner")<<true<<true<<false;
+  QTest::newRow("stopped-with-private-owner")<<false<<true<<false;
+  QTest::newRow("queued-with-mixed-owner")<<true<<true<<true;
+  QTest::newRow("stopped-with-mixed-owner")<<false<<true<<true;
 #endif
  }
  void automaticI2pIntakeKeepsTheSavedStartPolicy(){
-  QFETCH(bool,start);QFETCH(bool,privateOwner);
+  QFETCH(bool,start);QFETCH(bool,privateOwner);QFETCH(bool,mixedNeighbor);
+#if BIGLYBTC_HOST_I2P_OWNER
+  if(mixedNeighbor&&!engine::PersistentSession::mixedNetworksAvailable()){
+    QSKIP("Qualified mixed I2P runtime unavailable");
+  }
+#endif
   a::w::Server proxy;proxy.body=a::metainfo();
   a::f::Profile area("http://feeds.i2p/subscription.xml",nullptr,true,{},true);
   a::w::configureI2pProxy(area.path,proxy.serverPort());
@@ -83,10 +140,17 @@ private slots:
     QVERIFY(QFile::setPermissions(area.path,QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner));
     QVERIFY(router.listen(QHostAddress::LocalHost,0));
     QObject::connect(&router,&QTcpServer::newConnection,&router,[&]{
-      while(router.hasPendingConnections()){router.nextPendingConnection()->setReadBufferSize(4096);}
+      while(router.hasPendingConnections()){
+        auto* socket=router.nextPendingConnection();
+#if BIGLYBTC_HOST_I2P_OWNER
+        if(mixedNeighbor){answerI2cpHandshake(socket);continue;}
+#endif
+        socket->setReadBufferSize(4096);
+      }
     });
     options.emplace();
     options->routerPort=router.serverPort();
+    options->publicCoexistence=mixedNeighbor;
     auto held=storage::ProfileLease::acquire(area.path.toStdString());
     QVERIFY(held);
     auto settings=storage::ConfigFile::load(*held,"biglybt.config");
@@ -95,6 +159,7 @@ private slots:
       QVERIFY(settings->document().replaceValue(key,"i1e"));
     }
     QVERIFY(settings->document().replaceValue("tagmanager.enable","i0e"));
+    if(mixedNeighbor){QVERIFY(settings->document().replaceValue("rcm.random.id","i317e"));}
     QVERIFY(settings->save(*held));
     const auto announce=a::w::b("http://"+QByteArray(52,'a')+".b32.i2p:80/announce");
     auto incoming=core::Document::parse(proxy.body.toStdString());
@@ -104,8 +169,9 @@ private slots:
     const auto info=a::f::dictionary({{"length",a::f::integer(1)},{"name",a::w::b("Neighbor")},
         {"piece length",a::f::integer(16384)},{"pieces",a::w::b(QByteArray(20,'y'))}});
     a::w::write(input,a::f::dictionary({{"announce",announce},{"info",info}}));
+    const auto network=mixedNeighbor?storage::TorrentIntakeNetwork::Mixed:storage::TorrentIntakeNetwork::I2p;
     const auto imported=storage::importTorrent(*held,input.toStdString(),paths.payload.toStdString(),true,
-        nullptr,false,storage::TorrentIntakeNetwork::I2p);
+        nullptr,false,network);
     QVERIFY2(imported,imported?"":imported.error().message.c_str());
     QVERIFY(storage::applyLibraryCommand(*held,*imported,core::DownloadAction::Queue,{}));
     neighbor=*imported;
@@ -115,11 +181,22 @@ private slots:
   QObject::connect(&bridge,&app::SessionBridge::i2pReady,&bridge,[&](ui::I2pPresentation value){i2p=std::move(value);});
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),
       catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),
-      notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed);
+      notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed),
+      snapshots(&bridge,&app::SessionBridge::snapshotReady);
   QVERIFY(bridge.openNormal(area.path.toStdString()));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
   std::optional<ui::I2pTorrentPacket> priorAdmission;
-  if(neighbor){
+  const auto mixedAdmission=[&]()->quint64 {
+    if(!neighbor||snapshots.empty()){return 0;}
+    const auto snapshot=qvariant_cast<ui::Presentation>(snapshots.last()[0]);
+    if(!snapshot){return 0;}
+    const auto found=std::ranges::find(snapshot->items,QString::fromStdString(neighbor->hex()),&ui::LibraryItem::hash);
+    return found!=snapshot->items.end()&&found->networkStatus.contains("I2P active")?found->providerAdmission:0;
+  };
+  quint64 priorMixedAdmission=0;
+  if(mixedNeighbor){
+    QTRY_VERIFY2_WITH_TIMEOUT((priorMixedAdmission=mixedAdmission())>0,qPrintable(a::diagnostic(notices,0)),10000);
+  }else if(neighbor){
     QTRY_VERIFY_WITH_TIMEOUT(i2p&&i2p->torrents.size()==1&&i2p->torrents.front().admission,10000);
     priorAdmission=i2p->torrents.front();
     QCOMPARE(priorAdmission->hash,QString::fromStdString(neighbor->hex()));
@@ -153,6 +230,15 @@ private slots:
   const auto results=search::parseSubscriptionResults(a::bytes(area.resultsPath).toStdString());
   QVERIFY(results&&results->rows.size()==1&&results->rows.front().read);
   a::noPending(area);
+  if(mixedNeighbor){
+    const auto previous=snapshots.size();
+    QVERIFY(bridge.refresh());
+    QTRY_VERIFY_WITH_TIMEOUT(snapshots.size()>previous&&mixedAdmission()==priorMixedAdmission,5000);
+    if(start){
+      QTRY_VERIFY_WITH_TIMEOUT(i2p&&i2p->torrents.size()==1&&i2p->torrents.front().admission,5000);
+      QCOMPARE(i2p->torrents.front().hash,QString::fromStdString(row.hash->hex()));
+    }
+  }
   if(priorAdmission){
     const auto sequence=i2p->sequence;
     QTRY_VERIFY_WITH_TIMEOUT(i2p&&i2p->sequence>sequence&&i2p->torrents.size()==(start?2U:1U),5000);

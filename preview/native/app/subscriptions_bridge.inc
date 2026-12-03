@@ -215,7 +215,7 @@ void SessionBridge::enqueueAutomaticSubscriptions(const std::vector<search::Save
 void SessionBridge::pollAutomaticSubscriptionQueue(){
   if(host_&&automaticSubscriptionQueueCancelled_.exchange(false)){host_->automaticCandidates.clear();if(host_->automaticCandidate){host_->automaticCandidateKeys={host_->automaticCandidate->subscription.shortId+host_->automaticCandidate->resultKey};}else{host_->automaticCandidateKeys.clear();}if(host_->automaticReceiver){host_->automaticReceiver->request_stop();}}
   if(!host_||host_->subscriptionAcquisition||host_->automaticCandidates.empty()||host_->rssFetch||host_->subscriptionCommand||(host_->subscriptions&&host_->subscriptions->active())){return;}
-  if(!host_->rssFetchAllowed()||host_->mixed){return;}
+  if(!host_->rssFetchAllowed()){return;}
   auto selected=std::move(host_->automaticCandidates.front());host_->automaticCandidates.pop_front();host_->automaticCandidate=selected;host_->automaticReceiver=std::make_shared<std::stop_source>();automaticSubscriptionCancellation_.store(host_->automaticReceiver);if(automaticSubscriptionQueueCancelled_.load()){host_->automaticReceiver->request_stop();}
   std::error_code ec;const auto profile=std::filesystem::canonical(host_->profile,ec);
   SavedSubscriptionAcquisition::Factory factory;
