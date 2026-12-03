@@ -99,7 +99,6 @@ bool SessionBridge::subscriptionCommand(ui::SubscriptionCommand command){
       else if(command.key.action!=ui::SubscriptionAction::ReadResults&&!host_->rssFetchAllowed()){packet->message=tr("Preview reads saved history only.");}
       else if(command.key.action!=ui::SubscriptionAction::ReadResults&&!storage::requireNoPendingSubscriptionAcquisition(host_->lease)){packet->message=tr("A subscription addition needs review before another change.");}
       else if(command.key.action==ui::SubscriptionAction::AcquireStopped){
-        if(host_->i2p||host_->mixed){throw Failure{{storage::ErrorCode::Unsupported,"Adding a subscription torrent is unavailable while anonymous-network services are active"}};}
         if(host_->metasearchProviderActive()||host_->subscriptionAcquisition||host_->rssFetch||service.active()){throw Failure{{storage::ErrorCode::Busy,"A saved-source fetch is already active"}};}
         std::error_code ec;const auto profile=std::filesystem::canonical(host_->profile,ec);if(ec){throw Failure{{storage::ErrorCode::UnsafePath,"Subscription profile changed"}};}
         SavedSubscriptionAcquisition::Factory factory;
@@ -107,8 +106,8 @@ bool SessionBridge::subscriptionCommand(ui::SubscriptionCommand command){
           return chosen(lease,path,session,subscription_bridge_detail::key(target.subscription),QByteArray::fromStdString(target.resultKey),token);};}
         auto opened=SavedSubscriptionAcquisition::begin(host_->lease,profile,command.key.session,
             {selected,command.resultKeys.front().toStdString()},platform::pathFromUtf8(command.destination.toStdString()),
-            command.receiver->get_token(),std::move(factory),
-            [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash);});
+            command.receiver->get_token(),host_->i2pOptions.has_value(),std::move(factory),
+            [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash,true);});
         if(!opened){packet->message=text(opened.error().message);}else{
           host_->subscriptionAcquisition=std::move(*opened);host_->acquisitionCommand=command;host_->acquisitionCommitted=receipt;
           packet->state=ui::SubscriptionState::Started;packet->message=tr("Fetching torrent metadata…");
@@ -341,17 +340,43 @@ void SessionBridge::pollSubscriptionAcquisition(){
     auto polled=host_->subscriptionAcquisition->poll(host_->lease,host_->columnLayoutSession);
     if(!polled){finishWorkerSubscriptionAcquisition(text(polled.error().message));return;}
     if(host_->subscriptionAcquisition->readyForIntake()){
-      const auto hash=host_->subscriptionAcquisition->intakeHash();storage::IntakeHistoryOutcome history;
-      const auto imported=host_->publishTarget(hash,[&]{auto result=host_->subscriptionAcquisition->saveIntake(host_->lease,host_->columnLayoutSession,&history);
-        if((host_->subscriptionAcquisition->outcome().imported||host_->subscriptionAcquisition->outcome().needsReview)&&host_->acquisitionCommitted){host_->acquisitionCommitted->store(true);}return result;});
-      QString warning;if(history.receipt||history.warning){warning=host_->consumeHistoryIntake(std::move(history),{});}
+      const auto hash=host_->subscriptionAcquisition->intakeHash();
+      const bool privatePublication=host_->i2p||host_->mixed;
+      storage::IntakeHistoryOutcome history;
+      QString warning;
+      const auto consumeHistory=[&]{
+        if(history.receipt||history.warning){warning=host_->consumeHistoryIntake(std::exchange(history,{}),{});}
+      };
+      const auto settle=[&]{
+        auto finished=host_->subscriptionAcquisition->finishSubscription(host_->lease,host_->columnLayoutSession,privatePublication);
+        if(!finished){if(!warning.isEmpty()){warning+=' ';}warning+=text(finished.error().message);}
+      };
+      const auto save=[&]{auto result=host_->subscriptionAcquisition->saveIntake(host_->lease,host_->columnLayoutSession,&history,privatePublication);
+        if((host_->subscriptionAcquisition->outcome().imported||host_->subscriptionAcquisition->outcome().needsReview)&&host_->acquisitionCommitted){host_->acquisitionCommitted->store(true);}
+        return result;
+      };
+      if(privatePublication){
+        take(host_->subscriptionTargetAvailable(hash,true));
+        take(host_->subscriptionAcquisition->verifySourceBeforeIntake(host_->lease,host_->columnLayoutSession));
+      }
+      const auto imported=host_->publishTarget(hash,[&]{
+        if(!privatePublication){return save();}
+        host_->subscriptionPublicationTarget=hash;
+        const auto reset=qScopeGuard([&]{host_->subscriptionPublicationTarget.reset();});
+        auto result=save();
+        if(result){
+          consumeHistory();
+          settle();
+        }
+        return result;
+      });
+      consumeHistory();
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
       if(host_->automaticCandidate){if(const char* wanted=std::getenv("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");wanted&&std::string_view(wanted)=="AutomaticHistoryConsumed"){::_exit(86);}}
 #endif
       if(!imported){if(!warning.isEmpty()){warning+=' ';}warning+=text(imported.error().message);finishWorkerSubscriptionAcquisition(std::move(warning));return;}
       if(!host_->automaticCandidate&&host_->subscriptionAcquisition->outcome().imported){host_->noteDonationIntake(hash);}
-      auto finished=host_->subscriptionAcquisition->finishSubscription(host_->lease,host_->columnLayoutSession);
-      if(!finished){if(!warning.isEmpty()){warning+=' ';}warning+=text(finished.error().message);}
+      if(!privatePublication){settle();}
       finishWorkerSubscriptionAcquisition(std::move(warning));return;
     }
     if(polled->has_value()){finishWorkerSubscriptionAcquisition();}

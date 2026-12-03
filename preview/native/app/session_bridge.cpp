@@ -549,10 +549,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     auto result=i2p?i2p->publish(hash,inner):inner();
     if(!result&&((i2p&&!i2p->sourceCurrent())||(mixed&&!mixed->sourceCurrent()))){if(i2p){i2p->revoke();}if(mixed){mixed->revoke();}}return result;
   }
-  // Serialized Host-worker observation. Disk state cannot certify that an
-  // engine, pending admission or anonymous controller has released a target.
-  bool targetDetached(const core::TorrentHash& hash, bool allowStoppedRecord, bool allowPrivateSession=false) const {
-    if((!allowPrivateSession&&(i2p||mixed))||fileRecoveryRequired||recoveryDrainStarted){return false;}
+  bool libraryTargetDetached(const core::TorrentHash& hash,bool allowStoppedRecord)const{
+    if(fileRecoveryRequired||recoveryDrainStarted){return false;}
     const auto key=hash.hex();
     if(recheckTargets.contains(key)||pendingIntents.contains(key)||pendingTargets.contains(key)||privateImports.contains(key)
         ||allocationPending.contains(key)||verifiedSeedPending.contains(key)){return false;}
@@ -567,6 +565,12 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       }
       for(const auto& row:engine->pendingMagnets()){if(row.hash==hash){return false;}}
     }
+    return true;
+  }
+  // Serialized Host-worker observation. Disk state cannot certify that an
+  // engine, pending admission or anonymous controller has released a target.
+  bool targetDetached(const core::TorrentHash& hash,bool allowStoppedRecord,bool allowPrivateSession=false)const{
+    if((!allowPrivateSession&&(i2p||mixed))||!libraryTargetDetached(hash,allowStoppedRecord)){return false;}
     if(i2p&&(!i2p->sourceCurrent()
         ||std::ranges::any_of(i2p->observations(),[&](const auto& row){return row.hash==hash;})
         ||std::ranges::any_of(i2p->pendingMagnets(),[&](const auto& row){return row.hash==hash;}))){return false;}
@@ -574,8 +578,13 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
         ||std::ranges::any_of(mixed->observations(),[&](const auto& row){return row.hash==hash;}))){return false;}
     return true;
   }
-  std::expected<void,storage::Error> subscriptionTargetAvailable(const core::TorrentHash& hash) const {
-    if (!targetDetached(hash, false)) {
+  std::optional<core::TorrentHash> subscriptionPublicationTarget;
+  std::expected<void,storage::Error> subscriptionTargetAvailable(
+      const core::TorrentHash& hash,bool allowPrivateSession=false)const{
+    // The surrounding private publication holds the controllers' locks.
+    // Their detached state was checked on this worker before entering it.
+    const bool publishing=allowPrivateSession&&subscriptionPublicationTarget==hash;
+    if (!(publishing?libraryTargetDetached(hash,false):targetDetached(hash,false,allowPrivateSession))) {
       return std::unexpected(storage::Error{storage::ErrorCode::Conflict,
           "The subscription target is still controlled by a live or pending operation"});
     }

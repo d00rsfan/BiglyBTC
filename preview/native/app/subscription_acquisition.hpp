@@ -22,13 +22,13 @@ private:
   using Factory=std::function<std::unique_ptr<search::SubscriptionMetainfoFetch>(const storage::ProfileLease&,const std::filesystem::path&,std::uint64_t,const search::SavedSubscriptionResultSelector&,std::stop_token)>;
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> begin(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
-      std::filesystem::path destination,std::stop_token receiver,Factory={},RuntimeTargetCheck={});
+      std::filesystem::path destination,std::stop_token receiver,bool requireI2p,Factory,RuntimeTargetCheck);
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> beginAutomatic(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
       std::stop_token receiver,Factory={},RuntimeTargetCheck={});
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> beginImpl(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
-      std::filesystem::path,std::stop_token,Factory,RuntimeTargetCheck,bool automatic);
+      std::filesystem::path,std::stop_token,Factory,RuntimeTargetCheck,bool automatic,bool requireI2p);
   // Null outcome: pending network or ready for private stopped intake. No effect
   // is imported by poll; Host::publishTarget must surround saveIntake.
   std::expected<std::optional<Outcome>,storage::Error> poll(storage::ProfileLease&,std::uint64_t);
@@ -36,9 +36,11 @@ private:
   bool readyForIntake()const noexcept;
   const Outcome& outcome()const noexcept;
   const core::TorrentHash& intakeHash()const noexcept;
-  std::expected<void,storage::Error> saveIntake(storage::ProfileLease&,std::uint64_t,storage::IntakeHistoryOutcome*);
+  std::expected<void,storage::Error> verifySourceBeforeIntake(const storage::ProfileLease&,std::uint64_t)const;
+  std::expected<void,storage::Error> saveIntake(storage::ProfileLease&,std::uint64_t,
+      storage::IntakeHistoryOutcome*,bool privateOwnerPublication);
   // Consume any genuine fresh auxiliary history receipt BEFORE this A/R/F step.
-  std::expected<Outcome,storage::Error> finishSubscription(storage::ProfileLease&,std::uint64_t);
+  std::expected<Outcome,storage::Error> finishSubscription(storage::ProfileLease&,std::uint64_t,bool privateOwnerPublication);
   // Actual SessionBridge startup only, before Host/engine construction.
   static std::expected<std::optional<Outcome>,storage::Error> recoverBeforeHost(storage::ProfileLease&,const std::filesystem::path&);
   static std::expected<std::optional<Outcome>,storage::Error> recover(storage::ProfileLease&,const std::filesystem::path&,RuntimeTargetCheck);
