@@ -57,17 +57,27 @@ private slots:
    QTest::newRow("public") << 1;
    QTest::newRow("missing-i2p-proxy") << 2;
    QTest::newRow("different-anonymous-flag") << 3;
+   QTest::newRow("saved-i2p-download-network") << 4;
+   QTest::newRow("saved-i2p-download-network-without-proxy") << 5;
  }
  void anonymousRssRecordsRefreshUsingTheSavedRoute(){
    QFETCH(int,route);
    w::Server server;
    server.body=R"(<rss><channel><item><title>Subscription result</title></item></channel></rss>)";
    f::Profile area(route==1?server.url():"http://feeds.i2p/feed",nullptr,false,{},true);
-   if(route==0||route==3){w::configureI2pProxy(area.path,server.serverPort());}
+   if(route==0||route==3||route==4){w::configureI2pProxy(area.path,server.serverPort());}
    if(route==3){
      auto altered=core::Document::parse(area.metadataRow.toStdString());
      QVERIFY(altered&&altered->replaceValue("is_anonymous","i0e"));
      w::write(area.path+"/subscriptions.config",f::dictionary({{"subs","l"+QByteArray::fromStdString(altered->serialize())+"e"}}));
+   }
+   if(route>=4){
+     auto metadata=core::Document::parse(area.metadataRow.toStdString());
+     QVERIFY(metadata&&metadata->find("history"));
+     auto history=core::Document::parse(*core::encodeValue(*metadata->find("history")));
+     QVERIFY(history&&history->replaceValue("nets","3:I2P"));
+     QVERIFY(metadata->replaceValue("history",history->serialize()));
+     w::write(area.path+"/subscriptions.config",f::dictionary({{"subs","l"+QByteArray::fromStdString(metadata->serialize())+"e"}}));
    }
    const auto before=area.sourceBytes();
    std::atomic<int> made{0};
@@ -75,7 +85,7 @@ private slots:
        s::SubscriptionServiceMode::Normal,factory(area,made));
    QVERIFY(service);
    const auto started=(*service)->check(*area.lease,1,area.selector());
-   if(route>=2){
+   if(route==2||route==3||route==5){
      QVERIFY(!started);
      QCOMPARE(made.load(),0);
      QCOMPARE(server.connections,0);
@@ -98,7 +108,12 @@ private slots:
    QVERIFY(index&&index->rows.size()==1&&index->rows.front().anonymous);
    QCOMPARE(read(area.bodyPath),area.body);
    QCOMPARE(server.requests.size(),qsizetype{1});
-   if(route==0){QVERIFY(server.requests.first().startsWith("GET http://feeds.i2p/feed HTTP/1.1\r\n"));}
+   if(route==0||route==4){QVERIFY(server.requests.first().startsWith("GET http://feeds.i2p/feed HTTP/1.1\r\n"));}
+   if(route==4){
+     const auto& row=index->source->find("subs")->children.front();
+     const auto* history=row.find("history");
+     QVERIFY(history&&history->find("nets")&&history->find("nets")->bytes=="I2P");
+   }
  }
  void actualIdentityCollisionIndexesMalformedSiblingAndNotificationsRefuse(){
    f::Profile area("http://feeds.example.org/feed");auto malformed=core::Document::parse(area.metadataRow.toStdString());QVERIFY(malformed);QVERIFY(malformed->replaceValue("version","i0e"));

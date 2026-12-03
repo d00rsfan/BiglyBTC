@@ -191,7 +191,10 @@ std::expected<SubscriptionIndex,V> parseSubscriptionIndex(std::string raw,Subscr
     if((row.autoDownload&&(purpose!=SubscriptionIndexPurpose::AutomaticAcquisition||row.anonymous))
         ||!empty(node,"dep")||!empty(node,"eonr")){row.issue=V::Unsupported;}
     if(const auto* nets=h.find("nets")){
-      if(nets->type!=core::Node::Type::Bytes||(!nets->bytes.empty()&&nets->bytes!="Public")){row.issue=V::Unsupported;}
+      // The result intake checks its own network policy. A saved I2P choice
+      // still permits reading and refreshing the subscription's history.
+      if(nets->type!=core::Node::Type::Bytes||
+          (!nets->bytes.empty()&&nets->bytes!="Public"&&nets->bytes!="I2P")){row.issue=V::Unsupported;}
       else{row.explicitPublicNetwork=nets->bytes=="Public";}
     }
     if(const auto age=number(h,"max_age_secs",-1);!age||*age>0){row.issue=V::Unsupported;}
