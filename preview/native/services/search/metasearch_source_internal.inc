@@ -22,7 +22,6 @@ bool unique(const core::Node& node){
   return std::ranges::all_of(node.children,[](const auto& child){return unique(child);});
 }
 bool emptyBytes(const core::Node& row,std::string_view key){const auto* p=row.find(key);return !p||(p->type==core::Node::Type::Bytes&&p->bytes.empty());}
-bool zero(const core::Node& row,std::string_view key){const auto* p=row.find(key);return !p||(p->type==core::Node::Type::Integer&&p->integer==0);}
 bool publicV4(quint32 ip){
   const auto range=[&](quint32 network,quint32 mask){return (ip&mask)==network;};
   return !range(0,0xff000000u)&&!range(0x0a000000u,0xff000000u)&&!range(0x64400000u,0xffc00000u)
@@ -123,11 +122,8 @@ std::expected<std::optional<std::string>,E> savedMetasearchCookie(const core::No
 std::expected<void,E> settings(const core::Node& root,std::int64_t id,const core::Node& engine,
     SavedMetasearchDescription& description){
   if(root.type!=core::Node::Type::Dictionary||!unique(root)){return std::unexpected(E::Malformed);}
-  for(const auto key:{"Enable.Proxy","Enable.SOCKS","Proxy.Data.Enable"}){
-    if(!zero(root,key)){return std::unexpected(E::Unsupported);}
-  }
   const auto proxy=savedI2pHttpProxy(root,description.literalGetUrl);
-  if (!proxy) { return std::unexpected(E::Unsupported); }
+  if (!proxy||!acceptsPublicProxySettings(root,*proxy)) { return std::unexpected(E::Unsupported); }
   description.i2pProxy=*proxy;
   const auto* local=root.find("metasearch.engine."+std::to_string(id)+".local");
   if (local&&(local->type!=core::Node::Type::Dictionary||!unique(*local))) { return std::unexpected(E::Malformed); }

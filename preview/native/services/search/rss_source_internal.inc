@@ -77,11 +77,8 @@ std::expected<RssContext,E> context(std::string_view text, bool allowI2p = false
 }
 std::expected<void,E> settings(const core::Node& root,std::int64_t id,RssGetDescription& description){
   if(root.type!=core::Node::Type::Dictionary||!unique(root)){return std::unexpected(E::Malformed);}
-  for(const auto key:{"Enable.Proxy","Enable.SOCKS","Proxy.Data.Enable"}){
-    if(!zero(root,key)){return std::unexpected(E::Unsupported);}
-  }
   const auto proxy=savedI2pHttpProxy(root,description.literalGetUrl);
-  if (!proxy) { return std::unexpected(E::Unsupported); }
+  if (!proxy||!acceptsPublicProxySettings(root,*proxy)) { return std::unexpected(E::Unsupported); }
   description.i2pProxy=*proxy;
   if(const auto* local=root.find("metasearch.engine."+std::to_string(id)+".local")){
     if(local->type!=core::Node::Type::Dictionary){return std::unexpected(E::Malformed);}

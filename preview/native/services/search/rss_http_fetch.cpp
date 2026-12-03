@@ -4,6 +4,7 @@
 #include "metasearch_http_fetch.hpp"
 #include "metasearch_metainfo_fetch.hpp"
 #include "saved_subscription_result_source.hpp"
+#include "saved_web_route.hpp"
 #include "../http/http_response.hpp"
 #include "../../engine/network_binding.hpp"
 #include <QCoreApplication>
@@ -442,7 +443,7 @@ struct RssHttpFetch::Impl {
   std::filesystem::path profile;
   std::stop_token receiverToken;
   bool allowMixedDefaults=false;
-  engine::NetworkBinding binding;
+  std::optional<engine::NetworkBinding> binding;
   std::uint64_t session=0,nonce=0;
   std::shared_ptr<Mailbox> box=std::make_shared<Mailbox>();
   std::unique_ptr<NetworkThread> network;
@@ -551,26 +552,39 @@ struct RssHttpFetch::Impl {
         if(config.referer.size()>2048||!std::ranges::all_of(config.referer,[](unsigned char c){return c>=33&&c<=126;})
             ||(canonicalReferer&&!canonicalUrl(QUrl::fromEncoded(config.referer,QUrl::StrictMode)))){return std::unexpected(Error::UnsupportedRoute);}
       }
-      auto settings=storage::ConfigFile::load(caller,"biglybt.config",{1024*1024,1024*1024,65536,64});
-      const core::Document* document=settings?&settings->document():nullptr;
-      if(!settings&&settings.error().code!=storage::ErrorCode::Missing){return std::unexpected(Error::Source);}
-      // Mixed defaults are a profile capability. The saved result still
-      // supplies the URL and explicit proxy for this request.
-      const auto readPolicy=allowMixedDefaults?engine::readMixedNetworkPolicy:engine::readNetworkPolicy;
-      const auto policy=readPolicy(document,{.mode=engine::NetworkMode::Normal});
-      if(!policy||policy->proxy.kind!=engine::NetworkProxyKind::None){return std::unexpected(Error::UnsupportedRoute);}
-      auto binding=engine::prepareNetworkBinding(*policy);if(!binding){return std::unexpected(Error::UnsupportedRoute);}result->binding=std::move(*binding);
-      for(const auto& text:result->binding.effective.bindAddresses){
-        QHostAddress local(QString::fromStdString(text));if(local.isNull()||!local.scopeId().isEmpty()){return std::unexpected(Error::UnsupportedRoute);}
-        const auto prior=std::ranges::find_if(config.locals,[&](const auto& old){return old.protocol()==local.protocol();});
-        if(prior!=config.locals.end()){if(*prior!=local){return std::unexpected(Error::UnsupportedRoute);}}
-        else{config.locals.push_back(local);}
+      if(usesLocalI2pHttpProxy(config.i2pProxy)){
+        // The saved proxy endpoint belongs to loopback. Bind the socket to
+        // loopback in that same family, with the exact config pinned by sourceCurrent.
+        auto& address=config.i2pProxy->address;
+        if(address.protocol()==QAbstractSocket::IPv6Protocol){
+          const QHostAddress ipv4(address.toIPv4Address());
+          if(address.isEqual(ipv4,QHostAddress::ConvertV4MappedToIPv4)){address=ipv4;}
+        }
+        config.ipv6=address.protocol()==QAbstractSocket::IPv6Protocol;
+        config.locals.push_back(QHostAddress(config.ipv6?QHostAddress::LocalHostIPv6:QHostAddress::LocalHost));
+      }else{
+        auto settings=storage::ConfigFile::load(caller,"biglybt.config",{1024*1024,1024*1024,65536,64});
+        const core::Document* document=settings?&settings->document():nullptr;
+        if(!settings&&settings.error().code!=storage::ErrorCode::Missing){return std::unexpected(Error::Source);}
+        // Mixed defaults govern the profile. The saved result supplies the URL and proxy.
+        const auto readPolicy=allowMixedDefaults?engine::readMixedNetworkPolicy:engine::readNetworkPolicy;
+        const auto policy=readPolicy(document,{.mode=engine::NetworkMode::Normal});
+        if(!policy||policy->proxy.kind!=engine::NetworkProxyKind::None){return std::unexpected(Error::UnsupportedRoute);}
+        auto binding=engine::prepareNetworkBinding(*policy);if(!binding){return std::unexpected(Error::UnsupportedRoute);}
+        config.ipv6=binding->effective.ipv6;
+        for(const auto& text:binding->effective.bindAddresses){
+          QHostAddress local(QString::fromStdString(text));if(local.isNull()||!local.scopeId().isEmpty()){return std::unexpected(Error::UnsupportedRoute);}
+          const auto prior=std::ranges::find_if(config.locals,[&](const auto& old){return old.protocol()==local.protocol();});
+          if(prior!=config.locals.end()){if(*prior!=local){return std::unexpected(Error::UnsupportedRoute);}}
+          else{config.locals.push_back(local);}
+        }
+        result->binding=std::move(*binding);
       }
       if(config.locals.empty()||config.locals.size()>64){return std::unexpected(Error::UnsupportedRoute);}
       const auto checked=result->sourceCurrent(caller,session);if(!checked){return std::unexpected(Error::Source);}
       auto nonce=nextNonce.load();while(nonce!=std::numeric_limits<std::uint64_t>::max()&&!nextNonce.compare_exchange_weak(nonce,nonce+1)){}
       if(!nonce||nonce==std::numeric_limits<std::uint64_t>::max()){return std::unexpected(Error::Limit);}result->nonce=nonce;
-      config.nonce=nonce;config.epoch=result->lease;config.ipv6=result->binding.effective.ipv6;config.description=description;config.bodyKind=result->bodyKind;
+      config.nonce=nonce;config.epoch=result->lease;config.description=description;config.bodyKind=result->bodyKind;
       config.tls=QSslConfiguration::defaultConfiguration();
       if(description.trustAnchors){config.tls.setCaCertificates(*description.trustAnchors);}
       config.tls.setProtocol(QSsl::TlsV1_2OrLater);
@@ -587,7 +601,7 @@ struct RssHttpFetch::Impl {
     if(!source||!lease||currentSession!=session||!caller.sharesOwnership(*lease)){return std::unexpected(Error::Source);}
     auto current=sourceCurrent(caller,currentSession);
     {std::lock_guard lock(box->mutex);++box->view.sourceChecks;}
-    if(!current||!engine::networkBindingCurrent(binding)){return std::unexpected(Error::Source);}
+    if(!current||(binding&&!engine::networkBindingCurrent(*binding))){return std::unexpected(Error::Source);}
     return *current;
   }
 };

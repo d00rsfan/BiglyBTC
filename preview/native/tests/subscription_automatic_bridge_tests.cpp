@@ -210,6 +210,12 @@ private slots:
     if(coexistence){
       QVERIFY(settings->document().replaceValue("Network Selection Default.Public","i1e"));
       QVERIFY(settings->document().replaceValue("Network Selection Default.I2P","i1e"));
+    }else if(!publicResult){
+      QVERIFY(settings->document().replaceValue("Network Selection Default.Public","i0e"));
+      QVERIFY(settings->document().replaceValue("Network Selection Default.I2P","i1e"));
+      QVERIFY(settings->document().replaceValue("Enable.Proxy","i1e"));
+      QVERIFY(settings->document().replaceValue("Proxy.Host",a::w::b("127.0.0.1").toStdString()));
+      QVERIFY(settings->document().replaceValue("Proxy.Port",a::w::b(QByteArray::number(server.serverPort())).toStdString()));
     }
     if(mixedNeighbor){QVERIFY(settings->document().replaceValue("rcm.random.id","i317e"));}
     QVERIFY(settings->save(*held));
@@ -304,6 +310,7 @@ private slots:
   }else{
     QCOMPARE(proxy.requests.size(),qsizetype{1});
     QVERIFY(proxy.requests.front().startsWith(QByteArray::fromStdString("GET "+url+" HTTP/1.1\r\n")));
+    QCOMPARE(server.connections,0);
   }
   const auto inventory=a::library(area);
   const auto results=search::parseSubscriptionResults(a::bytes(area.resultsPath).toStdString());

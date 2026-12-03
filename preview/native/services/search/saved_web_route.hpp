@@ -17,6 +17,22 @@ struct I2pHttpProxy {
   bool operator==(const I2pHttpProxy&) const = default;
 };
 
+inline bool usesLocalI2pHttpProxy(const std::optional<I2pHttpProxy>& proxy) {
+  return proxy && proxy->address.isLoopback();
+}
+
+inline bool acceptsPublicProxySettings(const core::Node& config,
+    const std::optional<I2pHttpProxy>& proxy) {
+  const bool localI2p=usesLocalI2pHttpProxy(proxy);
+  for(const auto* key:{"Enable.Proxy","Enable.SOCKS","Proxy.Data.Enable"}){
+    if(const auto* value=config.find(key);value&&(value->type!=core::Node::Type::Integer
+        ||(value->integer!=0&&!(localI2p&&value->integer==1)))){
+      return false;
+    }
+  }
+  return true;
+}
+
 inline std::string_view webRequestUrl(std::string_view savedUrl) {
   if (savedUrl.starts_with("i2p:")) { savedUrl.remove_prefix(4); }
   return savedUrl;
@@ -53,6 +69,19 @@ inline std::expected<std::optional<I2pHttpProxy>,I2pHttpProxyError> savedI2pHttp
   if (!requestsI2pHttp(savedUrl,url)&&!(mode==2&&!legacy)) {
     if (mode||legacy) { return std::unexpected(I2pHttpProxyError::Unavailable); }
     return std::nullopt;
+  }
+  // Match AEPluginProxyHandler's preference for a configured SOCKS proxy.
+  if(number("Enable.Proxy",0)==1&&number("Enable.SOCKS",0)==1
+      &&number("Proxy.SOCKS.disable.plugin.proxies",1)!=0){
+    const auto* host=config.find("Proxy.Host");
+    const auto* port=config.find("Proxy.Port");
+    const auto text=[](const core::Node* value){
+      if(!value||value->type!=core::Node::Type::Bytes){return QString{};}
+      return QString::fromUtf8(value->bytes.data(),static_cast<qsizetype>(value->bytes.size())).trimmed();
+    };
+    if(!text(host).isEmpty()&&text(port).toUShort()){
+      return std::unexpected(I2pHttpProxyError::Unavailable);
+    }
   }
   if (number("PluginInfo.azneti2phelper.enabled",1)!=1||
       number("Plugin.azneti2phelper.enable",1)!=1||

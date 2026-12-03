@@ -39,6 +39,25 @@ void closeAndReacquire(std::unique_ptr<Fetch>& owner,f::Profile& profile){
 class SubscriptionRssHttpTests final:public QObject {
   Q_OBJECT
 private slots:
+  void i2pSubscriptionCheckUsesItsProxyAlongsidePublicHttpProxy(){
+    wire::Server proxy,publicProxy;
+    f::Profile source("http://feed.i2p/index.xml",nullptr,false,{},true);
+    wire::configureI2pProxy(source.path,proxy.serverPort(),false,publicProxy.serverPort());
+    const auto before=source.sourceBytes();
+    auto opened=Fetch::openSubscriptionOneShot(*source.lease,source.path.toStdString(),session,source.selector());
+    QVERIFY(opened);
+    auto owner=std::move(*opened);
+    Pump pump{*owner,source};
+    QTRY_VERIFY_WITH_TIMEOUT(!pump.step()||pump.completion,10000);
+    QVERIFY(!pump.failure&&pump.completion);
+    QCOMPARE(proxy.requests.size(),qsizetype{1});
+    QVERIFY(proxy.requests.front().startsWith("GET http://feed.i2p/index.xml HTTP/1.1\r\n"));
+    QCOMPARE(publicProxy.connections,0);
+    QCOMPARE(owner->observation().resolverSubmissions,std::size_t{0});
+    QVERIFY(source.sourceBytes()==before);
+    closeAndReacquire(owner,source);
+  }
+
   void actualEmbeddedAndCatalogSourcesChooseOnlyTheirOwnLiteralGet_data(){
     QTest::addColumn<bool>("catalog");QTest::newRow("embedded-with-no-metasearch-file")<<false;QTest::newRow("actual-catalog-precedes-embedded")<<true;
   }

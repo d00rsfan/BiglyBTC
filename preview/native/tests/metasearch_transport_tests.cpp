@@ -176,10 +176,10 @@ private slots:
     closeAndRelease(owner,profile);
   }
   void i2pSearchKeepsQueryBytesAndOmitsTheReferer() {
-    w::Server proxy;
+    w::Server proxy,publicProxy;
     proxy.body = json();
     f::Profile profile("i2p:http://feed.i2p/%41/search?q=%s&reserved=%2f");
-    w::configureI2pProxy(profile.path, proxy.serverPort());
+    w::configureI2pProxy(profile.path,proxy.serverPort(),false,publicProxy.serverPort());
     auto opened = Query::openOneShot(*profile.lease, profile.path.toStdString(), Session,
         f::Profile::selector(), Text);
     QVERIFY(opened);
@@ -192,6 +192,7 @@ private slots:
     QVERIFY(proxy.requests.first().startsWith(
         "GET http://feed.i2p/%41/search?q=needle+%CE%BC+%2B*%2F%7E&reserved=%2f HTTP/1.1\r\n"));
     QVERIFY(!proxy.requests.first().contains("\r\nReferer:"));
+    QCOMPARE(publicProxy.connections,0);
     QCOMPARE(owner->observation().resolverSubmissions, std::size_t{0});
     QVERIFY(proxy.failure.isEmpty());
     closeAndRelease(owner, profile);

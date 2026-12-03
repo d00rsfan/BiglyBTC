@@ -81,6 +81,72 @@ private slots:
     assertJoinedAndLockReleased(owner, profile);
   }
 
+  void savedLocalI2pProxyUsesItsOwnBinding_data() {
+    QTest::addColumn<bool>("enableProxy");
+    QTest::addColumn<bool>("socks");
+    QTest::addColumn<bool>("allowPlugins");
+    QTest::addColumn<QString>("proxyHost");
+    QTest::addColumn<bool>("i2p");
+    const QString ipv4="127.0.0.1";
+    QTest::newRow("public-http-proxy") << true << false << false << ipv4 << true;
+    QTest::newRow("public-socks-allows-plugins") << true << true << true << ipv4 << true;
+    QTest::newRow("public-socks-blocks-plugins") << true << true << false << ipv4 << true;
+    QTest::newRow("ipv6-public-bind-ipv4-i2p") << false << false << false << ipv4 << true;
+    QTest::newRow("ipv4-public-bind-ipv6-i2p") << false << false << false << QStringLiteral("::1") << true;
+    QTest::newRow("public-http-proxy-ipv4-mapped-i2p") << true << false << false
+        << QStringLiteral("::ffff:127.0.0.1") << true;
+    QTest::newRow("public-route-requires-public-proxy") << true << false << false << ipv4 << false;
+  }
+
+  void savedLocalI2pProxyUsesItsOwnBinding() {
+    QFETCH(bool, enableProxy);
+    QFETCH(bool, socks);
+    QFETCH(bool, allowPlugins);
+    QFETCH(QString, proxyHost);
+    QFETCH(bool, i2p);
+    const bool ipv6=proxyHost=="::1";
+    const auto address=ipv6?QHostAddress::LocalHostIPv6:QHostAddress::LocalHost;
+    if(ipv6){
+      QTcpServer check;
+      if(!check.listen(address,0)){QSKIP("IPv6 loopback is unavailable");}
+    }
+    f::Server proxy(nullptr,address),publicProxy;
+    const auto url=i2p?"http://feed.i2p/index.xml":"http://feeds.example.org/index.xml";
+    f::Profile profile(url);
+    const auto port=[](const f::Server& server){return QByteArray::number(server.serverPort());};
+    f::write(profile.path+"/biglybt.config",f::dict({
+        {"Enable.Proxy",enableProxy?"i1e":"i0e"},
+        {"Enable.SOCKS",socks?"i1e":"i0e"},
+        {"Proxy.Host",f::b("127.0.0.1")},
+        {"Proxy.Port",f::b(port(publicProxy))},
+        {"Proxy.SOCKS.disable.plugin.proxies",allowPlugins?"i0e":"i1e"},
+        {"Bind IP",f::b(enableProxy?"":ipv6?"127.0.0.1":"::1")},
+        {"IPV6 Enable Support",!enableProxy&&!ipv6?"i1e":"i0e"},
+        {"Plugin.azneti2phelper.azi2phelper.httpproxy.enable","i1e"},
+        {"Plugin.azneti2phelper.azi2phelper.use.ext","i1e"},
+        {"Plugin.azneti2phelper.azi2phelper.use.ext.host",f::b(proxyHost.toLatin1())},
+        {"Plugin.azneti2phelper.azi2phelper.httpproxy.external.port","i"+port(proxy)+"e"}}));
+    auto made=Fetch::openOneShot(*profile.lease,profile.path.toStdString(),71,profile.selector());
+    if(!i2p||(socks&&!allowPlugins)){
+      QVERIFY(!made);
+      QCOMPARE(made.error(),Error::Source);
+      QCOMPARE(proxy.connections,0);
+      QCOMPARE(publicProxy.connections,0);
+      return;
+    }
+    QVERIFY(made);
+    auto owner=std::move(*made);
+    Pump pump(*owner,profile);
+    QTRY_VERIFY_WITH_TIMEOUT(!pump.step()||pump.completion,10000);
+    QVERIFY(!pump.failure&&pump.completion);
+    QCOMPARE(proxy.connections,1);
+    QCOMPARE(proxy.requests.size(),qsizetype{1});
+    QVERIFY(proxy.requests.front().startsWith("GET http://feed.i2p/index.xml HTTP/1.1\r\n"));
+    QCOMPARE(publicProxy.connections,0);
+    QCOMPARE(owner->observation().resolverSubmissions,std::size_t{0});
+    assertJoinedAndLockReleased(owner,profile);
+  }
+
   void missingI2pProxyRefusesTheSavedRequest() {
     f::Profile profile("http://feed.i2p/index.xml");
     f::HeldResolver resolver;

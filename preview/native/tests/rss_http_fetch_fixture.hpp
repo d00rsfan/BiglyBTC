@@ -29,11 +29,18 @@ inline void require(bool value,const char* message){if(!value){throw std::runtim
 inline QByteArray b(const QByteArray& value){return QByteArray::number(value.size())+':'+value;}
 inline QByteArray dict(std::initializer_list<std::pair<QByteArray,QByteArray>> fields){QByteArray out="d";for(const auto& [key,value]:fields){out+=b(key)+value;}return out+'e';}
 inline void write(const QString& path,const QByteArray& bytes){QFile file(path);require(file.open(QIODevice::WriteOnly|QIODevice::Truncate)&&file.write(bytes)==bytes.size()&&file.flush(),"Cannot write private RSS fixture");}
-inline void configureI2pProxy(const QString& profile, quint16 port, bool defaultForPublic = false) {
-  write(profile + "/biglybt.config", dict({
+inline void configureI2pProxy(const QString& profile, quint16 port, bool defaultForPublic = false,
+    quint16 publicHttpPort = 0) {
+  auto settings=dict({
       {"Plugin.azneti2phelper.azi2phelper.httpproxy.enable", "i1e"},
       {"Plugin.azneti2phelper.azi2phelper.httpproxy.port", "i" + QByteArray::number(port) + "e"},
-      {"metasearch.config.proxy.type", defaultForPublic ? "i2e" : "i0e"}}));
+      {"metasearch.config.proxy.type", defaultForPublic ? "i2e" : "i0e"}});
+  if(publicHttpPort){
+    settings.chop(1);
+    settings+=b("Enable.Proxy")+"i1e"+b("Proxy.Host")+b("127.0.0.1")
+        +b("Proxy.Port")+b(QByteArray::number(publicHttpPort))+'e';
+  }
+  write(profile+"/biglybt.config",settings);
 }
 inline QByteArray gzip(const QByteArray& raw){
   z_stream stream{};require(deflateInit2(&stream,Z_DEFAULT_COMPRESSION,Z_DEFLATED,MAX_WBITS+16,8,Z_DEFAULT_STRATEGY)==Z_OK,"Cannot initialise fixture gzip");
@@ -78,7 +85,9 @@ public:
   bool chunked=false,holdReply=false,holdBody=false,redirectEachRequest=false;int connections=0,encrypted=0,bodyPrefixBytes=0;
   const Certificate* tls=nullptr;
   QList<QPointer<QTcpSocket>> held;
-  explicit Server(const Certificate* certificate=nullptr):tls(certificate){require(listen(QHostAddress::LocalHost,0),"Cannot bind private RSS endpoint");}
+  explicit Server(const Certificate* certificate=nullptr,QHostAddress host=QHostAddress::LocalHost):tls(certificate){
+    require(listen(host,0),"Cannot bind private RSS endpoint");
+  }
   std::string url(const char* path="/configured/feed.xml?literal=1")const{return std::string(tls?"https://":"http://")+"feeds.example.org:"+std::to_string(serverPort())+path;}
   void release(){holdReply=false;holdBody=false;const auto sockets=held;held.clear();for(const auto& socket:sockets){if(socket&&socket->state()==QAbstractSocket::ConnectedState){reply(socket,false);}}}
 protected:
