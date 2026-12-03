@@ -119,7 +119,8 @@ public:
     explicit TagSourceUpdate(std::unique_ptr<Impl>);std::unique_ptr<Impl> impl_;
   };
   // One synchronous service-owned transaction. No controller reference is kept.
-  std::expected<void,storage::Error> preflightTagSourceUpdate(engine::ProfileTagRates&); // Host I/O,unlocked.
+  enum class TagSourceUse {Unbound,Attached};
+  std::expected<TagSourceUse,storage::Error> preflightTagSourceUpdate(engine::ProfileTagRates&); // Host I/O,unlocked.
   std::expected<std::unique_ptr<TagSourceUpdate>,storage::Error> beginTagSourceUpdate(); // Private Qt.
   std::expected<void,storage::Error> joinTagSourceUpdate(TagSourceUpdate&); // Host I/O,no FS gate.
   std::expected<storage::ManualTagCommit,storage::Error> applyRateOnlyMembership(TagSourceUpdate&,

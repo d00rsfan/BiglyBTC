@@ -111,4 +111,10 @@ inline void configureCategory(Profile& area,const QString& name=SubscriptionCate
 inline void configureTag(Profile& area,std::int64_t uid){
   configureSubscriptionField(area,"tag",integer(uid));
 }
+inline QByteArray subscriptionTagDefinition(const QByteArray& settings="de"){
+  return dictionary({{"3",dictionary({
+      {"7",dictionary({{"c",settings},{"n",wire::b("Feed tag")},{"o","le"}})},
+      {"8",dictionary({{"n",wire::b("Unrelated")},{"o","l"+wire::b(QByteArray(32,'A'))+"e"}})}
+    })},{"future",wire::b("retain-tag")}});
+}
 } // namespace subscription_http_fixture

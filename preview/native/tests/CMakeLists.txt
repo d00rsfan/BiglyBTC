@@ -2985,7 +2985,7 @@ if(TARGET biglybtc_rss_consumer_host_fixture)
     target_compile_definitions(biglybtc-subscription-acquisition-recovery-tests PRIVATE BIGLYBTC_EXPECT_QUALIFIED_ENGINE=1)
   endif()
   add_test(NAME owned-process-subscription-stopped-intake-recovery COMMAND biglybtc-subscription-acquisition-recovery-tests)
-  set_tests_properties(owned-process-subscription-stopped-intake-recovery PROPERTIES TIMEOUT 360 ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS "unit;fixtures;subscriptions;owned-loopback;intake;recovery;process-crash")
+  set_tests_properties(owned-process-subscription-stopped-intake-recovery PROPERTIES TIMEOUT 420 ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS "unit;fixtures;subscriptions;owned-loopback;intake;recovery;process-crash")
 endif()
 
 

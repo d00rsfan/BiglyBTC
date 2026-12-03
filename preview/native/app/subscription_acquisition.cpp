@@ -4,6 +4,7 @@
 #include "subscription_association_values.hpp"
 #include "existing_subscription_target.hpp"
 #include "category_store.hpp"
+#include "manual_tag_store.hpp"
 #include "subscription_values.hpp"
 #include "saved_search_profile.hpp"
 #include "original_filename_policy.hpp"
@@ -105,6 +106,92 @@ void finishCategoryDefinition(storage::ProfileLease& lease,const core::Node& fil
       "Subscription category postimage was not verified");
   crashCheckpoint("CategoryDefinitionPublished");
 }
+
+constexpr std::size_t TagFileBytes=4*1024*1024;
+
+bool subscriptionTagBackupMatches(const FileValue& backup,const core::Node& original){
+  if(!backup.present||backup.bytes!=field(original,"bytes")){return false;}
+  const auto withoutChangeTime=[](std::string_view value){
+    const auto last=value.rfind(':');
+    if(last==std::string_view::npos||last==0){return std::string_view{};}
+    const auto before=value.rfind(':',last-1);
+    return before==std::string_view::npos?std::string_view{}:value.substr(0,before);
+  };
+  // Renaming may change ctime. The identity, mode, mtime and bytes must still
+  // identify the actual previous primary, even if the old backup matched its bytes.
+  const auto actual=stamp(*backup.witness.stamp),saved=field(original,"stamp");
+  return withoutChangeTime(actual)==withoutChangeTime(saved);
+}
+
+bool subscriptionTagPublished(StateHandle root,const core::Node& files,std::string_view desired){
+  const auto primary=readFile(root,"tag.config",TagFileBytes);
+  return primary.present&&primary.bytes==desired
+      &&subscriptionTagBackupMatches(readFile(root,"tag.config.bak",TagFileBytes),*files.find("tag.config"))
+      &&!readFile(root,"tag.config.saving",TagFileBytes).present;
+}
+
+void finishSubscriptionTag(StateHandle root,const core::Node& files,std::string_view desired){
+  require(desired.size()<=TagFileBytes,storage::ErrorCode::InvalidFormat,"Subscription tag postimage exceeds its bound");
+  if(subscriptionTagPublished(root,files,desired)){synchronize(root);return;}
+  const auto& original=*files.find("tag.config");
+  auto primary=readFile(root,"tag.config",TagFileBytes);
+  auto backup=readFile(root,"tag.config.bak",TagFileBytes);
+  auto saving=readFile(root,"tag.config.saving",TagFileBytes);
+  if(primary.present){
+    require(matchesFrozenFile(primary,original)&&matchesFrozenFile(backup,*files.find("tag.config.bak"))
+        &&(!saving.present||saving.bytes==desired),storage::ErrorCode::Conflict,
+        "Subscription tag family is outside its owned publication states");
+    const auto mode=state::stateWriteMode(*primary.witness.stamp);
+    if(!saving.present){
+      const auto identity=[&]{
+        const auto created=take(state::stageStateFile(root,saving.name,desired,mode));
+        return take(state::stateStamp(created.get()));
+      }();
+      saving=readFile(root,saving.name,TagFileBytes);
+      require(saving.present&&saving.bytes==desired&&state::sameStateIdentity(identity,*saving.witness.stamp),
+          storage::ErrorCode::Conflict,"Subscription tag stage changed");
+    }
+#ifndef _WIN32
+    require((state::stateWriteMode(*saving.witness.stamp)&~mode)==0,storage::ErrorCode::Conflict,
+        "Subscription tag stage permissions widened");
+#endif
+    {
+#ifdef _WIN32
+      const auto held=take(state::openWritableStateFile(root,saving.name,false));
+#else
+      const auto held=take(state::openStateFile(root,saving.name));
+#endif
+      require(state::sameStateSnapshot(take(state::stateStamp(held.get())),*saving.witness.stamp),
+          storage::ErrorCode::Conflict,"Subscription tag stage changed before sync");
+      take(state::syncStateFile(held.get()));
+    }
+    synchronize(root);
+    crashCheckpoint("TagMembershipStaged");
+    require(named(root,backup)&&named(root,saving),storage::ErrorCode::Conflict,"Subscription tag names changed");
+    const auto* previous=backup.present?&*backup.witness.stamp:nullptr;
+#ifdef _WIN32
+    backup.witness.releaseWitness();
+#endif
+    publishOwned(root,primary,backup.name,previous);
+    synchronize(root);
+    crashCheckpoint("TagMembershipBackupPublished");
+#ifdef _WIN32
+    primary.witness.releaseWitness();
+#endif
+    backup=readFile(root,backup.name,TagFileBytes);
+  }
+  require(subscriptionTagBackupMatches(backup,original)&&saving.present&&saving.bytes==desired&&named(root,backup),
+      storage::ErrorCode::Conflict,"Subscription tag backup or stage is outside its owned publication states");
+#ifndef _WIN32
+  require((state::stateWriteMode(*saving.witness.stamp)&~state::stateWriteMode(*backup.witness.stamp))==0,
+      storage::ErrorCode::Conflict,"Subscription tag recovery stage permissions widened");
+#endif
+  publishOwned(root,saving,primary.name);
+  synchronize(root);
+  require(subscriptionTagPublished(root,files,desired),storage::ErrorCode::Conflict,
+      "Subscription tag postimage was not verified");
+  crashCheckpoint("TagMembershipPublished");
+}
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
 void crashIntakeStage(storage::TorrentIntakeStage stage){switch(stage){case storage::TorrentIntakeStage::JournalSynced:crashCheckpoint("JournalSynced");break;case storage::TorrentIntakeStage::StatePublished:crashCheckpoint("StatePublished");break;case storage::TorrentIntakeStage::ArchivePublished:crashCheckpoint("ArchivePublished");break;case storage::TorrentIntakeStage::InventoryPublished:crashCheckpoint("InventoryPublished");break;}}
 #endif
@@ -139,6 +226,7 @@ std::string resultsName(const search::SavedSubscriptionResultSelector& selected)
 void sameValues(const AssociationReadValues& a,const AssociationReadValues& b){require(a.association==b.association&&a.results==b.results&&a.finalConfiguration==b.finalConfiguration,storage::ErrorCode::Conflict,"Acquisition subscription postimages do not match the owned attempt");}
 }
 struct SavedSubscriptionAcquisition::Impl {
+  enum class TagPublication {None,Required,Pending,Refreshed};
   std::shared_ptr<const storage::ProfileLease> lease;
   std::filesystem::path profile,destination;
   std::uint64_t session=0;
@@ -158,6 +246,7 @@ struct SavedSubscriptionAcquisition::Impl {
   Outcome result;RuntimeTargetCheck runtimeTargetCheck;
   bool ready=false,terminal=false,closed=false,automatic=false;
   bool privateOwnerPublication=false;
+  TagPublication tagPublication=TagPublication::None;
   std::optional<bool> tagManagerEnabled;
 
   void guard(const storage::ProfileLease& caller,std::uint64_t current)const {
@@ -171,32 +260,44 @@ struct SavedSubscriptionAcquisition::Impl {
   }
   void persisted(storage::ProfileLease& caller){const auto next=encodeIntent(*intent);{auto access=take(caller.sourceAccess(true));require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested acquisition source write");publishIntent(caller.directoryHandle(),ownerBytes,*intent);}ownerBytes=next;}
   const core::TorrentHash& target()const {return plan?plan->images().hash:existing->images().hash;}
-  void validateValues(const core::Node& frozen)const {
+  std::optional<ResolvedSubscriptionTag> validateValues(const core::Node& frozen)const {
     require((plan||existing)&&intent,storage::ErrorCode::Conflict,"Acquisition plan is absent");
     require(field(frozen,"schema")=="BiglyBTC.Subscription.Acquisition.Source.V1"&&field(frozen,"profile")==platform::pathToUtf8(profile),storage::ErrorCode::Conflict,"Acquisition profile binding changed");
     require(selectedBytes(selected)==intent->selection,storage::ErrorCode::Conflict,"Acquisition result identity changed");
+    std::optional<ResolvedSubscriptionTag> tag;
     if(intent->mode!=IntentMode::LegacyFresh){
       require(intentTarget(*intent)==target()&&intent->stateBaseSha256==digest(plan?plan->images().afterState:existing->images().state),
           storage::ErrorCode::Conflict,"Fixed preparation does not match its storage base");
       auto rows=search::parseSubscriptionResults(field(frozen,"results"));require(rows.has_value(),storage::ErrorCode::InvalidFormat,"Frozen subscription results malformed");const auto row=std::ranges::find(rows->rows,selected.resultKey,&search::SubscriptionResultValue::key);require(row!=rows->rows.end()&&!row->read&&!row->deleted,storage::ErrorCode::Conflict,"Frozen selected result is not unread/live");
       auto raw=search::SavedSubscriptionResultSnapshot::frozenRawScrapeCounts(row->json);require(raw.has_value(),storage::ErrorCode::InvalidFormat,"Frozen saved raw scrape counts malformed");
-      const auto [fixed,requiresExistingMember]=frozenPreparation(frozen,selected,target(),
+      auto [fixed,resolvedTag]=frozenPreparation(frozen,selected,target(),
           automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
           std::move(*raw));
-      require(!requiresExistingMember||existing,storage::ErrorCode::Conflict,
+      require(!resolvedTag||!resolvedTag->alreadyMember||existing,storage::ErrorCode::Conflict,
           "A saved subscription tag member has no existing download");
+      if(resolvedTag&&!resolvedTag->alreadyMember&&!intent->stopped&&!intent->done){
+        const auto seconds=intent->when?*intent->when/1000:1;
+        take(storage::ManualTagStore::planSubscriptionMembership(resolvedTag->before,{resolvedTag->id,target(),seconds}));
+      }
       const auto* preparation=plan?plan->fixedPreparation():existing->fixedPreparation();
       require(preparation&&preparation->rawShortId==fixed.rawShortId&&preparation->newAssociation==fixed.newAssociation&&
           intent->newAssociation==fixed.newAssociation&&preparation->rawCounts.seeds==fixed.rawCounts.seeds&&
           preparation->rawCounts.peers==fixed.rawCounts.peers&&preparation->network==fixed.network&&
           preparation->category==fixed.category,
           storage::ErrorCode::Conflict,"Storage recipe differs from the frozen subscription result and policy");
+      tag=std::move(resolvedTag);
     }
     if(automaticMode(intent->mode)){
       const auto* roots=frozen.find("roots");const auto* settings=roots?roots->find("biglybt.config"):nullptr;require(settings&&settings->type==core::Node::Type::Dictionary,storage::ErrorCode::Conflict,"Automatic frozen settings witness missing");
       auto actual=search::detail::readSubscriptionAutomaticPolicy(document(field(*settings,"bytes")),platform::pathToUtf8(profile));const auto* policy=plan?plan->automaticPolicy():existing->automaticPolicy();require(actual&&policy&&*actual==*policy,storage::ErrorCode::Conflict,"Automatic storage policy differs from the actual frozen source");
     }
     if(intent->values){require(intent->when.has_value(),storage::ErrorCode::InvalidFormat,"Acquisition time missing");sameValues(*intent->values,associationRead(field(frozen,"configuration"),field(frozen,"results"),selected,target(),*intent->when,automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual));}
+    return tag;
+  }
+  core::SavedTagAddMember tagEdit(const ResolvedSubscriptionTag& tag)const{
+    require(intent&&intent->when&&*intent->when>=0,storage::ErrorCode::InvalidFormat,
+        "Subscription tag membership time is missing");
+    return {tag.id,target(),*intent->when/1000};
   }
   // Called only after storage independently proves all three exact postimages.
   Outcome settleLegacy(storage::ProfileLease& caller,bool allowNewValues) {
@@ -269,10 +370,10 @@ struct SavedSubscriptionAcquisition::Impl {
     // inference may publish/delete it, including after rename-before-progress.
     if(plan){take(plan->publishAutomaticArtifact(caller,ownerBytes));}else{take(existing->publishAutomaticArtifact(caller,session,ownerBytes));}crashCheckpoint("AutomaticArtifactPublished");
   }
-  Outcome settle(storage::ProfileLease& caller,bool sourceCurrent){
+  Outcome settle(storage::ProfileLease& caller,bool sourceCurrent,bool publishingTag=false){
     if(intent&&intent->mode==IntentMode::LegacyFresh){return settleLegacy(caller,sourceCurrent);}
     automaticArtifacts(caller,sourceCurrent);storageCurrent(caller);result.hash=target();hash=result.hash;result.imported=plan.has_value();
-    require(intent.has_value(),storage::ErrorCode::Conflict,"V2 owner absent");auto frozen=document(intent->source);validateValues(frozen.root());auto child=sourceDirectory(caller,frozen.root());
+    require(intent.has_value(),storage::ErrorCode::Conflict,"V2 owner absent");auto frozen=document(intent->source);const auto tag=validateValues(frozen.root());auto child=sourceDirectory(caller,frozen.root());
     const auto active = take(state::openStateDirectory(caller.directoryHandle(), "active"));
     const auto directory = take(state::stateStamp(active.get()));
     const auto activeName = take(state::stateStampAt(caller.directoryHandle(), "active"));
@@ -291,7 +392,7 @@ struct SavedSubscriptionAcquisition::Impl {
       intent->when=nowMillis();intent->values=associationRead(configBefore,resultsBefore,selected,target(),*intent->when,automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual);require(intent->values->newAssociation==intent->newAssociation,storage::ErrorCode::Conflict,"Association membership changed");persisted(caller);
     }
     {
-      auto access=take(caller.sourceAccess(true));require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested V2 acquisition write");if(runtimeTargetCheck){take(runtimeTargetCheck(target()));}storageCurrent(caller);
+      auto access=take(caller.sourceAccess(true));require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested V2 acquisition write");if(runtimeTargetCheck&&!publishingTag){take(runtimeTargetCheck(target()));}storageCurrent(caller);
       const auto progress=logicalCallbackProgress(caller.directoryHandle(),child.get(),active.get(),name,stateName,configBefore,configBackup,resultsBefore,resultsBackup,stateBase,prepared,associated,backup,*intent->values,oldTarget,intent->stopped,intent->done,queue);
       const auto persistHere=[&]{publishIntent(caller.directoryHandle(),ownerBytes,*intent);ownerBytes=encodeIntent(*intent);};
       const auto revoked=[&]{if(runtimeTargetCheck){take(runtimeTargetCheck(target()));}return stopped->stop_requested()||!sourceCurrent||!staticBindings(caller.directoryHandle(),child.get(),frozen.root());};
@@ -316,6 +417,21 @@ struct SavedSubscriptionAcquisition::Impl {
           if(!intent->stopped){if(revoked()){rollback();}else{artifactCurrent();require(logicalCallbackProgress(caller.directoryHandle(),child.get(),active.get(),name,stateName,configBefore,configBackup,resultsBefore,resultsBackup,stateBase,prepared,associated,backup,*intent->values,oldTarget,false,true,queue)==actions.size(),storage::ErrorCode::Conflict,"V2 final postimages changed");intent->done=true;persistHere();crashCheckpoint("Done");}}
         }
       }else{artifactCurrent();require(progress==actions.size(),storage::ErrorCode::Conflict,"V2 Done lacks its final postimages");}
+      if(intent->done&&tag&&!tag->alreadyMember){
+        if(!publishingTag&&tagPublication!=TagPublication::Refreshed){tagPublication=TagPublication::Pending;return result;}
+        const auto edit=tagEdit(*tag);
+        const auto expected=take(storage::ManualTagStore::planSubscriptionMembership(tag->before,edit));
+        const auto& files=*frozen.find("tag_files");
+        if(publishingTag){
+          finishSubscriptionTag(caller.directoryHandle(),files,expected.source->originalBytes());
+          storage::ManualTagStore::acceptSubscriptionMembership(caller,tag->before,edit,expected);
+          return result;
+        }
+        require(subscriptionTagPublished(caller.directoryHandle(),files,expected.source->originalBytes()),
+            storage::ErrorCode::Conflict,"Subscription tag changed after its owner refreshed");
+        result.tagMembership.emplace(TagMembership{tag->before.source,expected.source});
+      }
+      require(!publishingTag,storage::ErrorCode::Conflict,"Subscription tag assignment is absent");
       if(const auto* categoryFiles=frozen.find("category_files");intent->done&&categoryFiles){
         // Definition creation is irrevocable only after Done. Until the
         // owner retires, recovery completes it before engines can admit the
@@ -335,6 +451,21 @@ struct SavedSubscriptionAcquisition::Impl {
     intent.reset();ownerBytes.clear();result.needsReview=false;terminal=true;ready=false;return result;
   }
 
+  Outcome completeTagPublication(storage::ProfileLease& caller,const TagPublisher& publisher){
+    require(tagPublication==TagPublication::Pending&&intent&&intent->done,storage::ErrorCode::Conflict,
+        "Subscription tag has no committed owner");
+    // A private source refresh holds its own controller lock. Check the target
+    // before entering it, and limit its callback to the profile and sealed owner.
+    if(runtimeTargetCheck){take(runtimeTargetCheck(target()));}
+    const TagWrite write=[&]()->std::expected<void,storage::Error>{try{
+      (void)settle(caller,true,true);
+      return {};
+    }catch(const AcquisitionFailure& error){return std::unexpected(error.error);}
+    catch(const std::bad_alloc&){return std::unexpected(storage::Error{storage::ErrorCode::Io,"Subscription tag allocation failed"});}};
+    take(publisher?publisher(write):write());
+    tagPublication=TagPublication::Refreshed;
+    return settle(caller,true);
+  }
 };
 
 SavedSubscriptionAcquisition::SavedSubscriptionAcquisition(std::unique_ptr<Impl> value):impl_(std::move(value)){}
@@ -400,16 +531,21 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
     throw AcquisitionFailure{{storage::ErrorCode::Unsupported,"This subscription tag type is unsupported"}};
   }
   require(bool(frozen),storage::ErrorCode::Conflict,"Source changed before fixed preparation");impl_->preparedSource=std::move(*frozen);auto before=document(impl_->preparedSource);
-  auto [fixed,requiresExistingMember]=frozenPreparation(before.root(),impl_->selected,metadata.hash(),
+  auto [fixed,tag]=frozenPreparation(before.root(),impl_->selected,metadata.hash(),
       impl_->automatic?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
       impl_->source->description().result.rawScrapeCounts);
   const bool privateNetwork=fixed.network==search::detail::SubscriptionDownloadNetwork::I2p;
   require(privateNetwork==impl_->source->description().i2pProxy.has_value(),storage::ErrorCode::Conflict,
       "Subscription torrent network differs from the held metadata route");
   impl_->newAssociation=fixed.newAssociation;
+  if(tag&&!tag->alreadyMember){
+    // Verify the typed edit and its effects before stopped intake or history publication.
+    take(storage::ManualTagStore::planSubscriptionMembership(tag->before,{tag->id,metadata.hash(),1}));
+    impl_->tagPublication=Impl::TagPublication::Required;
+  }
   auto fresh=impl_->automatic?storage::PreparedStoppedSubscriptionIntake::prepareAutomatic(caller,metadata,fixed,impl_->stopped->get_token()):storage::PreparedStoppedSubscriptionIntake::prepare(caller,metadata,impl_->destination,impl_->source->description().result.initialScrapeCache,impl_->stopped->get_token(),fixed);
   if(fresh){
-    require(!requiresExistingMember,storage::ErrorCode::Unsupported,
+    require(!tag||!tag->alreadyMember,storage::ErrorCode::Unsupported,
         "Importing a fresh download with a saved subscription tag membership is unsupported");
     impl_->plan.emplace(std::move(*fresh));
   }else{
@@ -425,6 +561,8 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   require(impl_->source->current(caller,session).has_value()&&!impl_->stopped->stop_requested(),storage::ErrorCode::Cancelled,"Acquisition cancelled before intake preparation");impl_->ready=true;return std::optional<Outcome>{};
 }catch(const AcquisitionFailure& error){impl_->closeFetch();impl_->result.needsReview=!impl_->ownerBytes.empty();return std::unexpected(error.error);}catch(const std::bad_alloc&){return std::unexpected(storage::Error{storage::ErrorCode::Io,"Acquisition allocation failed"});}}
 bool SavedSubscriptionAcquisition::readyForIntake()const noexcept{return impl_&&!impl_->closed&&impl_->ready&&!impl_->terminal;}
+bool SavedSubscriptionAcquisition::requiresTagPublication()const noexcept{return impl_->tagPublication==Impl::TagPublication::Required;}
+bool SavedSubscriptionAcquisition::tagPublicationPending()const noexcept{return impl_->tagPublication==Impl::TagPublication::Pending;}
 const SavedSubscriptionAcquisition::Outcome& SavedSubscriptionAcquisition::outcome()const noexcept{return impl_->result;}
 const core::TorrentHash& SavedSubscriptionAcquisition::intakeHash()const noexcept{return *impl_->hash;}
 std::expected<void,storage::Error> SavedSubscriptionAcquisition::verifySourceBeforeIntake(
@@ -478,6 +616,13 @@ std::expected<SavedSubscriptionAcquisition::Outcome,storage::Error> SavedSubscri
   return impl_->settle(caller,current);
 }catch(const AcquisitionFailure& error){impl_->result.needsReview=!impl_->ownerBytes.empty();return std::unexpected(error.error);}
 catch(const std::bad_alloc&){impl_->result.needsReview=true;return std::unexpected(storage::Error{storage::ErrorCode::Io,"Acquisition completion allocation failed"});}}
+std::expected<SavedSubscriptionAcquisition::Outcome,storage::Error> SavedSubscriptionAcquisition::finishTagPublication(
+    storage::ProfileLease& caller,std::uint64_t session,const TagPublisher& publisher){try{
+  impl_->guard(caller,session);
+  require(bool(publisher),storage::ErrorCode::Conflict,"Subscription tag requires the live profile publisher");
+  return impl_->completeTagPublication(caller,publisher);
+}catch(const AcquisitionFailure& error){impl_->result.needsReview=!impl_->ownerBytes.empty();return std::unexpected(error.error);}
+catch(const std::bad_alloc&){impl_->result.needsReview=true;return std::unexpected(storage::Error{storage::ErrorCode::Io,"Subscription tag completion allocation failed"});}}
 std::expected<void,storage::Error> SavedSubscriptionAcquisition::abort(storage::ProfileLease& caller,std::uint64_t session){try{
   impl_->guard(caller,session);cancel();impl_->closeFetch();
   if(impl_->terminal){return {};}
@@ -501,9 +646,14 @@ std::expected<void,storage::Error> SavedSubscriptionAcquisition::close(){
   impl_->source.reset();impl_->plan.reset();impl_->existing.reset();impl_->metadata.reset();impl_->receiver.reset();impl_->lease.reset();impl_->runtimeTargetCheck={};impl_->closed=true;impl_->result.needsReview=!impl_->ownerBytes.empty();
   if(failure){return std::unexpected(std::move(*failure));}return {};
 }
-std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Error> SavedSubscriptionAcquisition::recoverBeforeHost(storage::ProfileLease& caller,const std::filesystem::path& profile){return recoverImpl(caller,profile,{});}
-std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Error> SavedSubscriptionAcquisition::recover(storage::ProfileLease& caller,const std::filesystem::path& profile,RuntimeTargetCheck runtimeTargetCheck){if(!runtimeTargetCheck){return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"Actual Host target admission is required for recovery"});}return recoverImpl(caller,profile,std::move(runtimeTargetCheck));}
-std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Error> SavedSubscriptionAcquisition::recoverImpl(storage::ProfileLease& caller,const std::filesystem::path& profile,RuntimeTargetCheck runtimeTargetCheck){try{
+std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Error> SavedSubscriptionAcquisition::recoverBeforeHost(storage::ProfileLease& caller,const std::filesystem::path& profile){return recoverImpl(caller,profile,{},{});}
+std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Error> SavedSubscriptionAcquisition::recover(
+    storage::ProfileLease& caller,const std::filesystem::path& profile,RuntimeTargetCheck runtimeTargetCheck,const TagPublisher& publisher){
+  if(!runtimeTargetCheck||!publisher){return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"Actual Host target admission and tag publication are required for recovery"});}
+  return recoverImpl(caller,profile,std::move(runtimeTargetCheck),publisher);
+}
+std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Error> SavedSubscriptionAcquisition::recoverImpl(
+    storage::ProfileLease& caller,const std::filesystem::path& profile,RuntimeTargetCheck runtimeTargetCheck,const TagPublisher& publisher){try{
   profileCurrent(caller,profile);auto primary=readFile(caller.directoryHandle(),std::string(OwnerName)),saving=readFile(caller.directoryHandle(),std::string(OwnerName)+".saving"),backup=readFile(caller.directoryHandle(),std::string(OwnerName)+".bak");require(!backup.present,storage::ErrorCode::Conflict,"Unknown acquisition backup requires review");if(!primary.present&&!saving.present){return std::optional<Outcome>{};}
   std::optional<Intent> previous;if(primary.present){previous=parseIntent(primary.bytes);}auto intent=saving.present?parseIntent(saving.bytes):*previous;if(previous&&saving.present){require(extends(*previous,intent),storage::ErrorCode::Conflict,"Acquisition saving is not a monotone owned state");}
   auto value=std::make_unique<Impl>();value->profile=profile;value->runtimeTargetCheck=runtimeTargetCheck;value->selected=selectedFrom(intent.selection);value->intent=std::move(intent);value->ownerBytes=encodeIntent(*value->intent);
@@ -538,6 +688,8 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   }
   // No receiver, source policy grant, or history receipt is reconstructed.
   // Exact frozen source/preimages decide only this already-owned attempt.
-  return std::optional{value->settle(caller,true)};
+  auto outcome=value->settle(caller,true);
+  if(value->tagPublication==Impl::TagPublication::Pending){outcome=value->completeTagPublication(caller,publisher);}
+  return std::optional{std::move(outcome)};
 }catch(const AcquisitionFailure& error){return std::unexpected(error.error);}catch(const std::bad_alloc&){return std::unexpected(storage::Error{storage::ErrorCode::Io,"Acquisition recovery allocation failed"});}}
 } // namespace biglybtc::app

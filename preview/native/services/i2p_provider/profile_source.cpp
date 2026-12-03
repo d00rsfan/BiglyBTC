@@ -583,6 +583,14 @@ bool ProfileSource::matchesTagOwner(const engine::ProfileTagRates& rates)const n
   }}return any;
  }catch(...){return false;}
 }
+bool ProfileSource::tagSourceUnused(const engine::ProfileTagRates& rates,
+    const storage::ProfileSourceAccess& access)const noexcept{
+  // Subscription presence and stopped discovery use the session anchor.
+  // The anchor can publish while every tag-bound child is absent.
+  return impl_->lease->authorizesObservation(access)&&impl_->stamp&&!impl_->publishing
+      &&!impl_->rateSource&&!impl_->privateRates.load()&&matchesTagControllerProfile(rates)
+      &&std::ranges::none_of(impl_->children,[](const auto& child){return !child.expired();});
+}
 std::expected<void,storage::Error> ProfileSource::acceptTagSources(std::span<const TagSourceRefresh> updates){
   try{
     auto access=take(impl_->lease->sourceAccess());

@@ -609,6 +609,46 @@ std::expected<ManualTagCommit,Error> ManualTagStore::applySequence(const ManualT
     return ManualTagCommit{ManualTagSnapshot(latest_),true,edited->createdId,edited->createdUid};
   }catch(const std::bad_alloc&){if(attempted){poison();}return std::unexpected(Error{ErrorCode::Io,"Insufficient memory; manual-tag save may require explicit recovery"});}
 }
+std::expected<core::SavedDownloadTags,Error> ManualTagStore::planSubscriptionMembership(
+    const core::SavedDownloadTags& before,const core::SavedTagAddMember& edit){
+  const auto* type=before.source->find("3");
+  const auto* record=type?type->find(std::to_string(edit.id)):nullptr;
+  if(!record||!core::rateOnlySavedTagMembershipEffects(before,*record)){
+    return std::unexpected(Error{ErrorCode::Unsupported,"Subscription tag requires unsupported assignment effects"});
+  }
+  auto prepared=core::editSavedDownloadTags(before.source->originalBytes(),edit);
+  if(!prepared){return std::unexpected(editError(prepared.error()));}
+  if(!prepared->changed){return std::unexpected(conflict());}
+  if(!supportedRateSubject(prepared->value,edit.hash)){
+    return std::unexpected(Error{ErrorCode::Unsupported,"Subscription membership exceeds the supported saved tag rate cohort"});
+  }
+  return std::move(prepared->value);
+}
+
+void ManualTagStore::acceptSubscriptionMembership(const ProfileLease& lease,
+    const core::SavedDownloadTags& before,const core::SavedTagAddMember& edit,
+    const core::SavedDownloadTags& after){
+  const auto& current=lease.ownership_->tagPriority;
+  if(current&&current->source->originalBytes()==after.source->originalBytes()){return;}
+  RuntimeTagPriorityUpdates events;
+  const auto* record=before.source->find("3")->find(std::to_string(edit.id));
+  recordSeedPriority(events,*record,edit);
+  lease.ownership_->tagPriority=prepareRuntimeTagPriority(std::move(events),lease.ownership_->tagPriority,before,after);
+}
+
+std::expected<ManualTagSnapshot,Error> ManualTagStore::reloadAfterSubscriptionMembership(
+    std::string_view before,std::string_view after,std::stop_token stop){
+  const auto old=snapshot();
+  if(!old){return std::unexpected(old.error());}
+  const auto manualCounter=counter_,swarmCounter=swarmCounter_;
+  auto next=reload(stop);
+  // Retain the session allocators for the proved local membership edit.
+  if(next&&old->rawBytes()==before&&next->rawBytes()==after){
+    counter_=manualCounter;swarmCounter_=swarmCounter;
+  }
+  return next;
+}
+
 std::expected<ManualTagMembershipPlan,Error> ManualTagStore::planMembership(const ManualTagSnapshot& base)const{
   try{
     auto active=current();if(!active){return std::unexpected(active.error());}

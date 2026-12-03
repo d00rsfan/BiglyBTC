@@ -137,6 +137,7 @@ private:
       const engine::PrivateTagRateSource&,const libtorrent::info_hash_t&,libtorrent::session_handle);
   bool matchesTagOwner(const engine::ProfileTagRates&)const noexcept;
   bool matchesTagControllerProfile(const engine::ProfileTagRates&)const noexcept;
+  bool tagSourceUnused(const engine::ProfileTagRates&,const storage::ProfileSourceAccess&)const noexcept;
   std::expected<void,storage::Error> bindPendingTagSource(const engine::PrivateTagRateSource&,
       const libtorrent::info_hash_t&,libtorrent::session_handle);
   // Trusted owner only,after both real source workers have joined. FS-only;

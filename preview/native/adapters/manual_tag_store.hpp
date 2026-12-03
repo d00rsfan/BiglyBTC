@@ -8,7 +8,7 @@
 #include <thread>
 #include <span>
 
-namespace biglybtc::app {class SessionBridge;}
+namespace biglybtc::app {class SessionBridge;class SavedSubscriptionAcquisition;}
 namespace biglybtc::services::i2p::provider {class OwnedProfile;}
 namespace biglybtc::storage {
 class ManualTagStore;
@@ -116,6 +116,15 @@ private:
   std::expected<CapturedRemovalTags,Error> captureHistoryRemovalTags(
       const ProfileLease&,const PreparedFileOperation&,bool enabledAtOpen,std::stop_token);
   friend class biglybtc::app::SessionBridge;
+  friend class biglybtc::app::SavedSubscriptionAcquisition;
+  // The subscription owner supplies the sealed source and detached target.
+  // It journals publication and calls the event update under the source write gate.
+  static std::expected<core::SavedDownloadTags,Error> planSubscriptionMembership(
+      const core::SavedDownloadTags&,const core::SavedTagAddMember&);
+  static void acceptSubscriptionMembership(const ProfileLease&,const core::SavedDownloadTags&,
+      const core::SavedTagAddMember&,const core::SavedDownloadTags&);
+  std::expected<ManualTagSnapshot,Error> reloadAfterSubscriptionMembership(
+      std::string_view before,std::string_view after,std::stop_token);
   std::expected<ManualTagCommit,Error> setInternalTrackerSelection(const ProfileLease&,
       const ManualTagSnapshot&,const core::SavedTagSetInternalTrackerSelection&,std::stop_token);
   std::expected<ManualTagCommit,Error> observeSwarmTags(

@@ -1415,13 +1415,19 @@ std::expected<std::unique_ptr<OwnedProfile::Prepared>,Error> OwnedProfile::prepa
   for(std::size_t n=0;n<library->downloads.size();++n){if(library->downloads[n].hash==hash){value->impl_->inventoryIndex=n;break;}}
   if(!entropy(value->impl_->admission)){return std::unexpected(Error{Code::Io,"I2P member admission entropy unavailable"});}return value;
 }
-std::expected<void,Error> OwnedProfile::preflightTagSourceUpdate(engine::ProfileTagRates& rates){
-  if(impl_->ioWorker!=std::this_thread::get_id()||!impl_->source->matchesTagOwner(rates)){
-    return std::unexpected(Error{Code::Conflict,"Private tag refresh requires its original I/O worker/common controller"});
+std::expected<OwnedProfile::TagSourceUse,Error> OwnedProfile::preflightTagSourceUpdate(engine::ProfileTagRates& rates){
+  if(impl_->ioWorker!=std::this_thread::get_id()){
+    return std::unexpected(Error{Code::Conflict,"Private tag refresh requires its original I/O worker"});
   }
   auto access=impl_->source->lease()->sourceAccess();if(!access){return std::unexpected(access.error());}
   if(!access->observationsAllowed()){return std::unexpected(Error{Code::Conflict,"Release the outer source gate before private tag refresh"});}
-  return {};
+  if(impl_->source->matchesTagOwner(rates)){return TagSourceUse::Attached;}
+  if(impl_->source->tagSourceUnused(rates,*access)){
+    const auto current=impl_->source->validate(*access);
+    if(!current){return std::unexpected(current.error());}
+    return TagSourceUse::Unbound;
+  }
+  return std::unexpected(Error{Code::Conflict,"Private tag refresh requires its original common controller"});
 }
 std::expected<std::unique_ptr<OwnedProfile::TagSourceUpdate>,Error> OwnedProfile::beginTagSourceUpdate(){
   auto& s=*impl_;

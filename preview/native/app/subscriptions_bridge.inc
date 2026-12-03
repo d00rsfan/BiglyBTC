@@ -274,11 +274,12 @@ std::expected<bool,storage::Error> SessionBridge::recoverTorrentIntakeAfterSubsc
   std::error_code ec;const auto canonical=std::filesystem::canonical(owner.profile,ec);
   if(ec){return std::unexpected(storage::Error{storage::ErrorCode::UnsafePath,"Subscription profile directory changed"});}
   const auto recovered=SavedSubscriptionAcquisition::recover(owner.lease,canonical,
-      [&owner](const core::TorrentHash& hash){return owner.subscriptionTargetAvailable(hash);});
+      [&owner](const core::TorrentHash& hash){return owner.subscriptionTargetAvailable(hash);},
+      [&owner](const auto& write){return owner.publishSubscriptionTag(write);});
   if(!recovered){return std::unexpected(recovered.error());}
   if(*recovered){
     if((**recovered).needsReview){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Subscription addition needs review before inventory recovery"});}
-    try{owner.noteSubscriptionCategory(**recovered);}catch(const Failure&){/* The next category read reloads the saved source. */}
+    try{owner.noteSubscriptionTag(**recovered);owner.noteSubscriptionCategory(**recovered);}catch(const Failure&){/* The next read reloads the saved source. */}
     catch(const std::bad_alloc&){/* Recovery has already committed. */}
   }
   const auto intake=storage::recoverTorrentIntake(owner.lease);
@@ -292,6 +293,11 @@ void SessionBridge::finishWorkerSubscriptionAcquisition(QString failure){
   const auto command=host_->acquisitionCommand;
   if((outcome.imported||outcome.alreadyPresent||outcome.needsReview)&&host_->acquisitionCommitted){host_->acquisitionCommitted->store(true);}
   host_->subscriptionAcquisition.reset();host_->acquisitionCommand.reset();host_->acquisitionCommitted.reset();
+  try{host_->noteSubscriptionTag(outcome);}catch(const Failure& note){
+    if(failure.isEmpty()){failure=text(note.error.message);}
+  }catch(const std::bad_alloc&){
+    if(failure.isEmpty()){failure=tr("Refresh Tags to review the saved subscription membership.");}
+  }
   try{host_->noteSubscriptionCategory(outcome);}catch(const Failure& note){
     if(failure.isEmpty()){failure=text(note.error.message);}
   }catch(const std::bad_alloc&){
@@ -354,6 +360,10 @@ void SessionBridge::pollSubscriptionAcquisition(){
     if(host_->subscriptionAcquisition->readyForIntake()){
       const auto hash=host_->subscriptionAcquisition->intakeHash();
       const bool privatePublication=host_->i2p||host_->mixed;
+      if(host_->subscriptionAcquisition->requiresTagPublication()&&host_->i2p&&!host_->usePrivateTagRates()){
+        finishWorkerSubscriptionAcquisition(tr("The private profile cannot publish the subscription tag."));
+        return;
+      }
       storage::IntakeHistoryOutcome history;
       QString warning;
       const auto consumeHistory=[&]{
@@ -393,6 +403,11 @@ void SessionBridge::pollSubscriptionAcquisition(){
       if(!imported){if(!warning.isEmpty()){warning+=' ';}warning+=text(imported.error().message);finishWorkerSubscriptionAcquisition(std::move(warning));return;}
       if(!host_->automaticCandidate&&host_->subscriptionAcquisition->outcome().imported){host_->noteDonationIntake(hash);}
       if(!privatePublication){settle();}
+      if(host_->subscriptionAcquisition->tagPublicationPending()){
+        auto finished=host_->subscriptionAcquisition->finishTagPublication(host_->lease,host_->columnLayoutSession,
+            [this](const auto& write){return host_->publishSubscriptionTag(write);});
+        if(!finished){if(!warning.isEmpty()){warning+=' ';}warning+=text(finished.error().message);}
+      }
       finishWorkerSubscriptionAcquisition(std::move(warning));return;
     }
     if(polled->has_value()){finishWorkerSubscriptionAcquisition();}

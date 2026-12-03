@@ -438,6 +438,9 @@ std::expected<storage::ManualTagCommit,storage::Error> OwnedI2pService::changeRa
  auto& s=*impl_;std::lock_guard lock(s.mutex);
  if(s.closed||s.checkpointOmitted||QThread::currentThread()!=s.caller){return std::unexpected(Error{Code::Conflict,"Current private Host worker required for rate membership"});}
  auto preflight=s.owner->preflightTagSourceUpdate(rates);if(!preflight){return std::unexpected(preflight.error());}
+ if(*preflight!=provider::OwnedProfile::TagSourceUse::Attached){
+   return std::unexpected(Error{Code::Conflict,"Rate membership requires a retained private target"});
+ }
  std::expected<std::unique_ptr<provider::OwnedProfile::TagSourceUpdate>,Error> update=std::unexpected(Error{Code::Io,"Private event loop unavailable"});
  if(!s.onOwner([&]{update=s.owner->beginTagSourceUpdate();})||!update){return std::unexpected(update?Error{Code::Io,"Cannot quiesce private source readers"}:update.error());}
  auto joined=s.owner->joinTagSourceUpdate(**update);
@@ -455,7 +458,19 @@ std::expected<storage::ManualTagCommit,storage::Error> OwnedI2pService::changeRa
 std::expected<void,storage::Error> OwnedI2pService::updateTagSource(engine::ProfileTagRates& rates,const std::function<std::expected<void,storage::Error>()>& operation){
   auto& s=*impl_;std::lock_guard lock(s.mutex);
   if(s.closed||s.checkpointOmitted||QThread::currentThread()!=s.caller||!operation){return std::unexpected(Error{Code::Conflict,"Current private Host worker/source callback required"});}
-  auto preflight=s.owner->preflightTagSourceUpdate(rates);if(!preflight){return preflight;}
+  auto preflight=s.owner->preflightTagSourceUpdate(rates);if(!preflight){return std::unexpected(preflight.error());}
+  if(*preflight==provider::OwnedProfile::TagSourceUse::Unbound){
+    // The facade mutex excludes a new payload/metadata admission during the
+    // write. Revalidate the auxiliary source and its cooperative epoch afterward.
+    auto saved=operation();
+    if(!saved){return saved;}
+    auto current=s.owner->preflightTagSourceUpdate(rates);
+    if(!current){return std::unexpected(current.error());}
+    if(*current!=provider::OwnedProfile::TagSourceUse::Unbound){
+      return std::unexpected(Error{Code::Conflict,"A private tag source attached during publication"});
+    }
+    return {};
+  }
   std::expected<std::unique_ptr<provider::OwnedProfile::TagSourceUpdate>,Error> update=std::unexpected(Error{Code::Io,"Private event loop unavailable"});
   if(!s.onOwner([&]{update=s.owner->beginTagSourceUpdate();})||!update){return update?std::unexpected(Error{Code::Io,"Cannot quiesce private source readers"}):std::unexpected(update.error());}
   auto joined=s.owner->joinTagSourceUpdate(**update);

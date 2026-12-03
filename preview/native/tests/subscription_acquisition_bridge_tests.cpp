@@ -299,11 +299,13 @@ private slots:
   QTest::newRow("missing-tag-file")<<0;
   QTest::newRow("missing-tag-id")<<1;
   QTest::newRow("existing-member")<<2;
-  QTest::newRow("new-member-needs-owner")<<3;
+  QTest::newRow("assign-fresh-torrent")<<3;
   QTest::newRow("disabled-tag-manager")<<4;
   QTest::newRow("different-tag-type-same-id")<<5;
   QTest::newRow("tag-write-in-progress")<<6;
   QTest::newRow("saved-member-without-download")<<7;
+  QTest::newRow("assign-existing-stopped-torrent")<<8;
+  QTest::newRow("assignment-action-needs-executor")<<9;
  }
  void subscriptionTagLookupUsesSavedUidAndMembership(){
   QFETCH(int,mode);
@@ -320,10 +322,11 @@ private slots:
     QVERIFY(settings&&settings->document().replaceValue("tagmanager.enable","i0e")&&settings->save(*lease));
   }
   const auto tagPath=area.path+"/tag.config";
+  if(mode==8){(void)existingStopped(area,save,0);}
   QByteArray tags;
   if(mode!=0){
-    tags=f::dictionary({{"3",f::dictionary({{mode==1?"8":"7",
-        f::dictionary({{"n",w::b("Feed tag")},{"o","le"}})}})},{"future",w::b("retain-tag")}});
+    tags=mode==1?f::dictionary({{"3",f::dictionary({{"8",f::dictionary({{"n",w::b("Feed tag")},{"o","le"}})}})}})
+        :f::subscriptionTagDefinition(mode==9?"d4:pp.2i1ee":"d6:rl.fpsi1ee");
     if(mode==2||mode==7){
       if(mode==2){(void)existingStopped(area,save,0);}
       const auto input=area.root.filePath("tagged-input.torrent");
@@ -337,6 +340,12 @@ private slots:
     }
     w::write(tagPath,tags);
     w::write(tagPath+".bak","de");
+#ifndef _WIN32
+    if(mode==3){
+      QVERIFY(QFile::setPermissions(tagPath,QFileDevice::ReadOwner|QFileDevice::WriteOwner
+          |QFileDevice::ReadGroup|QFileDevice::WriteGroup));
+    }
+#endif
   }
   if(mode==6){w::write(tagPath+".saving","de");}
   const auto before=bytes(area.path+"/downloads.config");
@@ -346,15 +355,39 @@ private slots:
   app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made));
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),
       catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),
-      notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed);
+      notices(&bridge,&app::SessionBridge::messageReady),closed(&bridge,&app::SessionBridge::sessionClosed),
+      tagCommands(&bridge,&app::SessionBridge::manualTagCommandFinished);
   QVERIFY(bridge.openNormal(area.path.toStdString()));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
   const auto session=sessions.front().front().toULongLong();
+  const auto tagResult=[&]{return qvariant_cast<ui::ManualTagCommandPresentation>(tagCommands.last().front());};
+  ui::ManualTagCommand tagCommand;
+  tagCommand.session=session;
+  std::optional<qint32> retiredTag;
+  if(mode==8){
+    tagCommand.request=1;
+    QVERIFY(bridge.manualTagCommand(tagCommand));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&tagCommands.size()==1,5000);
+    tagCommand.request=2;tagCommand.generation=tagResult()->generation;
+    tagCommand.kind=ui::ManualTagCommandKind::Create;tagCommand.name="Temporary";
+    QVERIFY(bridge.manualTagCommand(tagCommand));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&tagCommands.size()==2,5000);
+    retiredTag=tagResult()->createdId;
+    QVERIFY(retiredTag);
+    tagCommand.request=3;tagCommand.generation=tagResult()->generation;
+    tagCommand.kind=ui::ManualTagCommandKind::Remove;tagCommand.tagId=*retiredTag;
+    QVERIFY(bridge.manualTagCommand(tagCommand));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&tagCommands.size()==3,5000);
+    QVERIFY(tagResult()->changed);
+    tags=bytes(tagPath);
+  }
   QVERIFY(bridge.subscriptionCatalog({session,1,1}));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&catalogs.size()==1,10000);
   QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));
   QTRY_VERIFY2_WITH_TIMEOUT(terminal(packets),qPrintable(terminalDiagnostic(packets,made.load(),server,notices)),15000);
-  const bool accepted=mode<=2||mode==4;
+  const bool assigned=mode==3||mode==8;
+  const bool accepted=mode<=4||mode==8;
+  std::optional<core::TorrentHash> hash;
   QVERIFY2(last(packets)->state==(accepted?ui::SubscriptionState::Ready:ui::SubscriptionState::Rejected),
       qPrintable(terminalDiagnostic(packets,made.load(),server,notices)));
   QCOMPARE(last(packets)->committed,accepted);
@@ -363,15 +396,38 @@ private slots:
     QVERIFY(inventory);
     const auto library=core::readLibrary(*inventory);
     QVERIFY(library&&library->downloads.size()==1&&library->downloads.front().hash);
+    hash=library->downloads.front().hash;
   }
   const auto results=s::parseSubscriptionResults(bytes(area.resultsPath).toStdString());
   QVERIFY(results&&results->rows.size()==1);
   QCOMPARE(results->rows.front().read,accepted);
-  if(!accepted||mode==2){QCOMPARE(bytes(area.path+"/downloads.config"),before);}
+  if(!accepted||mode==2||mode==8){QCOMPARE(bytes(area.path+"/downloads.config"),before);}
   if(!accepted){QCOMPARE(bytes(area.resultsPath),resultsBefore);}
   if(mode==0){
     QVERIFY(!QFile::exists(tagPath));
     QVERIFY(!QFile::exists(tagPath+".bak"));
+  }else if(assigned){
+    const auto saved=core::readSavedDownloadTags(bytes(tagPath).toStdString());
+    QVERIFY(saved&&saved->tags.size()==2);
+    const auto* selected=saved->source->find("3")->find("7");
+    QVERIFY(selected&&selected->find("p")&&selected->find("p")->children.size()==1);
+    const auto* time=selected->find("p")->children.front().find("a");
+    QVERIFY(time&&time->integer>0);
+    const auto expected=core::editSavedDownloadTags(tags.toStdString(),core::SavedTagAddMember{7,*hash,time->integer});
+    QVERIFY(expected&&expected->changed);
+    QCOMPARE(saved->source->originalBytes(),expected->value.source->originalBytes());
+    QCOMPARE(bytes(tagPath+".bak"),tags);
+    QVERIFY(!QFile::exists(tagPath+".saving"));
+    if(retiredTag){
+      tagCommand.request=4;tagCommand.kind=ui::ManualTagCommandKind::Reload;
+      QVERIFY(bridge.manualTagCommand(tagCommand));
+      QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&tagCommands.size()==4,5000);
+      tagCommand.request=5;tagCommand.generation=tagResult()->generation;
+      tagCommand.kind=ui::ManualTagCommandKind::Create;tagCommand.name="After subscription";
+      QVERIFY(bridge.manualTagCommand(tagCommand));
+      QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&tagCommands.size()==5,5000);
+      QCOMPARE(tagResult()->createdId,std::optional<qint32>{*retiredTag+1});
+    }
   }else{
     QCOMPARE(bytes(tagPath),tags);
     QCOMPARE(bytes(tagPath+".bak"),QByteArray("de"));

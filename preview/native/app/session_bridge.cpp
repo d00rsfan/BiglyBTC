@@ -427,6 +427,12 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     if(saved&&engine){const auto refreshed=engine->synchronizeSavedTagRates();if(!refreshed){tagSourcePublicationFailure=refreshed.error();}}
     return saved;
   }
+  std::expected<void,storage::Error> publishSubscriptionTag(const SavedSubscriptionAcquisition::TagWrite& write){
+    auto saved=publishTagChange(write);
+    if(saved&&tagSourcePublicationFailure){return std::unexpected(*tagSourcePublicationFailure);}
+    if(saved&&i2p&&engine){return engine->synchronizeSavedTagRates();}
+    return saved;
+  }
   std::unique_ptr<OwnedI2pService> i2p;
   std::unique_ptr<OwnedMixedI2pService> mixed;
   struct MixedStatus {bool active=false;std::uint64_t generation=0,routeNonce=0;std::string failure;};
@@ -1211,14 +1217,22 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     manualTagFailure.clear();manualJoinFailure.clear();manualMembership.reset();
     schedulerTagsLoaded=false;schedulerTagsAvailable=false;
   }
-  void reloadManualTags(std::stop_token stop) {
+  void reloadManualTags(std::stop_token stop,const SavedSubscriptionAcquisition::TagMembership* membership=nullptr) {
     auto holder=std::make_shared<storage::ManualTagSnapshot>();beginManualTagRead();
     // Only an explicit read can reopen uncertainty; the failed edit is never
     // replayed. Healthy unchanged reloads keep the actual session allocator.
     if(manualTagStore&&manualTagStore->recoveryRequired()){take(manualTagStore->close());manualTagStore.reset();}
     if(!manualTagStore){manualTagStore=take(storage::ManualTagStore::open(lease,stop));acceptManualTagSnapshot(take(manualTagStore->snapshot()),holder);}
+    else if(membership){acceptManualTagSnapshot(take(manualTagStore->reloadAfterSubscriptionMembership(
+        membership->before->originalBytes(),membership->after->originalBytes(),stop)),holder);}
     else{acceptManualTagSnapshot(take(manualTagStore->reload(stop)),holder);}
     constraintPaused=false;constraintReloadAt=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+  }
+  void noteSubscriptionTag(const SavedSubscriptionAcquisition::Outcome& outcome){
+    if(!outcome.tagMembership){return;}
+    schedulerTagsLoaded=false;schedulerTagsAvailable=false;schedulerLastTick={};
+    manualResolvedLibrary=0;manualMembership.reset();
+    if(manualTagStore){reloadManualTags({},&*outcome.tagMembership);}
   }
   void manualTagCommandState(ui::ManualTagCommandPacket& packet)const {
     packet.generation=manualTagRevision;packet.libraryRevision=revision;

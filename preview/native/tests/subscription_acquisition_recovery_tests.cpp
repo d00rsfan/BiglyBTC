@@ -6,6 +6,7 @@
 #include "subscription_rss_http_fixture.hpp"
 #include "subscription_automatic_host_fixture.hpp"
 #include "biglybtc/saved_download_history.hpp"
+#include "biglybtc/saved_download_tag_edits.hpp"
 #include "biglybtc/saved_categories.hpp"
 #include "library_window.hpp"
 #include "biglybtc/library.hpp"
@@ -269,7 +270,7 @@ int legacyV2Upgrade(){
 // Automatic V3 uses genuine committed MarkUnread hints and the real typed owner.
 namespace automatic=subscription_automatic_host_fixture;
 const QByteArray AutomaticReceiptPrefix="AUTOMATIC_SUBSCRIPTION_PRODUCER ";
-const QStringList AutomaticCheckpoints{"AutomaticArtifactStaged","AutomaticArtifactRecorded","AutomaticArtifactPublished","InventoryPublished","AutomaticHistoryConsumed","AssociationPublished","DownloadStatePublished","ReadPublished","FinalPublished","AutomaticQueueSavingSynced","AutomaticQueuedPublished","Done","CategoryDefinitionStaged","CategoryDefinitionPublished","TemporaryRetired","AutomaticBeforeAdmission","AutomaticCancellationRecorded"};
+const QStringList AutomaticCheckpoints{"AutomaticArtifactStaged","AutomaticArtifactRecorded","AutomaticArtifactPublished","InventoryPublished","AutomaticHistoryConsumed","AssociationPublished","DownloadStatePublished","ReadPublished","FinalPublished","AutomaticQueueSavingSynced","AutomaticQueuedPublished","Done","CategoryDefinitionStaged","CategoryDefinitionPublished","TagMembershipStaged","TagMembershipBackupPublished","TagMembershipPublished","TemporaryRetired","AutomaticBeforeAdmission","AutomaticCancellationRecorded"};
 enum class AutomaticArtifactPhase {Absent,Staged,Published};
 struct AutomaticPhaseExpectation {const char* checkpoint;AutomaticArtifactPhase artifact;int history;};
 const AutomaticPhaseExpectation* automaticPhaseExpectation(const QString& checkpoint){
@@ -290,6 +291,9 @@ const AutomaticPhaseExpectation* automaticPhaseExpectation(const QString& checkp
     {"Done",AutomaticArtifactPhase::Published,1},
     {"CategoryDefinitionStaged",AutomaticArtifactPhase::Published,1},
     {"CategoryDefinitionPublished",AutomaticArtifactPhase::Published,1},
+    {"TagMembershipStaged",AutomaticArtifactPhase::Published,1},
+    {"TagMembershipBackupPublished",AutomaticArtifactPhase::Published,1},
+    {"TagMembershipPublished",AutomaticArtifactPhase::Published,1},
     {"TemporaryRetired",AutomaticArtifactPhase::Published,1},
     {"AutomaticBeforeAdmission",AutomaticArtifactPhase::Published,1},
     {"AutomaticCancellationRecorded",AutomaticArtifactPhase::Published,1}};
@@ -305,6 +309,11 @@ int automaticProducer(const QString& checkpoint,bool paused,bool privateNetwork)
   const auto paths=automatic::prepare(area,metainfoUrl,policy);
   if(checkpoint.startsWith("CategoryDefinition")||checkpoint=="AutomaticCancellationRecorded"){
     f::configureCategory(area);
+  }
+  if(checkpoint.startsWith("TagMembership")||checkpoint=="AutomaticCancellationRecorded"){
+    f::configureTag(area,(std::int64_t{3}<<32)|7);
+    w::write(area.path+"/tag.config",f::subscriptionTagDefinition());
+    w::write(area.path+"/tag.config.bak","de");
   }
   {auto held=storage::ProfileLease::acquire(area.path.toStdString());w::require(bool(held),"Cannot enable actual recovery history");auto settings=storage::ConfigFile::load(*held,"biglybt.config");w::require(bool(settings)&&bool(settings->document().replaceValue("Download History Enabled","i1e"))&&bool(settings->save(*held)),"Cannot save actual enabled history");}
   const auto receiptPath=area.root.filePath("automatic-receipt.json");
@@ -462,11 +471,12 @@ private slots:
     QTest::newRow("actual-cancellation-persisted-before-rollback")<<QString("AutomaticCancellationRecorded")<<QString("cancel")<<false<<false;
     QTest::newRow("foreign-same-byte-named-artifact")<<QString("AutomaticArtifactPublished")<<QString("foreign")<<false<<false;
     QTest::newRow("foreign-category-stage")<<QString("CategoryDefinitionStaged")<<QString("foreign-category")<<false<<false;
+    QTest::newRow("foreign-tag-stage")<<QString("TagMembershipStaged")<<QString("foreign-tag")<<false<<false;
     QTest::newRow("i2p-queued-artifact-recorded")<<QString("AutomaticArtifactRecorded")<<QString{}<<false<<true;
   }
   void actualAutomaticV3ProcessCutsRestoreOrReview(){
     QFETCH(QString,checkpoint);QFETCH(QString,fault);QFETCH(bool,paused);QFETCH(bool,privateNetwork);QTemporaryDir root;QVERIFY(root.isValid());auto produced=produceAutomatic(root.path(),checkpoint,paused,privateNetwork);QVERIFY2(produced,qPrintable(produced?QString{}:produced.error()));const auto& receipt=*produced;const auto& r=receipt.source;
-    const auto marker=r.profile+"/BiglyBTC.subscription-acquire",stage=receipt.artifact+".BiglyBTC.auto-saving";const bool acknowledged=checkpoint=="AutomaticBeforeAdmission",review=checkpoint=="AutomaticArtifactStaged"||fault=="foreign"||fault=="foreign-category",rollback=fault=="proxy"||fault=="cancel";const bool queued=!paused&&!rollback&&!review;
+    const auto marker=r.profile+"/BiglyBTC.subscription-acquire",stage=receipt.artifact+".BiglyBTC.auto-saving";const bool acknowledged=checkpoint=="AutomaticBeforeAdmission",review=checkpoint=="AutomaticArtifactStaged"||fault=="foreign"||fault=="foreign-category"||fault=="foreign-tag",rollback=fault=="proxy"||fault=="cancel";const bool queued=!paused&&!rollback&&!review;
     const bool categoryCase=checkpoint.startsWith("CategoryDefinition");
     const auto definitions=r.profile+"/categories.config",categoryStage=definitions+".new";
     const QByteArray foreignDefinition="d6:future7:foreigne";
@@ -474,6 +484,15 @@ private slots:
       QCOMPARE(QFile::exists(definitions),checkpoint=="CategoryDefinitionPublished");
       QCOMPARE(QFile::exists(categoryStage),checkpoint=="CategoryDefinitionStaged");
       if(fault=="foreign-category"){w::write(categoryStage,foreignDefinition);}
+    }
+    const bool tagCase=checkpoint.startsWith("TagMembership");
+    const auto tags=r.profile+"/tag.config",tagStage=tags+".saving";
+    const auto initialTags=f::subscriptionTagDefinition();
+    if(tagCase){
+      QCOMPARE(QFile::exists(tags),checkpoint!="TagMembershipBackupPublished");
+      QCOMPARE(QFile::exists(tagStage),checkpoint!="TagMembershipPublished");
+      QCOMPARE(bytes(tags+".bak"),checkpoint=="TagMembershipStaged"?QByteArray("de"):initialTags);
+      if(fault=="foreign-tag"){w::write(tagStage,foreignDefinition);}
     }
     QByteArray owner;if(!acknowledged){QVERIFY(QFile::exists(marker));owner=bytes(marker);const auto value=core::Document::parse(owner.toStdString());QVERIFY(value&&value->find("schema")&&value->find("schema")->bytes=="BiglyBTC.Subscription.Acquisition.V3"&&value->find("mode")&&value->find("mode")->bytes=="fresh");if(fault=="cancel"){QVERIFY(value->find("stop_subscription")&&value->find("stop_subscription")->integer==1);}}
     else{QVERIFY(!QFile::exists(marker));}
@@ -494,6 +513,11 @@ private slots:
       QCOMPARE(bytes(categoryStage),foreignDefinition);
       QVERIFY(!QFile::exists(definitions));
     }
+    if(fault=="foreign-tag"){
+      QCOMPARE(bytes(tags),initialTags);
+      QCOMPARE(bytes(tags+".bak"),QByteArray("de"));
+      QCOMPARE(bytes(tagStage),foreignDefinition);
+    }
     if(review){
       QCOMPARE(bytes(marker),owner);QCOMPARE(bytes(r.profile+"/subscriptions.config"),beforeConfig);QCOMPARE(bytes(r.results),beforeResults);QCOMPARE(bytes(r.profile+"/downloads.config"),beforeInventory);QCOMPARE(bytes(heldPath),metainfo());QCOMPARE(fileIdentity(heldPath),artifactIdentity);diagnostic.clear();QVERIFY2(recoverAutomatic(receipt,true,false,diagnostic),qPrintable(diagnostic));QCOMPARE(bytes(marker),owner);QCOMPARE(bytes(r.profile+"/subscriptions.config"),beforeConfig);QCOMPARE(bytes(r.results),beforeResults);QCOMPARE(bytes(heldPath),metainfo());QCOMPARE(fileIdentity(heldPath),artifactIdentity);QCOMPARE(historyCount(r.profile),observedHistory);QVERIFY(temporary.remove());return;
     }
@@ -507,6 +531,19 @@ private slots:
     }
     if(fault=="cancel"){
       QVERIFY(!QFile::exists(definitions)&&!QFile::exists(categoryStage)&&!attributes->find("category"));
+      QCOMPARE(bytes(tags),initialTags);
+      QCOMPARE(bytes(tags+".bak"),QByteArray("de"));
+      QVERIFY(!QFile::exists(tagStage));
+    }
+    if(tagCase){
+      const auto intent=core::Document::parse(owner.toStdString());
+      QVERIFY(intent&&intent->find("when")&&intent->find("when")->type==core::Node::Type::Integer);
+      const auto desired=core::editSavedDownloadTags(initialTags.toStdString(),
+          core::SavedTagAddMember{7,*row.hash,intent->find("when")->integer/1000});
+      QVERIFY(desired&&desired->changed);
+      QCOMPARE(bytes(tags).toStdString(),desired->value.source->originalBytes());
+      QCOMPARE(bytes(tags+".bak"),initialTags);
+      QVERIFY(!QFile::exists(tagStage));
     }
     if(privateNetwork){
       const auto* flags=attributes->find("flags"),*networks=attributes->find("networks");

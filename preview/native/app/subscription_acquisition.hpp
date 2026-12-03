@@ -12,6 +12,7 @@ class SessionBridge;
 class SavedSubscriptionAcquisition final {
 public:
   struct CategoryCreation {std::string name,before,after;};
+  struct TagMembership {std::shared_ptr<const core::Document> before,after;};
   struct Outcome {
     bool imported=false,associated=false,read=false,cancelled=false,needsReview=false;
     std::optional<core::TorrentHash> hash;
@@ -19,6 +20,7 @@ public:
     bool alreadyPresent=false,automatic=false,queued=false,paused=false;
     bool categoryPrepared=false;
     std::optional<CategoryCreation> categoryCreation;
+    std::optional<TagMembership> tagMembership;
   };
   ~SavedSubscriptionAcquisition();
   SavedSubscriptionAcquisition(const SavedSubscriptionAcquisition&)=delete;
@@ -27,6 +29,8 @@ public:
 private:
   friend class SessionBridge;
   using RuntimeTargetCheck=std::function<std::expected<void,storage::Error>(const core::TorrentHash&)>;
+  using TagWrite=std::function<std::expected<void,storage::Error>()>;
+  using TagPublisher=std::function<std::expected<void,storage::Error>(const TagWrite&)>;
   using Factory=std::function<std::unique_ptr<search::SubscriptionMetainfoFetch>(const storage::ProfileLease&,const std::filesystem::path&,std::uint64_t,const search::SavedSubscriptionResultSelector&,std::stop_token)>;
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> begin(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
@@ -42,6 +46,8 @@ private:
   std::expected<std::optional<Outcome>,storage::Error> poll(storage::ProfileLease&,std::uint64_t);
   std::expected<void,storage::Error> abort(storage::ProfileLease&,std::uint64_t);
   bool readyForIntake()const noexcept;
+  bool requiresTagPublication()const noexcept;
+  bool tagPublicationPending()const noexcept;
   const Outcome& outcome()const noexcept;
   const core::TorrentHash& intakeHash()const noexcept;
   std::expected<void,storage::Error> verifySourceBeforeIntake(const storage::ProfileLease&,std::uint64_t)const;
@@ -49,10 +55,13 @@ private:
       storage::IntakeHistoryOutcome*,bool privateOwnerPublication);
   // Consume any genuine fresh auxiliary history receipt BEFORE this A/R/F step.
   std::expected<Outcome,storage::Error> finishSubscription(storage::ProfileLease&,std::uint64_t,bool privateOwnerPublication);
+  std::expected<Outcome,storage::Error> finishTagPublication(storage::ProfileLease&,std::uint64_t,const TagPublisher&);
   // Actual SessionBridge startup only, before Host/engine construction.
   static std::expected<std::optional<Outcome>,storage::Error> recoverBeforeHost(storage::ProfileLease&,const std::filesystem::path&);
-  static std::expected<std::optional<Outcome>,storage::Error> recover(storage::ProfileLease&,const std::filesystem::path&,RuntimeTargetCheck);
-  static std::expected<std::optional<Outcome>,storage::Error> recoverImpl(storage::ProfileLease&,const std::filesystem::path&,RuntimeTargetCheck);
+  static std::expected<std::optional<Outcome>,storage::Error> recover(storage::ProfileLease&,
+      const std::filesystem::path&,RuntimeTargetCheck,const TagPublisher&);
+  static std::expected<std::optional<Outcome>,storage::Error> recoverImpl(storage::ProfileLease&,
+      const std::filesystem::path&,RuntimeTargetCheck,const TagPublisher&);
   struct Impl;explicit SavedSubscriptionAcquisition(std::unique_ptr<Impl>);
   std::unique_ptr<Impl> impl_;
 };
