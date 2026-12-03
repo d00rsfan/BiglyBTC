@@ -913,16 +913,25 @@ private slots:
     QVERIFY2(reply&&reply->failure.isEmpty(),qPrintable(reply?reply->failure:QString{}));
     QCOMPARE(reply->members.size(),2);
 
+    const auto readPublishedTags=[&]() -> std::optional<core::SavedDownloadTags> {
+      QFile file(tagFile);
+      // The worker can be between retiring the previous file and publishing its replacement.
+      if(!file.open(QIODevice::ReadOnly)){return {};}
+      auto tags=core::readSavedDownloadTags(file.readAll().toStdString());
+      if(!tags){return {};}
+      return std::move(*tags);
+    };
     const auto resolved=[&] {
-      const auto state=core::readSavedDownloadTags(test::read(tagFile).toStdString());
+      const auto state=readPublishedTags();
       return state&&state->tags.size()==4&&state->tags[0].uniqueHashes.size()==2&&
           state->tags[1].uniqueHashes.size()==2&&state->tags[2].uniqueHashes==std::vector{*second.hash}&&
           state->tags[3].uniqueHashes.size()==2;
     };
     const auto membershipSummary=[&] {
       QStringList counts;
-      const auto state=core::readSavedDownloadTags(test::read(tagFile).toStdString());
-      if(state){for(const auto& tag:state->tags){counts.push_back(QString::number(tag.uniqueHashes.size()));}}
+      const auto state=readPublishedTags();
+      if(!state){return QStringLiteral("Tag store snapshot is unavailable");}
+      for(const auto& tag:state->tags){counts.push_back(QString::number(tag.uniqueHashes.size()));}
       return counts.join(", ");
     };
     QTRY_VERIFY2_WITH_TIMEOUT(resolved(),qPrintable(membershipSummary()),15000);
