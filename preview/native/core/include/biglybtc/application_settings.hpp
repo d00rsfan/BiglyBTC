@@ -11,7 +11,7 @@
 #include <type_traits>
 
 namespace biglybtc::core {
-enum class SettingsSection { Connection, Advanced, Proxy, Transfer, Queue, Files, Seeding, FirstPriority, Ignore, Backup };
+enum class SettingsSection { Connection, Advanced, Proxy, Transfer, Queue, Files, Seeding, FirstPriority, Ignore, Backup, Rss };
 enum class SettingsApplicability { Live, NextAdmission, Restart, OriginalOnly };
 enum class SettingKind { Boolean, Integer, String };
 enum class SettingStringRule { Text, Port, ProxyVersion, AbsolutePath, Suffix, OptionalBackupDirectory };
@@ -30,7 +30,8 @@ enum class SettingId {
   LinkMinimumDownloads, IgnoreChecking, MaximumActiveWhenSeedingEnabled, MaximumActiveWhenSeeding, RankMode, DownloadOrder, PreferLargerSwarms, SeedCountFallback, MinimumPeersToBoostNoSeeds, MinimumDownloadBytesPerSecond, MinimumSeedBytesPerSecond, MinimumSeedSeconds, MinimumSeedActiveSeconds, TimedMinimumWithPeersSeconds, TimedMaximumWithPeersSeconds, MaximumStalledSeeds, StalledSeedsIgnoreZeroPeers, AutoStartZeroPeers, FirstPriorityMode, FirstPriorityShareRatio, FirstPrioritySeedMinutes, FirstPriorityActiveMinutes, FirstPriorityIgnoreSeedPeerRatio, FirstPriorityIgnoreIdleMinutes, FirstPriorityIgnoreZeroPeers, IgnoreShareRatio, IgnoreShareRatioSeedStart, IgnoreSeedCount, IgnorePeerSeedRatio, IgnorePeerSeedRatioSeedStart, IgnoreZeroPeers, PeersAsFullCopy, FakeFullCopySeedStart, StopOnceBandwidthMet, PreventNewSeedsAtUploadLimit, UploadLimitSlack, UploadLimitSlackIsPercent, NewSeedsMoveTop, RetainForceStartOnComplete, LightSeedingEnabled, ReservedLightSeedSlots, FlexibleSeedSlots, OriginalQueueOption0, OriginalQueueOption1, OriginalQueueOption2, OriginalQueueOption3, OriginalQueueOption4, OriginalQueueOption5, OriginalQueueOption6, OriginalQueueOption7, CheckBindOnStart, LanUploadLimit, LanDownloadLimit, MergeEnabled, MergeExtended, MergeTolerance, MergeMinimum,
   AutomaticBackupEnabled, AutomaticBackupDirectory, BackupPlugins, AutomaticBackupDays,
   AutomaticBackupHours, AutomaticBackupStartupDelay, AutomaticBackupNotify, AutomaticBackupRetain, PauseRestoredDownloads, PauseDownloadsDuringBackup,
-  RemoveUnauthorised, RemoveUnauthorisedSeedingOnly, RemoveUnauthorisedData, Count
+  RemoveUnauthorised, RemoveUnauthorisedSeedingOnly, RemoveUnauthorisedData,
+  RssPublishingEnabled, RssPublishingPort, RssPublishSubscriptions, Count
 };
 using SettingValue = std::variant<bool, std::int64_t, std::string>;
 using SettingDefault = std::variant<bool, std::int64_t, std::string_view>;
@@ -199,7 +200,12 @@ inline constexpr std::array Catalog{
       "Only remove completed torrents",true,A::Live),
   boolean(RemoveUnauthorisedData,Queue,"Plugin..download.removerules.unauthorised.data",
       "Also delete the downloaded files",false,A::OriginalOnly,
-      "With this option enabled, the native rule leaves the torrent in the library.")
+      "With this option enabled, the native rule leaves the torrent in the library."),
+  boolean(RssPublishingEnabled,Rss,"Plugin.azintrss.Enable","Enable local RSS publishing",false,A::Live,
+      "Serve feeds over HTTP on this computer."),
+  integer(RssPublishingPort,Rss,"Plugin.azintrss.Port","Local RSS port",6905,1,65535,A::Live,
+      "Open http://127.0.0.1 followed by this port to see available feeds."),
+  boolean(RssPublishSubscriptions,Rss,"subscriptions.config.rss_enable","Publish subscription results",false,A::Live)
 };
 static_assert(Catalog.size() == static_cast<std::size_t>(SettingId::Count));
 } // namespace settings_detail

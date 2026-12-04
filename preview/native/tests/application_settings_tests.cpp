@@ -69,7 +69,16 @@ extern "C" int __wrap_fsync(int fd) {
 int main() {
   try {
     run("catalog original literals and field constraints",[]{
-      CHECK(core::applicationSettingsCatalog().size()==121);
+      CHECK(core::applicationSettingsCatalog().size()==static_cast<std::size_t>(Id::Count));
+      const auto rssEnabled=core::applicationSetting(Id::RssPublishingEnabled);
+      const auto rssPort=core::applicationSetting(Id::RssPublishingPort);
+      const auto rssSubscriptions=core::applicationSetting(Id::RssPublishSubscriptions);
+      CHECK(rssEnabled->key=="Plugin.azintrss.Enable");
+      CHECK(rssPort->key=="Plugin.azintrss.Port");
+      CHECK(rssSubscriptions->key=="subscriptions.config.rss_enable");
+      CHECK(!std::get<bool>(*core::applicationSettingDefault(*rssEnabled)));
+      CHECK(std::get<std::int64_t>(*core::applicationSettingDefault(*rssPort))==6905);
+      CHECK(!std::get<bool>(*core::applicationSettingDefault(*rssSubscriptions)));
       CHECK(core::applicationSetting(Id::AutoSpeedVersion)->key=="Auto Upload Speed Version");
       CHECK(core::applicationSetting(Id::MergeEnabled)->key=="Merge Same Size Files");
       CHECK(std::get<bool>(*core::applicationSettingDefault(*core::applicationSetting(Id::MergeEnabled))));
@@ -89,7 +98,7 @@ int main() {
       CHECK(!core::applicationSetting(static_cast<Id>(999)));
     });
     run("missing and explicit default no-op never materialize config",[]{
-      Area area;const auto snapshot=area.snapshot();CHECK(snapshot.missing());CHECK(snapshot.fields.size()==121);
+      Area area;const auto snapshot=area.snapshot();CHECK(snapshot.missing());CHECK(snapshot.fields.size()==static_cast<std::size_t>(Id::Count));
       CHECK(field(snapshot,Id::UploadLimit).state==State::Defaulted);
       CHECK(field(snapshot,Id::DefaultSavePath).state==State::UnavailableDefault);
       const auto desired=prepare(snapshot,{{Id::UploadLimit,std::int64_t{0}},{Id::TcpEnabled,true}});CHECK(!desired.changed());
