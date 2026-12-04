@@ -1383,7 +1383,7 @@ if(BIGLYBTC_DESKTOP AND BIGLYBTC_LOCAL_ENGINE AND NOT BIGLYBTC_PERSISTENT_RUNTIM
   add_test(NAME file-operations-host COMMAND biglybtc-file-operations-host-tests)
   # Removal-rule cases exercise the original one-minute enrollment delay.
   set_tests_properties(file-operations-host PROPERTIES
-    LABELS "unit;integration;fileops;runtime-bound" TIMEOUT 360
+    LABELS "unit;integration;fileops;runtime-bound" TIMEOUT 540
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 

@@ -133,6 +133,7 @@
 #include "../adapters/history_month_view.hpp"
 #include "../adapters/history_range_view.hpp"
 
+#include <QLocale>
 #include <QMetaObject>
 #include <QPointer>
 #include <QTimer>
@@ -486,10 +487,13 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
 
   bool coexistence()const noexcept{return i2pOptions&&i2pOptions->publicCoexistence;}
   bool privateOnly()const noexcept{return i2pOptions&&!i2pOptions->publicCoexistence;}
-  Route route(const core::TorrentHash& hash)const {
+  Route route(const core::TorrentHash& hash,bool requireExactPublic=false)const {
     auto store=storage::TorrentStateStore::open(lease);if(!store){return Route::Unsupported;}
     auto state=store->loadAttributes(lease,hash);if(!state){return Route::Unsupported;}
     const auto* a=state->document().find("attributes");const auto* n=a?a->find("networks"):nullptr;
+    if(requireExactPublic&&(!n||n->type!=core::Node::Type::List||n->children.size()!=1
+        ||n->children.front().type!=core::Node::Type::Bytes||n->children.front().bytes!="Public"
+        ||state->recoveredBackup())){return Route::Unsupported;}
     return classifyRoute(n);
   }
   Route classifyRoute(const core::Node* n)const {
@@ -1202,6 +1206,12 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
   std::map<std::string,storage::MissingLowNoiseObservation> missingLowNoiseCandidates;
   std::map<std::string,std::chrono::steady_clock::time_point> missingLowNoiseRetry;
   std::string missingLowNoiseCursor;
+  bool trackerRemovalEnrolled=false;
+  std::map<std::string,engine::TrackerAnnounceObservation> startupTrackerRefusals,pendingTrackerRemovals;
+  void clearTrackerRemovalReceipts() noexcept {
+    startupTrackerRefusals.clear();
+    pendingTrackerRemovals.clear();
+  }
   std::expected<storage::PreparedFileOperation,storage::Error> prepareObservedLowNoiseRemoval(
       const core::TorrentHash& hash,std::stop_token stop)const{
     const auto observed=missingLowNoiseCandidates.find(hash.hex());
@@ -2509,6 +2519,7 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
           pollSubscriptionDiscovery(subscriptionReady.has_value()&&!fileRecovery&&!host_->recoveryDrainStarted);
         }
         if (subscriptionReady&&!fileRecovery&&!host_->recoveryDrainStarted) { pollSubscriptionUpgrade(); }
+        if(!subscriptionReady||fileRecovery||host_->recoveryDrainStarted){host_->clearTrackerRemovalReceipts();}
         take(subscriptionReady);pollRssFetch();pollMetasearch();pollMetasearchDownload();if(!host_->metasearchProviderActive()){pollAutomaticSubscriptionQueue();if(!host_->subscriptionAcquisition){pollSubscriptions();}}
         if(host_->recoveryDrainStarted){throw Failure{{storage::ErrorCode::Busy,"Explicit close without checkpoint is incomplete; retained owners may remain live"}};}
         if(fileRecovery){
@@ -2519,6 +2530,13 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
           }
           return {};
         }
+        // A scheduled backup can pump the same tracker alerts while flushing resume data.
+        auto* const trackerEngine=host_->loadMissingLowNoiseRule&&!host_->i2pOptions?host_->engine.get():nullptr;
+        if(trackerEngine){trackerEngine->observeTrackerAnnounces(true);}
+        else{host_->clearTrackerRemovalReceipts();}
+        const auto finishTrackerObservation=qScopeGuard([&]{
+          if(trackerEngine&&host_&&host_->engine.get()==trackerEngine){trackerEngine->observeTrackerAnnounces(false);}
+        });
         stepAutomaticProfileBackup(stop);
         if(host_->i2pOptions){host_->pollI2p();host_->pollMixed();host_->pollPrivateMagnets();}
         if(!host_->engine){host_->scheduleCoexistence();tickScheduler();pollPublications(stop);}
@@ -2526,7 +2544,13 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
         if (host_->engine) {
           const bool startupChanged=std::exchange(host_->startupChangedPending,false);
           const bool startupProgressed=std::exchange(host_->startupProgressPending,false);
-          const auto polled=host_->engine->poll();publishFileMerge();
+          const auto polled=host_->engine->poll();
+          if(polled&&trackerEngine==host_->engine.get()){
+            auto trackerAnnounces=trackerEngine->takeTrackerAnnounces();
+            trackerEngine->observeTrackerAnnounces(false);
+            stepUnauthorisedTrackerRemoval(std::move(trackerAnnounces),stop);
+          }else{host_->clearTrackerRemovalReceipts();}
+          publishFileMerge();
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
           stepAutoSpeed();
           if(host_->chats){const auto peers=host_->chats->takeTorrentPeers();if(!peers.empty()){const auto delivered=host_->engine->acceptAzureusPeers(peers);if(delivered){host_->chats->recordDeliveredTorrentPeers(*delivered);}}if(std::chrono::steady_clock::now()>=host_->nextAzureusTargets){host_->nextAzureusTargets=std::chrono::steady_clock::now()+std::chrono::seconds(1);auto targets=host_->engine->azureusTorrentTargets();
@@ -5334,6 +5358,7 @@ void SessionBridge::initializePersistentOwner(std::stop_token stop) {
   }
   checkpoint(stop); // Local owning pointer aborts/joins before a cancelled publication.
   (*owner)->setFileMergeWake([wake=mergeWake_]{wake->store(true,std::memory_order_release);});
+  host_->clearTrackerRemovalReceipts();
   host_->engine = std::move(*owner);
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
   if(host_->normalNetwork&&!host_->chats){

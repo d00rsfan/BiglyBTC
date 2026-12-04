@@ -31,6 +31,7 @@
 #include <atomic>
 #include <chrono>
 #include <initializer_list>
+#include <set>
 #include <sys/stat.h>
 
 using namespace biglybtc;
@@ -660,6 +661,130 @@ private slots:
   QCOMPARE(test::read(f.profile+"/tag.config"), QByteArray::fromStdString(retiredTags->value.source->originalBytes()));
   QCOMPARE(test::read(f.profile+"/tag.config.bak"), tagsBefore);
   const auto deadBefore=test::read(f.profile+"/dlhistoryd.config");QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.count(),1,15000);QVERIFY(closed[0][1].toBool()&&closed[0][2].toBool());QVERIFY(bridge.openNormal(f.native()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&latest(rows)&&latest(rows)->items.empty(),15000);QCOMPARE(test::read(f.payload+'/'+f.files[0].relative),retiredPayload);QCOMPARE(test::read(f.profile+"/dlhistoryd.config"),deadBefore);QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.count(),2,15000);QVERIFY(storage::ProfileLease::acquire(f.native()));
+ }
+
+ void trackerRefusalUsesTheSavedPublicRoute_data(){
+  QTest::addColumn<bool>("explicitPublic");
+  QTest::newRow("two-explicit-public-torrents-keep-payloads")<<true;
+  QTest::newRow("implicit-route-keeps-torrent")<<false;
+ }
+ void trackerRefusalUsesTheSavedPublicRoute() {
+  QFETCH(bool,explicitPublic);
+  test::OwnedEngineFixture f(false);
+  QTcpServer tracker;
+  QVERIFY(tracker.listen(QHostAddress::LocalHost,0));
+  int refusals=0;
+  std::set<QByteArray> announced;
+  connect(&tracker,&QTcpServer::newConnection,&tracker,[&]{
+    while(auto* socket=tracker.nextPendingConnection()){
+      auto request=std::make_shared<QByteArray>();
+      connect(socket,&QTcpSocket::disconnected,socket,&QObject::deleteLater);
+      connect(socket,&QTcpSocket::readyRead,socket,[&,socket,request]{
+        *request+=socket->readAll();
+        if(!request->contains("\r\n\r\n")){return;}
+        const QByteArray reason="Torrent is NOT AUTHORISED on this tracker";
+        const auto body="d14:failure reason"+QByteArray::number(reason.size())+':'+reason+'e';
+        if(request->startsWith("GET /announce?")){
+          ++refusals;
+          const auto begin=request->indexOf("info_hash=");
+          const auto end=request->indexOf('&',begin);
+          if(begin>=0&&end>begin){announced.insert(request->mid(begin,end-begin));}
+        }
+        socket->write("HTTP/1.1 200 OK\r\nContent-Length: "+QByteArray::number(body.size())
+            +"\r\nConnection: close\r\n\r\n"+body);
+        socket->disconnectFromHost();
+      });
+    }
+  });
+
+  const auto payload=f.payload+'/'+f.files.front().relative;
+  test::write(payload,f.files.front().expected);
+  edit(f,{{"state","i70e"},{"forceStart","i0e"}});
+  auto state=parse(test::read(f.stateFile));
+  const auto url=QStringLiteral("http://127.0.0.1:%1/announce").arg(tracker.serverPort()).toStdString();
+  QVERIFY(state.replaceValue("announce",std::to_string(url.size())+':'+url));
+  if(!explicitPublic){
+    auto attributes=parse(QByteArray::fromStdString(encoded(*state.find("attributes"))));
+    QVERIFY(attributes.eraseValue("networks").value_or(false));
+    QVERIFY(state.replaceValue("attributes",attributes.serialize()));
+  }
+  test::write(f.stateFile,QByteArray::fromStdString(state.serialize()));
+  f.requestSavedRecheck();
+  std::unique_ptr<test::OwnedEngineFixture> second;
+  QString secondState,secondPayload;
+  if(explicitPublic){
+    second=std::make_unique<test::OwnedEngineFixture>(false,false,QByteArray(131072,'f'));
+    secondState=f.profile+"/active/"+QString::fromStdString(second->hash->hex())+".dat";
+    secondPayload=second->payload+'/'+second->files.front().relative;
+    test::write(secondPayload,second->files.front().expected);
+    auto metadata=parse(test::read(second->stateFile));
+    QVERIFY(metadata.replaceValue("announce",std::to_string(url.size())+':'+url));
+    test::write(second->stateFile,QByteArray::fromStdString(metadata.serialize()));
+    second->requestSavedRecheck();
+    test::write(secondState,test::read(second->stateFile));
+    const auto secondTorrent=secondState.toStdString();
+    edit(*second,{{"state","i70e"},{"forceStart","i0e"},{"position","i2e"},
+        {"torrent",std::to_string(secondTorrent.size())+':'+secondTorrent}});
+    const auto otherInventory=parse(test::read(second->profile+"/downloads.config"));
+    auto combined=parse(test::read(f.profile+"/downloads.config"));
+    const auto combinedRows="l"+encoded(combined.find("downloads")->children.front())
+        +encoded(otherInventory.find("downloads")->children.front())+'e';
+    QVERIFY(combined.replaceValue("downloads",combinedRows));
+    test::write(f.profile+"/downloads.config",QByteArray::fromStdString(combined.serialize()));
+  }
+  libtorrent::entry settings(libtorrent::entry::dictionary_type{});
+  settings["Bind IP"]="127.0.0.1";
+  settings["Enforce Bind IP"]=1;
+  for(const auto* name:{"TCP.Listen.Port.Enable","peercontrol.udp.public.enable","Server Enable UDP",
+      "IPV6 Enable Support","Peer Source Selection Default.DHT","Peer Source Selection Default.PeerExchange",
+      "Plugin.DHT.dht.enabled","Plugin.mldht.enable","PluginInfo.mldht.enabled","Plugin.UPnP.upnp.enable",
+      "Plugin.UPnP.natpmp.enable"}){settings[name]=0;}
+  settings["Peer Source Selection Default.Tracker"]=1;
+  settings["Tracker Client Enable TCP"]=1;
+  settings["Plugin..download.removerules.unauthorised"]=1;
+  test::write(f.profile+"/biglybt.config",QByteArray::fromStdString(test::encoded(settings)));
+
+  app::SessionBridge bridge;
+  QSignalSpy rows(&bridge,&app::SessionBridge::snapshotReady),closed(&bridge,&app::SessionBridge::sessionClosed);
+  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady);
+  QSignalSpy rechecked(&bridge,&app::SessionBridge::recheckReady);
+  QElapsedTimer elapsed;
+  elapsed.start();
+  QVERIFY(bridge.openNormal(f.native()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!sessions.empty()&&item(rows,*f.hash),15000);
+  const auto selected=target(rows,*f.hash);
+  ui::DownloadTargets checking{selected};
+  if(second){QVERIFY(item(rows,*second->hash));checking.push_back(target(rows,*second->hash));}
+  const ui::RecheckKey checkKey{sessions.last()[0].toULongLong(),1,selected.generation};
+  QVERIFY(bridge.forceRecheck({checkKey,checking,std::make_shared<std::stop_source>()}));
+  const auto lastRecheck=[&]{return rechecked.empty()?ui::RecheckPresentation{}
+      :qvariant_cast<ui::RecheckPresentation>(rechecked.last()[0]);};
+  QTRY_VERIFY_WITH_TIMEOUT(lastRecheck()&&lastRecheck()->terminal,15000);
+  QVERIFY2(lastRecheck()->pieceMapSaved,qPrintable(lastRecheck()->message));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(),5000);
+  QVERIFY(refusals==0&&item(rows,*f.hash)&&QFile::exists(f.stateFile));
+  ui::DownloadTargets starting{target(rows,*f.hash)};
+  if(second){starting.push_back(target(rows,*second->hash));}
+  QVERIFY(bridge.downloadAction(starting,core::DownloadAction::ForceStart));
+  QTRY_COMPARE_WITH_TIMEOUT(announced.size(),starting.size(),20000);
+  QVERIFY(elapsed.elapsed()<60000&&item(rows,*f.hash));
+  if(explicitPublic){
+    QTRY_VERIFY_WITH_TIMEOUT(!item(rows,*f.hash)&&!QFile::exists(f.stateFile)
+        &&!item(rows,*second->hash)&&!QFile::exists(secondState),65000);
+    QVERIFY(elapsed.elapsed()>=60000);
+    QVERIFY(inventory(f).downloads.empty());
+    QCOMPARE(test::read(secondPayload),second->files.front().expected);
+    sameInode(secondPayload,second->files.front().before);
+  }else{
+    QTRY_VERIFY_WITH_TIMEOUT(elapsed.elapsed()>=64000,65000);
+    QVERIFY(item(rows,*f.hash)&&QFile::exists(f.stateFile));
+    QCOMPARE(inventory(f).downloads.size(),std::size_t{1});
+  }
+  QCOMPARE(test::read(payload),f.files.front().expected);
+  sameInode(payload,f.files.front().before);
+  QVERIFY(!QFile::exists(f.profile+"/BiglyBTC.file-operation"));
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.count(),1,10000);
  }
 
  void confirmedKeepDataRemovalPublishesDeletingAndPreservesPreStopHistory() {

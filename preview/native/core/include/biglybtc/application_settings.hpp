@@ -29,7 +29,8 @@ enum class SettingId {
   DefaultSavePath, RenameIncomplete, IncompleteSuffix,
   LinkMinimumDownloads, IgnoreChecking, MaximumActiveWhenSeedingEnabled, MaximumActiveWhenSeeding, RankMode, DownloadOrder, PreferLargerSwarms, SeedCountFallback, MinimumPeersToBoostNoSeeds, MinimumDownloadBytesPerSecond, MinimumSeedBytesPerSecond, MinimumSeedSeconds, MinimumSeedActiveSeconds, TimedMinimumWithPeersSeconds, TimedMaximumWithPeersSeconds, MaximumStalledSeeds, StalledSeedsIgnoreZeroPeers, AutoStartZeroPeers, FirstPriorityMode, FirstPriorityShareRatio, FirstPrioritySeedMinutes, FirstPriorityActiveMinutes, FirstPriorityIgnoreSeedPeerRatio, FirstPriorityIgnoreIdleMinutes, FirstPriorityIgnoreZeroPeers, IgnoreShareRatio, IgnoreShareRatioSeedStart, IgnoreSeedCount, IgnorePeerSeedRatio, IgnorePeerSeedRatioSeedStart, IgnoreZeroPeers, PeersAsFullCopy, FakeFullCopySeedStart, StopOnceBandwidthMet, PreventNewSeedsAtUploadLimit, UploadLimitSlack, UploadLimitSlackIsPercent, NewSeedsMoveTop, RetainForceStartOnComplete, LightSeedingEnabled, ReservedLightSeedSlots, FlexibleSeedSlots, OriginalQueueOption0, OriginalQueueOption1, OriginalQueueOption2, OriginalQueueOption3, OriginalQueueOption4, OriginalQueueOption5, OriginalQueueOption6, OriginalQueueOption7, CheckBindOnStart, LanUploadLimit, LanDownloadLimit, MergeEnabled, MergeExtended, MergeTolerance, MergeMinimum,
   AutomaticBackupEnabled, AutomaticBackupDirectory, BackupPlugins, AutomaticBackupDays,
-  AutomaticBackupHours, AutomaticBackupStartupDelay, AutomaticBackupNotify, AutomaticBackupRetain, PauseRestoredDownloads, PauseDownloadsDuringBackup, Count
+  AutomaticBackupHours, AutomaticBackupStartupDelay, AutomaticBackupNotify, AutomaticBackupRetain, PauseRestoredDownloads, PauseDownloadsDuringBackup,
+  RemoveUnauthorised, RemoveUnauthorisedSeedingOnly, RemoveUnauthorisedData, Count
 };
 using SettingValue = std::variant<bool, std::int64_t, std::string>;
 using SettingDefault = std::variant<bool, std::int64_t, std::string_view>;
@@ -187,7 +188,15 @@ inline constexpr std::array Catalog{
   integer(AutomaticBackupRetain,Backup,"br.backup.auto.retain","Backups to keep",5,1,std::numeric_limits<int>::max(),A::Live,
       "Applies to completed copies of this profile after an automatic backup."),
   boolean(PauseRestoredDownloads,Backup,"br.restore.autopause","Pause active downloads in the restored profile",false,A::Live),
-  boolean(PauseDownloadsDuringBackup,Backup,"br.backup.pause.downloads","Pause active downloads during backup",false,A::Live)
+  boolean(PauseDownloadsDuringBackup,Backup,"br.backup.pause.downloads","Pause active downloads during backup",false,A::Live),
+  boolean(RemoveUnauthorised,Queue,"Plugin..download.removerules.unauthorised",
+      "Remove torrents rejected as unauthorised by their tracker",false,A::Live,
+      "Applies to tracker announce failure messages on supported Public torrents."),
+  boolean(RemoveUnauthorisedSeedingOnly,Queue,"Plugin..download.removerules.unauthorised.seedingonly",
+      "Only remove completed torrents",true,A::Live),
+  boolean(RemoveUnauthorisedData,Queue,"Plugin..download.removerules.unauthorised.data",
+      "Also delete the downloaded files",false,A::OriginalOnly,
+      "With this option enabled, the native rule leaves the torrent in the library.")
 };
 static_assert(Catalog.size() == static_cast<std::size_t>(SettingId::Count));
 } // namespace settings_detail

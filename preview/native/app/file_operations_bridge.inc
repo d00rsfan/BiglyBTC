@@ -88,7 +88,8 @@ bool SessionBridge::prepareFileOperation(ui::FileOperationRequest request) {
   if(accepted){guiFileOperation_=request;}return accepted;
 }
 std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileOperation(
-    const ui::FileOperationSubmission& value, std::stop_token stop,bool requireMissingLowNoiseFile) {
+    const ui::FileOperationSubmission& value, std::stop_token stop,bool requireMissingLowNoiseFile,
+    const std::function<void()>& revalidateTrackerRemoval) {
     const auto request=value.plan->request;auto result=std::make_shared<ui::FileOperationResultPacket>();result->request=request;
     try{
       if(!host_||host_->columnLayoutSession!=request.session||!host_->filePlan||!host_->filePlanPacket||!sameFilePlan(*host_->filePlanPacket,*value.plan)){throw Failure{{storage::ErrorCode::Conflict,"This file-operation plan was replaced; prepare it again"}};}
@@ -113,6 +114,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
       host_->accepts(request.target);
       const auto stored=storageRequest(request,value.plan->deleteTorrentFile,value.plan->recyclePayload);
       const auto prepareCurrent=[&]{
+        if(revalidateTrackerRemoval){revalidateTrackerRemoval();}
         return take(requireMissingLowNoiseFile?host_->prepareObservedLowNoiseRemoval(stored.hash,stop)
             :storage::prepareFileOperation(host_->lease,stored,stop));
       };
@@ -210,7 +212,16 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
             take(host_->engine->forgetManaged(stored.hash,removal));break;
           }
           if(std::chrono::steady_clock::now()>=deadline){throw Failure{{storage::ErrorCode::Busy,"Torrent files are still retained; no file operation was performed"}};}
-          const auto poll=host_->engine->poll();if(!poll){throw Failure{{storage::ErrorCode::Io,"Cannot certify torrent retirement"}};}
+          const auto poll=[&]{
+            if(!revalidateTrackerRemoval){return host_->engine->poll();}
+            host_->engine->observeTrackerAnnounces(true);
+            const auto finish=qScopeGuard([&]{host_->engine->observeTrackerAnnounces(false);});
+            auto result=host_->engine->poll();
+            if(result){stepUnauthorisedTrackerRemoval(host_->engine->takeTrackerAnnounces(),stop,/*queueOnly=*/true);}
+            else{host_->clearTrackerRemovalReceipts();}
+            return result;
+          }();
+          if(!poll){throw Failure{{storage::ErrorCode::Io,"Cannot certify torrent retirement"}};}
           publishDownloadHistoryCompletionNotice(host_->consumeHistoryCompletions(stop));
           std::this_thread::sleep_for(std::chrono::milliseconds{20});
         }
@@ -439,6 +450,130 @@ void SessionBridge::stepMissingLowNoiseRemoval(std::stop_token stop) {
       host_->missingLowNoiseRetry.erase(hash);
     }else if(code!=storage::ErrorCode::Cancelled){
       host_->missingLowNoiseRetry.insert_or_assign(hash,now+std::chrono::seconds{5});
+    }
+    return;
+  }
+}
+
+void SessionBridge::stepUnauthorisedTrackerRemoval(engine::TrackerAnnounceObservations observations,
+    std::stop_token stop,bool queueOnly) {
+  auto& owner=*host_;
+  if(observations.incomplete||observations.earlierOutcomesUnobserved){owner.clearTrackerRemovalReceipts();}
+  if(observations.incomplete){observations.results.clear();}
+  const bool enrolling=!owner.trackerRemovalEnrolled&&std::chrono::steady_clock::now()>=owner.missingLowNoiseRuleDue;
+  if(observations.results.empty()&&owner.pendingTrackerRemovals.empty()&&!enrolling){return;}
+  auto discard=qScopeGuard([&]{owner.clearTrackerRemovalReceipts();});
+  if((!queueOnly&&owner.filePlan)||owner.fileRecoveryRequired||owner.recoveryDrainStarted
+      ||storage::hasPendingFileOperation(owner.lease)||storage::hasPendingCategoryDeletion(owner.lease)
+      ||storage::hasPendingOriginalCompaction(owner.lease)||storage::hasPendingTorrentIntake(owner.lease)
+      ||!storage::requireNoPendingSubscriptionAcquisition(owner.lease)){
+    return;
+  }
+  const auto settings=storage::ConfigFile::load(owner.lease,"biglybt.config");
+  const auto* enabled=settings&&settings->recoverySource()==storage::RecoverySource::Primary
+      ?settings->document().find(core::applicationSetting(core::SettingId::RemoveUnauthorised)->key):nullptr;
+  if(!enabled||enabled->type!=core::Node::Type::Integer||enabled->integer!=1
+      ||!storage::missingLowNoiseRemovalModeAtOpen(owner.lease,stop).value_or(false)){
+    if(enrolling){owner.trackerRemovalEnrolled=true;}
+    return;
+  }
+  const auto admissions=owner.engine->managedDownloads();
+  auto inventory=storage::readLibraryView(owner.lease);
+  if(!inventory){return;}
+  const auto selected=[&](const engine::TrackerAnnounceObservation& receipt,const std::string& key)
+      ->const engine::ManagedDownloadStatus* {
+    if(!owner.currentHashes.contains(key)||owner.pendingTargets.contains(key)||owner.recheckTargets.contains(key)){return nullptr;}
+    const auto found=std::ranges::find(admissions,receipt.hash,&engine::ManagedDownloadStatus::hash);
+    if(found==admissions.end()||found->admission!=receipt.admission||!found->retained||found->failure
+        ||found->phase==engine::ManagedPhase::Stopping||found->phase==engine::ManagedPhase::Stopped
+        ||owner.route(receipt.hash,/*requireExactPublic=*/true)!=Host::Route::Public){return nullptr;}
+    const auto row=std::ranges::find_if(inventory->items,[&](const auto& item){return item.saved.hash&&*item.saved.hash==receipt.hash;});
+    return row!=inventory->items.end()&&row->saved.persistent?&*found:nullptr;
+  };
+  using Action=core::UnauthorisedRemoval;
+  const auto actionFor=[](const core::Document& config,const std::string& trackerMessage,bool complete){
+    auto locale=QLocale::system();
+    if(const auto* name=config.find("locale");name&&name->type==core::Node::Type::Bytes){
+      locale=QLocale(text(std::string(name->bytes)));
+    }
+    const auto reason=locale.toLower(text(trackerMessage)).toUtf8();
+    return core::unauthorisedTrackerRemoval(config,true,complete,reason.toStdString());
+  };
+  const auto currentAction=[&](const std::string& message,bool complete){return actionFor(settings->document(),message,complete);};
+  constexpr std::size_t MaximumPendingTrackerRemovals=4096;
+  const auto enqueue=[&](std::string key,engine::TrackerAnnounceObservation receipt,bool atEnrollment){
+    if(owner.pendingTrackerRemovals.size()>=MaximumPendingTrackerRemovals
+        ||currentAction(receipt.trackerMessage,atEnrollment||receipt.completed)!=Action::KeepData){return;}
+    const auto* found=selected(receipt,key);
+    if(!found){return;}
+    receipt.completed=(atEnrollment||receipt.completed)&&found->checked&&found->selectedComplete;
+    if(currentAction(receipt.trackerMessage,receipt.completed)==Action::KeepData){
+      owner.pendingTrackerRemovals.insert_or_assign(std::move(key),std::move(receipt));
+    }
+  };
+  for(auto& receipt:observations.results){
+    checkpoint(stop);
+    auto key=receipt.hash.hex();
+    if(owner.trackerRemovalEnrolled){
+      owner.pendingTrackerRemovals.erase(key);
+      enqueue(std::move(key),std::move(receipt),false);
+    }else{
+      owner.startupTrackerRefusals.erase(key);
+      if(owner.startupTrackerRefusals.size()<MaximumPendingTrackerRemovals
+          &&currentAction(receipt.trackerMessage,true)==Action::KeepData&&selected(receipt,key)){
+        owner.startupTrackerRefusals.emplace(std::move(key),std::move(receipt));
+      }
+    }
+  }
+  if(enrolling){
+    owner.trackerRemovalEnrolled=true;
+    for(auto& [key,receipt]:owner.startupTrackerRefusals){enqueue(key,std::move(receipt),true);}
+    owner.startupTrackerRefusals.clear();
+  }
+  discard.dismiss();
+  if(queueOnly){return;}
+  while(!owner.pendingTrackerRemovals.empty()){
+    checkpoint(stop);
+    auto next=owner.pendingTrackerRemovals.extract(owner.pendingTrackerRemovals.begin());
+    const auto& key=next.key();
+    const auto& receipt=next.mapped();
+    const auto* found=selected(receipt,key);
+    if(!found){continue;}
+    const bool complete=receipt.completed&&found->checked&&found->selectedComplete;
+    if(currentAction(receipt.trackerMessage,complete)!=Action::KeepData){continue;}
+    QString notice;
+    bool removed=false;
+    try{
+      const ui::FileOperationRequest request{owner.columnLayoutSession,0,owner.revision,{text(key),owner.revision},
+          ui::FileOperation::RemoveKeepData,{},false};
+      auto prepared=take(storage::prepareFileOperation(owner.lease,storageRequest(request),stop));
+      const auto plan=filePlanPacket(request,prepared.preview());
+      const auto clear=qScopeGuard([&]{owner.filePlan.reset();owner.filePlanPacket.reset();});
+      owner.filePlan.emplace(std::move(prepared));owner.filePlanPacket=plan;
+      const auto revalidate=[&]{
+        const auto current=storage::ConfigFile::load(owner.lease,"biglybt.config");
+        if(!current||current->recoverySource()!=storage::RecoverySource::Primary
+            ||!storage::missingLowNoiseRemovalModeAtOpen(owner.lease,stop).value_or(false)
+            ||actionFor(current->document(),receipt.trackerMessage,complete)!=Action::KeepData
+            ||owner.route(receipt.hash,/*requireExactPublic=*/true)!=Host::Route::Public){
+          throw Failure{{storage::ErrorCode::Conflict,"Tracker removal settings or saved route changed"}};
+        }
+      };
+      const auto result=applyPreparedFileOperation({plan,false,false},stop,false,revalidate);
+      notice=result->failure;
+      removed=result->completed;
+      if(removed&&notice.isEmpty()){notice=tr("The tracker reported that a torrent was unauthorised. The torrent was removed.");}
+    }catch(const Failure& error){notice=tr("Automatic tracker removal could not finish. %1").arg(text(error.error.message));}
+    const auto session=owner.columnLayoutSession;
+    if(!notice.isEmpty()){
+      QMetaObject::invokeMethod(this,[this,session,notice=std::move(notice)]{
+        if(!profileClosed_&&session==publishedColumnLayoutSession_){emit messageReady(notice);}
+      },Qt::QueuedConnection);
+    }
+    if(removed||owner.fileRecoveryRequired){
+      QMetaObject::invokeMethod(this,[this,session,snapshot=owner.query({})]{
+        if(!profileClosed_&&session==publishedColumnLayoutSession_){emit snapshotReady(snapshot);}
+      },Qt::QueuedConnection);
     }
     return;
   }

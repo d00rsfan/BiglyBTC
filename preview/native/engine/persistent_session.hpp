@@ -104,6 +104,16 @@ struct ManagedTrackerUrlResponse {
   std::int64_t observedWallMillis=0;
   std::uint64_t sequence=0;
 };
+struct TrackerAnnounceObservation {
+  core::TorrentHash hash;
+  std::uint64_t admission;
+  std::string trackerMessage;
+  bool completed;
+};
+struct TrackerAnnounceObservations {
+  std::vector<TrackerAnnounceObservation> results;
+  bool incomplete, earlierOutcomesUnobserved;
+};
 struct MainlineScrapeCandidateStatus {
   core::TorrentHash hash;
   std::uint64_t admission;
@@ -375,6 +385,9 @@ public:
       storage::ProfileLease&, const core::TorrentHash&, storage::OriginalSelectedHash, std::stop_token = {},storage::IntakeHistoryOutcome* history=nullptr);
   bool retainsDownload(const std::string& key)const;
   std::vector<ManagedDownloadStatus> managedDownloads() const;
+  // Owner thread only. Receipts come from the live tracker admission.
+  void observeTrackerAnnounces(bool enabled) noexcept;
+  TrackerAnnounceObservations takeTrackerAnnounces();
   bool retainsSubscriptionIdentity(const storage::OriginalTorrentIdentity&) const;
   std::vector<storage::ProfileBackupTransferStatistics> backupTransferStatistics(std::stop_token stop={});
   std::expected<bool,storage::Error> pauseForProfileBackup();

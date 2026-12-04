@@ -159,6 +159,32 @@ private slots:
     QVERIFY(std::get<bool>(h.saves.front().changes[2].value));
     QVERIFY(h.dialog.pending() && !browse->isEnabled());
   }
+  void trackerRemovalRequiresAnExplicitOptIn() {
+    Harness h;
+    h.show();
+    QTRY_COMPARE(h.loads.size(), std::size_t{1});
+    QVERIFY(h.dialog.setSnapshot(snapshot(h.loads.front())));
+    auto* tree = h.dialog.findChild<QTreeWidget*>(QStringLiteral("options-sections"));
+    QVERIFY(tree);
+    const auto queue = tree->findItems(QStringLiteral("Queue"), Qt::MatchExactly);
+    QCOMPARE(queue.size(), 1);
+    tree->setCurrentItem(queue.front());
+    using enum core::SettingId;
+    auto* enabled = h.dialog.findChild<QCheckBox*>(id(RemoveUnauthorised));
+    auto* completed = h.dialog.findChild<QCheckBox*>(id(RemoveUnauthorisedSeedingOnly));
+    auto* data = h.dialog.findChild<QCheckBox*>(id(RemoveUnauthorisedData));
+    QVERIFY(enabled && completed && data);
+    QVERIFY(enabled->isVisible() && enabled->isEnabled() && !enabled->isChecked());
+    QVERIFY(!completed->isEnabled() && completed->isChecked());
+    QVERIFY(!data->isEnabled() && !data->isChecked());
+    enabled->setChecked(true);
+    QVERIFY(completed->isEnabled() && data->isEnabled());
+    h.button("options-apply")->click();
+    QCOMPARE(h.saves.size(), std::size_t{1});
+    QCOMPARE(h.saves.front().changes.size(), std::size_t{1});
+    QCOMPARE(h.saves.front().changes.front().id, RemoveUnauthorised);
+    QVERIFY(std::get<bool>(h.saves.front().changes.front().value));
+  }
   void hiddenAndBusyInitialReadCoalescesUntilVisibleIdle() {
     Harness h; QVERIFY(h.dialog.beginSession(5)); h.dialog.setBusy(true);
     QCoreApplication::processEvents(); QVERIFY(h.loads.empty());

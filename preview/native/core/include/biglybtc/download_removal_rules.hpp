@@ -9,6 +9,10 @@
 
 namespace biglybtc::core {
 
+enum class UnauthorisedRemoval { Keep, KeepData, DeleteData };
+UnauthorisedRemoval unauthorisedTrackerRemoval(const Document&,bool persistent,bool complete,
+    std::string_view loweredTrackerMessage) noexcept;
+
 inline constexpr std::chrono::seconds DownloadRemovalRulesStartupDelay{60};
 
 bool missingLowNoiseRemovalEnabled(const Document&) noexcept;

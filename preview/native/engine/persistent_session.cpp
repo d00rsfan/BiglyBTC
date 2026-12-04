@@ -171,6 +171,9 @@ struct PersistentSession::Impl {
   struct MainlinePortQueue;
   struct OperationToken { std::uint64_t number = 0; } token;
   core::ConsoleHistory torrentConsole;
+  bool observingTrackerAnnounces=false,trackerAnnounceGap=false;
+  bool earlierTrackerOutcomesUnobserved=false;
+  std::map<std::uint64_t,TrackerAnnounceObservation> trackerAnnounces;
   struct Managed {
     std::unique_ptr<OperationToken> token;
     detail::ManagedStorage storage;
@@ -537,6 +540,7 @@ struct PersistentSession::Impl {
     session->pop_alerts(&pending); // The ONLY pop_alerts consumer for this owner.
     queueTransitions = QueueTransitionBatch;
     if (pending.size() > 4096) {
+      trackerAnnounceGap=true;
       detail::runtimeConsole("engine.alerts") << " dispatch_overflow=" << pending.size() << '\n' << std::flush;
       for(auto& [key,value]:managed){(void)key;if(value->trackerResponse){value->trackerResponse->loseDispatch();}value->activeUdpTrackerScope.reset();}
       removalLost = true; transferError = true;
@@ -548,6 +552,7 @@ struct PersistentSession::Impl {
     // active weak ownership identity or its operation token.
     for (auto* alert : pending) {
       if (!alert) {
+        trackerAnnounceGap=true;
         for(auto& [key,value]:managed){(void)key;if(value->trackerResponse){value->trackerResponse->loseDispatch();}value->activeUdpTrackerScope.reset();}
         removalLost = true; transferError = true;
         counterError(AccountingError::CounterResponseLost); continue;
@@ -557,6 +562,8 @@ struct PersistentSession::Impl {
       }
       if (auto* dropped = lt::alert_cast<lt::alerts_dropped_alert>(alert)) {
         detail::runtimeConsole("engine.alerts") << " dropped_types=" << dropped->dropped_alerts.count() << '\n' << std::flush;
+        if(dropped->dropped_alerts.test(lt::tracker_reply_alert::alert_type)
+            ||dropped->dropped_alerts.test(lt::tracker_error_alert::alert_type)){trackerAnnounceGap=true;}
         if(dropped->dropped_alerts.test(lt::tracker_announce_alert::alert_type)){
           for(auto& [key,value]:managed){(void)key;if(value->trackerResponse){value->trackerResponse->loseDispatch();}value->activeUdpTrackerScope.reset();}
         }
@@ -651,12 +658,40 @@ struct PersistentSession::Impl {
         detail::runtimeConsole("tracker.announce")<<" admission="<<value.status.admission<<" saved_order="<<value.storage.queueMetadata().position<<" state="<<state<<" source="<<source<<" protocol="<<(report.version==lt::protocol_version::V1?1:2)<<" url="<<detail::consoleText(report.tracker_url())<<" response="<<detail::consoleText(reason)<<'\n'<<std::flush;
       };
       if(const auto* dispatched=lt::alert_cast<lt::tracker_announce_alert>(alert)){logTracker(*dispatched,"sent");observeTracker(*dispatched,TrackerOutcome::Announcing);}
-      if(const auto* replied=lt::alert_cast<lt::tracker_reply_alert>(alert)){logTracker(*replied,"reply");observeTracker(*replied,TrackerOutcome::Reply,{},replied->num_peers);}
+      const auto recordTrackerAnnounce=[&](std::string_view message){
+        if(!value.status.retained||value.stop||value.removing||!value.token||value.token->number!=value.status.admission){return;}
+        if(!observingTrackerAnnounces){trackerAnnounceGap=true;return;}
+        const auto admission=value.status.admission;
+        if(trackerAnnounces.size()>=4096&&!trackerAnnounces.contains(admission)){
+          trackerAnnounceGap=true;return;
+        }
+        try{
+          bool complete=false;
+          if(!message.empty()&&value.handle.is_valid()){
+            const auto sample=value.handle.status(lt::status_flags_t{});
+            complete=sample.is_finished&&(!externalQueue||value.checkedAlert)
+                &&sample.state!=lt::torrent_status::checking_files&&sample.state!=lt::torrent_status::checking_resume_data
+                &&sample.state!=lt::torrent_status::downloading_metadata;
+          }
+          trackerAnnounces.insert_or_assign(admission,TrackerAnnounceObservation{
+              value.status.hash,admission,std::string(message),complete});
+        }catch(...){trackerAnnounceGap=true;}
+      };
+      if(const auto* replied=lt::alert_cast<lt::tracker_reply_alert>(alert)){
+        recordTrackerAnnounce({});
+        logTracker(*replied,"reply");observeTracker(*replied,TrackerOutcome::Reply,{},replied->num_peers);
+      }
       if(const auto* failed=lt::alert_cast<lt::tracker_error_alert>(alert)){
         const std::string rawReason=failed->error.message()+std::string(": ")+(failed->failure_reason()?failed->failure_reason():"");
         logTracker(*failed,failed->error==lt::errors::announce_skipped?"route-skipped":"error",rawReason);
         std::string reason=failed->error.message();
         if(const auto* text=failed->failure_reason();text&&*text){reason+=": ";reason.append(text,std::min<std::size_t>(std::strlen(text),1024));}
+        const auto* message=failed->failure_reason();
+        const std::string_view tracker=failed->tracker_url();
+        const bool httpTracker=tracker.starts_with("http://")||tracker.starts_with("https://");
+        const auto length=message?std::strlen(message):0;
+        const bool hasTrackerMessage=httpTracker&&failed->error==lt::errors::tracker_failure&&length>0&&length<=4096;
+        recordTrackerAnnounce(hasTrackerMessage?std::string_view(message,length):std::string_view{});
         observeTracker(*failed,failed->error==lt::errors::announce_skipped?TrackerOutcome::Skipped:TrackerOutcome::Error,std::move(reason));
       }
       if(const auto* dispatched=lt::alert_cast<lt::tracker_announce_alert>(alert);dispatched&&value.trackerResponse&&!value.trackerResponse->sole()){
@@ -3440,6 +3475,29 @@ std::vector<ManagedDownloadStatus> PersistentSession::managedDownloads() const {
   if (!impl_->onWorker()) { return result; }
   result.reserve(impl_->managed.size());
   for (const auto& [key, value] : impl_->managed) { static_cast<void>(key); result.push_back(value->status); }
+  return result;
+}
+void PersistentSession::observeTrackerAnnounces(bool enabled) noexcept {
+  if(!impl_->onWorker()){return;}
+  if(enabled&&!impl_->observingTrackerAnnounces){
+    impl_->earlierTrackerOutcomesUnobserved|=std::exchange(impl_->trackerAnnounceGap,false);
+  }
+  impl_->observingTrackerAnnounces=enabled;
+  if(!enabled&&!impl_->trackerAnnounces.empty()){
+    impl_->trackerAnnounceGap=true;
+    impl_->trackerAnnounces.clear();
+  }
+}
+TrackerAnnounceObservations PersistentSession::takeTrackerAnnounces() {
+  if(!impl_->onWorker()||impl_->closingAdmission||impl_->closed){return {{},true,true};}
+  TrackerAnnounceObservations result{{},std::exchange(impl_->trackerAnnounceGap,false),
+      std::exchange(impl_->earlierTrackerOutcomesUnobserved,false)};
+  auto latest=std::exchange(impl_->trackerAnnounces,{});
+  if(result.incomplete){return result;}
+  try{
+    result.results.reserve(latest.size());
+    for(auto& [admission,outcome]:latest){result.results.push_back(std::move(outcome));}
+  }catch(...){return {{},true,true};}
   return result;
 }
 bool PersistentSession::retainsSubscriptionIdentity(const storage::OriginalTorrentIdentity& identity) const {

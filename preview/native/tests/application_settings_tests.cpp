@@ -1,4 +1,5 @@
 #include "biglybtc/queue_policy.hpp"
+#include "biglybtc/download_removal_rules.hpp"
 #include "application_settings.hpp"
 #include <array>
 #include <cerrno>
@@ -68,7 +69,7 @@ extern "C" int __wrap_fsync(int fd) {
 int main() {
   try {
     run("catalog original literals and field constraints",[]{
-      CHECK(core::applicationSettingsCatalog().size()==118);
+      CHECK(core::applicationSettingsCatalog().size()==121);
       CHECK(core::applicationSetting(Id::AutoSpeedVersion)->key=="Auto Upload Speed Version");
       CHECK(core::applicationSetting(Id::MergeEnabled)->key=="Merge Same Size Files");
       CHECK(std::get<bool>(*core::applicationSettingDefault(*core::applicationSetting(Id::MergeEnabled))));
@@ -88,12 +89,40 @@ int main() {
       CHECK(!core::applicationSetting(static_cast<Id>(999)));
     });
     run("missing and explicit default no-op never materialize config",[]{
-      Area area;const auto snapshot=area.snapshot();CHECK(snapshot.missing());CHECK(snapshot.fields.size()==118);
+      Area area;const auto snapshot=area.snapshot();CHECK(snapshot.missing());CHECK(snapshot.fields.size()==121);
       CHECK(field(snapshot,Id::UploadLimit).state==State::Defaulted);
       CHECK(field(snapshot,Id::DefaultSavePath).state==State::UnavailableDefault);
       const auto desired=prepare(snapshot,{{Id::UploadLimit,std::int64_t{0}},{Id::TcpEnabled,true}});CHECK(!desired.changed());
       const auto result=take(storage::saveApplicationSettings(*area.lease,snapshot,desired));CHECK(result.missing());
       CHECK(!fs::exists(area.primary())&&!fs::exists(area.root/"biglybt.config.bak"));
+    });
+    run("tracker removal settings use original keys and run the same policy", [] {
+      Area area;
+      write(area.primary(), "d6:opaque3:rawe");
+      const auto before=area.snapshot();
+      CHECK(!std::get<bool>(*field(before,Id::RemoveUnauthorised).value));
+      CHECK(std::get<bool>(*field(before,Id::RemoveUnauthorisedSeedingOnly).value));
+      CHECK(!std::get<bool>(*field(before,Id::RemoveUnauthorisedData).value));
+      constexpr auto reason="torrent is not authorised on this tracker";
+      using Action=core::UnauthorisedRemoval;
+      CHECK(core::unauthorisedTrackerRemoval(*before.source,true,true,reason)==Action::Keep);
+      const auto optedIn=prepare(before,{{Id::RemoveUnauthorised,true}});
+      const auto after=take(storage::saveApplicationSettings(*area.lease,before,optedIn));
+      CHECK(raw(*after.source,"Plugin..download.removerules.unauthorised")=="i1e");
+      CHECK(core::unauthorisedTrackerRemoval(*after.source,true,true,reason)==Action::KeepData);
+      CHECK(core::unauthorisedTrackerRemoval(*after.source,true,false,reason)==Action::Keep);
+      const auto destructive=prepare(after,{{Id::RemoveUnauthorisedSeedingOnly,false},{Id::RemoveUnauthorisedData,true}});
+      const auto final=take(storage::saveApplicationSettings(*area.lease,after,destructive));
+      CHECK(raw(*final.source,"Plugin..download.removerules.unauthorised.seedingonly")=="i0e");
+      CHECK(raw(*final.source,"Plugin..download.removerules.unauthorised.data")=="i1e");
+      CHECK(raw(*final.source,"opaque")=="3:raw");
+      CHECK(core::unauthorisedTrackerRemoval(*final.source,true,false,reason)==Action::DeleteData);
+      auto invalid=*before.source;
+      CHECK(invalid.replaceValue("Plugin..download.removerules.unauthorised","i2e"));
+      write(area.primary(),invalid.serialize());
+      const auto unsupported=area.snapshot();
+      CHECK(field(unsupported,Id::RemoveUnauthorised).state==State::OutOfRange);
+      CHECK(core::unauthorisedTrackerRemoval(*unsupported.source,true,true,reason)==Action::Keep);
     });
     run("automatic backup settings use original keys and keep unrelated config", [] {
       Area area;

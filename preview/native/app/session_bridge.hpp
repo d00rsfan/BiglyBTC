@@ -63,7 +63,7 @@
 
 class QTimer;
 
-namespace biglybtc::engine { struct ApplicationPeerObservation; }
+namespace biglybtc::engine { struct ApplicationPeerObservation; struct TrackerAnnounceObservations; }
 namespace biglybtc::media { struct MediaDeviceIdentity; struct FfmpegJob; }
 namespace biglybtc::search {class MetasearchHttpFetch; class MetasearchMetainfoFetch; class SavedMetasearchService; class SavedMetasearchResultHandle; struct SavedSubscriptionResultSelector; class RssHttpFetch; class SavedSubscriptionService; class SubscriptionMetainfoFetch; }
 namespace biglybtc::sharing {class SavedShareHandle;}
@@ -410,10 +410,12 @@ private:
   std::expected<void, storage::Error> removeKeepData(const ui::Target&,std::stop_token,
       bool requireMissingLowNoiseFile=false);
   void stepMissingLowNoiseRemoval(std::stop_token);
+  void stepUnauthorisedTrackerRemoval(engine::TrackerAnnounceObservations,std::stop_token,bool queueOnly=false);
   std::expected<void, storage::Error> setLocalRpcTorrentRates(ui::DownloadTargets, const std::array<std::optional<int>, 2>&);
   void applyTorrentOptions(const core::TorrentHash&, bool rates, std::array<int, 2> expected, std::array<int, 2> desired);
   std::shared_ptr<ui::FileOperationResultPacket> applyPreparedFileOperation(
-      const ui::FileOperationSubmission&, std::stop_token,bool requireMissingLowNoiseFile=false);
+      const ui::FileOperationSubmission&, std::stop_token,bool requireMissingLowNoiseFile=false,
+      const std::function<void()>& revalidateTrackerRemoval={});
   std::expected<qint64, storage::Error> allocateLocalRpcIdentity(
       const ui::Target&, const std::string&, storage::RpcIdentityMember);
   void openLocalRpc(quint16 port, plugins::rpc::HttpCredentials, std::string originalPluginDirectory,

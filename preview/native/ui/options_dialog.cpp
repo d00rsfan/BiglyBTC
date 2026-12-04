@@ -97,10 +97,15 @@ struct OptionsDialog::Impl {
       button->setEnabled(enabled);
       if (!current(self, token)) { return false; }
     }
-    for (const auto& editor : editors) {
+    const auto* removal = qobject_cast<QCheckBox*>(editors[static_cast<std::size_t>(core::SettingId::RemoveUnauthorised)].input.data());
+    const bool removalEnabled = removal && removal->checkState() == Qt::Checked;
+    for (std::size_t index = 0; index < editors.size(); ++index) {
+      const auto& editor = editors[index];
       const auto target = editor.input;
       if (!target) { continue; }
-      target->setEnabled(ready);
+      const auto id = static_cast<core::SettingId>(index);
+      const bool removalChoice = id == core::SettingId::RemoveUnauthorisedSeedingOnly || id == core::SettingId::RemoveUnauthorisedData;
+      target->setEnabled(ready && (!removalChoice || removalEnabled));
       if (!current(self, token)) { return false; }
       if (const auto browse = editor.browse) {
         browse->setEnabled(ready);
