@@ -3119,7 +3119,9 @@ std::expected<void, storage::Error> PersistentSession::startMagnet(storage::Prof
     parameters.flags &= ~lt::torrent_flags::auto_managed;
     impl_->ensureSession();
     if(impl_->commonTagRateOwner&&impl_->tagRates){
-      value->tagTarget=detail::take(impl_->tagRates->prepareAttachment(intent.hash,parameters.info_hashes,*impl_->session));
+      value->tagTarget=detail::take(intent.requested.has_v1()
+          ?impl_->tagRates->prepareAttachment(intent.hash,parameters.info_hashes,*impl_->session)
+          :impl_->tagRates->prepareV2MagnetAttachment(lease,intent,*impl_->network,parameters.info_hashes,*impl_->session));
       detail::done(value->tagTarget->install(parameters));
       (void)detail::take(validatePendingMagnet(lease,intent,*impl_->network));
     }

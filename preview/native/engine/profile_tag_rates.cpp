@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "profile_tag_rates.hpp"
+#include "magnet_intake.hpp"
 #include "state_file_io.hpp"
 #include "private_tag_rate_source.hpp"
 #include "profile_prepared_tag_attachment.hpp"
@@ -168,7 +169,13 @@ struct ProfileTagRates::Impl {
  std::map<std::uint64_t,core::SavedTagRateLimits> limits;
  std::map<std::string,std::vector<std::uint64_t>> membership;
  std::map<std::string,Error> rejected;
- struct Binding{core::TorrentHash hash;libtorrent::torrent_handle handle;std::vector<std::uint64_t> tags;std::shared_ptr<ProfilePreparedTagAttachment::Impl> pending{};};
+ struct Binding{
+  core::TorrentHash hash;
+  libtorrent::torrent_handle handle;
+  std::vector<std::uint64_t> tags;
+  std::shared_ptr<ProfilePreparedTagAttachment::Impl> pending{};
+  bool v2Magnet=false;
+ };
  std::map<std::pair<std::uint64_t,std::string>,Binding> bindings;
  std::expected<void,Error> current()const{
   if(worker!=std::this_thread::get_id()||!lease){return std::unexpected(unavailable("Saved tag rate owner is unavailable"));}return {};
@@ -208,10 +215,14 @@ struct ProfileTagRates::Impl {
   sourceIdentity=std::make_shared<const std::byte>(std::byte{});sourceSnapshot=*snapshot;
   dirty=true;source=*after;limits=std::move(nextLimits);membership=std::move(nextMembers);rejected=std::move(nextRejected);return {};
  }
- std::expected<std::vector<std::uint64_t>,Error> wanted(const core::TorrentHash& hash)const{
+ std::expected<std::vector<std::uint64_t>,Error> wanted(const core::TorrentHash& hash,bool v2Magnet)const{
   if(const auto bad=rejected.find(hash.hex());bad!=rejected.end()){return std::unexpected(bad->second);}
   if(hash.bytes().size()!=20&&!limits.empty()){return std::unexpected(unavailable("Saved rate tags require the original canonical torrent identity"));}
-  auto found=membership.find(hash.hex());return found==membership.end()?std::vector<std::uint64_t>{}:found->second;
+  auto found=membership.find(hash.hex());
+  if(v2Magnet&&found!=membership.end()){
+   return std::unexpected(unavailable("Saved rate membership needs a typed v2 magnet identity"));
+  }
+  return found==membership.end()?std::vector<std::uint64_t>{}:found->second;
  }
  void revokeSource(){sourceIdentity.reset();sourceIdentity=std::make_shared<const std::byte>(std::byte{});}
  std::optional<std::uint64_t> ownerId(libtorrent::session_handle session)const{
@@ -314,17 +325,29 @@ struct ProfileTagRates::Impl {
    }
    settlePending();
    if(!dirty){return {};}
-   // Capture/validate all desired bindings before changing the shared budget.
+   // Pending constructors are settled above. Only validated live handles
+   // participate in the change to the shared budget and SDK attachments.
+   struct Update{Owner* owner;Binding* binding;std::vector<std::uint64_t> tags;};
+   std::vector<Update> updates;
+   updates.reserve(bindings.size());
    for(auto it=bindings.begin();it!=bindings.end();){
-    if(!it->second.handle.is_valid()){if(it->second.pending){++it;continue;}it=bindings.erase(it);continue;}
-    auto ids=wanted(it->second.hash);if(!ids){return std::unexpected(ids.error());}++it;
+    auto& binding=it->second;
+    if(!binding.handle.is_valid()){
+     // The SDK handle can expire after settlePending's earlier census.
+     if(binding.pending){++it;}else{it=bindings.erase(it);}
+     continue;
+    }
+    auto ids=wanted(binding.hash,binding.v2Magnet);
+    if(!ids){return std::unexpected(ids.error());}
+    updates.push_back({&owners.at(it->first.first),&binding,std::move(*ids)});
+    ++it;
    }
    for(auto& [id,budget]:budgets){
     const auto desired=limits.find(id);const auto rate=desired==limits.end()?core::SavedTagRateLimits{}:desired->second;
     if(!budget->setLimits(rate)){return std::unexpected(unavailable("Cannot update the common saved tag budget"));}
    }
-   for(auto& [key,binding]:bindings){
-    auto ids=wanted(binding.hash);auto ready=ensure(*ids,owners.at(key.first));if(!ready){return ready;}
+   for(auto& update:updates){
+    auto ready=ensure(update.tags,*update.owner);if(!ready){return ready;}
    }
    for(auto& [ownerId,owner]:owners){static_cast<void>(ownerId);
     for(auto& [id,group]:owner.groups){
@@ -332,10 +355,13 @@ struct ProfileTagRates::Impl {
      if(!group->setLimits(rate)){return std::unexpected(unavailable("Cannot update the actual saved tag rate group"));}
     }
    }
-   for(auto& [key,binding]:bindings){auto& groups=owners.at(key.first).groups;auto ids=wanted(binding.hash);
-    for(auto id:*ids){if(std::find(binding.tags.begin(),binding.tags.end(),id)==binding.tags.end()&&!groups.at(id)->attach(binding.handle)){return std::unexpected(unavailable("Cannot attach a saved tag rate group"));}}
-    for(auto id:binding.tags){if(std::find(ids->begin(),ids->end(),id)==ids->end()&&!groups.at(id)->detach(binding.handle)){return std::unexpected(unavailable("Cannot detach a saved tag rate group"));}}
-    binding.tags=std::move(*ids);
+   for(auto& update:updates){
+    auto& binding=*update.binding;
+    auto& groups=update.owner->groups;
+    const auto& ids=update.tags;
+    for(auto id:ids){if(std::find(binding.tags.begin(),binding.tags.end(),id)==binding.tags.end()&&!groups.at(id)->attach(binding.handle)){return std::unexpected(unavailable("Cannot attach a saved tag rate group"));}}
+    for(auto id:binding.tags){if(std::find(ids.begin(),ids.end(),id)==ids.end()&&!groups.at(id)->detach(binding.handle)){return std::unexpected(unavailable("Cannot detach a saved tag rate group"));}}
+    binding.tags=std::move(update.tags);
    }
    for(auto& [ownerId,owner]:owners){static_cast<void>(ownerId);std::erase_if(owner.groups,[&](const auto& row){return !limits.contains(row.first);});}
    // Retain at most the SDK scope bound of identity cells. A retired SDK
@@ -434,7 +460,7 @@ std::expected<PrivateTagRateSource,storage::Error> ProfileTagRates::preparePriva
   if(!gate->observationsAllowed()){return std::unexpected(unavailable("Private tag source preparation requires an unlocked source turn"));}
  }
  auto synced=impl_->sync(session);if(!synced){return std::unexpected(synced.error());}
- auto ids=impl_->wanted(hash);if(!ids){return std::unexpected(ids.error());}
+ auto ids=impl_->wanted(hash,false);if(!ids){return std::unexpected(ids.error());}
  if(!impl_->sourceSnapshot.writable()||!state->current()
      ||state->source.lock()!=impl_->sourceIdentity||state->tags!=*ids){
   return std::unexpected(unavailable("Private tag source requires its current complete pending target"));
@@ -497,7 +523,7 @@ std::expected<PrivateTagRateSource,storage::Error> ProfileTagRates::refreshPriva
   }
  }catch(...){return std::unexpected(unavailable("Live private tag handle has expired"));}
  auto synced=impl_->sync(session);if(!synced){return std::unexpected(synced.error());}
- auto ids=impl_->wanted(hash);if(!ids){return std::unexpected(ids.error());}
+ auto ids=impl_->wanted(hash,false);if(!ids){return std::unexpected(ids.error());}
  const auto at=impl_->bindings.find(key);
  if(at==impl_->bindings.end()||at->second.pending||at->second.handle!=handle
      ||!handle.is_valid()||at->second.tags!=*ids||!impl_->sourceSnapshot.writable()){
@@ -530,17 +556,41 @@ std::expected<PrivateTagRateSource,storage::Error> ProfileTagRates::refreshPriva
 
 std::expected<std::unique_ptr<ProfilePreparedTagAttachment>,storage::Error> ProfileTagRates::prepareAttachment(
     const core::TorrentHash& hash,const libtorrent::info_hash_t& expected,libtorrent::session_handle session){
+ const auto bytes=hash.bytes();
+ const bool same=bytes.size()==20?expected.has_v1()&&std::memcmp(bytes.data(),expected.v1.data(),20)==0:
+     bytes.size()==32&&expected.has_v2()&&std::memcmp(bytes.data(),expected.v2.data(),32)==0;
+ if(!same){return std::unexpected(unavailable("Pending tag target canonical and full SDK identity differ"));}
+ return prepareBoundAttachment(hash,expected,session,false);
+}
+
+std::expected<std::unique_ptr<ProfilePreparedTagAttachment>,storage::Error> ProfileTagRates::prepareV2MagnetAttachment(
+    const storage::ProfileLease& lease,const PendingMagnet& intent,const NetworkPolicy& network,
+    const libtorrent::info_hash_t& expected,libtorrent::session_handle session){
+ auto live=impl_->current();if(!live){return std::unexpected(live.error());}
+ if(!impl_->lease->sharesOwnership(lease)){
+  return std::unexpected(unavailable("Pending v2 magnet belongs to another profile"));
+ }
+ auto saved=validatePendingMagnet(lease,intent,network);
+ if(!saved){return std::unexpected(saved.error());}
+ if(saved->network!=MagnetNetwork::Public||saved->requested.has_v1()||!saved->requested.has_v2()
+     ||saved->requested!=expected){
+  return std::unexpected(unavailable("Pending Public v2 magnet requires the full saved identity"));
+ }
+ // The legacy key locates the row. An untyped rate member with that key
+ // cannot establish ownership, now or after the tag source changes.
+ return prepareBoundAttachment(saved->hash,expected,session,true);
+}
+
+std::expected<std::unique_ptr<ProfilePreparedTagAttachment>,storage::Error> ProfileTagRates::prepareBoundAttachment(
+    const core::TorrentHash& hash,const libtorrent::info_hash_t& expected,libtorrent::session_handle session,
+    bool v2Magnet){
  auto live=impl_->current();if(!live){return std::unexpected(live.error());}
  {
   auto gate=impl_->lease->sourceAccess();if(!gate){return std::unexpected(gate.error());}
   if(!gate->observationsAllowed()){return std::unexpected(unavailable("Pending tag preparation requires an unlocked source turn"));}
  }
- const auto bytes=hash.bytes();
- const bool same=bytes.size()==20?expected.has_v1()&&std::memcmp(bytes.data(),expected.v1.data(),20)==0:
-     bytes.size()==32&&expected.has_v2()&&std::memcmp(bytes.data(),expected.v2.data(),32)==0;
- if(!same){return std::unexpected(unavailable("Pending tag target canonical and full SDK identity differ"));}
  auto synced=impl_->sync(session);if(!synced){return std::unexpected(synced.error());}
- auto ids=impl_->wanted(hash);if(!ids){return std::unexpected(ids.error());}
+ auto ids=impl_->wanted(hash,v2Magnet);if(!ids){return std::unexpected(ids.error());}
  const auto owner=*impl_->ownerId(session);const auto key=std::pair{owner,hash.hex()};
  if(impl_->bindings.contains(key)){return std::unexpected(unavailable("Duplicate pending saved tag target"));}
  auto ready=impl_->ensure(*ids,impl_->owners.at(owner));if(!ready){impl_->dirty=true;impl_->hold();return std::unexpected(ready.error());}
@@ -552,7 +602,7 @@ std::expected<std::unique_ptr<ProfilePreparedTagAttachment>,storage::Error> Prof
   }
   if(!state->current()){return std::unexpected(unavailable("Pending tag target lost current SDK/source"));}
   auto result=std::unique_ptr<ProfilePreparedTagAttachment>(new ProfilePreparedTagAttachment(state));
-  impl_->bindings.emplace(key,Impl::Binding{hash,{},*ids,state});return result;
+  impl_->bindings.emplace(key,Impl::Binding{hash,{},*ids,state,v2Magnet});return result;
  }catch(...){impl_->dirty=true;impl_->hold();return std::unexpected(unavailable("Cannot retain the pending saved tag target"));}
 }
 
@@ -561,7 +611,7 @@ std::expected<void,storage::Error> ProfileTagRates::validateAdmissionSource(cons
  try{
   auto source=impl_->read();
   if(!source){impl_->hold();return source;}
-  auto ids=impl_->wanted(hash);
+  auto ids=impl_->wanted(hash,false);
   if(!ids){return std::unexpected(std::move(ids.error()));}
   return {};
  }catch(...){
@@ -573,7 +623,7 @@ std::expected<void,storage::Error> ProfileTagRates::prepare(const core::TorrentH
  auto synced=impl_->sync(session);if(!synced){return synced;}
  const auto owner=*impl_->ownerId(session);const auto key=std::pair{owner,hash.hex()};
  if(const auto old=impl_->bindings.find(key);old!=impl_->bindings.end()&&!old->second.pending&&!old->second.handle.is_valid()){impl_->bindings.erase(old);}
- auto ids=impl_->wanted(hash);if(!ids){return std::unexpected(ids.error());}auto ready=impl_->ensure(*ids,impl_->owners.at(owner));
+ auto ids=impl_->wanted(hash,false);if(!ids){return std::unexpected(ids.error());}auto ready=impl_->ensure(*ids,impl_->owners.at(owner));
  if(!ready){impl_->dirty=true;impl_->hold();}return ready;
 }
 std::expected<void,storage::Error> ProfileTagRates::attach(const core::TorrentHash& hash,libtorrent::torrent_handle handle){
@@ -582,7 +632,7 @@ std::expected<void,storage::Error> ProfileTagRates::attach(const core::TorrentHa
  return attach(hash,handle,impl_->owners.begin()->second.session);
 }
 std::expected<void,storage::Error> ProfileTagRates::attach(const core::TorrentHash& hash,libtorrent::torrent_handle handle,libtorrent::session_handle session){
- auto live=impl_->current();if(!live){return live;}auto ids=impl_->wanted(hash);if(!ids){return std::unexpected(ids.error());}
+ auto live=impl_->current();if(!live){return live;}auto ids=impl_->wanted(hash,false);if(!ids){return std::unexpected(ids.error());}
  const auto owner=impl_->ownerId(session);
  // A selected-v1 hybrid intentionally has no v2 lookup alias. Compare the
  // actual torrent's SDK owner rather than an unselected metadata hash.

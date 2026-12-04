@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "profile_tag_rates.hpp"
+#include "magnet_intake.hpp"
+#include "profile_prepared_tag_attachment.hpp"
 #include "sdk_network_rates.hpp"
 #include "persistent_session.hpp"
 #include "owned_engine_fixture.hpp"
@@ -27,6 +29,87 @@ private slots:
   libtorrent::session sdk(test::localSettings());QVERIFY((*rates)->admitIdleSession(sdk));QVERIFY(sdk.get_torrents().empty());
   QVERIFY(!(*rates)->prepare(*fixture.hash,sdk));QCOMPARE(test::read(fixture.profile+"/tag.config"),before);QCOMPARE(test::read(fixture.stateFile),state);QCOMPARE(test::read(fixture.profile+"/downloads.config"),inventory);
   QVERIFY((*rates)->release(sdk));QVERIFY((*rates)->close());
+ }
+ void publicV2MagnetAttachmentRequiresTheFullSavedUriAndCurrentMembership(){
+  test::OwnedEngineFixture fixture(false),other(false);
+  auto held=lease(fixture),foreign=lease(other);
+  test::write(fixture.profile+"/biglybt.config","de");
+  test::write(other.profile+"/biglybt.config","de");
+  const engine::NetworkPolicy network;
+  const auto uri="magnet:?xt=urn:btmh:1220"+std::string(64,'a');
+  const auto parsed=engine::parseMagnetIntent(uri,fixture.payload.toStdString(),true,network);
+  QVERIFY(parsed);
+  const auto saved=engine::queuePendingMagnet(held,*parsed,network);
+  QVERIFY(saved);
+  const auto foreignSaved=engine::queuePendingMagnet(foreign,*parsed,network);
+  QVERIFY(foreignSaved&&engine::validatePendingMagnet(foreign,*foreignSaved,network));
+  auto differentUri=uri;
+  differentUri.back()='b';
+  const auto different=engine::parseMagnetIntent(differentUri,fixture.payload.toStdString(),true,network);
+  QVERIFY(different);
+  QCOMPARE(different->hash,saved->hash);
+  QVERIFY(different->requested!=saved->requested);
+
+  auto mode=storage::TagManagerStartupMode::capture(held);
+  QVERIFY(mode&&mode->enabled());
+  auto rates=engine::ProfileTagRates::open(held,*mode);
+  QVERIFY(rates);
+  libtorrent::session sdk(test::localSettings()),sibling(test::localSettings());
+  auto& owner=**rates;
+  QVERIFY(owner.admitIdleSession(sibling));
+  QVERIFY(!owner.prepareAttachment(saved->hash,saved->requested,sdk));
+  const auto expectedMismatch=owner.prepareV2MagnetAttachment(held,*saved,network,different->requested,sdk);
+  QVERIFY(!expectedMismatch);
+  QCOMPARE(expectedMismatch.error().message,std::string("Pending Public v2 magnet requires the full saved identity"));
+  auto stale=*different;
+  stale.sourceEntry=saved->sourceEntry;
+  QVERIFY(!owner.prepareV2MagnetAttachment(held,stale,network,stale.requested,sdk));
+  const auto wrongOwner=owner.prepareV2MagnetAttachment(foreign,*foreignSaved,network,foreignSaved->requested,sdk);
+  QVERIFY(!wrongOwner);
+  QCOMPARE(wrongOwner.error().message,std::string("Pending v2 magnet belongs to another profile"));
+
+  auto attach=[&]{return owner.prepareV2MagnetAttachment(held,*saved,network,saved->requested,sdk);};
+  auto pending=attach();
+  QVERIFY(pending&&(*pending)->current());
+  const auto limits=fixture.profile+"/tag.config";
+  const auto ambiguous=tag(saved->hash,"i16384e");
+  test::write(limits,ambiguous);
+  QVERIFY(owner.synchronize(sdk));
+  QVERIFY(!sdk.is_paused()&&!sibling.is_paused());
+  QVERIFY(!(*pending)->current());
+  QVERIFY(!attach());
+  QVERIFY(sdk.get_torrents().empty());
+  QCOMPARE(test::read(limits),ambiguous);
+
+  test::write(limits,tag(saved->hash,"i0e"));
+  auto bound=attach();
+  QVERIFY(bound);
+  auto parameters=engine::metadataOnlyParameters(*saved,network,
+      std::filesystem::path(fixture.native())/"generated-metadata-only");
+  QVERIFY(parameters);
+  parameters->flags|=libtorrent::torrent_flags::paused;
+  QVERIFY((*bound)->install(*parameters));
+  libtorrent::error_code error;
+  const auto handle=sdk.add_torrent(std::move(*parameters),error);
+  QVERIFY(!error&&handle.is_valid()&&(*bound)->boundTo(handle));
+  QVERIFY(!sdk.is_paused()&&!sibling.is_paused());
+  for(int change=0;change<2;++change){
+    test::write(limits,ambiguous);
+    QVERIFY(!owner.synchronize(sdk));
+    QVERIFY(sdk.is_paused()&&sibling.is_paused());
+    QCOMPARE(test::read(limits),ambiguous);
+    test::write(limits,tag(saved->hash,"i0e"));
+    QVERIFY(owner.synchronize(sdk));
+    QVERIFY(!sdk.is_paused()&&!sibling.is_paused());
+  }
+  sdk.remove_torrent(handle);
+  QTRY_VERIFY_WITH_TIMEOUT(!handle.is_valid(),5000);
+  QVERIFY(owner.synchronize(sdk));
+  auto next=attach();
+  QVERIFY(next&&(*next)->current());
+  QVERIFY(owner.release(sdk));
+  QVERIFY(owner.release(sibling));
+  QVERIFY(owner.close());
  }
  void expiredCommonSdkDoesNotBlockFreshPolicyAdmission(){
   if(!engine::SdkNetworkRates::supportsOriginalProtocol()){QSKIP("Exact Original policy SDK lane only");}

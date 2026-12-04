@@ -687,6 +687,10 @@ private slots:
   QTest::newRow("hybrid-fresh-alternate-v1-pending")<<2<<-1<<QString("magnet-v1");
   QTest::newRow("hybrid-fresh-alternate-v2-pending")<<1<<-1<<QString("magnet-full-v2");
   QTest::newRow("hybrid-existing-alternate-v2-pending")<<1<<1<<QString("magnet-full-v2");
+#ifdef BIGLYBTC_EXPECT_QUALIFIED_ENGINE
+  QTest::newRow("hybrid-fresh-alternate-v1-live-import")<<2<<-1<<QString("magnet-live-v1");
+  QTest::newRow("hybrid-fresh-alternate-v2-live-import")<<1<<-1<<QString("magnet-live-full-v2");
+#endif
   QTest::newRow("hybrid-disabled-i2p-magnet")<<2<<-1<<QString("magnet-disabled-v1");
   QTest::newRow("hybrid-alternate-pause-prefix")<<1<<-1<<QString("pause-full-v2");
   QTest::newRow("hybrid-v2-with-rss-sha1")<<2<<-1<<QString("rss-sha1");
@@ -775,48 +779,75 @@ private slots:
     w::write(path,QByteArray::fromStdString(inventory->serialize()));
   }
   const bool pendingMagnet=obstruction.startsWith("magnet-");
+  const bool liveMagnet=obstruction.startsWith("magnet-live-");
   const bool maggot=obstruction.startsWith("magnet-maggot-");
   const bool unrelatedMaggot=obstruction=="magnet-maggot-other-v1";
-  const bool dormantMagnet=maggot||obstruction.startsWith("magnet-disabled-");
+  const bool i2pMagnet=maggot||obstruction.startsWith("magnet-disabled-");
   if(unrelatedMaggot){alternate.back()=static_cast<char>(alternate.back()^1);}
   const auto magnetUri=[&]{
     const auto prefix=obstruction.endsWith("-v1")?QString("magnet:?xt=urn:btih:"):QString("magnet:?xt=urn:btmh:1220");
     return prefix+QString::fromLatin1(alternate.toHex());
   };
-  if(dormantMagnet){
-    auto lease=storage::ProfileLease::acquire(area.path.toStdString());
-    QVERIFY(lease);
+  QString pendingHash;
+  if(pendingMagnet){
+    // Public recovery loads this saved intent in both builds. The qualified
+    // runtime also exercises the desktop import command in separate rows.
     const engine::NetworkPolicy policy;
-    auto parsed=engine::parseMagnetIntent((magnetUri()+"&net=I2P").toStdString(),save.toStdString(),true,policy,engine::MagnetNetwork::I2p);
-    QVERIFY(parsed&&engine::queuePendingMagnet(*lease,*parsed,policy,engine::MagnetNetwork::I2p));
-    auto config=storage::ConfigFile::load(*lease,"biglybt.config");
-    QVERIFY(config&&config->document().replaceValue("Plugin.Magnet URI Handler.MagnetPlugin.recover.magnets","i0e"));
-    if(maggot){
-      const auto* active=config->document().find("MagnetPlugin.active.magnets");
-      QVERIFY(active&&active->children.size()==2);
-      const auto key=QByteArray::fromStdString(std::string(active->children.front().bytes));
-      auto row=core::Document::parse(*core::encodeValue(active->children[1]));
-      QVERIFY(row&&row->find("args"));
-      auto args=QByteArray::fromStdString(std::string(row->find("args")->bytes));
-      args+="&maggot_sha1=fixture";
-      QVERIFY(row->replaceValue("args",w::b(args).toStdString()));
-      QVERIFY(config->document().replaceValue("MagnetPlugin.active.magnets","d"+w::b(key).toStdString()+row->serialize()+"e"));
+    const auto network=i2pMagnet?engine::MagnetNetwork::I2p:engine::MagnetNetwork::Public;
+    const auto uri=i2pMagnet?magnetUri()+"&net=I2P":magnetUri();
+    auto parsed=engine::parseMagnetIntent(uri.toStdString(),save.toStdString(),true,policy,network);
+    QVERIFY(parsed);
+    pendingHash=QString::fromStdString(parsed->hash.hex());
+    if(!liveMagnet){
+      auto lease=storage::ProfileLease::acquire(area.path.toStdString());
+      QVERIFY(lease&&engine::queuePendingMagnet(*lease,*parsed,policy,network));
+      if(i2pMagnet){
+        auto config=storage::ConfigFile::load(*lease,"biglybt.config");
+        QVERIFY(config&&config->document().replaceValue("Plugin.Magnet URI Handler.MagnetPlugin.recover.magnets","i0e"));
+        if(maggot){
+          const auto* active=config->document().find("MagnetPlugin.active.magnets");
+          QVERIFY(active&&active->children.size()==2);
+          const auto key=QByteArray::fromStdString(std::string(active->children.front().bytes));
+          auto row=core::Document::parse(*core::encodeValue(active->children[1]));
+          QVERIFY(row&&row->find("args"));
+          auto args=QByteArray::fromStdString(std::string(row->find("args")->bytes));
+          args+="&maggot_sha1=fixture";
+          QVERIFY(row->replaceValue("args",w::b(args).toStdString()));
+          QVERIFY(config->document().replaceValue("MagnetPlugin.active.magnets","d"+w::b(key).toStdString()+row->serialize()+"e"));
+        }
+        QVERIFY(config->save(*lease));
+      }
     }
-    QVERIFY(config->save(*lease));
   }
   const auto beforeInventory=bytes(area.path+"/downloads.config");
   const auto beforeResults=bytes(area.resultsPath),beforeConfig=bytes(area.path+"/subscriptions.config");
   std::atomic<int> made{0};
   app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made));
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),
+      snapshots(&bridge,&app::SessionBridge::snapshotReady),
       catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),
       packets(&bridge,&app::SessionBridge::subscriptionReady),notices(&bridge,&app::SessionBridge::messageReady),
-      closed(&bridge,&app::SessionBridge::sessionClosed),snapshots(&bridge,&app::SessionBridge::snapshotReady);
+      closed(&bridge,&app::SessionBridge::sessionClosed);
   QVERIFY(bridge.openNormal(area.path.toStdString()));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
-  if(pendingMagnet&&!dormantMagnet){
-    QVERIFY(bridge.magnetImport(magnetUri(),save));
-    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!snapshots.empty(),15000);
+  if(liveMagnet){QVERIFY(bridge.magnetImport(magnetUri(),save));}
+  if(pendingMagnet&&!i2pMagnet){
+    QString state;
+    const auto recovered=[&]{
+      if((liveMagnet&&bridge.busy())||snapshots.empty()){return false;}
+      const auto latest=qvariant_cast<ui::Presentation>(snapshots.last().front());
+      if(!latest){return false;}
+      return std::ranges::any_of(latest->items,[&](const auto& row){
+        if(row.hash!=pendingHash){return false;}
+        state=QStringLiteral("%1: %2").arg(row.state,row.networkStatus);
+#ifdef BIGLYBTC_EXPECT_QUALIFIED_ENGINE
+        return row.state==QStringLiteral("Resolving metadata");
+#else
+        return row.state==QStringLiteral("Magnet needs attention")&&row.actionMask==0;
+#endif
+      });
+    };
+    QTRY_VERIFY2_WITH_TIMEOUT(recovered(),qPrintable(state),15000);
   }
   if(pendingMagnet){
     const auto config=core::Document::parse(bytes(area.path+"/biglybt.config").toStdString());
@@ -825,6 +856,20 @@ private slots:
   }
   const auto beforeCache=cacheObstruction?bytes(cachePath):QByteArray{};
   const auto pendingSettings=pendingMagnet?bytes(area.path+"/biglybt.config"):QByteArray{};
+#ifndef BIGLYBTC_EXPECT_QUALIFIED_ENGINE
+  if(obstruction=="magnet-full-v2"&&existingKind<0){
+    notices.clear();
+    const auto fresh=QStringLiteral("magnet:?xt=urn:btmh:1220")+QString(64,u'7');
+    QVERIFY(bridge.magnetImport(fresh,save));
+    const auto unavailable=[&]{
+      return !bridge.busy()&&std::ranges::any_of(notices,[](const auto& event){
+        return event.front().toString().contains(QStringLiteral("No managed engine is available"));
+      });
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(unavailable(),15000);
+    QCOMPARE(bytes(area.path+"/biglybt.config"),pendingSettings);
+  }
+#endif
   QVERIFY(bridge.subscriptionCatalog({sessions.front().front().toULongLong(),1,1}));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&catalogs.size()==1,10000);
   QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));

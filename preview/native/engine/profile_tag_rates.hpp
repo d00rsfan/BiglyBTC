@@ -8,6 +8,8 @@
 namespace biglybtc::engine {
 class ProfilePreparedTagAttachment;
 class PrivateTagRateSource;
+struct PendingMagnet;
+struct NetworkPolicy;
 // Worker-confined common saved-tag owner for one profile and admitted SDK image.
 // Old SDKs retain single-session restoration. No source edit grant.
 // All SDK waits occur after source gates have been released, on this worker.
@@ -41,6 +43,11 @@ public:
  // Reserve a pending row before a paused add on another Native worker.
  std::expected<std::unique_ptr<ProfilePreparedTagAttachment>,storage::Error> prepareAttachment(
      const core::TorrentHash&,const libtorrent::info_hash_t&,libtorrent::session_handle);
+ // Original keys v2-only magnets by the first 20 bytes, while the saved
+ // URI and SDK constructor retain the full identity.
+ std::expected<std::unique_ptr<ProfilePreparedTagAttachment>,storage::Error> prepareV2MagnetAttachment(
+     const storage::ProfileLease&,const PendingMagnet&,const NetworkPolicy&,
+     const libtorrent::info_hash_t&,libtorrent::session_handle);
  // Separate sealed current-source preparation for the actual future private SDK.
  std::expected<PrivateTagRateSource,storage::Error> preparePrivateSource(
      const core::TorrentHash&,libtorrent::session_handle,const ProfilePreparedTagAttachment&);
@@ -61,6 +68,8 @@ public:
 
  std::expected<void,storage::Error> close();
 private:
+ std::expected<std::unique_ptr<ProfilePreparedTagAttachment>,storage::Error> prepareBoundAttachment(
+     const core::TorrentHash&,const libtorrent::info_hash_t&,libtorrent::session_handle,bool v2Magnet);
  struct Impl;explicit ProfileTagRates(std::unique_ptr<Impl>);
  std::unique_ptr<Impl> impl_;
 };
