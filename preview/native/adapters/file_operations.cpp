@@ -648,10 +648,51 @@ void checkLowNoiseSimpleLayout(const core::Document& state,const Node* cached=nu
   const auto* info=state.find("info");
   const auto* properties=state.find("azureus_private_properties");
   const auto* simple=cached?cached->find("simple"):nullptr;
-  require(info&&info->find("length")&&info->find("pieces")&&!info->find("file tree")
+  require(info&&info->type==Node::Type::Dictionary&&!info->find("files")
+      &&!info->find("attr")&&!info->find("symlink path")
       &&(!properties||(properties->type==Node::Type::Dictionary&&!properties->find("simple_torrent_disable")))
       &&(!simple||(simple->type==Node::Type::Integer&&simple->integer==1)),
-      ErrorCode::Unsupported,"The missing-file rule needs an original simple v1 torrent");
+      ErrorCode::Unsupported,"The missing-file rule needs an original simple torrent");
+  const auto* length=info->find("length");
+  const auto* pieces=info->find("pieces");
+  const auto* tree=info->find("file tree");
+  const auto* version=info->find("meta version");
+  if(!tree){
+    require(length&&pieces&&(!version||(version->type==Node::Type::Integer&&version->integer==1)),
+        ErrorCode::Unsupported,"The missing-file rule needs a simple v1 file layout");
+    return;
+  }
+  // Restrict versioned automatic retirement to identical portable names so
+  // the legacy saved filename decoder and the v2 UTF-8 tree agree.
+  const auto* name=info->find("name");
+  const auto* utf8Name=info->find("name.utf-8");
+  const auto* pieceLength=info->find("piece length");
+  require(name&&name->type==Node::Type::Bytes&&!name->bytes.empty()
+      &&std::ranges::all_of(name->bytes,[](unsigned char c){return c>=0x20&&c<=0x7e;})
+      &&(!utf8Name||(utf8Name->type==Node::Type::Bytes&&utf8Name->bytes==name->bytes))
+      &&version&&version->type==Node::Type::Integer&&version->integer==2
+      &&pieceLength&&pieceLength->type==Node::Type::Integer&&pieceLength->integer>=16384
+      &&(pieceLength->integer&(pieceLength->integer-1))==0
+      &&tree->type==Node::Type::Dictionary&&tree->children.size()==2,
+      ErrorCode::Unsupported,"The missing-file rule needs a single top-level v2 file with a matching portable name");
+  const auto* file=tree->find(name->bytes);
+  require(file&&file->type==Node::Type::Dictionary&&file->children.size()==2,
+      ErrorCode::Unsupported,"The single v2 file must match the torrent name");
+  const auto* leaf=file->find("");
+  require(leaf&&leaf->type==Node::Type::Dictionary&&!leaf->find("attr")&&!leaf->find("symlink path"),
+      ErrorCode::Unsupported,"The missing-file rule needs an ordinary v2 file");
+  const auto* size=leaf->find("length");
+  const auto* root=leaf->find("pieces root");
+  require(size&&size->type==Node::Type::Integer&&size->integer>0
+      &&root&&root->type==Node::Type::Bytes&&root->bytes.size()==32,
+      ErrorCode::Unsupported,"The v2 payload must have a declared length and piece root");
+  if(pieces||length){
+    const auto count=1+(size->integer-1)/pieceLength->integer;
+    require(pieces&&pieces->type==Node::Type::Bytes&&pieces->bytes.size()%20==0
+        &&pieces->bytes.size()/20==static_cast<std::uint64_t>(count)
+        &&length&&length->type==Node::Type::Integer&&length->integer==size->integer,
+        ErrorCode::Unsupported,"The v1 and v2 file geometries must agree");
+  }
 }
 void checkExplicitPublicRemovalNetwork(const Node* networks){
   require(networks&&networks->type==Node::Type::List&&networks->children.size()==1

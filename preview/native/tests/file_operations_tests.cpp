@@ -188,6 +188,66 @@ void saveCompletedLowNoiseFixture(Fixture& f,core::Document state,std::string_vi
   put(row,"torrent_hash",b(hashBytes(f.selected.hash)));put(row,"state","i70e");put(row,"forceStart","i0e");
   f.selected.row=row.serialize();f.inventory();
 }
+void missingLowNoiseRemovalUsesVersionedSingleFileGeometry(){
+  const auto sha256=[](std::string_view value){
+    std::array<unsigned char,32> digest{};
+    unsigned size=0;
+    check(EVP_Digest(value.data(),value.size(),digest.data(),&size,EVP_sha256(),nullptr)==1
+        &&size==digest.size(),"Compute the full v2 fixture hash");
+    return std::string(reinterpret_cast<const char*>(digest.data()),size);
+  };
+  for(const auto mode:{0,1,2,3,4,5,6,7,8}){
+    Fixture f;
+    const bool hybrid=mode==1||mode==2||mode==3||mode==5||mode==7||mode==8;
+    const bool selectedV2=mode!=1;
+    const bool expected=mode<=2;
+    auto state=doc(f.selected.metadata);
+    auto info=doc("de");
+    const std::string_view fileName=mode==6?"caf\xc3\xa9.bin":"file.bin";
+    put(info,"name",b(fileName));
+    if(mode==5){put(info,"name.utf-8",b("conflicting.bin"));}
+    if(mode==6){put(state,"encoding",b("ISO-8859-1"));}
+    put(info,"piece length","i16384e");
+    put(info,"meta version","i2e");
+    auto leaf=doc("de");
+    put(leaf,"length",mode==3?"i6e":"i5e");
+    put(leaf,"pieces root",b(sha256("hello")));
+    const auto name=mode==4?std::string_view("other.bin"):fileName;
+    put(info,"file tree","d"+b(name)+"d0:"+leaf.serialize()+"ee");
+    if(hybrid){
+      put(info,"length","i5e");
+      put(info,"pieces",mode==8?b(sha1("hello")+sha1("extra")):b(sha1("hello")));
+      if(mode==7){put(info,"attr",b("l"));put(info,"symlink path","l8:else.bine");}
+      if(selectedV2){put(state,"azureus_private_properties","d14:hybrid_hash_v2i1ee");}
+    }
+    const auto infoBytes=info.serialize();
+    put(state,"info",infoBytes);
+    const auto selected=selectedV2?sha256(infoBytes).substr(0,20):sha1(infoBytes);
+    f.selected.hash=*core::TorrentHash::parse(selected);
+    check(fs::remove(f.selected.state),"Displace the version-one fixture state");
+    f.selected.state=f.profile/"active"/(f.selected.hash.hex()+".dat");
+    saveCompletedLowNoiseFixture(f,std::move(state));
+    check(fs::remove(f.selected.files.front()),"The generated completed payload is missing");
+    const auto inventory=read(f.profile/"downloads.config");
+    const auto saved=core::readLibrary(doc(inventory));
+    check(saved&&saved->downloads.size()==1,"Read the generated versioned row");
+    const auto observed=st::observeMissingLowNoiseRemoval(f.lease,saved->downloads.front(),nullptr);
+    const auto prepared=st::prepareMissingLowNoiseRemoval(f.lease,f.selected.hash);
+    if(expected&&!prepared){throw std::runtime_error(prepared.error().message);}
+    check(observed.has_value()==expected&&prepared.has_value()==expected,
+        "Only consistent simple versioned layouts can retire automatically");
+    if(observed){
+      auto removal=take(st::prepareMissingLowNoiseRemoval(f.lease,*observed));
+      const auto confirmed=take(st::confirmFileOperation(removal,removal.preview().approvalScopeDigest,false));
+      take(st::applyFileOperation(f.lease,std::move(removal),confirmed));
+      check(!fs::exists(f.selected.state)&&fs::exists(f.selected.archive),
+          "Retirement preserves the original versioned archive");
+    }else{
+      check(read(f.profile/"downloads.config")==inventory&&fs::exists(f.selected.state),
+          "A conflicting v2 geometry leaves the profile intact");
+    }
+  }
+}
 void missingLowNoiseRemovalChecksAgainAtDurableAcceptance(){
   for(const bool syncingDirectory:{false,true}){
     Fixture f;
@@ -1340,4 +1400,4 @@ void actualRemovalHistoryIsSingleUseAndSourceBound(){
 }
 
 
-int main(){try{missingLowNoiseRemovalUsesOriginalSavedFileProgress();missingLowNoiseRemovalStartupNeedsSettledSettings();missingLowNoiseRemovalChecksAgainAtDurableAcceptance();missingLowNoiseRemovalKeepsTheInitiallyObservedMapping();missingLowNoiseRemovalNeedsCurrentFilenameSettings();missingLowNoiseRemovalRequiresAnExplicitOriginalPath();missingLowNoiseRemovalPreservesAnActiveImportCandidate();missingLowNoiseRemovalNeedsExplicitPublicAndSimpleCache();lowNoiseDeletingAuthorityRequiresItsAcceptedSource();freshJournalRetirementRequiresAnExistingFile();exactPublicationRejectsAnIdenticalReplacement();actualRemovalHistoryIsSingleUseAndSourceBound();keepDataPreservesActiveStateWhenRemovalSourceChangesDuringPublication();keepDataOwnerBackupsAndRecoveryCandidates();coldPerFileJournalKeepsRootAndAuthenticatesEachDestination();showAllFileOperationBindsOriginalRootAndRecoveryContext();interruptedUnsealedReplacementNeedsFreshReviewAndJournalCas();interruptedReplacementReviewRefusesChangedPreimages();explicitReplacementPreservesReviewedPriorInodeAndOriginalIntent();explicitReplacementColdRecoveryAndUnknownSources();trashDirectoryReplacementNeverFallsBackToDelete();perFileNonlinearMoveKeepsControlAndRetargetRefuses();individualFileMappingsAndRevert();individualFileMappingRecoveryAndRefusals();ownedTrashPublicationAndRecovery();manyPayloadDigestTraversal();canonicalLatin1MoveUsesActualDecodedLeaves();archiveControlsAndRecovery();digestReceiptsEndWithApply();payloadDigestWorkAndInterference();selectionPoliciesMoveAndRecover();selectionCollisionAndStaleSource();keepAndDelete();relocationRecoveryPreservesBothUntilPublication();relinkAndScope();protectionAndConflicts();realCopyBranch();nonlinearControlsAndRecovery();nonlinearBoundaryRefusals();authenticatedExternalLinks();legacyRootsAndDefaultStoreRecovery();pendingReorderedCompletionGuards();std::cout<<"ten generated file-operation families passed\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{missingLowNoiseRemovalUsesOriginalSavedFileProgress();missingLowNoiseRemovalUsesVersionedSingleFileGeometry();missingLowNoiseRemovalStartupNeedsSettledSettings();missingLowNoiseRemovalChecksAgainAtDurableAcceptance();missingLowNoiseRemovalKeepsTheInitiallyObservedMapping();missingLowNoiseRemovalNeedsCurrentFilenameSettings();missingLowNoiseRemovalRequiresAnExplicitOriginalPath();missingLowNoiseRemovalPreservesAnActiveImportCandidate();missingLowNoiseRemovalNeedsExplicitPublicAndSimpleCache();lowNoiseDeletingAuthorityRequiresItsAcceptedSource();freshJournalRetirementRequiresAnExistingFile();exactPublicationRejectsAnIdenticalReplacement();actualRemovalHistoryIsSingleUseAndSourceBound();keepDataPreservesActiveStateWhenRemovalSourceChangesDuringPublication();keepDataOwnerBackupsAndRecoveryCandidates();coldPerFileJournalKeepsRootAndAuthenticatesEachDestination();showAllFileOperationBindsOriginalRootAndRecoveryContext();interruptedUnsealedReplacementNeedsFreshReviewAndJournalCas();interruptedReplacementReviewRefusesChangedPreimages();explicitReplacementPreservesReviewedPriorInodeAndOriginalIntent();explicitReplacementColdRecoveryAndUnknownSources();trashDirectoryReplacementNeverFallsBackToDelete();perFileNonlinearMoveKeepsControlAndRetargetRefuses();individualFileMappingsAndRevert();individualFileMappingRecoveryAndRefusals();ownedTrashPublicationAndRecovery();manyPayloadDigestTraversal();canonicalLatin1MoveUsesActualDecodedLeaves();archiveControlsAndRecovery();digestReceiptsEndWithApply();payloadDigestWorkAndInterference();selectionPoliciesMoveAndRecover();selectionCollisionAndStaleSource();keepAndDelete();relocationRecoveryPreservesBothUntilPublication();relinkAndScope();protectionAndConflicts();realCopyBranch();nonlinearControlsAndRecovery();nonlinearBoundaryRefusals();authenticatedExternalLinks();legacyRootsAndDefaultStoreRecovery();pendingReorderedCompletionGuards();std::cout<<"ten generated file-operation families passed\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
