@@ -57,6 +57,7 @@
 #include <libtorrent/session_params.hpp>
 #include <libtorrent/write_resume_data.hpp>
 #include "network_policy.hpp"
+#include "biglybtc/application_settings.hpp"
 #include "mainline_dht.hpp"
 #include "mainline_bind_plan.hpp"
 #include "plugin_settings.hpp"
@@ -1148,6 +1149,7 @@ struct PersistentSession::Impl {
         && sample.state != lt::torrent_status::downloading_metadata;
     if(value.status.checked){value.queueBeforeCheck=false;}
     value.status.selectedComplete = sample.is_finished;
+    value.status.superSeeding.reset();
     value.status.checkingProgressPpm.reset();
     if(sample.state==lt::torrent_status::checking_files&&sample.progress_ppm>=0&&sample.progress_ppm<=1000000){value.status.checkingProgressPpm=sample.progress_ppm;}
     if(value.status.recheck){auto& progress=*value.status.recheck;progress.totalBytes=value.storage.originalBytes();
@@ -1202,6 +1204,11 @@ struct PersistentSession::Impl {
         || sample.state == lt::torrent_status::checking_resume_data) { value.status.phase = ManagedPhase::Checking; }
     else if (sample.flags & lt::torrent_flags::paused) { value.status.phase = ManagedPhase::Queued; }
     else { value.status.phase = sample.is_finished ? ManagedPhase::Seeding : ManagedPhase::Downloading; }
+    if(value.status.checked&&!value.status.recheck){
+      value.status.superSeeding=value.status.phase==ManagedPhase::Seeding
+          &&sample.state==lt::torrent_status::seeding&&!sample.errc
+          &&bool(sample.flags&lt::torrent_flags::super_seeding);
+    }
     if(value.status.phase==ManagedPhase::Seeding){value.observedSeeding=true;}
     if (tagManagerMode && tagManagerMode->enabled() && network
         && network->mode == NetworkMode::Normal && !value.status.verificationHeld
@@ -1213,6 +1220,7 @@ struct PersistentSession::Impl {
     }
   }
   void requestStop(Managed& value) {
+    value.status.superSeeding.reset();
     cancelMerge(value);
     cancelVerifiedFileReads(value);
     clearFileChannelWindow(value);
@@ -2707,6 +2715,18 @@ std::expected<void, storage::Error> PersistentSession::startManagedImpl(
         &&impl_->queuePolicy&&!impl_->externalQueue&&impl_->network->mode==NetworkMode::Normal
         &&impl_->network->context==NetworkPolicyContext::ExistingLibraryPublic;
     auto parameters = value->storage.parameters();
+    parameters.flags &= ~lt::torrent_flags::super_seeding;
+    if(!intent&&!recheck&&!options.mixedNetworks&&impl_->network->mode==NetworkMode::Normal){
+      const auto settings=storage::ConfigFile::load(lease,"biglybt.config");
+      if(settings&&settings->recoverySource()==storage::RecoverySource::Primary){
+        const auto* field=core::applicationSetting(core::SettingId::OriginalQueueOption5);
+        const auto* enabled=settings->document().find(field->key);
+        if(enabled&&enabled->type==core::Node::Type::Integer&&enabled->integer==1){
+          // Libtorrent clears this admission flag if its initial check finds an incomplete torrent.
+          parameters.flags|=lt::torrent_flags::super_seeding;
+        }
+      }
+    }
     if (!libraryHostAnnounce.empty() && !intent && !recheck && !options.mixedNetworks) {
       preferLibraryHostTracker(parameters, *impl_->network, libraryHostAnnounce);
     }

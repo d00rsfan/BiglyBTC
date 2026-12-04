@@ -142,10 +142,23 @@ void originalPercentAndUnavailableRates(){
   missing(*out,s.stamp,u"downloaded>0"); // Raw payload != total GOOD received.
   s.files(true);out=a::captureConstraintFacts(s.stamp,s.input);check(bool(out),"Skipped geometry");
   missing(*out,s.stamp,u"percent>0");missing(*out,s.stamp,u"remaining>=0");
-  s.input.managed->selectedComplete=true;out=a::captureConstraintFacts(s.stamp,s.input);check(bool(out),"Checked selected completion");
-  yes(*out,s.stamp,u"(percent==100)&&(remaining==0)&&isComplete()");
+  s.input.managed->selectedComplete=true;s.input.managed->superSeeding=true;
+  s.input.managed->phase=e::ManagedPhase::Seeding;
+  out=a::captureConstraintFacts(s.stamp,s.input);check(bool(out),"Checked selected completion");
+  yes(*out,s.stamp,u"(percent==100)&&(remaining==0)&&isComplete()&&isSuperSeeding()");
+  for(auto inactive:{e::ManagedPhase::Paused,e::ManagedPhase::Queued,e::ManagedPhase::Failed}){
+    s.input.managed->phase=inactive;
+    out=a::captureConstraintFacts(s.stamp,s.input);check(bool(out),"Inactive seed source");
+    yes(*out,s.stamp,u"!isSuperSeeding()");
+  }
+  s.input.managed->phase=e::ManagedPhase::Seeding;
+  s.input.managed->recheck.emplace();
+  out=a::captureConstraintFacts(s.stamp,s.input);check(bool(out),"Retained recheck source");
+  missing(*out,s.stamp,u"isSuperSeeding()");
+  s.input.managed->recheck.reset();
   s.input.managed->checked=false;out=a::captureConstraintFacts(s.stamp,s.input);check(bool(out),"Checking source");
   missing(*out,s.stamp,u"isComplete()");missing(*out,s.stamp,u"percent>0");
+  missing(*out,s.stamp,u"isSuperSeeding()");
 }
 void queueRatioAndSourceState(){
   Source s;s.input.queue.emplace();s.input.queue->sequence=18;

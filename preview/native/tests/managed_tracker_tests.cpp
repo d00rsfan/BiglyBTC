@@ -79,6 +79,60 @@ bool trackerReportedCounts(const engine::PersistentSession& owner) {
 class ManagedTrackerTests final:public QObject {
   Q_OBJECT
 private slots:
+  void originalSuperSeedingRequiresACompleteTorrentAtAdmission_data(){
+    QTest::addColumn<bool>("enabled");
+    QTest::addColumn<bool>("complete");
+    QTest::newRow("enabled-complete")<<true<<true;
+    QTest::newRow("disabled-complete")<<false<<true;
+    QTest::newRow("enabled-incomplete")<<true<<false;
+  }
+  void originalSuperSeedingRequiresACompleteTorrentAtAdmission(){
+    QFETCH(bool,enabled);
+    QFETCH(bool,complete);
+    test::OwnedEngineFixture fixture(false);
+    if(complete){test::write(fixture.payload+'/'+fixture.files.front().relative,fixture.files.front().expected);}
+    fixture.requestSavedRecheck();
+    test::write(fixture.profile+"/biglybt.config",enabled?"d17:Use Super Seedingi1ee":"d17:Use Super Seedingi0ee");
+    auto lease=storage::ProfileLease::acquire(fixture.native());QVERIFY(lease);
+    auto owner=engine::PersistentSession::create({81,82,83});QVERIFY(owner);
+    auto route=policy(false);
+    route.httpTrackers=false;
+    route.context=engine::NetworkPolicyContext::ExistingLibraryPublic;
+    QVERIFY((*owner)->configureNetwork(route));
+    const auto started=(*owner)->startManaged(*lease,{*fixture.hash,0,true,false});
+    QVERIFY2(started,started?"":started.error().message.c_str());
+    std::optional<engine::ManagedDownloadStatus> observed;
+    const auto checked=[&]{
+      observed=pollDownload(**owner);
+      return observed&&observed->superSeeding.has_value();
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(checked(),15000);
+    QCOMPARE(observed->complete,complete);
+    QCOMPARE(*observed->superSeeding,enabled&&complete);
+    if(enabled&&complete){
+      QVERIFY((*owner)->pauseManaged(*fixture.hash,true));
+      const auto paused=[&]{return checked()&&observed->phase==engine::ManagedPhase::Paused;};
+      QTRY_VERIFY_WITH_TIMEOUT(paused(),5000);
+      QCOMPARE(*observed->superSeeding,false);
+      QVERIFY((*owner)->pauseManaged(*fixture.hash,false));
+      const auto resumed=[&]{return checked()&&observed->phase==engine::ManagedPhase::Seeding&&*observed->superSeeding;};
+      QTRY_VERIFY_WITH_TIMEOUT(resumed(),5000);
+    }
+    const auto closed=(*owner)->close(std::chrono::steady_clock::now()+5s);
+    QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased);
+    if(enabled&&complete){
+      test::write(fixture.profile+"/biglybt.config","d17:Use Super Seedingi0ee");
+      owner=engine::PersistentSession::create({81,82,83});
+      QVERIFY(owner&&(*owner)->configureNetwork(route));
+      const auto restarted=(*owner)->startManaged(*lease,{*fixture.hash,0,true,false});
+      QVERIFY2(restarted,restarted?"":restarted.error().message.c_str());
+      const auto seeding=[&]{return checked()&&observed->phase==engine::ManagedPhase::Seeding;};
+      QTRY_VERIFY_WITH_TIMEOUT(seeding(),15000);
+      QCOMPARE(*observed->superSeeding,false);
+      const auto released=(*owner)->close(std::chrono::steady_clock::now()+5s);
+      QVERIFY(released.sessionJoined&&released.retirement.storageReleased);
+    }
+  }
   void originalExternalSeedCanSupplyPayload_data() {
     QTest::addColumn<bool>("pieceProtocol");
     QTest::addColumn<bool>("enabled");

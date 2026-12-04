@@ -83,6 +83,9 @@ void phase(c::Facts& out,const engine::ManagedDownloadStatus& value){
   // The original seeding branch queries completeRecheckStatus, absent here.
   if(p!=P::Seeding){put(out,"predicate.ischecking",p==P::Checking);}
   if(value.checked){put(out,"predicate.iscomplete",value.selectedComplete);}
+  if(value.checked&&!value.recheck&&value.superSeeding){
+    put(out,"predicate.issuperseeding",p==P::Seeding&&*value.superSeeding);
+  }
 }
 std::array<core::tags::runtime::Membership,15> downloadStateMembers(const engine::ManagedDownloadStatus& value){
   namespace ds=core::tags::download_state;using M=core::tags::runtime::Membership;

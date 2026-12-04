@@ -79,8 +79,12 @@ private slots:
     QCOMPARE(tree->topLevelItemCount(), 5); QCOMPARE(tree->topLevelItem(0)->text(0), QStringLiteral("Connection"));
     QCOMPARE(tree->topLevelItem(0)->childCount(), 2); QCOMPARE(tree->topLevelItem(0)->child(1)->text(0), QStringLiteral("Proxy"));
     QCOMPARE(h.line(core::SettingId::ProxyPassword)->echoMode(), QLineEdit::Password);
-    const auto* unsupported = h.dialog.findChild<QLabel*>(QStringLiteral("options-field-state-%1").arg(static_cast<int>(core::SettingId::LightSeedingEnabled)));
+    const auto* unsupported = h.dialog.findChild<QLabel*>(QStringLiteral("options-field-state-%1").arg(static_cast<int>(core::SettingId::RenameIncomplete)));
     QVERIFY(unsupported && unsupported->text().contains(QStringLiteral("not supported")));
+    for(const auto setting:{core::SettingId::LightSeedingEnabled,core::SettingId::ReservedLightSeedSlots}){
+      const auto* state=h.dialog.findChild<QLabel*>(QStringLiteral("options-field-state-%1").arg(static_cast<int>(setting)));
+      QVERIFY(state&&state->text().contains(QStringLiteral("Current-session setting")));
+    }
     QVERIFY(h.line(core::SettingId::DefaultSavePath)->text().isEmpty()); QVERIFY(!h.dialog.dirty());
     QVERIFY(!h.button("options-apply")->isEnabled()); QVERIFY(h.button("options-ok")->isEnabled());
     const auto capture = qEnvironmentVariable("BIGLYBTC_OPTIONS_CAPTURE_DIRECTORY");

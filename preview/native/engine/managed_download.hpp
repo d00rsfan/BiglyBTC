@@ -77,6 +77,7 @@ struct ManagedDownloadStatus {
   std::optional<std::int64_t> mergedBytes{};
   std::optional<std::int64_t> lastActiveTagMillis{}; // Current retained owner's accepted sample.
   int trackerPeers=-1;bool trackerConfigured=true;
+  std::optional<bool> superSeeding{}; // Synced flags from the checked, retained torrent.
 };
 enum class MagnetPhase { Resolving, Retiring, Imported, Failed, Cancelled };
 struct PendingMagnetStatus {
