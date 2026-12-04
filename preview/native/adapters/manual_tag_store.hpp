@@ -119,10 +119,11 @@ private:
   friend class biglybtc::app::SavedSubscriptionAcquisition;
   // The subscription owner supplies the sealed source and detached target.
   // It journals publication and calls the event update under the source write gate.
+  enum class SubscriptionMembership {Assign, ReplaceStale, DropStale};
   static std::expected<core::SavedDownloadTags,Error> planSubscriptionMembership(
-      const core::SavedDownloadTags&,const core::SavedTagAddMember&);
+      const core::SavedDownloadTags&,const core::SavedTagAddMember&,SubscriptionMembership);
   static void acceptSubscriptionMembership(const ProfileLease&,const core::SavedDownloadTags&,
-      const core::SavedTagAddMember&,const core::SavedDownloadTags&);
+      const core::SavedTagAddMember&,const core::SavedDownloadTags&,SubscriptionMembership);
   std::expected<ManualTagSnapshot,Error> reloadAfterSubscriptionMembership(
       std::string_view before,std::string_view after,std::stop_token);
   std::expected<ManualTagCommit,Error> setInternalTrackerSelection(const ProfileLease&,

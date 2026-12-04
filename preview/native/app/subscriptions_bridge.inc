@@ -385,7 +385,16 @@ void SessionBridge::finishWorkerSubscriptionAcquisition(QString failure){
 void SessionBridge::closeWorkerSubscriptionAcquisition(){
   if(!host_||!host_->subscriptionAcquisition){return;}
   if(host_->acquisitionCommand&&host_->acquisitionCommand->receiver){host_->acquisitionCommand->receiver->request_stop();}
-  host_->subscriptionAcquisition->cancel();const auto aborted=host_->subscriptionAcquisition->abort(host_->lease,host_->columnLayoutSession);finishWorkerSubscriptionAcquisition(aborted?QString{}:text(aborted.error().message));
+  auto& acquisition=*host_->subscriptionAcquisition;
+  acquisition.cancel();
+  const auto aborted=acquisition.abort(host_->lease,host_->columnLayoutSession);
+  QString failure=aborted?QString{}:text(aborted.error().message);
+  if(aborted&&acquisition.tagPublicationPending()){
+    const auto finished=acquisition.finishTagPublication(host_->lease,host_->columnLayoutSession,
+        [this](const auto& write){return host_->publishSubscriptionTag(write);});
+    if(!finished){failure=text(finished.error().message);}
+  }
+  finishWorkerSubscriptionAcquisition(std::move(failure));
 }
 void SessionBridge::pollSubscriptionAcquisition(){
   if(!host_||!host_->subscriptionAcquisition){return;}

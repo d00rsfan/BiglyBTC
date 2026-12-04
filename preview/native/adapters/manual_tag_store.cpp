@@ -610,13 +610,21 @@ std::expected<ManualTagCommit,Error> ManualTagStore::applySequence(const ManualT
   }catch(const std::bad_alloc&){if(attempted){poison();}return std::unexpected(Error{ErrorCode::Io,"Insufficient memory; manual-tag save may require explicit recovery"});}
 }
 std::expected<core::SavedDownloadTags,Error> ManualTagStore::planSubscriptionMembership(
-    const core::SavedDownloadTags& before,const core::SavedTagAddMember& edit){
+    const core::SavedDownloadTags& before,const core::SavedTagAddMember& edit,SubscriptionMembership membership){
   const auto* type=before.source->find("3");
   const auto* record=type?type->find(std::to_string(edit.id)):nullptr;
   if(!record||!core::rateReadyLifecycleSavedTagMembershipEffects(before,*record)){
     return std::unexpected(Error{ErrorCode::Unsupported,"Subscription tag requires unsupported assignment effects"});
   }
-  auto prepared=core::editSavedDownloadTags(before.source->originalBytes(),edit);
+  auto base=before.source;
+  if(membership!=SubscriptionMembership::Assign){
+    auto removed=core::editSavedDownloadTags(base->originalBytes(),core::SavedTagRetireSubject{edit.hash});
+    if(!removed){return std::unexpected(editError(removed.error()));}
+    if(!removed->changed){return std::unexpected(conflict());}
+    if(membership==SubscriptionMembership::DropStale){return std::move(removed->value);}
+    base=std::move(removed->value.source);
+  }
+  auto prepared=core::editSavedDownloadTags(base->originalBytes(),edit);
   if(!prepared){return std::unexpected(editError(prepared.error()));}
   if(!prepared->changed){return std::unexpected(conflict());}
   if(!supportedRateSubject(prepared->value,edit.hash)){
@@ -627,12 +635,17 @@ std::expected<core::SavedDownloadTags,Error> ManualTagStore::planSubscriptionMem
 
 void ManualTagStore::acceptSubscriptionMembership(const ProfileLease& lease,
     const core::SavedDownloadTags& before,const core::SavedTagAddMember& edit,
-    const core::SavedDownloadTags& after){
+    const core::SavedDownloadTags& after,SubscriptionMembership membership){
   const auto& current=lease.ownership_->tagPriority;
-  if(current&&current->source->originalBytes()==after.source->originalBytes()){return;}
+  if(current&&current->source->originalBytes()==after.source->originalBytes()
+      &&(membership==SubscriptionMembership::Assign
+          ||before.source->originalBytes()!=after.source->originalBytes())){return;}
   RuntimeTagPriorityUpdates events;
-  const auto* record=before.source->find("3")->find(std::to_string(edit.id));
-  recordSeedPriority(events,*record,edit);
+  if(membership!=SubscriptionMembership::Assign){events.subjects[edit.hash.hex()]={};}
+  if(membership!=SubscriptionMembership::DropStale){
+    const auto* record=before.source->find("3")->find(std::to_string(edit.id));
+    recordSeedPriority(events,*record,edit);
+  }
   lease.ownership_->tagPriority=prepareRuntimeTagPriority(std::move(events),lease.ownership_->tagPriority,before,after);
 }
 

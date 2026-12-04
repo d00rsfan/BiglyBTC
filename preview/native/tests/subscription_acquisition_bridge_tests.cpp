@@ -306,7 +306,7 @@ private slots:
   QTest::newRow("disabled-tag-manager")<<4;
   QTest::newRow("different-tag-type-same-id")<<5;
   QTest::newRow("tag-write-in-progress")<<6;
-  QTest::newRow("saved-member-without-download")<<7;
+  QTest::newRow("replace-stale-member-and-queue-download")<<7;
   QTest::newRow("assign-existing-stopped-torrent")<<8;
   QTest::newRow("assignment-action-needs-executor")<<9;
   QTest::newRow("start-tag-queues-fresh-torrent")<<10;
@@ -319,6 +319,7 @@ private slots:
   QTest::newRow("fresh-manual-pause-without-tag")<<15;
   QTest::newRow("fresh-manual-pause-with-stop-tag")<<16;
   QTest::newRow("manual-pause-uses-java-int-width")<<17;
+  QTest::newRow("stale-member-with-unsupported-action")<<18;
  }
  void subscriptionTagLookupUsesSavedUidAndMembership(){
   QFETCH(int,mode);
@@ -329,7 +330,7 @@ private slots:
   const auto uid=(std::int64_t{mode==5?2:3}<<32)|7;
   const bool configuredTag=mode!=15&&mode!=17;
   if(configuredTag){f::configureTag(area,uid);}
-  if(mode==4||mode==12||mode>=15){
+  if(mode==4||mode==12||(mode>=15&&mode<=17)){
     auto lease=storage::ProfileLease::acquire(area.path.toStdString());
     QVERIFY(lease);
     auto settings=storage::ConfigFile::load(*lease,"biglybt.config");
@@ -352,11 +353,11 @@ private slots:
 #endif
   QByteArray tags;
   if(mode!=0&&configuredTag){
-    const std::map<int,QByteArray> configured{{9,"d7:pp.1024i1ee"},{10,"d4:pp.2i1ee"},
-        {11,"d4:pp.8i1ee"},{12,"d6:pp.128i1ee"},{13,"d5:pp.64i1ee"},{14,"d4:pp.8i1ee"},{16,"d4:pp.4i1ee"}};
+    const std::map<int,QByteArray> configured{{7,"d4:pp.2i1ee"},{9,"d7:pp.1024i1ee"},{10,"d4:pp.2i1ee"},
+        {11,"d4:pp.8i1ee"},{12,"d6:pp.128i1ee"},{13,"d5:pp.64i1ee"},{14,"d4:pp.8i1ee"},{16,"d4:pp.4i1ee"},{18,"d7:pp.1024i1ee"}};
     tags=mode==1?f::dictionary({{"3",f::dictionary({{"8",f::dictionary({{"n",w::b("Feed tag")},{"o","le"}})}})}})
         :f::subscriptionTagDefinition(configured.contains(mode)?configured.at(mode):"d6:rl.fpsi1ee");
-    if(mode==2||mode==7){
+    if(mode==2||mode==7||mode==18){
       if(mode==2){(void)existingStopped(area,save,0);}
       const auto input=area.root.filePath("tagged-input.torrent");
       w::write(input,metainfo());
@@ -366,6 +367,12 @@ private slots:
           core::SavedTagAddMember{7,torrent->hash(),123});
       QVERIFY(included&&included->changed);
       tags=QByteArray::fromStdString(included->value.source->originalBytes());
+      if(mode==7){
+        const auto other=core::editSavedDownloadTags(tags.toStdString(),
+            core::SavedTagAddMember{8,torrent->hash(),234});
+        QVERIFY(other&&other->changed);
+        tags=QByteArray::fromStdString(other->value.source->originalBytes());
+      }
     }
     w::write(tagPath,tags);
     w::write(tagPath+".bak","de");
@@ -414,7 +421,7 @@ private slots:
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&catalogs.size()==1,10000);
   QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));
   QTRY_VERIFY2_WITH_TIMEOUT(terminal(packets),qPrintable(terminalDiagnostic(packets,made.load(),server,notices)),15000);
-  const bool assigned=mode==3||mode==8||(mode>=10&&configuredTag);
+  const bool assigned=mode==3||mode==7||mode==8||(mode>=10&&mode<=16&&configuredTag);
   const bool accepted=mode<=4||assigned||!configuredTag;
   std::optional<core::TorrentHash> hash;
   QVERIFY2(last(packets)->state==(accepted?ui::SubscriptionState::Ready:ui::SubscriptionState::Rejected),
@@ -426,7 +433,7 @@ private slots:
     const auto library=core::readLibrary(*inventory);
     QVERIFY(library&&library->downloads.size()==1&&library->downloads.front().hash);
     hash=library->downloads.front().hash;
-    if(mode>=10){
+    if(mode==7||mode>=10){
       QCOMPARE(library->downloads.front().originalState,std::int64_t{forceTag?0:(mode==13||mode>=15)?70:75});
       QCOMPARE(library->downloads.front().forceStart,forceTag);
       const bool expectedPaused=mode==15||mode==16;
@@ -461,7 +468,14 @@ private slots:
     QVERIFY(selected&&selected->find("p")&&selected->find("p")->children.size()==1);
     const auto* time=selected->find("p")->children.front().find("a");
     QVERIFY(time&&time->integer>0);
-    const auto expected=core::editSavedDownloadTags(tags.toStdString(),core::SavedTagAddMember{7,*hash,time->integer});
+    auto base=tags.toStdString();
+    if(mode==7){
+      QVERIFY(time->integer>123);
+      const auto removed=core::editSavedDownloadTags(base,core::SavedTagRetireSubject{*hash});
+      QVERIFY(removed&&removed->changed);
+      base=removed->value.source->originalBytes();
+    }
+    const auto expected=core::editSavedDownloadTags(base,core::SavedTagAddMember{7,*hash,time->integer});
     QVERIFY(expected&&expected->changed);
     QCOMPARE(saved->source->originalBytes(),expected->value.source->originalBytes());
     QCOMPARE(bytes(tagPath+".bak"),tags);

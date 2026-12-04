@@ -78,7 +78,7 @@ struct FrozenPreparation {
 FrozenPreparation frozenPreparation(const core::Node& source,
     const search::SavedSubscriptionResultSelector& selected,const core::TorrentHash& hash,
     search::SubscriptionIndexPurpose purpose,search::detail::SubscriptionRawScrapeCounts counts,
-    bool currentAdmissionPolicy){
+    bool currentAdmissionPolicy,bool replaceSavedMember=false){
   auto index=search::parseSubscriptionIndex(field(source,"configuration"),purpose);
   const auto position=selected.subscription.sourceIndex;
   require(index&&position<index->rows.size()&&index->rows[position].selected==selected.subscription&&
@@ -86,7 +86,7 @@ FrozenPreparation frozenPreparation(const core::Node& source,
   const auto& row=index->source->find("subs")->children[position];
   auto tag=resolveSubscriptionTag(source,row,hash);
   std::optional<storage::SubscriptionTagActions> tagActions;
-  if(tag&&!tag->alreadyMember){
+  if(tag&&(!tag->alreadyMember||replaceSavedMember)){
     const auto* record=tag->before.source->find("3")->find(std::to_string(tag->id));
     require(record,storage::ErrorCode::Conflict,"Subscription tag record is not canonical");
     const auto actions=core::tags::assignment::readSaved(*record,3);

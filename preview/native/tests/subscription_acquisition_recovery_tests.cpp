@@ -306,7 +306,18 @@ const AutomaticPhaseExpectation* automaticPhaseExpectation(const QString& checkp
     {"AutomaticCancellationRecorded",AutomaticArtifactPhase::Published,1}};
   for(const auto& expected:expectations){if(checkpoint==QLatin1String(expected.checkpoint)){return &expected;}}return nullptr;
 }
-int automaticProducer(const QString& checkpoint,bool paused,bool privateNetwork,bool existing){
+QByteArray automaticSubscriptionTags(bool forceTag,bool staleMember){
+  auto tags=f::subscriptionTagDefinition(forceTag?"d4:pp.8i1ee":"de");
+  if(staleMember){
+    const auto hash=core::TorrentHash::parse(QByteArray::fromHex(targetStem().toLatin1()).toStdString());
+    w::require(bool(hash),"Stale membership test requires a valid hash");
+    const auto edit=core::editSavedDownloadTags(tags.toStdString(),core::SavedTagAddMember{7,*hash,123});
+    w::require(edit&&edit->changed,"Cannot add stale membership to test profile");
+    tags=QByteArray::fromStdString(edit->value.source->originalBytes());
+  }
+  return tags;
+}
+int automaticProducer(const QString& checkpoint,bool paused,bool privateNetwork,bool existing,bool staleMember){
   if(!AutomaticCheckpoints.contains(checkpoint)){return 2;}
   w::Server server;server.body=automatic::metainfo();
   f::Profile area(privateNetwork?"http://feeds.i2p/subscription.xml":server.url(),nullptr,true,{},privateNetwork);
@@ -322,7 +333,7 @@ int automaticProducer(const QString& checkpoint,bool paused,bool privateNetwork,
   const bool forceTag=checkpoint.startsWith("TagAdmission")||checkpoint=="AutomaticCancellationRecorded";
   if(checkpoint.startsWith("TagMembership")||forceTag){
     f::configureTag(area,(std::int64_t{3}<<32)|7);
-    w::write(area.path+"/tag.config",f::subscriptionTagDefinition(forceTag?"d4:pp.8i1ee":"de"));
+    w::write(area.path+"/tag.config",automaticSubscriptionTags(forceTag,staleMember));
     w::write(area.path+"/tag.config.bak","de");
   }
   {auto held=storage::ProfileLease::acquire(area.path.toStdString());w::require(bool(held),"Cannot enable actual recovery history");auto settings=storage::ConfigFile::load(*held,"biglybt.config");w::require(bool(settings)&&bool(settings->document().replaceValue("Download History Enabled","i1e"))&&bool(settings->save(*held)),"Cannot save actual enabled history");}
@@ -344,10 +355,10 @@ int automaticProducer(const QString& checkpoint,bool paused,bool privateNetwork,
   const bool ended=until(terminal,28000);diagnostic(ended?"terminal-before-checkpoint":"checkpoint-timeout");return 8;
 }
 struct AutomaticReceipt {Receipt source;QString torrents,artifact;bool paused=false;};
-std::expected<AutomaticReceipt,QString> produceAutomatic(const QString& ownedRoot,const QString& checkpoint,bool paused,bool privateNetwork,bool existing){
+std::expected<AutomaticReceipt,QString> produceAutomatic(const QString& ownedRoot,const QString& checkpoint,bool paused,bool privateNetwork,bool existing,bool staleMember){
   const auto temporary=ownedRoot+"/tmp";if(!QDir().mkpath(temporary)){return std::unexpected("Cannot create automatic child TMPDIR");}
   auto environment=QProcessEnvironment::systemEnvironment();for(const auto* name:{"BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT","BIGLYBTC_SUBSCRIPTION_ACQUISITION_CANCEL_AT","BIGLYBTC_ORIGINAL_STATE_FIXTURE_EXPORT"}){environment.remove(name);}environment.insert("TMPDIR",temporary);environment.insert("QT_QPA_PLATFORM","offscreen");
-  const QString mode=existing?"existing-restart":privateNetwork?"queued-i2p":paused?"paused":"queued";
+  const QString mode=existing?"existing-restart":staleMember?"stale-member":privateNetwork?"queued-i2p":paused?"paused":"queued";
   QElapsedTimer lifetime;lifetime.start();QProcess child;child.setProcessEnvironment(environment);child.setProgram(QCoreApplication::applicationFilePath());child.setArguments({"--automatic-acquisition-crash-child",mode,checkpoint});child.start();if(!child.waitForStarted(3000)){return std::unexpected("Automatic producer did not start");}
   const bool ended=until([&]{return child.state()==QProcess::NotRunning;},std::max(0,30000-static_cast<int>(lifetime.elapsed())));if(!ended){child.kill();child.waitForFinished(3000);}const auto output=child.readAllStandardOutput(),errors=child.readAllStandardError();
   if(!ended||child.exitStatus()!=QProcess::NormalExit||child.exitCode()!=86){return std::unexpected(QString("checkpoint=%1 ended=%2 exit=%3 stderr=%4").arg(checkpoint).arg(ended).arg(child.exitCode()).arg(QString::fromUtf8(errors.left(2048))));}
@@ -480,8 +491,14 @@ private slots:
     QTest::newRow("queued-source-proxy-revoked")<<QString("AutomaticQueuedPublished")<<QString("proxy")<<false<<false;
     QTest::newRow("paused-source-proxy-revoked")<<QString("AutomaticQueuedPublished")<<QString("proxy")<<true<<false;
     QTest::newRow("actual-cancellation-persisted-before-rollback")<<QString("AutomaticCancellationRecorded")<<QString("cancel")<<false<<false;
+    QTest::newRow("stale-member-cancellation-persisted-before-rollback")
+        <<QString("AutomaticCancellationRecorded")<<QString("cancel-stale-member")<<false<<false;
     QTest::newRow("foreign-same-byte-named-artifact")<<QString("AutomaticArtifactPublished")<<QString("foreign")<<false<<false;
     QTest::newRow("foreign-category-stage")<<QString("CategoryDefinitionStaged")<<QString("foreign-category")<<false<<false;
+    for(const auto* point:{"TagMembershipStaged","TagMembershipBackupPublished","TagMembershipPublished"}){
+      const auto label=QByteArray("stale-member-")+point;
+      QTest::newRow(label.constData())<<QString::fromLatin1(point)<<QString("stale-member")<<false<<false;
+    }
     QTest::newRow("foreign-tag-stage")<<QString("TagMembershipStaged")<<QString("foreign-tag")<<false<<false;
     QTest::newRow("i2p-restart-artifact-recorded")<<QString("AutomaticArtifactRecorded")<<QString{}<<false<<true;
     QTest::newRow("i2p-legacy-recipe-keeps-queue")<<QString("AutomaticArtifactRecorded")<<QString("legacy-recipe")<<false<<true;
@@ -491,9 +508,10 @@ private slots:
   }
   void actualAutomaticV3ProcessCutsRestoreOrReview(){
     QFETCH(QString,checkpoint);QFETCH(QString,fault);QFETCH(bool,paused);QFETCH(bool,privateNetwork);
-    const bool existing=fault=="existing-restart";
-    QTemporaryDir root;QVERIFY(root.isValid());auto produced=produceAutomatic(root.path(),checkpoint,paused,privateNetwork,existing);QVERIFY2(produced,qPrintable(produced?QString{}:produced.error()));const auto& receipt=*produced;const auto& r=receipt.source;
-    const auto marker=r.profile+"/BiglyBTC.subscription-acquire",stage=receipt.artifact+".BiglyBTC.auto-saving";const bool acknowledged=checkpoint=="AutomaticBeforeAdmission",review=checkpoint=="AutomaticArtifactStaged"||fault=="foreign"||fault=="foreign-category"||fault=="foreign-tag",rollback=fault=="proxy"||fault=="cancel";const bool starts=!paused&&!rollback&&!review;
+    const bool cancelled=fault=="cancel"||fault=="cancel-stale-member";
+    const bool existing=fault=="existing-restart",staleMember=fault=="stale-member"||fault=="cancel-stale-member";
+    QTemporaryDir root;QVERIFY(root.isValid());auto produced=produceAutomatic(root.path(),checkpoint,paused,privateNetwork,existing,staleMember);QVERIFY2(produced,qPrintable(produced?QString{}:produced.error()));const auto& receipt=*produced;const auto& r=receipt.source;
+    const auto marker=r.profile+"/BiglyBTC.subscription-acquire",stage=receipt.artifact+".BiglyBTC.auto-saving";const bool acknowledged=checkpoint=="AutomaticBeforeAdmission",review=checkpoint=="AutomaticArtifactStaged"||fault=="foreign"||fault=="foreign-category"||fault=="foreign-tag",rollback=fault=="proxy"||cancelled;const bool starts=!paused&&!rollback&&!review;
     const bool categoryCase=checkpoint.startsWith("CategoryDefinition");
     const auto definitions=r.profile+"/categories.config",categoryStage=definitions+".new";
     const QByteArray foreignDefinition="d6:future7:foreigne";
@@ -506,7 +524,7 @@ private slots:
     const bool tagAdmission=checkpoint.startsWith("TagAdmission");
     const bool waiting=starts&&(tagCase||tagAdmission||existing||(privateNetwork&&fault!="legacy-recipe"));
     const auto tags=r.profile+"/tag.config",tagStage=tags+".saving";
-    const auto initialTags=f::subscriptionTagDefinition(tagAdmission||fault=="cancel"?"d4:pp.8i1ee":"de");
+    const auto initialTags=automaticSubscriptionTags(tagAdmission||cancelled,staleMember);
     if(tagCase){
       QCOMPARE(QFile::exists(tags),checkpoint!="TagMembershipBackupPublished");
       QCOMPARE(QFile::exists(tagStage),checkpoint!="TagMembershipPublished");
@@ -525,7 +543,7 @@ private slots:
       QVERIFY(stagedLibrary->downloads.front().forceStart);
       QCOMPARE(stagedLibrary->downloads.front().originalState,std::int64_t{0});
     }
-    QByteArray owner;if(!acknowledged){QVERIFY(QFile::exists(marker));owner=bytes(marker);const auto value=core::Document::parse(owner.toStdString());QVERIFY(value&&value->find("schema")&&value->find("schema")->bytes=="BiglyBTC.Subscription.Acquisition.V3"&&value->find("mode")&&value->find("mode")->bytes==(existing?"existing":"fresh"));if(fault=="cancel"){QVERIFY(value->find("stop_subscription")&&value->find("stop_subscription")->integer==1);}}
+    QByteArray owner;if(!acknowledged){QVERIFY(QFile::exists(marker));owner=bytes(marker);const auto value=core::Document::parse(owner.toStdString());QVERIFY(value&&value->find("schema")&&value->find("schema")->bytes=="BiglyBTC.Subscription.Acquisition.V3"&&value->find("mode")&&value->find("mode")->bytes==(existing?"existing":"fresh"));if(cancelled){QVERIFY(value->find("stop_subscription")&&value->find("stop_subscription")->integer==1);}}
     else{QVERIFY(!QFile::exists(marker));}
     if(fault=="legacy-recipe"){
       // I2P is cut before the inventory edit. Public was written with its
@@ -578,16 +596,29 @@ private slots:
       QVERIFY(assigned&&assigned->resolved&&assigned->declaredName==f::SubscriptionCategory.toStdString());
       QVERIFY(!QFile::exists(categoryStage));
     }
-    if(fault=="cancel"){
+    if(cancelled){
       QVERIFY(!QFile::exists(definitions)&&!QFile::exists(categoryStage)&&!attributes->find("category"));
-      QCOMPARE(bytes(tags),initialTags);
-      QCOMPARE(bytes(tags+".bak"),QByteArray("de"));
+      if(staleMember){
+        const auto retired=core::editSavedDownloadTags(initialTags.toStdString(),core::SavedTagRetireSubject{*row.hash});
+        QVERIFY(retired&&retired->changed);
+        QCOMPARE(bytes(tags).toStdString(),retired->value.source->originalBytes());
+        QCOMPARE(bytes(tags+".bak"),initialTags);
+      }else{
+        QCOMPARE(bytes(tags),initialTags);
+        QCOMPARE(bytes(tags+".bak"),QByteArray("de"));
+      }
       QVERIFY(!QFile::exists(tagStage));
     }
     if(tagCase||tagAdmission){
       const auto intent=core::Document::parse(owner.toStdString());
       QVERIFY(intent&&intent->find("when")&&intent->find("when")->type==core::Node::Type::Integer);
-      const auto desired=core::editSavedDownloadTags(initialTags.toStdString(),
+      auto base=initialTags.toStdString();
+      if(staleMember){
+        const auto removed=core::editSavedDownloadTags(base,core::SavedTagRemoveMember{7,*row.hash});
+        QVERIFY(removed&&removed->changed);
+        base=removed->value.source->originalBytes();
+      }
+      const auto desired=core::editSavedDownloadTags(base,
           core::SavedTagAddMember{7,*row.hash,intent->find("when")->integer/1000});
       QVERIFY(desired&&desired->changed);
       QCOMPARE(bytes(tags).toStdString(),desired->value.source->originalBytes());
@@ -611,7 +642,7 @@ private slots:
 };
 int main(int argc,char** argv){
   QApplication application(argc,argv);
-  const auto automaticArguments=application.arguments();if(automaticArguments.size()==4&&automaticArguments[1]=="--automatic-acquisition-crash-child"&&(automaticArguments[2]=="queued"||automaticArguments[2]=="paused"||automaticArguments[2]=="queued-i2p"||automaticArguments[2]=="existing-restart")){try{return automaticProducer(automaticArguments[3],automaticArguments[2]=="paused",automaticArguments[2]=="queued-i2p",automaticArguments[2]=="existing-restart");}catch(const std::exception& error){std::fprintf(stderr,"Automatic producer failed: %.256s\n",error.what());return 9;}}
+  const auto automaticArguments=application.arguments();if(automaticArguments.size()==4&&automaticArguments[1]=="--automatic-acquisition-crash-child"&&(automaticArguments[2]=="queued"||automaticArguments[2]=="paused"||automaticArguments[2]=="queued-i2p"||automaticArguments[2]=="existing-restart"||automaticArguments[2]=="stale-member")){try{return automaticProducer(automaticArguments[3],automaticArguments[2]=="paused",automaticArguments[2]=="queued-i2p",automaticArguments[2]=="existing-restart",automaticArguments[2]=="stale-member");}catch(const std::exception& error){std::fprintf(stderr,"Automatic producer failed: %.256s\n",error.what());return 9;}}
   if(automaticArguments.contains("--automatic-acquisition-crash-child")){return 2;}
   if(application.arguments().size()==2&&application.arguments()[1]=="--legacy-v2-upgrade"){try{return legacyV2Upgrade();}catch(const std::exception& error){std::fprintf(stderr,"Local V2 upgrade failed: %.256s\n",error.what());return 12;}}
   if(application.arguments().contains("--legacy-v2-upgrade")){return 2;}

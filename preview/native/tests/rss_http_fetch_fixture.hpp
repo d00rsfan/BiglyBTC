@@ -56,7 +56,11 @@ struct Certificate {
     std::unique_ptr<EVP_PKEY,decltype(freeKey)> secret(EVP_PKEY_Q_keygen(nullptr,nullptr,"EC","prime256v1"),freeKey);
     std::unique_ptr<X509,decltype(freeCert)> cert(X509_new(),freeCert);require(secret&&cert,"Cannot generate fixture TLS identity");
     require(X509_set_version(cert.get(),2)==1&&ASN1_INTEGER_set(X509_get_serialNumber(cert.get()),1)==1&&X509_gmtime_adj(X509_getm_notBefore(cert.get()),-60)&&X509_gmtime_adj(X509_getm_notAfter(cert.get()),86400)&&X509_set_pubkey(cert.get(),secret.get())==1,"Cannot prepare fixture certificate");
-    auto* subject=X509_get_subject_name(cert.get());require(X509_NAME_add_entry_by_txt(subject,"CN",MBSTRING_ASC,reinterpret_cast<const unsigned char*>(host),-1,-1,0)==1&&X509_set_issuer_name(cert.get(),subject)==1,"Cannot set fixture TLS subject");
+    std::unique_ptr<X509_NAME,decltype(&X509_NAME_free)> subject(X509_NAME_new(),X509_NAME_free);
+    require(subject&&X509_NAME_add_entry_by_txt(subject.get(),"CN",MBSTRING_ASC,
+        reinterpret_cast<const unsigned char*>(host),-1,-1,0)==1
+        &&X509_set_subject_name(cert.get(),subject.get())==1
+        &&X509_set_issuer_name(cert.get(),subject.get())==1,"Cannot set fixture TLS subject");
     const auto san=QByteArray("DNS:")+host;
     for(const auto& [type,text]:std::vector<std::pair<int,QByteArray>>{{NID_subject_alt_name,san},{NID_basic_constraints,"critical,CA:TRUE"},{NID_key_usage,"critical,digitalSignature,keyCertSign"},{NID_ext_key_usage,"serverAuth"}}){
       auto* extension=X509V3_EXT_conf_nid(nullptr,nullptr,type,const_cast<char*>(text.constData()));require(extension&&X509_add_ext(cert.get(),extension,-1)==1,"Cannot set fixture TLS extension");X509_EXTENSION_free(extension);

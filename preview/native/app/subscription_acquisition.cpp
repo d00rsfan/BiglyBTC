@@ -235,6 +235,7 @@ void sameValues(const AssociationReadValues& a,const AssociationReadValues& b){r
 }
 struct SavedSubscriptionAcquisition::Impl {
   enum class TagPublication {None,Required,Pending,Refreshed};
+  using TagMembershipEdit=storage::ManualTagStore::SubscriptionMembership;
   std::shared_ptr<const storage::ProfileLease> lease;
   std::filesystem::path profile,destination;
   std::uint64_t session=0;
@@ -283,12 +284,14 @@ struct SavedSubscriptionAcquisition::Impl {
       const bool currentAdmissionPolicy=preparation->manualAutoPause.has_value()||preparation->stoppedForPreparation.has_value();
       auto [fixed,resolvedTag]=frozenPreparation(frozen,selected,target(),
           automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
-          std::move(*raw),currentAdmissionPolicy);
-      require(!resolvedTag||!resolvedTag->alreadyMember||existing,storage::ErrorCode::Conflict,
-          "A saved subscription tag member has no existing download");
-      if(resolvedTag&&!resolvedTag->alreadyMember&&!intent->stopped&&!intent->done){
+          std::move(*raw),currentAdmissionPolicy,plan.has_value()&&currentAdmissionPolicy);
+      require(!resolvedTag||!resolvedTag->alreadyMember||existing||currentAdmissionPolicy,
+          storage::ErrorCode::Conflict,"Legacy acquisition cannot replace a saved tag member");
+      if(resolvedTag&&(!resolvedTag->alreadyMember||plan)&&!intent->stopped&&!intent->done){
         const auto seconds=intent->when?*intent->when/1000:1;
-        take(storage::ManualTagStore::planSubscriptionMembership(resolvedTag->before,{resolvedTag->id,target(),seconds}));
+        take(storage::ManualTagStore::planSubscriptionMembership(
+            resolvedTag->before,{resolvedTag->id,target(),seconds},
+            resolvedTag->alreadyMember?TagMembershipEdit::ReplaceStale:TagMembershipEdit::Assign));
       }
       require(preparation->rawShortId==fixed.rawShortId&&preparation->newAssociation==fixed.newAssociation&&
           intent->newAssociation==fixed.newAssociation&&preparation->rawCounts.seeds==fixed.rawCounts.seeds&&
@@ -438,14 +441,17 @@ struct SavedSubscriptionAcquisition::Impl {
           if(!intent->stopped){if(revoked()){rollback();}else{artifactCurrent();require(logicalCallbackProgress(caller.directoryHandle(),child.get(),active.get(),name,stateName,configBefore,configBackup,resultsBefore,resultsBackup,stateBase,prepared,associated,backup,*intent->values,oldTarget,false,true,inventoryChange)==actions.size(),storage::ErrorCode::Conflict,"V2 final postimages changed");intent->done=true;persistHere();crashCheckpoint("Done");}}
         }
       }else{artifactCurrent();require(progress==actions.size(),storage::ErrorCode::Conflict,"V2 Done lacks its final postimages");}
-      if(intent->done&&tag&&!tag->alreadyMember){
+      const bool dropStale=intent->stopped&&tag&&tag->alreadyMember&&plan;
+      if(dropStale||(intent->done&&tag&&(!tag->alreadyMember||plan))){
         if(!publishingTag&&tagPublication!=TagPublication::Refreshed){tagPublication=TagPublication::Pending;return result;}
         const auto edit=tagEdit(*tag);
-        const auto expected=take(storage::ManualTagStore::planSubscriptionMembership(tag->before,edit));
+        const auto operation=dropStale?TagMembershipEdit::DropStale
+            :tag->alreadyMember?TagMembershipEdit::ReplaceStale:TagMembershipEdit::Assign;
+        const auto expected=take(storage::ManualTagStore::planSubscriptionMembership(tag->before,edit,operation));
         const auto& files=*frozen.find("tag_files");
         if(publishingTag){
           finishSubscriptionTag(caller.directoryHandle(),files,expected.source->originalBytes());
-          storage::ManualTagStore::acceptSubscriptionMembership(caller,tag->before,edit,expected);
+          storage::ManualTagStore::acceptSubscriptionMembership(caller,tag->before,edit,expected,operation);
           return result;
         }
         require(subscriptionTagPublished(caller.directoryHandle(),files,expected.source->originalBytes()),
@@ -478,8 +484,8 @@ struct SavedSubscriptionAcquisition::Impl {
   }
 
   Outcome completeTagPublication(storage::ProfileLease& caller,const TagPublisher& publisher){
-    require(tagPublication==TagPublication::Pending&&intent&&intent->done,storage::ErrorCode::Conflict,
-        "Subscription tag has no committed owner");
+    require(tagPublication==TagPublication::Pending&&intent&&(intent->done||intent->stopped),
+        storage::ErrorCode::Conflict,"Subscription tag has no resolved owner");
     // A private source refresh holds its own controller lock. Check the target
     // before entering it, and limit its callback to the profile and sealed owner.
     if(runtimeTargetCheck){take(runtimeTargetCheck(target()));}
@@ -584,15 +590,35 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   require(privateNetwork==impl_->source->description().i2pProxy.has_value(),storage::ErrorCode::Conflict,
       "Subscription torrent network differs from the held metadata route");
   impl_->newAssociation=fixed.newAssociation;
-  if(tag&&!tag->alreadyMember){
-    // Verify the typed edit and its effects before stopped intake or history publication.
-    take(storage::ManualTagStore::planSubscriptionMembership(tag->before,{tag->id,metadata.hash(),1}));
+  const auto prepareFresh=[&](const storage::FixedSubscriptionDownloadPreparation& preparation){
+    if(impl_->automatic){
+      return storage::PreparedStoppedSubscriptionIntake::prepareAutomatic(
+          caller,metadata,preparation,impl_->stopped->get_token());
+    }
+    return storage::PreparedStoppedSubscriptionIntake::prepare(caller,metadata,impl_->destination,
+        impl_->source->description().result.initialScrapeCache,impl_->stopped->get_token(),preparation);
+  };
+  auto fresh=prepareFresh(fixed);
+  const bool replaceSavedMember=fresh&&tag&&tag->alreadyMember;
+  if(replaceSavedMember){
+    // A fresh plan proves the saved hash has no live download. Java only
+    // resolves tag entries for existing downloads, so this is a new assignment.
+    auto replacement=frozenPreparation(before.root(),impl_->selected,metadata.hash(),
+        impl_->automatic?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual,
+        impl_->source->description().result.rawScrapeCounts,true,true);
+    if(replacement.download.tagActions!=fixed.tagActions){
+      fresh=prepareFresh(replacement.download);
+      if(!fresh){throw AcquisitionFailure{fresh.error()};}
+    }
+  }
+  if(tag&&(!tag->alreadyMember||replaceSavedMember)){
+    // Verify the typed edit before stopped intake or history publication.
+    take(storage::ManualTagStore::planSubscriptionMembership(
+        tag->before,{tag->id,metadata.hash(),1},
+        replaceSavedMember?Impl::TagMembershipEdit::ReplaceStale:Impl::TagMembershipEdit::Assign));
     impl_->tagPublication=Impl::TagPublication::Required;
   }
-  auto fresh=impl_->automatic?storage::PreparedStoppedSubscriptionIntake::prepareAutomatic(caller,metadata,fixed,impl_->stopped->get_token()):storage::PreparedStoppedSubscriptionIntake::prepare(caller,metadata,impl_->destination,impl_->source->description().result.initialScrapeCache,impl_->stopped->get_token(),fixed);
   if(fresh){
-    require(!tag||!tag->alreadyMember,storage::ErrorCode::Unsupported,
-        "Importing a fresh download with a saved subscription tag membership is unsupported");
     impl_->plan.emplace(std::move(*fresh));
   }else{
     auto target=impl_->automatic
