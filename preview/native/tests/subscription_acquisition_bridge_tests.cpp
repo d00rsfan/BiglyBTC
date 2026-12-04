@@ -232,6 +232,39 @@ private slots:
   w::write(area.filePath("BiglyBTC.category-delete.config"),"de");
   QVERIFY(request().startsWith("HTTP/1.1 503 Service Unavailable"));
  }
+ void rssPublisherCompatibleSettings(){
+  QTemporaryDir area;
+  QVERIFY(area.isValid());
+  auto lease=storage::ProfileLease::acquire(area.path().toStdString());
+  QVERIFY(lease);
+  const auto file=area.filePath("biglybt.config");
+  const auto legacy=f::dictionary({{"Plugin.default.device.rss.enable","i1e"},
+      {"Plugin.default.device.rss.localonly","i0e"},{"Plugin.default.device.rss.port","i7200e"}});
+  w::write(file,legacy);
+  auto settings=app::readLocalRssSettings(*lease);
+  QVERIFY(settings&&settings->enabled&&settings->port==7200);
+  auto migrated=core::Document::parse(legacy.toStdString());
+  QVERIFY(migrated&&migrated->replaceValue("rss.internal.migrated","i1e"));
+  QVERIFY(migrated->replaceValue("rss.internal.config.port","i7201e"));
+  w::write(file,QByteArray::fromStdString(migrated->serialize()));
+  settings=app::readLocalRssSettings(*lease);
+  QVERIFY(settings&&settings->enabled&&settings->port==7201);
+  QVERIFY(migrated->replaceValue("rss.internal.config.access","5:other"));
+  w::write(file,QByteArray::fromStdString(migrated->serialize()));
+  settings=app::readLocalRssSettings(*lease);
+  QVERIFY(!settings&&settings.error().code==storage::ErrorCode::Unsupported);
+  QVERIFY(migrated->replaceValue("rss.internal.config.port","3:bad"));
+  w::write(file,QByteArray::fromStdString(migrated->serialize()));
+  settings=app::readLocalRssSettings(*lease);
+  QVERIFY(!settings&&settings.error().code==storage::ErrorCode::InvalidFormat);
+  QVERIFY(migrated->replaceValue("Plugin.default.device.rss.enable","3:bad"));
+  QVERIFY(migrated->replaceValue("Plugin.azintrss.Enable","i1e"));
+  QVERIFY(migrated->replaceValue("Plugin.azintrss.Access","5:local"));
+  QVERIFY(migrated->replaceValue("Plugin.azintrss.Port","i7202e"));
+  w::write(file,QByteArray::fromStdString(migrated->serialize()));
+  settings=app::readLocalRssSettings(*lease);
+  QVERIFY(settings&&settings->enabled&&settings->port==7202);
+ }
  void publishesCurrentProfileFeedsOnLoopback(){
   w::Server origin;
   f::Profile area(origin.url());
@@ -248,6 +281,18 @@ private slots:
   auto publicState=core::Document::parse(bytes(publicDownload.statePath).toStdString());
   QVERIFY(publicState&&publicState->replaceValue("azureus_properties",f::dictionary(
       {{"Content",f::dictionary({{"Thumbnail",w::b(thumbnail)}})}}).toStdString()));
+  const QByteArray udpTracker="udp://tracker.example:6969/announce";
+  const QByteArray wsTracker="wss://tracker.example/announce";
+  const QByteArray httpTracker="http://127.0.0.1:1/announce";
+  const QByteArray httpSeed="http://seed.example/seed";
+  const QByteArray webSeed="https://seed.example/torrent/";
+  QVERIFY(publicState->replaceValue("announce",w::b("http://tracker.i2p./announce").toStdString()));
+  QVERIFY(publicState->replaceValue("announce-list",("llel"+w::b(udpTracker)+w::b("udp://tracker.example/announce")
+      +w::b("http://tracker.example:0/announce")+w::b("http://@tracker.example/announce")
+      +w::b("https://user:password@tracker.example/announce")+w::b(httpTracker)+"el"
+      +w::b("http://tracker.onion./announce")+"el"+w::b(wsTracker)+"ee").toStdString()));
+  QVERIFY(publicState->replaceValue("httpseeds",("l"+w::b(httpSeed)+w::b(wsTracker)+"e").toStdString()));
+  QVERIFY(publicState->replaceValue("url-list",("l"+w::b("file:///generated-private-path")+w::b(webSeed)+"e").toStdString()));
   w::write(publicDownload.statePath,QByteArray::fromStdString(publicState->serialize()));
   QTcpServer reservation;
   QVERIFY(reservation.listen(QHostAddress::LocalHost,0));
@@ -260,8 +305,8 @@ private slots:
     auto settings=storage::ConfigFile::load(*lease,"biglybt.config");
     QVERIFY(settings);
     auto& document=settings->document();
-    QVERIFY(document.replaceValue("Plugin.azintrss.Enable","i1e"));
-    QVERIFY(document.replaceValue("Plugin.azintrss.Port",f::integer(port).toStdString()));
+    QVERIFY(document.replaceValue("Plugin.default.device.rss.enable","i1e"));
+    QVERIFY(document.replaceValue("Plugin.default.device.rss.port",f::integer(port).toStdString()));
     QVERIFY(document.replaceValue("subscriptions.config.rss_enable","i1e"));
     QVERIFY(settings->save(*lease));
     const auto category=f::dictionary({{"name",w::b("__all__")},{"attr",f::dictionary({{"at_rss_gen",w::b("true")}})}});
@@ -378,7 +423,25 @@ private slots:
   QVERIFY(torrent.startsWith("HTTP/1.1 200 OK")&&torrent.contains("Content-Type: application/x-bittorrent"));
   auto exported=core::Document::parse(torrent.sliced(torrent.indexOf("\r\n\r\n")+4).toStdString());
   QVERIFY(exported&&exported->find("info")&&!exported->find("azureus_properties")&&!exported->find("attributes"));
+  QVERIFY(exported->find("announce")&&exported->find("announce-list")&&exported->find("url-list")&&exported->find("httpseeds"));
+  QCOMPARE(exported->find("announce")->bytes,std::string_view(udpTracker.constData(),udpTracker.size()));
+  QCOMPARE(*core::encodeValue(*exported->find("announce-list")),("ll"+w::b(udpTracker)+w::b(httpTracker)+"el"+w::b(wsTracker)+"ee").toStdString());
+  QCOMPARE(*core::encodeValue(*exported->find("httpseeds")),("l"+w::b(httpSeed)+"e").toStdString());
+  QCOMPARE(*core::encodeValue(*exported->find("url-list")),("l"+w::b(webSeed)+"e").toStdString());
   QCOMPARE(*core::encodeValue(*exported->find("info")),*core::encodeValue(*publicState->find("info")));
+  const QByteArray routePrefix="https://tracker.example/";
+  const auto largeUrl=w::b(routePrefix+QByteArray(4096-routePrefix.size(),'a'));
+  const auto manyRoutes=largeUrl.repeated(2050);
+  QVERIFY(manyRoutes.size()>8*1024*1024);
+  for(const auto* field:{"announce-list","url-list"}){
+    auto oversized=core::Document::parse(publicState->serialize(),storage::compatibleConfigLimits());
+    QVERIFY(oversized);
+    const auto routes=std::string_view(field)=="announce-list"?"ll"+manyRoutes+"ee":"l"+manyRoutes+"e";
+    QVERIFY(oversized->replaceValue(field,routes.toStdString()));
+    w::write(publicDownload.statePath,QByteArray::fromStdString(oversized->serialize()));
+    QVERIFY(request(torrentPath,authority).startsWith("HTTP/1.1 503 Service Unavailable"));
+  }
+  w::write(publicDownload.statePath,QByteArray::fromStdString(publicState->serialize()));
   const auto image=request(imagePath,authority);
   QVERIFY(image.startsWith("HTTP/1.1 200 OK")&&image.contains("Content-Type: image/png"));
   QCOMPARE(image.sliced(image.indexOf("\r\n\r\n")+4),thumbnail);

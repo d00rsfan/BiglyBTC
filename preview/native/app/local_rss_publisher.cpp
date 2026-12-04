@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "local_rss_publisher.hpp"
 #include "biglybtc/application_settings.hpp"
+#include "biglybtc/rss_publication_settings.hpp"
 #include "category_store.hpp"
 #include "saved_web_route.hpp"
 #include "biglybtc/saved_categories.hpp"
@@ -78,14 +79,22 @@ QString xmlText(const QString& value) {
   return clean;
 }
 
+bool publicUrl(const QUrl& url,bool tracker=false) {
+  if(!url.isValid()||!url.userInfo().isNull()||url.port()==0){return false;}
+  auto host=url.host().toLower();
+  if(host.endsWith(u'.')){host.chop(1);}
+  if(host.isEmpty()||search::isI2pWebHost(host)||host.endsWith(u".onion")){return false;}
+  return url.scheme()==u"http"||url.scheme()==u"https"
+      ||(tracker&&((url.scheme()==u"udp"&&url.port()>0)||url.scheme()==u"ws"||url.scheme()==u"wss"));
+}
+
 QString resultLink(const QJsonObject& values) {
   for (const auto* key : {"dbl","dl"}) {
     const auto value=values.value(QLatin1String(key)).toString();
     if (value.isEmpty()||value.size()>4096) { continue; }
     const QUrl link(value,QUrl::StrictMode);
     if (!link.isValid()||!link.userInfo().isEmpty()) { continue; }
-    if (link.scheme()==u"magnet"||((link.scheme()==u"http"||link.scheme()==u"https")&&!link.host().isEmpty()
-        &&!search::isI2pWebHost(link.host())&&!link.host().endsWith(u".onion",Qt::CaseInsensitive))) {
+    if (link.scheme()==u"magnet"||publicUrl(link)) {
       return link.toString(QUrl::FullyEncoded);
     }
   }
@@ -222,14 +231,14 @@ bool requestsRssJson(QByteArrayView target) {
   return std::ranges::any_of(QByteArray(query).split('&'), [](const QByteArray& arg) { return arg == "format=json"; });
 }
 
-std::optional<std::int64_t> savedNumber(const core::Document& document, std::string_view key, std::int64_t fallback) {
+std::optional<std::int64_t> savedNumber(const core::Document& document, std::string_view key, std::optional<std::int64_t> fallback) {
   const auto* node = document.find(key);
   if (!node) { return fallback; }
   if (node->type != core::Node::Type::Integer) { return std::nullopt; }
   return node->integer;
 }
 
-std::optional<std::string_view> savedText(const core::Document& document, const char* key, std::string_view fallback) {
+std::optional<std::string_view> savedText(const core::Document& document, const char* key, std::optional<std::string_view> fallback) {
   const auto* node = document.find(key);
   if (!node) { return fallback; }
   if (node->type != core::Node::Type::Bytes) { return std::nullopt; }
@@ -309,26 +318,95 @@ std::optional<Thumbnail> savedThumbnail(const core::Document& state) {
   return std::nullopt;
 }
 
+QByteArray encodeMetainfoString(std::string_view value) {
+  return QByteArray::number(value.size())+':'+QByteArray(value.data(),static_cast<qsizetype>(value.size()));
+}
+
+QByteArray encodeMetainfoUrl(const core::Node& entry,bool tracker) {
+  if(entry.type!=core::Node::Type::Bytes||entry.bytes.size()>4096){return {};}
+  const QByteArrayView bytes(entry.bytes.data(),static_cast<qsizetype>(entry.bytes.size()));
+  const auto text=QString::fromUtf8(bytes);
+  if(text.toUtf8()!=bytes||!publicUrl(QUrl(text,QUrl::StrictMode),tracker)){return {};}
+  return encodeMetainfoString(entry.bytes);
+}
+
+std::optional<QByteArray> encodeMetainfoWebSeeds(const core::Node* field,bool allowScalar,qsizetype limit) {
+  if(!field){return QByteArray{};}
+  if(field->type!=core::Node::Type::List){
+    auto encoded=allowScalar?encodeMetainfoUrl(*field,false):QByteArray{};
+    if(!encoded.isEmpty()&&encoded.size()>limit){return std::nullopt;}
+    return encoded;
+  }
+  QByteArray entries="l";
+  for(const auto& entry:field->children){
+    auto encoded=encodeMetainfoUrl(entry,false);
+    if(encoded.isEmpty()){continue;}
+    if(entries.size()+encoded.size()+1>limit){return std::nullopt;}
+    entries+=encoded;
+  }
+  return entries.size()==1?QByteArray{}:entries+'e';
+}
+
 QByteArray publicMetainfo(const core::Document& state) {
   const auto info=storage::originalTorrentInfoSubject(state);
   if(!info){return {};}
+  const QByteArrayView infoBytes(info->data(),static_cast<qsizetype>(info->size()));
+  const auto infoKey=encodeMetainfoString("info");
   QByteArray result="d";
+  qsizetype reserved=infoKey.size()+infoBytes.size()+1;
+  if(result.size()+reserved>MaxResponse){return {};}
+  const auto fieldLimit=[&](qsizetype keySize){return MaxResponse-reserved-result.size()-keySize;};
+  const auto appendField=[&](const QByteArray& key,QByteArrayView value){
+    if(value.isEmpty()){return true;}
+    if(value.size()>fieldLimit(key.size())){return false;}
+    result+=key;
+    result.append(value.data(),value.size());
+    return true;
+  };
+  const auto appendSeeds=[&](std::string_view name,bool allowScalar){
+    const auto key=encodeMetainfoString(name);
+    auto value=encodeMetainfoWebSeeds(state.find(name),allowScalar,fieldLimit(key.size()));
+    return value&&appendField(key,*value);
+  };
+  const auto announceKey=encodeMetainfoString("announce");
+  const auto tiersKey=encodeMetainfoString("announce-list");
+  const auto* primary=state.find("announce");
+  QByteArray announce=primary?encodeMetainfoUrl(*primary,true):QByteArray{};
+  QByteArray tiers="l";
+  const auto* trackers=state.find("announce-list");
+  if(trackers&&trackers->type==core::Node::Type::List){
+    for(const auto& tier:trackers->children){
+      if(tier.type!=core::Node::Type::List){continue;}
+      bool started=false;
+      for(const auto& entry:tier.children){
+        auto encoded=encodeMetainfoUrl(entry,true);
+        if(encoded.isEmpty()){continue;}
+        if(announce.isEmpty()){announce=encoded;}
+        const auto announceBytes=announceKey.size()+announce.size();
+        const auto framing=started?2:3; // Open this tier if needed and reserve both closing markers.
+        if(tiers.size()+encoded.size()+framing>fieldLimit(tiersKey.size())-announceBytes){return {};}
+        if(!started){tiers+='l';started=true;}
+        tiers+=encoded;
+      }
+      if(started){tiers+='e';}
+    }
+  }
+  if(tiers.size()>1){tiers+='e';}else{tiers.clear();}
+  if(!appendField(announceKey,announce)||!appendField(tiersKey,tiers)||!appendSeeds("httpseeds",false)){return {};}
   // Retain standard wire metadata and the exact hashed info bytes. The
   // whole active-state file includes attributes, paths and resume data.
-  for(const std::string_view key:{"announce","announce-list","httpseeds","info","piece layers","url-list"}){
-    const auto* field=state.find(key);
-    if(!field){continue;}
-    result+=QByteArray::number(key.size())+':'+QByteArray(key.data(),static_cast<qsizetype>(key.size()));
-    if(key=="info"){
-      result.append(info->data(),static_cast<qsizetype>(info->size()));
-    }else{
-      auto encoded=core::encodeValue(*field);
-      if(!encoded){return {};}
-      result+=QByteArray::fromStdString(*encoded);
-    }
-    if(result.size()>=MaxResponse){return {};}
+  reserved=1;
+  if(!appendField(infoKey,infoBytes)){return {};}
+  if(const auto* pieceLayers=state.find("piece layers")){
+    const auto key=encodeMetainfoString("piece layers");
+    const auto size=static_cast<qsizetype>(pieceLayers->end-pieceLayers->begin);
+    if(size>fieldLimit(key.size())){return {};}
+    auto encoded=core::encodeValue(*pieceLayers);
+    if(!encoded||!appendField(key,QByteArrayView(encoded->data(),static_cast<qsizetype>(encoded->size())))){return {};}
   }
-  return result+'e';
+  if(!appendSeeds("url-list",true)){return {};}
+  result+='e';
+  return result;
 }
 
 struct LibraryFeedItem {
@@ -467,13 +545,14 @@ std::expected<LocalRssSettings, storage::Error> readLocalRssSettings(const stora
   }
   const auto& doc = config->document();
   using enum core::SettingId;
-  const auto enabled = savedNumber(doc, core::applicationSetting(RssPublishingEnabled)->key, 0);
+  const auto inherited=core::rssPublicationDefaults(doc);
+  const auto enabled = savedNumber(doc, core::applicationSetting(RssPublishingEnabled)->key, inherited.enabled);
   const auto pluginEnabled = savedNumber(doc, "PluginInfo.azintrss.enabled", 1);
   if (enabled == 0) { return LocalRssSettings{}; }
   if (enabled == 1 && pluginEnabled == 0) {
     return std::unexpected(storage::Error{Code::Unsupported, "The saved RSS generator plugin is disabled"});
   }
-  const auto port = savedNumber(doc, core::applicationSetting(RssPublishingPort)->key, 6905);
+  const auto port = savedNumber(doc, core::applicationSetting(RssPublishingPort)->key, inherited.port);
   const auto subscriptions = savedNumber(doc, core::applicationSetting(RssPublishSubscriptions)->key, 0);
   const auto tags = savedNumber(doc, "tagmanager.enable", 1);
   const auto lowNoise = savedNumber(doc, "Plugin.azintrss.rss.internal.enable.low.noise", 1);
@@ -481,7 +560,7 @@ std::expected<LocalRssSettings, storage::Error> readLocalRssSettings(const stora
       || (tags != 0 && tags != 1) || (lowNoise != 0 && lowNoise != 1)) {
     return std::unexpected(storage::Error{Code::InvalidFormat, "The saved RSS publishing settings are invalid"});
   }
-  const auto access = savedText(doc, "Plugin.azintrss.Access", "local");
+  const auto access = savedText(doc, "Plugin.azintrss.Access", inherited.access);
   const auto bind = savedText(doc, "Plugin.azintrss.Bind IP", "");
   const auto protocol = savedText(doc, "Plugin.azintrss.Protocol", "HTTP");
   const bool http = protocol && QLatin1StringView(protocol->data(), static_cast<qsizetype>(protocol->size())).compare(u"http", Qt::CaseInsensitive) == 0;

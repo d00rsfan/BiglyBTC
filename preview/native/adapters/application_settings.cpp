@@ -1,4 +1,5 @@
 #include "application_settings.hpp"
+#include "biglybtc/rss_publication_settings.hpp"
 #include "state_file_io.hpp"
 
 #include <array>
@@ -52,16 +53,26 @@ bool pristine(const core::Document& supplied, const core::Document& bounded) {
 ApplicationSettingsSnapshot project(std::shared_ptr<const core::Document> source, std::optional<RecoverySource> recovery) {
   ApplicationSettingsSnapshot result{std::move(source), recovery, {}};
   result.fields.reserve(core::applicationSettingsCatalog().size());
+  const auto rssDefaults=result.source?core::rssPublicationDefaults(*result.source):core::RssPublicationDefaults{};
   for (const auto& field : core::applicationSettingsCatalog()) {
     ApplicationSetting value{field.id, SettingState::Defaulted, {}};
     const auto* node = result.source ? result.source->find(field.key) : nullptr;
     if (!node) {
-      value.value = core::applicationSettingDefault(field);
+      if(field.id==core::SettingId::RssPublishingEnabled){
+        if(!rssDefaults.enabled){value.state=SettingState::InvalidType;}
+        else if(rssDefaults.enabled==0||rssDefaults.enabled==1){value.value=rssDefaults.enabled==1;}
+        else{value.value=*rssDefaults.enabled;value.state=SettingState::OutOfRange;}
+      }else if(field.id==core::SettingId::RssPublishingPort){
+        if(rssDefaults.port){
+          value.value=*rssDefaults.port;
+          if(!core::validApplicationSettingValue(field,*value.value)){value.state=SettingState::OutOfRange;}
+        }else{value.state=SettingState::InvalidType;}
+      }else{value.value=core::applicationSettingDefault(field);}
       if(field.id==core::SettingId::FirstPriorityIgnoreZeroPeers && result.source){
         const auto* ui=result.source->find("ui");
         if(ui&&ui->type==core::Node::Type::Bytes&&ui->bytes=="az2"){value.value=false;}
       }
-      if (!value.value) { value.state = SettingState::UnavailableDefault; }
+      if (!value.value && value.state == SettingState::Defaulted) { value.state = SettingState::UnavailableDefault; }
     } else {
       value.state = SettingState::InvalidType;
       if (field.kind == core::SettingKind::Boolean && node->type == core::Node::Type::Integer) {
