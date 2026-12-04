@@ -174,6 +174,7 @@ struct PersistentSession::Impl {
   core::ConsoleHistory torrentConsole;
   bool observingTrackerAnnounces=false,trackerAnnounceGap=false;
   bool earlierTrackerOutcomesUnobserved=false;
+  std::uint64_t trackerOutcomeGapSequence=0;
   std::map<std::uint64_t,TrackerAnnounceObservation> trackerAnnounces;
   struct Managed {
     std::unique_ptr<OperationToken> token;
@@ -183,6 +184,9 @@ struct PersistentSession::Impl {
     std::shared_ptr<detail::ManagedPayloadCounters> payloadCounters = std::make_shared<detail::ManagedPayloadCounters>();
     lt::torrent_handle handle;
     ManagedDownloadStatus status;
+    std::uint64_t trackerOutcomeSequence=0;
+    std::int64_t trackerRemovalSdkNanos=0;
+    std::optional<detail::LibraryHttpTracker::Request> trackerRemovalHttpRequest;
     core::SwarmMergeSearch swarmMergeSearch;
     std::weak_ptr<std::atomic<bool>> swarmMergeSource;
     detail::ManagedTagState tagState;
@@ -534,14 +538,75 @@ struct PersistentSession::Impl {
   bool matches(const lt::torrent_handle& handle) const noexcept {
     return registered && handle == active;
   }
+  void markTrackerOutcomeGap() noexcept {
+    trackerAnnounceGap=true;
+    if(trackerOutcomeGapSequence!=UINT64_MAX){++trackerOutcomeGapSequence;}
+  }
+  bool trackerRemovalComplete(const Managed& value)const{
+    if(!value.handle.is_valid()){return false;}
+    const auto sample=value.handle.status(lt::status_flags_t{});
+    return sample.is_finished&&(!externalQueue||value.checkedAlert)
+        &&sample.state!=lt::torrent_status::checking_files&&sample.state!=lt::torrent_status::checking_resume_data
+        &&sample.state!=lt::torrent_status::downloading_metadata;
+  }
+  void recordTrackerRemovalOutcome(Managed& value,std::string_view message,std::optional<bool> completedAtReceipt={},
+      std::optional<detail::LibraryHttpTracker::Request> httpRequest={}){
+    if(!value.status.retained||value.stop||value.removing||!value.token||value.token->number!=value.status.admission){return;}
+    if(value.trackerOutcomeSequence==UINT64_MAX){markTrackerOutcomeGap();return;}
+    ++value.trackerOutcomeSequence;
+    value.trackerRemovalHttpRequest.reset();
+    if(!observingTrackerAnnounces){markTrackerOutcomeGap();return;}
+    const auto admission=value.status.admission;
+    if(trackerAnnounces.size()>=4096&&!trackerAnnounces.contains(admission)){
+      markTrackerOutcomeGap();return;
+    }
+    try{
+      const bool complete=!message.empty()&&(completedAtReceipt?*completedAtReceipt:trackerRemovalComplete(value));
+      trackerAnnounces.insert_or_assign(admission,TrackerAnnounceObservation{
+          value.status.hash,admission,std::string(message),complete,value.trackerOutcomeSequence,
+          httpRequest?httpRequest->nonce:0});
+      value.trackerRemovalHttpRequest=std::move(httpRequest);
+    }catch(...){markTrackerOutcomeGap();}
+  }
+  detail::TrackerRemovalOutcomeOrder orderTrackerRemovalOutcome(Managed& value,
+      std::int64_t eventSdkNanos,std::int64_t collectedSdkNanos)noexcept {
+    const auto order=detail::trackerRemovalOutcomeOrder(eventSdkNanos,value.trackerRemovalSdkNanos,collectedSdkNanos);
+    if(order==detail::TrackerRemovalOutcomeOrder::Current){value.trackerRemovalSdkNanos=eventSdkNanos;}
+    return order;
+  }
+  const Managed* currentTrackerRemovalObservation(const TrackerAnnounceObservation& receipt)const {
+    if(!onWorker()||closingAdmission||closed||!receipt.admission||!receipt.outcomeSequence){return nullptr;}
+    const auto found=managed.find(receipt.hash.hex());
+    if(found==managed.end()){return nullptr;}
+    const auto& value=*found->second;
+    if(value.status.admission!=receipt.admission||value.trackerOutcomeSequence!=receipt.outcomeSequence
+        ||!value.status.retained||value.stop||value.removing||value.status.failure){return nullptr;}
+    if(receipt.httpRequestNonce&&(!value.trackerRemovalHttpRequest
+        ||value.trackerRemovalHttpRequest->nonce!=receipt.httpRequestNonce)){return nullptr;}
+    return &value;
+  }
+  void recordSdkTrackerRemovalOutcome(Managed& value,std::string_view message,const lt::alert& alert,std::int64_t collectedSdkNanos){
+    const auto eventSdkNanos=std::chrono::duration_cast<std::chrono::nanoseconds>(alert.timestamp().time_since_epoch()).count();
+    using Order=detail::TrackerRemovalOutcomeOrder;
+    const auto order=orderTrackerRemovalOutcome(value,eventSdkNanos,collectedSdkNanos);
+    if(trackerRemovalScrape&&trackerRemovalScrape->request.removalAdmission==value.status.admission
+        &&eventSdkNanos>=trackerRemovalScrape->request.removalDispatchedSdkNanos){
+      // An SDK outcome produced while this request was outstanding vetoes the
+      // refusal even if chronology preserves the later HTTP result for counts.
+      trackerRemovalScrape.reset();
+    }
+    if(order!=Order::Older){recordTrackerRemovalOutcome(value,order==Order::Current?message:std::string_view{});}
+  }
   std::vector<lt::alert*> pop() {
     detail::require(bindingHealthy(), "Explicit network binding was lost; owner joined without a final certificate", storage::ErrorCode::Io);
     std::vector<lt::alert*> pending;
     for(auto& [key,value]:managed){(void)key;if(value->trackerResponse){value->trackerResponse->beginDispatchCollection();}}
     session->pop_alerts(&pending); // The ONLY pop_alerts consumer for this owner.
+    const auto alertsCollectedSdkNanos=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        lt::clock_type::now().time_since_epoch()).count();
     queueTransitions = QueueTransitionBatch;
     if (pending.size() > 4096) {
-      trackerAnnounceGap=true;
+      markTrackerOutcomeGap();
       detail::runtimeConsole("engine.alerts") << " dispatch_overflow=" << pending.size() << '\n' << std::flush;
       for(auto& [key,value]:managed){(void)key;if(value->trackerResponse){value->trackerResponse->loseDispatch();}value->activeUdpTrackerScope.reset();}
       removalLost = true; transferError = true;
@@ -553,7 +618,7 @@ struct PersistentSession::Impl {
     // active weak ownership identity or its operation token.
     for (auto* alert : pending) {
       if (!alert) {
-        trackerAnnounceGap=true;
+        markTrackerOutcomeGap();
         for(auto& [key,value]:managed){(void)key;if(value->trackerResponse){value->trackerResponse->loseDispatch();}value->activeUdpTrackerScope.reset();}
         removalLost = true; transferError = true;
         counterError(AccountingError::CounterResponseLost); continue;
@@ -564,7 +629,8 @@ struct PersistentSession::Impl {
       if (auto* dropped = lt::alert_cast<lt::alerts_dropped_alert>(alert)) {
         detail::runtimeConsole("engine.alerts") << " dropped_types=" << dropped->dropped_alerts.count() << '\n' << std::flush;
         if(dropped->dropped_alerts.test(lt::tracker_reply_alert::alert_type)
-            ||dropped->dropped_alerts.test(lt::tracker_error_alert::alert_type)){trackerAnnounceGap=true;}
+            ||dropped->dropped_alerts.test(lt::tracker_error_alert::alert_type)
+            ||dropped->dropped_alerts.test(lt::scrape_reply_alert::alert_type)){markTrackerOutcomeGap();}
         if(dropped->dropped_alerts.test(lt::tracker_announce_alert::alert_type)){
           for(auto& [key,value]:managed){(void)key;if(value->trackerResponse){value->trackerResponse->loseDispatch();}value->activeUdpTrackerScope.reset();}
         }
@@ -659,28 +725,13 @@ struct PersistentSession::Impl {
         detail::runtimeConsole("tracker.announce")<<" admission="<<value.status.admission<<" saved_order="<<value.storage.queueMetadata().position<<" state="<<state<<" source="<<source<<" protocol="<<(report.version==lt::protocol_version::V1?1:2)<<" url="<<detail::consoleText(report.tracker_url())<<" response="<<detail::consoleText(reason)<<'\n'<<std::flush;
       };
       if(const auto* dispatched=lt::alert_cast<lt::tracker_announce_alert>(alert)){logTracker(*dispatched,"sent");observeTracker(*dispatched,TrackerOutcome::Announcing);}
-      const auto recordTrackerAnnounce=[&](std::string_view message){
-        if(!value.status.retained||value.stop||value.removing||!value.token||value.token->number!=value.status.admission){return;}
-        if(!observingTrackerAnnounces){trackerAnnounceGap=true;return;}
-        const auto admission=value.status.admission;
-        if(trackerAnnounces.size()>=4096&&!trackerAnnounces.contains(admission)){
-          trackerAnnounceGap=true;return;
-        }
-        try{
-          bool complete=false;
-          if(!message.empty()&&value.handle.is_valid()){
-            const auto sample=value.handle.status(lt::status_flags_t{});
-            complete=sample.is_finished&&(!externalQueue||value.checkedAlert)
-                &&sample.state!=lt::torrent_status::checking_files&&sample.state!=lt::torrent_status::checking_resume_data
-                &&sample.state!=lt::torrent_status::downloading_metadata;
-          }
-          trackerAnnounces.insert_or_assign(admission,TrackerAnnounceObservation{
-              value.status.hash,admission,std::string(message),complete});
-        }catch(...){trackerAnnounceGap=true;}
-      };
       if(const auto* replied=lt::alert_cast<lt::tracker_reply_alert>(alert)){
-        recordTrackerAnnounce({});
+        recordSdkTrackerRemovalOutcome(value,{},*replied,alertsCollectedSdkNanos);
         logTracker(*replied,"reply");observeTracker(*replied,TrackerOutcome::Reply,{},replied->num_peers);
+      }
+      // A scrape reply can veto removal even when the SDK did not supply both counts.
+      if(const auto* scraped=lt::alert_cast<lt::scrape_reply_alert>(alert)){
+        recordSdkTrackerRemovalOutcome(value,{},*scraped,alertsCollectedSdkNanos);
       }
       if(const auto* failed=lt::alert_cast<lt::tracker_error_alert>(alert)){
         const std::string rawReason=failed->error.message()+std::string(": ")+(failed->failure_reason()?failed->failure_reason():"");
@@ -692,7 +743,8 @@ struct PersistentSession::Impl {
         const bool httpTracker=tracker.starts_with("http://")||tracker.starts_with("https://");
         const auto length=message?std::strlen(message):0;
         const bool hasTrackerMessage=httpTracker&&failed->error==lt::errors::tracker_failure&&length>0&&length<=4096;
-        recordTrackerAnnounce(hasTrackerMessage?std::string_view(message,length):std::string_view{});
+        recordSdkTrackerRemovalOutcome(value,hasTrackerMessage?std::string_view(message,length):std::string_view{},
+            *failed,alertsCollectedSdkNanos);
         observeTracker(*failed,failed->error==lt::errors::announce_skipped?TrackerOutcome::Skipped:TrackerOutcome::Error,std::move(reason));
       }
       if(const auto* dispatched=lt::alert_cast<lt::tracker_announce_alert>(alert);dispatched&&value.trackerResponse&&!value.trackerResponse->sole()){
@@ -2985,6 +3037,11 @@ std::expected<void, storage::Error> PersistentSession::updateLibraryHostAnnounce
     selected.push_back(std::move(tracker));
   }
   impl_->cancelLibraryHttp(&hash);
+  impl_->trackerAnnounces.erase(value.status.admission);
+  if(value.trackerOutcomeSequence==UINT64_MAX){impl_->markTrackerOutcomeGap();}
+  else{++value.trackerOutcomeSequence;}
+  value.trackerRemovalSdkNanos=std::chrono::duration_cast<std::chrono::nanoseconds>(
+      lt::clock_type::now().time_since_epoch()).count();
   impl_->cancelLibraryUdp(&hash);
   value.activeUdpTrackerScope.reset();
   if (value.trackerResponse) {
@@ -3503,7 +3560,7 @@ void PersistentSession::observeTrackerAnnounces(bool enabled) noexcept {
   }
   impl_->observingTrackerAnnounces=enabled;
   if(!enabled&&!impl_->trackerAnnounces.empty()){
-    impl_->trackerAnnounceGap=true;
+    impl_->markTrackerOutcomeGap();
     impl_->trackerAnnounces.clear();
   }
 }
@@ -3519,6 +3576,31 @@ TrackerAnnounceObservations PersistentSession::takeTrackerAnnounces() {
   }catch(...){return {{},true,true};}
   return result;
 }
+bool PersistentSession::trackerRemovalObservationCurrent(const TrackerAnnounceObservation& receipt)const noexcept try {
+  const auto* value=impl_->currentTrackerRemovalObservation(receipt);
+  return value&&(!receipt.httpRequestNonce||impl_->libraryHttpAuthorise(*value->trackerRemovalHttpRequest));
+}catch(...){return false;}
+std::expected<void,storage::Error> PersistentSession::stopManagedForTrackerRemoval(const TrackerAnnounceObservation& receipt) try {
+  const auto superseded=[](){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,
+      "The tracker removal observation changed before retirement"});};
+  if(!impl_->onWorker()||impl_->call||impl_->poisoned||!impl_->session||!trackerRemovalObservationCurrent(receipt)){
+    return superseded();
+  }
+  const bool previous=impl_->observingTrackerAnnounces;
+  observeTrackerAnnounces(true);
+  // A caller may already have prepared a file operation. Collect outcomes
+  // before stopping, while the SDK still owns the current admission.
+  const auto restore=qScopeGuard([&]{impl_->observingTrackerAnnounces=previous;});
+  {
+    impl_->call=true;
+    const auto releaseCall=qScopeGuard([&]{impl_->call=false;});
+    impl_->advanceLibraryHttp(Clock::now());
+    static_cast<void>(impl_->pop());
+  }
+  if(impl_->trackerAnnounceGap||impl_->earlierTrackerOutcomesUnobserved||impl_->removalLost||impl_->transferError
+      ||!trackerRemovalObservationCurrent(receipt)){return superseded();}
+  return stopManaged(receipt.hash);
+}catch(...){return std::unexpected(storage::Error{storage::ErrorCode::Io,"Cannot collect tracker outcomes before retirement"});}
 bool PersistentSession::retainsSubscriptionIdentity(const storage::OriginalTorrentIdentity& identity) const {
   if(!managedAvailable()){return true;}
   for(const auto& [key,entry]:impl_->managed){
@@ -4149,7 +4231,10 @@ std::expected<void, AccountingError> PersistentSession::poll() {
   impl_->call = true;
   try {
 
-    if(impl_->session){static_cast<void>(impl_->pop());}
+    if(impl_->session){
+      static_cast<void>(impl_->pop());
+      impl_->publishTrackerRemovalScrape();
+    }
     if(impl_->tagRates&&Clock::now()>=impl_->tagRateNext){
       impl_->tagRateNext=Clock::now()+std::chrono::seconds(2);
       auto synchronized=impl_->tagRates->synchronize(*impl_->session);

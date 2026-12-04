@@ -197,12 +197,17 @@ class AdmittedHttpServer final:public QTcpServer {
 public:
   QByteArray expectedHash;QString failure;int announces=0,scrapes=0;
   int sockets=0,lastSocketError=0,lastTlsError=0; // Bounded owned-fixture diagnostics only.
-  bool failedAnnounce=false,holdScrapes=false;int completedAnnounceConnections=0;QList<QPointer<QTcpSocket>> held;
+  bool failedAnnounce=false,holdScrapes=false,watchScrapeClose=false,watchFailedAnnounceClose=false,announceCounts=true;
+  QByteArray announceFailure="owned announce refusal",scrapeOverride;
+  int completedAnnounceConnections=0,completedScrapeConnections=0;
+  QList<QPointer<QTcpSocket>> held;
   explicit AdmittedHttpServer(const Certificate* cert=nullptr):tls(cert){test::require(listen(QHostAddress::LocalHost,0),"Cannot bind owned admitted tracker");}
   std::string url()const{return std::string(tls?"https://":"http://")+"localhost:"+std::to_string(serverPort())+"/announce";}
-  void release(){holdScrapes=false;const auto copy=held;held.clear();for(const auto& socket:copy){if(socket&&socket->state()==QAbstractSocket::ConnectedState){reply(socket,scrapeBody());}}}
+  void release(){holdScrapes=false;const auto copy=held;held.clear();for(const auto& socket:copy){if(socket&&socket->state()==QAbstractSocket::ConnectedState){reply(socket,scrapeBody(),watchScrapeClose);}}}
 private:
-  QByteArray scrapeBody()const{return krpc::dictionary({{"files",krpc::dictionary({{expectedHash,krpc::dictionary({{"complete","i7e"},{"incomplete","i8e"},{"downloaded","i9e"}})}})}});}
+  QByteArray scrapeBody()const{
+    if(!scrapeOverride.isEmpty()){return scrapeOverride;}
+    return krpc::dictionary({{"files",krpc::dictionary({{expectedHash,krpc::dictionary({{"complete","i7e"},{"incomplete","i8e"},{"downloaded","i9e"}})}})}});}
   void reply(QTcpSocket* socket,const QByteArray& body,bool waitForClientClose=false){const auto bytes="HTTP/1.1 200 OK\r\nContent-Length: "+QByteArray::number(body.size())+"\r\nConnection: "+(waitForClientClose?"keep-alive":"close")+"\r\n\r\n"+body;if(socket->write(bytes)!=bytes.size()){failure="Owned admitted reply failed";}if(!waitForClientClose){socket->disconnectFromHost();}}
 protected:
   void incomingConnection(qintptr fd)override{
@@ -219,9 +224,18 @@ protected:
       for(const auto& field:parts[1].mid(parts[1].indexOf('?')+1).split('&')){const auto equal=field.indexOf('=');if(field.left(equal)=="info_hash"){auto value=field.mid(equal+1);value.replace('+',' ');actual=QByteArray::fromPercentEncoding(value);++hashes;}}
       if(hashes!=1||actual!=expectedHash||path.isEmpty()){failure="Owned admitted selected hash mismatch";return;}
       if(path[0]=="/announce"){
-        ++announces;if(!failedAnnounce){QObject::connect(socket,&QTcpSocket::disconnected,this,[this]{++completedAnnounceConnections;});}
-        reply(socket,failedAnnounce?krpc::dictionary({{"failure reason",krpc::string("owned announce refusal")}}):krpc::dictionary({{"complete","i5e"},{"incomplete","i6e"},{"interval","i1800e"},{"peers",krpc::string({})}}),!failedAnnounce);
-      }else if(path[0]=="/scrape"){++scrapes;if(holdScrapes){held.push_back(socket);}else{reply(socket,scrapeBody());}}
+        ++announces;
+        const bool waitForClose=!failedAnnounce||watchFailedAnnounceClose;
+        if(waitForClose){QObject::connect(socket,&QTcpSocket::disconnected,this,[this]{++completedAnnounceConnections;});}
+        auto response=failedAnnounce?krpc::dictionary({{"failure reason",krpc::string(announceFailure)}}):
+            announceCounts?krpc::dictionary({{"complete","i5e"},{"incomplete","i6e"},{"interval","i1800e"},{"peers",krpc::string({})}}):
+            krpc::dictionary({{"interval","i1800e"},{"peers",krpc::string({})}});
+        reply(socket,response,waitForClose);
+      }else if(path[0]=="/scrape"){
+        ++scrapes;
+        if(watchScrapeClose){QObject::connect(socket,&QTcpSocket::disconnected,this,[this]{++completedScrapeConnections;});}
+        if(holdScrapes){held.push_back(socket);}else{reply(socket,scrapeBody(),watchScrapeClose);}
+      }
       else{failure="Unexpected owned admitted target path";}
     });
     QObject::connect(socket,&QTcpSocket::disconnected,socket,&QObject::deleteLater);
@@ -502,6 +516,208 @@ private slots:
     const auto discovery=owner->mainlineDiscovery();QCOMPARE(discovery.lookups,std::uint64_t{0});QCOMPARE(discovery.announces,std::uint64_t{0});QCOMPARE(discovery.deliveredPeers,std::uint64_t{0});QVERIFY(owner->mainlineScrapeEstimates().empty());
     QVERIFY(owner->pauseManaged(*saved.hash,true));QVERIFY(owner->libraryTrackerResponses().empty());const auto closed=owner->close(std::chrono::steady_clock::now()+10s);QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased&&!closed.checkpointFailure);const auto after=core::Document::parse(test::read(saved.stateFile).toStdString());QVERIFY(after);const auto afterInfo=core::encodeValue(*after->find("info"));QVERIFY(afterInfo);QCOMPARE(*afterInfo,*rawInfo);QCOMPARE(test::read(saved.payload+"/sample.bin"),payload);QVERIFY(saved.accountingIntact(false));QVERIFY(server.failure.isEmpty());
   }
+  void admittedHttpScrapeRefusalsFollowCurrentTrackerOutcomes_data(){
+    QTest::addColumn<QString>("scenario");
+    QTest::newRow("owned-explicit-refusal")<<QStringLiteral("explicit");
+    QTest::newRow("owned-explicit-refusal-for-checked-seed")<<QStringLiteral("complete");
+    QTest::newRow("later-announce-success")<<QStringLiteral("success");
+    QTest::newRow("later-announce-refusal")<<QStringLiteral("later-refusal");
+    QTest::newRow("missing-hash-preserves-announce-refusal")<<QStringLiteral("missing");
+    QTest::newRow("pre-gap-scrape-cannot-arm-removal")<<QStringLiteral("gap");
+    QTest::newRow("count-free-announce-queued-after-scrape-read")<<QStringLiteral("queued");
+    QTest::newRow("successful-scrape-clears-cached-refusal-immediately")<<QStringLiteral("success-scrape");
+    QTest::newRow("maintenance-clears-cached-refusal-immediately")<<QStringLiteral("maintenance");
+    QTest::newRow("maintenance-and-announce-collected-together")<<QStringLiteral("maintenance-together");
+    QTest::newRow("oversized-explicit-reason-clears-cached-refusal")<<QStringLiteral("oversized");
+    QTest::newRow("empty-explicit-reason-clears-cached-refusal")<<QStringLiteral("empty");
+    QTest::newRow("successful-scrape-clears-announcement-made-during-request")<<QStringLiteral("success-after-announce");
+    QTest::newRow("successful-scrape-clears-post-gap-refusal")<<QStringLiteral("success-after-gap");
+    QTest::newRow("new-refusal-in-next-sdk-batch-remains-actionable")<<QStringLiteral("new-sdk-refusal");
+    QTest::newRow("new-refusal-kept-when-both-responses-are-collected-together")<<QStringLiteral("new-sdk-same-batch");
+    QTest::newRow("tracker-replacement-invalidates-received-refusal")<<QStringLiteral("tracker-replaced");
+    QTest::newRow("rearming-scrape-does-not-revive-revoked-refusal")<<QStringLiteral("rearmed");
+    QTest::newRow("queued-announce-success-vetoes-retirement")<<QStringLiteral("retirement-queue");
+    QTest::newRow("queued-older-announce-vetoes-overlapping-refusal")<<QStringLiteral("overlap-queue");
+    QTest::newRow("revoked-after-scrape-read")<<QStringLiteral("revoked");
+  }
+  void admittedHttpScrapeRefusalsFollowCurrentTrackerOutcomes(){
+    QFETCH(QString,scenario);
+    QVERIFY(detail::managedTrackerResponseRuntimePin());
+    AdmittedHttpServer tracker;
+    tracker.failedAnnounce=true;
+    tracker.holdScrapes=true;
+    tracker.watchScrapeClose=true;
+    const std::string refusal="Torrent not authorised for scrape";
+    const std::string announceRefusal="Torrent not authorised for announce";
+    const bool cachedRefusal=scenario=="missing"||scenario=="success-scrape"||scenario=="maintenance"
+        ||scenario=="oversized"||scenario=="empty"||scenario=="overlap-queue";
+    const bool scrapeSuccess=scenario=="success-scrape"||scenario=="success-after-announce"||scenario=="success-after-gap"
+        ||scenario=="new-sdk-refusal"||scenario=="new-sdk-same-batch";
+    auto scrapeMessage=refusal;
+    if(scenario=="maintenance"||scenario=="maintenance-together"){scrapeMessage="maintenance";}
+    if(scenario=="oversized"){scrapeMessage.assign(4097,'m');}
+    if(scenario=="empty"){scrapeMessage.clear();}
+    if(cachedRefusal){tracker.announceFailure=QByteArray::fromStdString(announceRefusal);}
+    if(!scrapeSuccess){
+      tracker.scrapeOverride=scenario=="missing"?QByteArray("d5:filesdee"):
+          krpc::dictionary({{"failure reason",krpc::string(QByteArray::fromStdString(scrapeMessage))},{"files","de"}});
+    }
+    test::OwnedEngineFixture saved(false);
+    prepareDirectHttp(saved,tracker.url(),false,false,false);
+    if(scenario=="tracker-replaced"){saved.requestSavedRecheck();}
+    if(scenario=="complete"){test::write(saved.payload+"/sample.bin",saved.files.front().expected);}
+    tracker.expectedHash=QByteArray(reinterpret_cast<const char*>(saved.hash->bytes().data()),20);
+    test::write(saved.profile+"/biglybt.config",directSettings(false));
+    auto lease=storage::ProfileLease::acquire(saved.native());
+    QVERIFY(lease);
+    auto result=engine::PersistentSession::create({8971,8972,8973});
+    QVERIFY(result);
+    auto& owner=**result;
+    auto network=directPolicy(false);
+    if(scenario=="tracker-replaced"){network.context=engine::NetworkPolicyContext::ExistingLibraryPublic;}
+    QVERIFY(owner.configureNetwork(network));
+    QVERIFY(owner.configureMainlineBootstrap({}));
+    QVERIFY(owner.startIdle(*lease));
+    owner.observeTrackerAnnounces(true);
+    QVERIFY(owner.startManaged(*lease,{.hash=*saved.hash,.queued=false}));
+    QTRY_VERIFY_WITH_TIMEOUT(owner.poll()&&tracker.scrapes>0,15000);
+    const auto rows=owner.managedDownloads();
+    QVERIFY(rows.size()==1);
+    const auto admission=rows.front().admission;
+    QVERIFY(owner.managedDownloads().front().trackerState==3);
+    bool witnessedAnnounce=false;
+    std::optional<engine::TrackerAnnounceObservation> lastAnnounce;
+    const auto waitForAnnounce=[&](std::string_view message){
+      if(!witnessedAnnounce&&owner.poll()){
+        const auto reports=owner.takeTrackerAnnounces();
+        const auto matching=std::ranges::find_if(reports.results,[&](const auto& outcome){
+          return outcome.admission==admission&&outcome.hash==*saved.hash&&outcome.trackerMessage==message;
+        });
+        witnessedAnnounce=!reports.incomplete&&matching!=reports.results.end();
+        if(witnessedAnnounce){lastAnnounce=*matching;}
+      }
+      return witnessedAnnounce;
+    };
+    if(scenario=="gap"||scenario=="success-after-gap"){
+      owner.observeTrackerAnnounces(false);
+      owner.observeTrackerAnnounces(true);
+      QVERIFY(owner.takeTrackerAnnounces().earlierOutcomesUnobserved);
+    }else if(cachedRefusal){
+      QTRY_VERIFY_WITH_TIMEOUT(waitForAnnounce(announceRefusal),1000);
+    }else{
+      static_cast<void>(owner.takeTrackerAnnounces());
+    }
+    if(scenario=="success"||scenario=="later-refusal"||scenario=="success-after-announce"||scenario=="success-after-gap"){
+      tracker.failedAnnounce=scenario!="success";
+      tracker.announceFailure=QByteArray::fromStdString(announceRefusal);
+      QVERIFY(owner.requestTorrentTracker(*saved.hash,admission,false));
+      const std::string_view expected=tracker.failedAnnounce?announceRefusal:std::string_view{};
+      QTRY_VERIFY_WITH_TIMEOUT(waitForAnnounce(expected),15000);
+      QCOMPARE(tracker.announces,2);
+    }
+    if(scenario=="overlap-queue"){
+      tracker.failedAnnounce=false;
+      tracker.announceCounts=false;
+      QVERIFY(owner.requestTorrentTracker(*saved.hash,admission,false));
+      QTRY_COMPARE_WITH_TIMEOUT(tracker.completedAnnounceConnections,1,15000);
+    }
+    if(scenario=="maintenance-together"){
+      tracker.watchFailedAnnounceClose=true;
+      tracker.announceFailure=QByteArray::fromStdString(announceRefusal);
+      QVERIFY(owner.requestTorrentTracker(*saved.hash,admission,false));
+      QTRY_COMPARE_WITH_TIMEOUT(tracker.completedAnnounceConnections,1,15000);
+    }
+    tracker.release();
+    // The HTTP worker marks its mailbox complete before closing the socket.
+    // Give the owner exactly one poll to acquire it before checking alerts.
+    QTRY_COMPARE_WITH_TIMEOUT(tracker.completedScrapeConnections,1,12000);
+    if(scenario=="new-sdk-same-batch"){
+      tracker.watchFailedAnnounceClose=true;
+      tracker.announceFailure=QByteArray::fromStdString(announceRefusal);
+      QVERIFY(owner.requestTorrentTracker(*saved.hash,admission,false));
+      QTRY_COMPARE_WITH_TIMEOUT(tracker.completedAnnounceConnections,1,15000);
+    }
+    if(scenario=="overlap-queue"){
+      QVERIFY(lastAnnounce&&owner.trackerRemovalObservationCurrent(*lastAnnounce));
+      const auto stopped=owner.stopManagedForTrackerRemoval(*lastAnnounce);
+      QVERIFY(!stopped&&stopped.error().code==storage::ErrorCode::Conflict);
+    }
+    QVERIFY(owner.poll());
+    const auto immediate=owner.takeTrackerAnnounces();
+    QVERIFY(!immediate.incomplete);
+    if(scenario!="missing"){
+      // The bridge consumes this batch in the current turn, including at enrollment.
+      QCOMPARE(immediate.results.size(),std::size_t{1});
+      QCOMPARE(immediate.results.front().admission,admission);
+      QCOMPARE(immediate.results.front().hash,*saved.hash);
+      QCOMPARE(immediate.results.front().trackerMessage,scenario=="new-sdk-same-batch"?announceRefusal:std::string{});
+    }else{
+      QVERIFY(immediate.results.empty());
+    }
+    if(scenario=="queued"){
+      tracker.failedAnnounce=false;
+      tracker.announceCounts=false;
+      QVERIFY(owner.requestTorrentTracker(*saved.hash,admission,false));
+      // The SDK queues the reply alert before closing the announce connection.
+      QTRY_COMPARE_WITH_TIMEOUT(tracker.completedAnnounceConnections,1,15000);
+    }else if(scenario=="new-sdk-refusal"){
+      tracker.watchFailedAnnounceClose=true;
+      tracker.announceFailure=QByteArray::fromStdString(announceRefusal);
+      QVERIFY(owner.requestTorrentTracker(*saved.hash,admission,false));
+      QTRY_COMPARE_WITH_TIMEOUT(tracker.completedAnnounceConnections,1,15000);
+    }else if(scenario=="revoked"){
+      owner.revokeMainlineScrape(*saved.hash);
+    }
+    QVERIFY(owner.poll());
+    const auto outcomes=owner.takeTrackerAnnounces();
+    QVERIFY(!outcomes.incomplete);
+    if(scenario=="explicit"||scenario=="complete"||scenario=="maintenance"||scenario=="queued"
+        ||scenario=="new-sdk-refusal"||scenario=="tracker-replaced"||scenario=="rearmed"||scenario=="retirement-queue"){
+      QCOMPARE(outcomes.results.size(),std::size_t{1});
+      QCOMPARE(outcomes.results.front().admission,admission);
+      QCOMPARE(outcomes.results.front().hash,*saved.hash);
+      const auto expected=scenario=="queued"?std::string{}:scenario=="new-sdk-refusal"?announceRefusal:scrapeMessage;
+      QCOMPARE(outcomes.results.front().trackerMessage,expected);
+      QCOMPARE(outcomes.results.front().completed,scenario=="complete");
+      QVERIFY(owner.trackerRemovalObservationCurrent(outcomes.results.front()));
+      if(scenario=="tracker-replaced"){
+        AdmittedHttpServer replacement;
+        QVERIFY(owner.updateLibraryHostAnnounce(*lease,*saved.hash,replacement.url()));
+        QCOMPARE(owner.managedDownloads().front().admission,admission);
+        QVERIFY(!owner.trackerRemovalObservationCurrent(outcomes.results.front()));
+      }else if(scenario=="rearmed"){
+        owner.revokeMainlineScrape(*saved.hash);
+        QVERIFY(!owner.trackerRemovalObservationCurrent(outcomes.results.front()));
+        QVERIFY(owner.rearmMainlineScrape(*saved.hash));
+        QCOMPARE(owner.managedDownloads().front().admission,admission);
+        QVERIFY(!owner.trackerRemovalObservationCurrent(outcomes.results.front()));
+      }else if(scenario=="retirement-queue"){
+        tracker.failedAnnounce=false;
+        tracker.announceCounts=false;
+        QVERIFY(owner.requestTorrentTracker(*saved.hash,admission,false));
+        QTRY_COMPARE_WITH_TIMEOUT(tracker.completedAnnounceConnections,1,15000);
+        const auto stopped=owner.stopManagedForTrackerRemoval(outcomes.results.front());
+        QVERIFY(!stopped&&stopped.error().code==storage::ErrorCode::Conflict);
+        QVERIFY(owner.managedDownloads().front().retained);
+        const auto newer=owner.takeTrackerAnnounces();
+        QCOMPARE(newer.results.size(),std::size_t{1});
+        QCOMPARE(newer.results.front().admission,admission);
+        QVERIFY(newer.results.front().trackerMessage.empty());
+      }
+    }else{
+      QVERIFY(outcomes.results.empty());
+    }
+    QVERIFY2(tracker.failure.isEmpty(),qPrintable(tracker.failure));
+    const auto closed=owner.close(std::chrono::steady_clock::now()+10s);
+    QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased);
+  }
+  void removalOrdersTrackerOutcomesByProducerTimestamp(){
+    using Order=detail::TrackerRemovalOutcomeOrder;
+    QCOMPARE(detail::trackerRemovalOutcomeOrder(99,100,200),Order::Older);
+    QCOMPARE(detail::trackerRemovalOutcomeOrder(100,100,200),Order::Uncertain);
+    QCOMPARE(detail::trackerRemovalOutcomeOrder(101,100,200),Order::Current);
+    QCOMPARE(detail::trackerRemovalOutcomeOrder(201,100,200),Order::Uncertain);
+  }
   void directHeldResponseLosesAuthorityWhenCurrentTrackerPermissionChanges(){
     test::OwnedEngineFixture saved(false);HttpServer server;server.hold=true;prepareDirectHttp(saved,server.url(),true,false,true);server.expectedHash=QByteArray(reinterpret_cast<const char*>(saved.hash->bytes().data()),20);server.body=counts(*saved.hash);test::write(saved.profile+"/biglybt.config",directSettings(true));
     const auto payload=test::read(saved.payload+"/sample.bin");auto lease=storage::ProfileLease::acquire(saved.native());QVERIFY(lease);PayloadWatch watch(saved);auto made=engine::PersistentSession::create({8951,8952,8953});QVERIFY(made);auto owner=std::move(*made);QVERIFY(owner->configureNetwork(directPolicy(true)));QVERIFY(owner->configureMainlineBootstrap({}));QVERIFY(owner->startIdle(*lease));QString failure;
@@ -748,7 +964,18 @@ private slots:
     auto missing=wire::scrape("d5:filesdee",bytes,200,1100,1000,false,0);QVERIFY(missing.definitiveFailure);QCOMPARE(missing.regularDelayMillis,std::optional<std::int64_t>{10800000});response.observe(missing);QCOMPARE(response.response().content->seeds,5);
     core::QueueOriginalTrackerResponse retry;retry.requested();retry.observe(missing);
     QVERIFY(!retry.regularDue(10800199));QVERIFY(retry.regularDue(10800200));
-    auto failure=wire::scrape("d14:failure reason4:nopee",bytes,200,1100,1000,false,0);QVERIFY(failure.definitiveFailure);
+    std::optional<std::string> reason;
+    auto failure=wire::scrape("d14:failure reason4:nopee",bytes,200,1100,1000,false,0,&reason);
+    QVERIFY(failure.definitiveFailure);QVERIFY(reason&&*reason=="nope");
+    auto emptyFiles=wire::scrape("d14:failure reason4:nope5:filesdee",bytes,200,1100,1000,false,0,&reason);
+    QVERIFY(emptyFiles.definitiveFailure);QVERIFY(reason&&*reason=="nope");
+    QVERIFY(wire::scrape("d14:failure reason0:e",bytes,200,1100,1000,false,0,&reason).definitiveFailure);
+    QVERIFY(reason&&reason->empty());
+    const auto longReason="d14:failure reason4097:"+std::string(4097,'m')+'e';
+    QVERIFY(wire::scrape(longReason,bytes,200,1100,1000,false,0,&reason).definitiveFailure);
+    QVERIFY(reason&&reason->empty());
+    QVERIFY(!wire::scrape("d14:failure reasoni1ee",bytes,200,1100,1000,false,0,&reason).definitiveFailure);
+    QVERIFY(!reason);
     QVERIFY(!wire::scrape("d5:filesi1ee",bytes,200,1100,1000,false,0).definitiveFailure);
     auto defaults=wire::scrape(krpc::dictionary({{"files",krpc::dictionary({{QByteArray(reinterpret_cast<const char*>(key.bytes().data()),20),"de"}})}}).toStdString(),bytes,100,1000,900,false,0);QVERIFY(defaults.comparable);QCOMPARE(defaults.complete,std::int64_t{0});QCOMPARE(defaults.downloaded,std::int64_t{-1});
     auto overflow=wire::scrape(counts(key,-1,3).toStdString(),bytes,100,1000,900,false,0);QVERIFY(!overflow.comparable);QVERIFY(overflow.definitiveFailure);

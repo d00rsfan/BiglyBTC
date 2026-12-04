@@ -1,4 +1,5 @@
 #include "library_http_tracker.hpp"
+#include <libtorrent/time.hpp>
 #include <QEventLoop>
 #include <QElapsedTimer>
 #include <QHostInfo>
@@ -23,7 +24,7 @@ struct Mailbox {
   QList<QHostAddress> resolved,proxyResolved;
   std::vector<std::string> resolverSubmissions;
   LibraryHttpRoute proposedRoute;
-  std::uint64_t generation=0;std::int64_t observedNanos=0,observedWallMillis=0;
+  std::uint64_t generation=0;std::int64_t observedNanos=0,observedWallMillis=0,observedSdkNanos=0;
   Proposal kind=Proposal::None;
   QByteArray body,realm;
   bool proposal=false,approved=false,done=false,unknown=false,hasBody=false,trackerHostNotFound=false;
@@ -218,10 +219,13 @@ private:
     finish(false,!decoded.failed);
   }
   void finish(bool unknown,bool body=false){
-    if(finished){return;}finished=true;deadline.stop();cancelLookup();clearSocket();
+    if(finished){return;}finished=true;
+    const auto sdkTime=std::chrono::duration_cast<std::chrono::nanoseconds>(libtorrent::clock_type::now().time_since_epoch()).count();
     const auto observed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     const auto wall=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    {std::lock_guard lock(box->mutex);box->observedNanos=observed;box->observedWallMillis=wall;box->unknown=unknown;box->hasBody=body;box->done=true;box->proposal=false;box->kind=Proposal::None;if(!body){box->body.clear();}}
+    deadline.stop();cancelLookup();
+    {std::lock_guard lock(box->mutex);box->observedNanos=observed;box->observedWallMillis=wall;box->observedSdkNanos=sdkTime;box->unknown=unknown;box->hasBody=body;box->done=true;box->proposal=false;box->kind=Proposal::None;if(!body){box->body.clear();}}
+    clearSocket();
   }
 };
 struct NetworkThread {
@@ -329,8 +333,8 @@ std::expected<std::optional<LibraryHttpTracker::Result>,storage::Error> LibraryH
   if(!impl_->round){return std::optional<Result>{};}auto& r=*impl_->round;
   if(now<r.started){cancel();return std::optional<Result>{};}
   QList<QHostAddress> proposal,proxyProposal;QByteArray body,realm;bool done=false,unknown=false,hasBody=false,trackerHostNotFound=false;
-  Proposal kind=Proposal::None;std::uint64_t generation=0;std::int64_t observedNanos=0,observedWall=0;LibraryHttpRoute proposedRoute;
-  {std::lock_guard lock(r.box->mutex);if(r.box->proposal&&!r.box->approved){proposal=r.box->resolved;proxyProposal=r.box->proxyResolved;trackerHostNotFound=r.box->trackerHostNotFound;kind=r.box->kind;generation=r.box->generation;proposedRoute=r.box->proposedRoute;realm=r.box->realm;r.box->approved=true;}done=r.box->done;unknown=r.box->unknown;hasBody=r.box->hasBody;if(done){body=r.box->body;observedNanos=r.box->observedNanos;observedWall=r.box->observedWallMillis;}}
+  Proposal kind=Proposal::None;std::uint64_t generation=0;std::int64_t observedNanos=0,observedWall=0,observedSdkNanos=0;LibraryHttpRoute proposedRoute;
+  {std::lock_guard lock(r.box->mutex);if(r.box->proposal&&!r.box->approved){proposal=r.box->resolved;proxyProposal=r.box->proxyResolved;trackerHostNotFound=r.box->trackerHostNotFound;kind=r.box->kind;generation=r.box->generation;proposedRoute=r.box->proposedRoute;realm=r.box->realm;r.box->approved=true;}done=r.box->done;unknown=r.box->unknown;hasBody=r.box->hasBody;if(done){body=r.box->body;observedNanos=r.box->observedNanos;observedWall=r.box->observedWallMillis;observedSdkNanos=r.box->observedSdkNanos;}}
   if((kind!=Proposal::None||done)&&!authorise(r.request)){cancel();return std::optional<Result>{};}
   if(kind!=Proposal::None&&!done){
     const auto checked=libraryHttpRedirectRoute(r.route,proposedRoute.scrape.toEncoded(),std::span<const std::byte,20>{r.request.hash.bytes().data(),20});
@@ -363,9 +367,10 @@ std::expected<std::optional<LibraryHttpTracker::Result>,storage::Error> LibraryH
   if(!done){if(now-r.started>=60000){close();}return std::optional<Result>{};}
   if(observedNanos<=0||observedWall<0){cancel();return std::optional<Result>{};}
   core::QueueTrackerTerminal terminal;terminal.observedMillis=observedNanos/1000000;terminal.observedWallMillis=observedWall;terminal.requestStartedWallMillis=r.wall;
-  if(hasBody){terminal=http_tracker_wire::scrape(body.toStdString(),std::span<const std::byte,20>{r.request.hash.bytes().data(),20},terminal.observedMillis,observedWall,r.wall,r.singleOnly,impl_->fuzz);}
+  std::optional<std::string> failureReason;
+  if(hasBody){terminal=http_tracker_wire::scrape(body.toStdString(),std::span<const std::byte,20>{r.request.hash.bytes().data(),20},terminal.observedMillis,observedWall,r.wall,r.singleOnly,impl_->fuzz,&failureReason);}
   else{terminal.definitiveFailure=!unknown;}
-  Result result{r.request,terminal,observedNanos};cancel();return std::optional<Result>{std::move(result)};
+  Result result{r.request,terminal,observedNanos,observedSdkNanos,std::move(failureReason)};cancel();return std::optional<Result>{std::move(result)};
 }
 void LibraryHttpTracker::cancel()noexcept{
   if(!impl_||!impl_->round){return;}const auto box=impl_->round->box;box->cancelled=true;

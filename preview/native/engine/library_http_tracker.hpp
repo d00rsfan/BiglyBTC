@@ -41,12 +41,20 @@ std::optional<QHostAddress> libraryHttpProxyTarget(const LibraryHttpRoute&,const
 std::optional<std::int64_t> libraryHttpAnnounceScrapeDeadline(const core::QueueTrackerTerminal&);
 // Original successful scrape interval, shared by HTTP and the regular UDP owner.
 std::optional<std::int64_t> libraryTrackerScrapeDelay(std::int32_t seeds);
+enum class TrackerRemovalOutcomeOrder { Older, Uncertain, Current };
+inline TrackerRemovalOutcomeOrder trackerRemovalOutcomeOrder(std::int64_t observedNanos,
+    std::int64_t previousNanos,std::int64_t collectionNanos)noexcept {
+  using Order=TrackerRemovalOutcomeOrder;
+  if(observedNanos<=0||observedNanos>collectionNanos||observedNanos==previousNanos){return Order::Uncertain;}
+  return observedNanos<previousNanos?Order::Older:Order::Current;
+}
 namespace http_tracker_wire {
 std::optional<std::int64_t> announceDeadline(const core::QueueTrackerTerminal&,unsigned fuzzSeconds);
 using Body=services::http::Response;
 Body response(const QByteArray&,bool eof);
 core::QueueTrackerTerminal scrape(std::string_view,std::span<const std::byte,20>,
-    std::int64_t now,std::int64_t wall,std::int64_t started,bool singleOnly,unsigned fuzzSeconds);
+    std::int64_t now,std::int64_t wall,std::int64_t started,bool singleOnly,unsigned fuzzSeconds,
+    std::optional<std::string>* failureReason=nullptr);
 std::int64_t interval(std::int32_t minimum,std::int32_t seeds,unsigned fuzzSeconds) noexcept;
 }
 // Internal asynchronous resolver boundary. Completion must be delivered on the
@@ -64,8 +72,17 @@ public:
   struct Request {core::TorrentHash hash;std::string responseKey,scope,configuration;std::uint64_t nonce=0;
     bool regularAuthority=false; // Explicit producer role; network replies never choose this.
     bool publishedStopped=false;
+    std::uint64_t removalAdmission=0,removalOutcomeAtDispatch=0,removalGapAtDispatch=0;
+    std::int64_t removalDispatchedSdkNanos=0;
   };
-  struct Result {Request request;core::QueueTrackerTerminal terminal;std::int64_t observedNanos=0;};
+  struct Result {
+    Request request;
+    core::QueueTrackerTerminal terminal;
+    std::int64_t observedNanos=0;
+    std::int64_t observedSdkNanos=0;
+    // A present empty value represents an explicit reason with no bounded text.
+    std::optional<std::string> failureReason;
+  };
   using Authentication=std::function<std::expected<std::optional<QByteArray>,storage::Error>(
       const Request&,const LibraryHttpRoute&,const QByteArray& realm)>;
   explicit LibraryHttpTracker(LibraryHttpResolver resolver={});

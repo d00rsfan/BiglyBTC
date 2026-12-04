@@ -89,7 +89,8 @@ bool SessionBridge::prepareFileOperation(ui::FileOperationRequest request) {
 }
 std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileOperation(
     const ui::FileOperationSubmission& value, std::stop_token stop,bool requireMissingLowNoiseFile,
-    const std::function<void()>& revalidateTrackerRemoval) {
+    const std::function<void(bool beforeRetirement)>& revalidateTrackerRemoval,
+    const engine::TrackerAnnounceObservation* trackerRemovalReceipt) {
     const auto request=value.plan->request;auto result=std::make_shared<ui::FileOperationResultPacket>();result->request=request;
     try{
       if(!host_||host_->columnLayoutSession!=request.session||!host_->filePlan||!host_->filePlanPacket||!sameFilePlan(*host_->filePlanPacket,*value.plan)){throw Failure{{storage::ErrorCode::Conflict,"This file-operation plan was replaced; prepare it again"}};}
@@ -113,8 +114,8 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
       if(host_->fileRecoveryRequired||storage::hasPendingFileOperation(host_->lease)){throw Failure{{storage::ErrorCode::Conflict,"Interrupted file-operation files require explicit review"}};}
       host_->accepts(request.target);
       const auto stored=storageRequest(request,value.plan->deleteTorrentFile,value.plan->recyclePayload);
-      const auto prepareCurrent=[&]{
-        if(revalidateTrackerRemoval){revalidateTrackerRemoval();}
+      const auto prepareCurrent=[&](bool beforeRetirement){
+        if(revalidateTrackerRemoval){revalidateTrackerRemoval(beforeRetirement);}
         return take(requireMissingLowNoiseFile?host_->prepareObservedLowNoiseRemoval(stored.hash,stop)
             :storage::prepareFileOperation(host_->lease,stored,stop));
       };
@@ -123,7 +124,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
       take(storage::confirmFileOperation(*host_->filePlan,approved,value.deleteConfirmed,value.archiveConfirmed));
       // Revalidate user-visible scope before stopping anything. Ordinary rates,
       // counts and active-time updates do not change this approval digest.
-      auto before=prepareCurrent();
+      auto before=prepareCurrent(true);
       take(storage::confirmFileOperation(before,approved,value.deleteConfirmed,value.archiveConfirmed));
       host_->filePlan.reset();
       if(requireMissingLowNoiseFile&&!host_->libraryTargetDetached(stored.hash,true)){
@@ -152,8 +153,12 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
       for(const auto& row:library.items){if(row.saved.hash&&*row.saved.hash==stored.hash){force=row.saved.forceStart;queued=row.saved.startup==core::StartupState::Queued;}}
       for(const auto& pause:library.pauses){if(pause.hash==stored.hash){paused=true;}}
       const bool removal=request.operation==ui::FileOperation::RemoveKeepData||request.operation==ui::FileOperation::RemoveDeleteData;
-      if(removal&&!requireMissingLowNoiseFile){
-        auto& revision=host_->manualRevisions[stored.hash.hex()];if(revision==std::numeric_limits<std::uint64_t>::max()){throw Failure{{storage::ErrorCode::Conflict,"Manual action identity exhausted"}};}++revision;
+      auto* manualRevision=removal&&!requireMissingLowNoiseFile?&host_->manualRevisions[stored.hash.hex()]:nullptr;
+      if(manualRevision&&*manualRevision==std::numeric_limits<std::uint64_t>::max()){
+        throw Failure{{storage::ErrorCode::Conflict,"Manual action identity exhausted"}};
+      }
+      if(manualRevision&&!trackerRemovalReceipt){
+        ++*manualRevision;
         host_->schedulerPaused.erase(stored.hash.hex());if(host_->scheduler){take(host_->scheduler->revokeForManual(host_->lease,stored.hash));}
       }
       const bool deleting = request.operation == ui::FileOperation::RemoveKeepData
@@ -180,7 +185,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
           offset=*next;
         }while(accepted);
       };
-      if(deleting&&!requireMissingLowNoiseFile){publishDeleting(nullptr);}
+      if(deleting&&!requireMissingLowNoiseFile&&!trackerRemovalReceipt){publishDeleting(nullptr);}
       const bool relocate = request.operation == ui::FileOperation::Relocate && host_->normalNetwork;
       // Use the held original facts and actual current admission counters.
       const bool observed = relocate && stored.hash.bytes().size() == 20;
@@ -201,7 +206,24 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
         if (host_->tickConstraintTags(stop)) { publishManualTags(); }
       }
       if(host_->engine&&!requireMissingLowNoiseFile){
-        take(host_->engine->stopManaged(stored.hash));const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds{6};
+        if(revalidateTrackerRemoval){revalidateTrackerRemoval(true);}
+        if(trackerRemovalReceipt&&trackerRemovalReceipt->hash!=stored.hash){
+          throw Failure{{storage::ErrorCode::Conflict,"The tracker removal target changed"}};
+        }
+        if(trackerRemovalReceipt){
+          const auto stopped=host_->engine->stopManagedForTrackerRemoval(*trackerRemovalReceipt);
+          // The final check can collect other torrents' replies even if this
+          // receipt was superseded. Transfer the batch before leaving the turn.
+          stepUnauthorisedTrackerRemoval(host_->engine->takeTrackerAnnounces(),stop,/*queueOnly=*/true);
+          take(stopped);
+          // The stop request only starts retirement. The managed tag subject
+          // remains retained until the owner processes flush and removal.
+          if(manualRevision){++*manualRevision;}
+          if(deleting){publishDeleting(nullptr);}
+        }else{
+          take(host_->engine->stopManaged(stored.hash));
+        }
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds{6};
         for(;;){
           checkpoint(stop);const auto rows=host_->engine->managedDownloads();const auto found=std::ranges::find(rows,stored.hash,&engine::ManagedDownloadStatus::hash);
           if(found==rows.end()){break;}if(found->failure){throw Failure{*found->failure};}
@@ -237,7 +259,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
         if(requireMissingLowNoiseFile&&!host_->libraryTargetDetached(stored.hash,true)){
           throw Failure{{storage::ErrorCode::Busy,"Low-noise removal is waiting for the torrent owner to detach"}};
         }
-        auto current=prepareCurrent();auto confirmed=take(storage::confirmFileOperation(current,approved,value.deleteConfirmed,value.archiveConfirmed));
+        auto current=prepareCurrent(false);auto confirmed=take(storage::confirmFileOperation(current,approved,value.deleteConfirmed,value.archiveConfirmed));
         if(deleting&&requireMissingLowNoiseFile){
           take(current.onMissingLowNoiseRemovalAccepted([&](const auto& accepted){
             access.outside([&]{publishDeleting(&accepted);});
@@ -304,7 +326,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
         host_->missingLowNoiseCandidates.erase(stored.hash.hex());
         host_->missingLowNoiseRetry.erase(stored.hash.hex());
       }
-      if(requireMissingLowNoiseFile){
+      if(requireMissingLowNoiseFile||trackerRemovalReceipt){
         const auto noteCleanupFailure=[&](const storage::Error& error){
           if(!result->failure.isEmpty()){result->failure+=QStringLiteral("\n");}
           result->failure+=tr("Torrent removed. Cleanup needs attention. %1").arg(text(error.message));
@@ -314,7 +336,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
           const auto cleared=host_->scheduler->revokeForManual(host_->lease,stored.hash);
           if(!cleared){noteCleanupFailure(cleared.error());}
         }
-        if(host_->engine){
+        if(requireMissingLowNoiseFile&&host_->engine){
           const auto released=host_->engine->forgetManaged(stored.hash,true);
           if(!released){noteCleanupFailure(released.error());}
         }
@@ -486,6 +508,7 @@ void SessionBridge::stepUnauthorisedTrackerRemoval(engine::TrackerAnnounceObserv
     const auto found=std::ranges::find(admissions,receipt.hash,&engine::ManagedDownloadStatus::hash);
     if(found==admissions.end()||found->admission!=receipt.admission||!found->retained||found->failure
         ||found->phase==engine::ManagedPhase::Stopping||found->phase==engine::ManagedPhase::Stopped
+        ||!owner.engine->trackerRemovalObservationCurrent(receipt)
         ||owner.route(receipt.hash,/*requireExactPublic=*/true)!=Host::Route::Public){return nullptr;}
     const auto row=std::ranges::find_if(inventory->items,[&](const auto& item){return item.saved.hash&&*item.saved.hash==receipt.hash;});
     return row!=inventory->items.end()&&row->saved.persistent?&*found:nullptr;
@@ -550,16 +573,17 @@ void SessionBridge::stepUnauthorisedTrackerRemoval(engine::TrackerAnnounceObserv
       const auto plan=filePlanPacket(request,prepared.preview());
       const auto clear=qScopeGuard([&]{owner.filePlan.reset();owner.filePlanPacket.reset();});
       owner.filePlan.emplace(std::move(prepared));owner.filePlanPacket=plan;
-      const auto revalidate=[&]{
+      const auto revalidate=[&](bool beforeRetirement){
         const auto current=storage::ConfigFile::load(owner.lease,"biglybt.config");
         if(!current||current->recoverySource()!=storage::RecoverySource::Primary
             ||!storage::missingLowNoiseRemovalModeAtOpen(owner.lease,stop).value_or(false)
             ||actionFor(current->document(),receipt.trackerMessage,complete)!=Action::KeepData
+            ||(beforeRetirement&&!owner.engine->trackerRemovalObservationCurrent(receipt))
             ||owner.route(receipt.hash,/*requireExactPublic=*/true)!=Host::Route::Public){
           throw Failure{{storage::ErrorCode::Conflict,"Tracker removal settings or saved route changed"}};
         }
       };
-      const auto result=applyPreparedFileOperation({plan,false,false},stop,false,revalidate);
+      const auto result=applyPreparedFileOperation({plan,false,false},stop,false,revalidate,&receipt);
       notice=result->failure;
       removed=result->completed;
       if(removed&&notice.isEmpty()){notice=tr("The tracker reported that a torrent was unauthorised. The torrent was removed.");}

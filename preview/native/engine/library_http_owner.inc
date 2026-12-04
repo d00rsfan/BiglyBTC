@@ -209,8 +209,24 @@ void refreshActiveUdpTrackerCounts(){
   }
 }
 std::uint64_t libraryHttpNonce=0;
-void cancelLibraryHttp(const core::TorrentHash* hash=nullptr) noexcept {
-  if(const auto* request=libraryHttp.active();request&&(!hash||request->hash==*hash)){
+struct TrackerRemovalScrape {
+  detail::LibraryHttpTracker::Request request;
+  std::string reason;
+  bool completedAtReceipt=false;
+};
+std::optional<TrackerRemovalScrape> trackerRemovalScrape;
+void cancelLibraryHttp(const core::TorrentHash* hash=nullptr,bool onlyMainline=false) noexcept {
+  const auto matches=[&](const detail::LibraryHttpTracker::Request& request){
+    return (!hash||request.hash==*hash)&&(!onlyMainline||!request.regularAuthority);
+  };
+  if(trackerRemovalScrape&&matches(trackerRemovalScrape->request)){trackerRemovalScrape.reset();}
+  for(auto& [key,value]:managed){
+    (void)key;
+    if(value->trackerRemovalHttpRequest&&matches(*value->trackerRemovalHttpRequest)){
+      value->trackerRemovalHttpRequest.reset();
+    }
+  }
+  if(const auto* request=libraryHttp.active();request&&matches(*request)){
     finishDormantTracker(request->hash,{DormantTransport::Http,request->nonce});
     const auto row=trackerResponses.find(request->responseKey);if(row!=trackerResponses.end()){row->second->cancelRequest();}libraryHttp.cancel();
   }
@@ -223,11 +239,50 @@ bool libraryHttpAuthorise(const detail::LibraryHttpTracker::Request& request) no
     auto fresh=request.regularAuthority?regularHttpTargets(nullptr,true,&request.hash):readCurrentMainlineScrapeTargets(*mainlineLease,{},true,nullptr,SavedTrackerPurpose::MainlineBackup,&request.hash);if(!fresh){return false;}
     const auto row=std::ranges::find(*fresh,request.hash,&SavedMainlineScrapeTarget::hash);
     const auto target=row==fresh->end()?std::nullopt:selectConfiguredMainlineTracker(*row,request.responseKey);
-    if(!target||target->publishedStopped!=request.publishedStopped||!libraryHttpAdmissionCurrent(*target)||target->scope!=request.scope){return false;}
+    if(!target||target->publishedStopped!=request.publishedStopped||!libraryHttpAdmissionCurrent(*target)||target->scope!=request.scope
+        ||(request.removalAdmission&&(target->admission!=request.removalAdmission||!target->configuredTrackers.empty()))){return false;}
     const auto route=detail::libraryHttpRoute(networkBinding->effective,target->configuredTracker);
     const auto config=detail::libraryHttpConfiguration(*mainlineLease,route&&route->scrape.scheme()=="https",nullptr,&networkBinding->effective);
     return route&&config&&detail::libraryHttpRouteScope(*route,config->scope)==request.configuration;
   }catch(...){return false;}
+}
+Managed* currentTrackerRemovalScrape(const detail::LibraryHttpTracker::Request& request){
+  const auto found=managed.find(request.hash.hex());
+  if(found==managed.end()){return nullptr;}
+  auto& value=*found->second;
+  return value.status.admission==request.removalAdmission&&libraryHttpAuthorise(request)?&value:nullptr;
+}
+bool trackerRemovalScrapeUninterrupted(const Managed& value,const detail::LibraryHttpTracker::Request& request)const noexcept {
+  return trackerOutcomeGapSequence!=UINT64_MAX&&trackerOutcomeGapSequence==request.removalGapAtDispatch
+      &&value.trackerOutcomeSequence==request.removalOutcomeAtDispatch;
+}
+void publishTrackerRemovalScrape(){
+  if(auto pending=std::exchange(trackerRemovalScrape,std::nullopt)){
+    auto* value=currentTrackerRemovalScrape(pending->request);
+    if(value&&trackerRemovalScrapeUninterrupted(*value,pending->request)){
+      recordTrackerRemovalOutcome(*value,pending->reason,pending->completedAtReceipt,std::move(pending->request));
+    }
+  }
+}
+void observeTrackerRemovalScrape(detail::LibraryHttpTracker::Result& scrape,bool countResponseAccepted){
+  if(!scrape.request.removalAdmission||(!scrape.terminal.comparable&&!scrape.failureReason)){return;}
+  auto* value=currentTrackerRemovalScrape(scrape.request);
+  if(!value){return;}
+  using Order=detail::TrackerRemovalOutcomeOrder;
+  const auto collectedSdkNanos=std::chrono::duration_cast<std::chrono::nanoseconds>(lt::clock_type::now().time_since_epoch()).count();
+  const auto order=orderTrackerRemovalOutcome(*value,scrape.observedSdkNanos,collectedSdkNanos);
+  if(order==Order::Older){return;}
+  const bool canArm=order==Order::Current&&countResponseAccepted&&trackerRemovalScrapeUninterrupted(*value,scrape.request)
+      &&scrape.failureReason&&!scrape.failureReason->empty();
+  // A current explicit result clears cached removal even after an alert gap
+  // or a superseding statistics update. Only an uninterrupted refusal can arm it.
+  recordTrackerRemovalOutcome(*value,{});
+  if(canArm){
+    // Wait for a new SDK alert collection before publishing the refusal.
+    scrape.request.removalOutcomeAtDispatch=value->trackerOutcomeSequence;
+    trackerRemovalScrape.emplace(TrackerRemovalScrape{
+        std::move(scrape.request),std::move(*scrape.failureReason),trackerRemovalComplete(*value)});
+  }
 }
 std::expected<std::optional<QByteArray>,storage::Error> libraryHttpAuthenticate(
     const detail::LibraryHttpTracker::Request& request,const detail::LibraryHttpRoute& challenged,const QByteArray& realm){
@@ -256,13 +311,21 @@ void advanceLibraryHttp(Clock::time_point now){
       [&](const auto& request,const auto& route,const auto& realm){return libraryHttpAuthenticate(request,route,realm);});
   const auto response=trackerResponses.find(responseKey);
   if(!result){if(response!=trackerResponses.end()){response->second->cancelRequest();}finishDormantTracker(hash,request);libraryHttp.cancel();mainlineScrapeFailure=result.error();return;}
-  if(*result){std::int64_t stamp=0;if(response!=trackerResponses.end()){
-    const bool accepted=response->second->observeChronological((**result).terminal,(**result).observedNanos);
-    response->second->cancelRequest(); // This exact Qt operation settled even if a newer producer already won.
-    if(accepted&&((**result).terminal.comparable||(**result).terminal.definitiveFailure)){
-      observeLibraryHttpTime(responseKey,(**result).terminal,(**result).observedNanos);
-      stamp=dormantTrackerStamp((**result).terminal,(**result).observedNanos);
-    }}finishDormantTracker(hash,request,responseKey,stamp);}
+  if(*result){
+    auto& scrape=**result;
+    std::int64_t stamp=0;
+    bool accepted=false;
+    if(response!=trackerResponses.end()){
+      accepted=response->second->observeChronological(scrape.terminal,scrape.observedNanos);
+      response->second->cancelRequest(); // This exact Qt operation settled even if a newer producer already won.
+      if(accepted&&(scrape.terminal.comparable||scrape.terminal.definitiveFailure)){
+        observeLibraryHttpTime(responseKey,scrape.terminal,scrape.observedNanos);
+        stamp=dormantTrackerStamp(scrape.terminal,scrape.observedNanos);
+      }
+    }
+    observeTrackerRemovalScrape(scrape,accepted);
+    finishDormantTracker(hash,request,responseKey,stamp);
+  }
   else if(!libraryHttp.active()){if(response!=trackerResponses.end()){response->second->cancelRequest();}finishDormantTracker(hash,request);}
 }
 bool prepareLibraryHttp(SavedMainlineScrapeTarget& target,std::int64_t now,bool& pendingEligibility,bool regularPoll=false,bool dispatch=true,bool regularAuthority=false){
@@ -278,11 +341,23 @@ bool prepareLibraryHttp(SavedMainlineScrapeTarget& target,std::int64_t now,bool&
     if(trackerResponses.size()>=MaximumSavedTrackerResponses){return false;}
     found=trackerResponses.emplace(target.trackerResponseKey,std::make_shared<core::QueueOriginalTrackerResponse>()).first;
   }
-  if(dispatch&&!libraryHttp.active()&&!libraryUdp.active()&&(regularPoll?
+  // An accepted refusal needs the next SDK alert collection before another
+  // HTTP operation can produce a removal decision for a different admission.
+  if(dispatch&&!trackerRemovalScrape&&!libraryHttp.active()&&!libraryUdp.active()&&(regularPoll?
       found->second->regularPollDue(now,dormantTrackerActivation(target,regularAuthority)):found->second->regularDue(now))){
     if(libraryHttpNonce==UINT64_MAX){return false;}
     detail::LibraryHttpTracker::Request request{target.hash,target.trackerResponseKey,target.scope,configuration,
         ++libraryHttpNonce,regularAuthority,target.publishedStopped};
+    if(regularAuthority&&target.admission&&!target.publishedStopped&&target.configuredTrackers.empty()){
+      const auto owner=managed.find(target.hash.hex());
+      if(owner!=managed.end()&&owner->second->status.admission==target.admission){
+        request.removalAdmission=target.admission;
+        request.removalOutcomeAtDispatch=owner->second->trackerOutcomeSequence;
+        request.removalGapAtDispatch=trackerOutcomeGapSequence;
+        request.removalDispatchedSdkNanos=std::chrono::duration_cast<std::chrono::nanoseconds>(
+            lt::clock_type::now().time_since_epoch()).count();
+      }
+    }
     const auto wall=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const DormantRequest dormantRequest{DormantTransport::Http,request.nonce};
     if(dormantSeedDemand&&regularAuthority&&target.dormantPrivateSeed){

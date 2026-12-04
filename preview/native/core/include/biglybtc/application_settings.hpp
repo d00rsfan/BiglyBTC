@@ -195,7 +195,7 @@ inline constexpr std::array Catalog{
   boolean(PauseDownloadsDuringBackup,Backup,"br.backup.pause.downloads","Pause active downloads during backup",false,A::Live),
   boolean(RemoveUnauthorised,Queue,"Plugin..download.removerules.unauthorised",
       "Remove torrents rejected as unauthorised by their tracker",false,A::Live,
-      "Applies to tracker announce failure messages on supported Public torrents."),
+      "Applies to explicit HTTP tracker refusals on supported Public torrents."),
   boolean(RemoveUnauthorisedSeedingOnly,Queue,"Plugin..download.removerules.unauthorised.seedingonly",
       "Only remove completed torrents",true,A::Live),
   boolean(RemoveUnauthorisedData,Queue,"Plugin..download.removerules.unauthorised.data",

@@ -63,7 +63,7 @@
 
 class QTimer;
 
-namespace biglybtc::engine { struct ApplicationPeerObservation; struct TrackerAnnounceObservations; }
+namespace biglybtc::engine { struct ApplicationPeerObservation; struct TrackerAnnounceObservation; struct TrackerAnnounceObservations; }
 namespace biglybtc::media { struct MediaDeviceIdentity; struct FfmpegJob; }
 namespace biglybtc::search {class MetasearchHttpFetch; class MetasearchMetainfoFetch; class SavedMetasearchService; class SavedMetasearchResultHandle; struct SavedSubscriptionResultSelector; class RssHttpFetch; class SavedSubscriptionService; class SubscriptionMetainfoFetch; }
 namespace biglybtc::sharing {class SavedShareHandle;}
@@ -415,7 +415,8 @@ private:
   void applyTorrentOptions(const core::TorrentHash&, bool rates, std::array<int, 2> expected, std::array<int, 2> desired);
   std::shared_ptr<ui::FileOperationResultPacket> applyPreparedFileOperation(
       const ui::FileOperationSubmission&, std::stop_token,bool requireMissingLowNoiseFile=false,
-      const std::function<void()>& revalidateTrackerRemoval={});
+      const std::function<void(bool beforeRetirement)>& revalidateTrackerRemoval={},
+      const engine::TrackerAnnounceObservation* trackerRemovalReceipt=nullptr);
   std::expected<qint64, storage::Error> allocateLocalRpcIdentity(
       const ui::Target&, const std::string&, storage::RpcIdentityMember);
   void openLocalRpc(quint16 port, plugins::rpc::HttpCredentials, std::string originalPluginDirectory,

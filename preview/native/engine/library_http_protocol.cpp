@@ -134,7 +134,8 @@ Body response(const QByteArray& wire,bool eof){
 }
 
 core::QueueTrackerTerminal scrape(std::string_view encoded,std::span<const std::byte,20> hash,
-    std::int64_t now,std::int64_t wall,std::int64_t started,bool singleOnly,unsigned fuzz){
+    std::int64_t now,std::int64_t wall,std::int64_t started,bool singleOnly,unsigned fuzz,std::optional<std::string>* failureReason){
+  if(failureReason){failureReason->reset();}
   core::QueueTrackerTerminal out;out.observedMillis=now;out.observedWallMillis=wall;out.requestStartedWallMillis=started;
   auto doc=core::Document::parse(std::string(encoded),{128*1024,128*1024,8192,16});if(!doc||!unique(doc->root())||fuzz>179){return out;}
   const auto& root=doc->root();std::int32_t minimum=0;
@@ -148,6 +149,9 @@ core::QueueTrackerTerminal scrape(std::string_view encoded,std::span<const std::
     counts=&root;topLevel=true;const auto n=number(root,"interval",600000);if(!n){return out;}minimum=*n;
   }else if(const auto* failure=root.find("failure reason")){
     if(failure->type!=core::Node::Type::Bytes){return out;}out.definitiveFailure=true;
+    if(failureReason){
+      failureReason->emplace(failure->bytes.size()<=4096?failure->bytes:std::string_view{});
+    }
     out.regularDelayMillis=minimum==0?600000:std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(minimum)*1000u);return out;
   }else{out.definitiveFailure=true;out.regularDelayMillis=minimum==0?10800000:std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(minimum)*1000u);return out;}
   if(!counts||!unique(*counts)){return out;}

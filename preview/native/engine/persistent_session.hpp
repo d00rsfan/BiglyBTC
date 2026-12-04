@@ -109,6 +109,8 @@ struct TrackerAnnounceObservation {
   std::uint64_t admission;
   std::string trackerMessage;
   bool completed;
+  std::uint64_t outcomeSequence=0;
+  std::uint64_t httpRequestNonce=0;
 };
 struct TrackerAnnounceObservations {
   std::vector<TrackerAnnounceObservation> results;
@@ -388,6 +390,8 @@ public:
   // Owner thread only. Receipts come from the live tracker admission.
   void observeTrackerAnnounces(bool enabled) noexcept;
   TrackerAnnounceObservations takeTrackerAnnounces();
+  bool trackerRemovalObservationCurrent(const TrackerAnnounceObservation&) const noexcept;
+  std::expected<void, storage::Error> stopManagedForTrackerRemoval(const TrackerAnnounceObservation&);
   bool retainsSubscriptionIdentity(const storage::OriginalTorrentIdentity&) const;
   std::vector<storage::ProfileBackupTransferStatistics> backupTransferStatistics(std::stop_token stop={});
   std::expected<bool,storage::Error> pauseForProfileBackup();

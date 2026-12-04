@@ -97,7 +97,8 @@ void silenceMainlinePorts() noexcept {
   if(const auto* request=libraryUdp.active();!request||!request->regularAuthority){cancelLibraryUdp();}
   // An optional discovery failure does not revoke separately authenticated
   // Public+Tracker HTTP authority. Whole-owner retirement still joins both.
-  if(const auto* request=libraryHttp.active();!request||!request->regularAuthority){cancelLibraryHttp();libraryHttp.close();}
+  cancelLibraryHttp(nullptr,/*onlyMainline=*/true);
+  if(!libraryHttp.active()){libraryHttp.close();}
   for(auto& [key,value]:managed){(void)key;if(value->mainlinePort){value->mainlinePort->advertised.store(0,std::memory_order_release);}}
   for(auto& [key,value]:magnets){(void)key;if(value->mainlinePort){value->mainlinePort->advertised.store(0,std::memory_order_release);}}
 }
@@ -534,7 +535,10 @@ void advanceRegularTrackers(Clock::time_point now)noexcept {
         });
       }
     }
-    if(const auto* request=libraryHttp.active();request&&!libraryHttpAuthorise(*request)){cancelLibraryHttp();}
+    if(const auto* request=libraryHttp.active();request&&!libraryHttpAuthorise(*request)){
+      const auto hash=request->hash;
+      cancelLibraryHttp(&hash);
+    }
     if(const auto* request=libraryUdp.active();request&&!libraryUdpAuthorise(*request)){cancelLibraryUdp();}
     std::erase_if(trackerSelectionSeeds,[&](const auto& row){return std::ranges::find(inventory,row.first)==inventory.end();});
     std::erase_if(regularTrackerSequences,[&](const auto& row){return std::ranges::none_of(managed,[&](const auto& item){return item.second->status.admission==row.first;});});
