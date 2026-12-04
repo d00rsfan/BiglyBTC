@@ -76,7 +76,10 @@ private slots:
     values->fields[static_cast<std::size_t>(core::SettingId::ProxyPassword)] = {core::SettingId::ProxyPassword, OptionsFieldState::Stored, std::string("secret-for-mask")};
     QVERIFY(h.dialog.setSnapshot(snapshot(h.loads.front(), 10, values)));
     auto* tree = h.dialog.findChild<QTreeWidget*>(QStringLiteral("options-sections")); QVERIFY(tree);
-    QCOMPARE(tree->topLevelItemCount(), 5); QCOMPARE(tree->topLevelItem(0)->text(0), QStringLiteral("Connection"));
+    QCOMPARE(tree->topLevelItemCount(), 6); QCOMPARE(tree->topLevelItem(0)->text(0), QStringLiteral("Connection"));
+    QCOMPARE(tree->findItems(QStringLiteral("RSS Publishing"), Qt::MatchExactly).size(), 1);
+    const auto* rssPort=h.line(core::SettingId::RssPublishingPort);
+    QVERIFY(rssPort); QCOMPARE(rssPort->text(), QStringLiteral("6905"));
     QCOMPARE(tree->topLevelItem(0)->childCount(), 2); QCOMPARE(tree->topLevelItem(0)->child(1)->text(0), QStringLiteral("Proxy"));
     QCOMPARE(h.line(core::SettingId::ProxyPassword)->echoMode(), QLineEdit::Password);
     const auto* unsupported = h.dialog.findChild<QLabel*>(QStringLiteral("options-field-state-%1").arg(static_cast<int>(core::SettingId::RenameIncomplete)));
@@ -130,9 +133,9 @@ private slots:
     QVERIFY(h.dialog.setSnapshot(snapshot(h.loads.front())));
     auto* tree = h.dialog.findChild<QTreeWidget*>(QStringLiteral("options-sections"));
     QVERIFY(tree);
-    auto* item = tree->topLevelItem(tree->topLevelItemCount() - 1);
-    QCOMPARE(item->text(0), QStringLiteral("Backup"));
-    tree->setCurrentItem(item);
+    const auto items = tree->findItems(QStringLiteral("Backup"), Qt::MatchExactly);
+    QCOMPARE(items.size(), 1);
+    tree->setCurrentItem(items.front());
     auto* folder = h.line(core::SettingId::AutomaticBackupDirectory);
     auto* browse = h.button("options-backup-browse");
     QVERIFY(folder && folder->isVisible() && folder->text().isEmpty());

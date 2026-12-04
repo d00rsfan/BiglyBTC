@@ -254,7 +254,8 @@ OptionsDialog::OptionsDialog(QWidget* parent) : QDialog(parent), impl_(std::make
   auto* pages = new QStackedWidget(this); pages->setObjectName(QStringLiteral("options-pages"));
   const std::array names{QStringLiteral("Connection"), QStringLiteral("Advanced"), QStringLiteral("Proxy"),
       QStringLiteral("Transfer"), QStringLiteral("Queue"), QStringLiteral("Files"),
-      QStringLiteral("Seeding"), QStringLiteral("First Priority"), QStringLiteral("Ignore"), QStringLiteral("Backup")};
+      QStringLiteral("Seeding"), QStringLiteral("First Priority"), QStringLiteral("Ignore"), QStringLiteral("Backup"),
+      tr("RSS Publishing")};
   std::array<QFormLayout*, names.size()> forms{}; QTreeWidgetItem* connection = nullptr; QTreeWidgetItem* queue = nullptr; QTreeWidgetItem* seeding = nullptr;
   for (std::size_t index = 0; index < names.size(); ++index) {
     auto* parent = index == 1 || index == 2 ? connection : index == 6 ? queue : index == 7 || index == 8 ? seeding : nullptr;
@@ -275,7 +276,7 @@ OptionsDialog::OptionsDialog(QWidget* parent) : QDialog(parent), impl_(std::make
   lastBackup->setObjectName(QStringLiteral("options-last-backup"));
   lastBackup->setTextFormat(Qt::PlainText);
   lastBackup->setWordWrap(true);
-  forms.back()->addRow(tr("Last backup attempt"), lastBackup);
+  forms[static_cast<std::size_t>(core::SettingsSection::Backup)]->addRow(tr("Last backup attempt"), lastBackup);
   impl_->lastBackup = lastBackup;
   for (const auto& field : core::applicationSettingsCatalog()) {
     auto* container = new QWidget(pages); auto* column = new QVBoxLayout(container); column->setContentsMargins(0, 2, 0, 6);

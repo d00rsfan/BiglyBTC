@@ -21,6 +21,8 @@ bool ordinarySavedTagGroup(const SavedDownloadTags&,std::optional<std::string_vi
 // Audited display-only TagBase attributes, with original persisted node types.
 // This never loads an image/file or enables any tag action/property.
 bool savedTagDisplayMetadata(std::string_view key,const Node& value)noexcept;
+// The local feed reads committed membership on request.
+bool savedTagRssProperty(std::string_view key,const Node& value)noexcept;
 // Known integer lifecycle configuration is data;active effects still need their owner.
 bool savedTagLifecycleProperty(std::string_view key,const Node& value)noexcept;
 // Exact bounded ASCII property list. Value-only; no event or effect authority.
@@ -64,6 +66,7 @@ std::expected<std::optional<SavedTagRgb>,SavedTagEditError> readSavedTagColour(c
 struct SavedTagSetColour { std::int32_t id; std::optional<SavedTagRgb> colour; };
 
 struct SavedTagVisibility { std::int32_t id; bool visible; };
+struct SavedTagSetRssEnabled { std::int32_t id; bool enabled; };
 struct SavedTagSetAssignmentAction {std::int32_t id;std::uint32_t action;bool enabled;};
 // Exact original setter no-op on effective saved value;positive SDK subset only.
 struct SavedTagSetRateLimit {std::int32_t id;bool upload;std::int32_t bytesPerSecond;};
@@ -101,7 +104,7 @@ struct SavedTagSetInternalTrackerSelection {
 std::expected<std::optional<std::vector<std::string>>,SavedTagEditError>
 readSavedInternalTrackerSelection(const SavedDownloadTags&,std::int32_t id);
 using SavedTagEdit = std::variant<SavedTagCreate, SavedTagRename, SavedTagRemove,
-    SavedTagVisibility, SavedTagAddMember, SavedTagRemoveMember, SavedTagSetConstraint, SavedTagSetGroup, SavedTagSetColour, SavedTagMemberBatch, SavedTagSetTrackerNames, SavedTagSetUntagged, SavedTagSetAssignmentAction, SavedTagSetRateLimit, SavedTagRetireSubject, SavedTagObserveSwarm, SavedTagSetInternalTrackerSelection>;
+    SavedTagVisibility, SavedTagAddMember, SavedTagRemoveMember, SavedTagSetConstraint, SavedTagSetGroup, SavedTagSetColour, SavedTagMemberBatch, SavedTagSetTrackerNames, SavedTagSetUntagged, SavedTagSetAssignmentAction, SavedTagSetRateLimit, SavedTagRetireSubject, SavedTagObserveSwarm, SavedTagSetInternalTrackerSelection, SavedTagSetRssEnabled>;
 struct SavedTagEditResult {
   SavedDownloadTags value;
   bool changed = false;

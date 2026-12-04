@@ -286,6 +286,42 @@ void SessionBridge::pollShareRescan(std::stop_token stop) {
 }
 void SessionBridge::pollPublications(std::stop_token stop){
  if(!host_){return;}if(host_->trackerService){const auto polled=host_->trackerService->poll(host_->lease,host_->columnLayoutSession);if(!polled){reportIdlePollFailure(host_->columnLayoutSession,text(polled.error().message));}}
+ const auto reportRssIssue=[&](QString detail){
+  if(host_->rssPublisherIssue==detail){return;}
+  host_->rssPublisherIssue=std::move(detail);
+  if(!host_->rssPublisherIssue.isEmpty()){reportIdlePollFailure(host_->columnLayoutSession,host_->rssPublisherIssue);}
+ };
+ if(host_->normalNetwork&&!host_->fileRecoveryRequired&&!host_->recoveryDrainStarted
+     &&storage::requireNoPendingSubscriptionAcquisition(host_->lease)&&!guardedLibraryRecovery(host_->lease)){
+  const auto settings=readLocalRssSettings(host_->lease);
+  if(!settings||!settings->enabled){
+   host_->localRss.reset();
+   host_->rssFailedPort=0;
+   reportRssIssue(settings?QString{}:text(settings.error().message));
+  }else{
+   if(!host_->localRss||host_->localRss->port()!=settings->port){
+    host_->localRss.reset();
+    const auto now=std::chrono::steady_clock::now();
+    if(host_->rssFailedPort!=settings->port||host_->rssBindRetryAt<=now){
+     auto publisher=std::make_unique<LocalRssPublisher>(host_->lease,host_->columnLayoutSession,[this]() -> auto& {return ensureSubscriptions();});
+     if(publisher->start(settings->port)){
+      host_->localRss=std::move(publisher);
+      host_->rssFailedPort=0;
+      reportRssIssue({});
+     }else{
+      host_->rssFailedPort=settings->port;
+      host_->rssBindRetryAt=now+std::chrono::seconds(5);
+      reportRssIssue(tr("Could not start the local RSS publisher on port %1").arg(settings->port));
+     }
+    }
+   }
+   if(host_->localRss){host_->localRss->poll(*settings,stop);}
+  }
+ }else{
+  host_->localRss.reset();
+  host_->rssFailedPort=0;
+  reportRssIssue({});
+ }
  // Background ownership is independent of retired GUI tokens; actual source
  // revocation still stops only the real admissions retained by this Host.
  for(auto it=host_->publishedShares.begin();it!=host_->publishedShares.end();){

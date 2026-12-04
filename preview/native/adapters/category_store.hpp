@@ -76,6 +76,8 @@ public:
   std::expected<CategorySnapshot,Error> reloadAfterCreation(std::string_view previous,std::string_view name);
   std::expected<CategoryCommit,Error> create(const CategorySnapshot&,std::string name,
       std::stop_token={},Deadline=Deadline::max());
+  std::expected<CategoryCommit,Error> setRssEnabled(const CategorySnapshot&,std::string name,bool enabled,
+      std::stop_token={},Deadline=Deadline::max());
   // One current-target slot. Fresh inventory/full-hash/state/cache preimages
   // are held privately; a UI scalar hash or old/foreign snapshot cannot apply.
   std::expected<CategoryTargetSnapshot,Error> readTarget(const CategorySnapshot&,
@@ -95,6 +97,8 @@ public:
       std::stop_token={},Deadline=Deadline::max(),CategoryDeletionObserver=nullptr);
   std::expected<void,Error> close();
 private:
+  std::expected<CategoryCommit,Error> editDefinition(const CategorySnapshot&,const core::SavedCategoryEdit&,
+      std::stop_token,Deadline);
   std::expected<CategoryCommit,Error> removeInternal(const CategorySnapshot&,std::string_view,bool,
       std::stop_token,Deadline,CategoryDeletionObserver);
   struct Impl;explicit CategoryStore(std::unique_ptr<Impl>);

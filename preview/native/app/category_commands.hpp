@@ -3,7 +3,7 @@
 #include "../ui/library_model.hpp"
 #include "biglybtc/saved_categories.hpp"
 namespace biglybtc::ui {
-enum class CategoryCommandKind {Reload,Create,Assign,Remove,ResumeRemove};
+enum class CategoryCommandKind {Reload,Create,Assign,Remove,ResumeRemove,SetRssEnabled};
 enum class CategoryCommandStatus {Loaded,Saved,Unchanged,Rejected,Cancelled};
 enum class CategoryReadState {Ready,Missing,Failed};
 struct CategoryCommand {
@@ -12,6 +12,7 @@ struct CategoryCommand {
   // Null for Assign means original setCategory(null), not an empty user name.
   std::optional<QString> name;
   Target target;
+  bool rssEnabled=false;
 };
 struct CategoryRecoveryInfo {
   enum class State {None,Resumable,Review};

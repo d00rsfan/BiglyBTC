@@ -73,6 +73,9 @@ std::optional<ManualTagEditorValues> manualTagEditorValues(ManualTagCommandPrese
       row.label=!tag.rawName?QObject::tr("(saved name missing)"):!validName?QObject::tr("(invalid saved name)"):row.name.isEmpty()?QObject::tr("(empty name)"):originalTagDisplayName(row.name);
       if(validName&&tag.nameMayRequireLocalization){if(row.label==row.name){row.label+=QObject::tr(" [localization key]");}row.detail=QObject::tr("Saved localization key: %1").arg(row.name);}
       row.editable=out.writable&&row.id&&tag.idKey==std::to_string(*row.id)&&validName&&!issues;
+      const auto* rss=config?config->find("rss.enable"):nullptr;
+      row.rssEnabled=tag.rssEnabled;
+      row.rssEditable=row.editable&&(!rss||core::savedTagRssProperty("rss.enable",*rss));
       if(record){const auto rates=core::readSavedTagRateLimits(*record);if(rates){row.rates=*rates;row.ratesEditable=row.editable;}}
       row.constraintEditable=row.editable;
       row.assignmentEditable=row.editable;row.assignmentFlags=record?core::tags::assignment::readSaved(*record,3).enabled:0;
@@ -163,6 +166,19 @@ ManualTagManagerDialog::ManualTagManagerDialog(quint64 session,QWidget* parent):
   auto* trackerRow=new QHBoxLayout;trackers_=new QLineEdit(this);trackers_->setObjectName(QStringLiteral("manual-tag-trackers"));trackers_->setMaxLength(65536);trackers_->setPlaceholderText(tr("Tracker hosts, e.g. example.test, tracker.example:80"));
   trackersSave_=new QPushButton(tr("Save tracker filters"),this);trackersSave_->setObjectName(QStringLiteral("manual-tag-trackers-save"));trackerRow->addWidget(trackers_);trackerRow->addWidget(trackersSave_);trackersSync_=new QPushButton(tr("Synchronise"),this);trackersSync_->setObjectName(QStringLiteral("manual-tag-trackers-sync"));trackersSync_->setToolTip(tr("Apply saved tracker filters to the current library."));trackerRow->addWidget(trackersSync_);layout->addLayout(trackerRow);
   auto* colourRow=new QHBoxLayout;colourLabel_=new QLabel(this);colourLabel_->setObjectName(QStringLiteral("manual-tag-colour-value"));colourChoose_=new QPushButton(tr("Choose colour…"),this);colourChoose_->setObjectName(QStringLiteral("manual-tag-colour-choose"));colourDefault_=new QPushButton(tr("Default colour"),this);colourDefault_->setObjectName(QStringLiteral("manual-tag-colour-default"));colourRow->addWidget(colourLabel_);colourRow->addStretch();colourRow->addWidget(colourChoose_);colourRow->addWidget(colourDefault_);layout->addLayout(colourRow);
+  rss_=new QCheckBox(tr("Publish local RSS feed"),this);
+  rss_->setObjectName(QStringLiteral("manual-tag-rss-enabled"));
+  layout->addWidget(rss_);
+  connect(rss_,&QCheckBox::clicked,this,[this](bool enabled){
+    const auto* row=selected();
+    if(!row||!row->id||!rss_->isEnabled()){return;}
+    ManualTagCommand command;
+    command.kind=ManualTagCommandKind::SetRssEnabled;
+    command.tagId=*row->id;
+    command.rssEnabled=enabled;
+    {const QSignalBlocker blocked(rss_);rss_->setChecked(row->rssEnabled);}
+    intent(std::move(command));
+  });
   layout->addWidget(new QLabel(tr("Automatic membership constraint"),this));
   constraintExpression_=new QPlainTextEdit(this);constraintExpression_->setObjectName(QStringLiteral("manual-tag-constraint-expression"));constraintExpression_->setMaximumHeight(90);layout->addWidget(constraintExpression_);
   constraintOptions_=new QLineEdit(this);constraintOptions_->setObjectName(QStringLiteral("manual-tag-constraint-options"));constraintOptions_->setMaxLength(4096);constraintOptions_->setPlaceholderText(tr("Options: am=0; add/remove, am=1; add, am=2; remove, am=3; new downloads"));layout->addWidget(constraintOptions_);
@@ -184,6 +200,7 @@ void ManualTagManagerDialog::updateButtons(){
   const bool name= !originalTrim(name_->text()).isEmpty()&&originalTrim(name_->text()).toUtf8().size()<=4096;
   const QPointer<ManualTagManagerDialog> guard(this);
   create_->setEnabled(edit&&name);if(!guard){return;}rename_->setEnabled(edit&&row&&row->editable&&name);if(!guard){return;}remove_->setEnabled(edit&&row&&row->editable);if(!guard){return;}visible_->setEnabled(edit&&row&&row->editable);if(!guard){return;}reload_->setEnabled(idle);if(!guard){return;}
+  rss_->setEnabled(edit&&row&&row->rssEditable);if(!guard){return;}
   const bool rates=edit&&row&&row->ratesEditable;speedLimits_->setEnabled(rates);if(!guard){return;}
   for(std::size_t i=0;i<2;++i){const auto direction=i==0?tr("Upload limit"):tr("Download limit");QString value;
     if(row&&row->rates){const auto bytes=i==0?row->rates->upload:row->rates->download;
@@ -209,6 +226,7 @@ void ManualTagManagerDialog::selectRow(){
   const std::array<quint32,7> ids{2,8,16,4,32768,64,128};
   for(std::size_t i=0;i<ids.size();++i){const QSignalBlocker blocker(assignmentItems_[i]);const auto* row=selected();assignmentItems_[i]->setChecked(row&&(row->assignmentFlags&ids[i]));}
   {const QSignalBlocker blocked(untagged_);const auto* value=selected();untagged_->setChecked(value&&value->untagged.value_or(false));}
+  {const QSignalBlocker blocked(rss_);const auto* value=selected();rss_->setChecked(value&&value->rssEnabled);}
   if(rendering_){return;}const auto* row=selected();const QSignalBlocker a(visible_),b(constraintExpression_),c(constraintOptions_),d(constraintEnabled_),e(name_),f(group_),g(trackers_);
   trackers_->setText(row?row->trackerNames.join(QStringLiteral(", ")):QString{});
   trackers_->setToolTip(row&&!row->trackersEditable?tr("Saved tracker filters are unavailable; existing values are retained."):tr("Comma, semicolon or space separates tracker hosts. Blank clears the filters."));

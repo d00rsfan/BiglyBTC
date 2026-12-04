@@ -49,7 +49,10 @@ SavedCategories categories(std::string_view input,const SavedCategoryLimits& lim
     SavedCategory row;row.sourceIndex=i;row.name=name->bytes;
     row.kind=name->bytes==SavedAllCategory?SavedCategoryKind::All:name->bytes==SavedUncategorized?SavedCategoryKind::Uncategorized:SavedCategoryKind::User;
     for(const auto key:{"maxup","maxdown"}){const auto* value=node.find(key);require(!value||value->type==Node::Type::Integer,SavedCategoryError::Record);if(value){(std::string_view(key)=="maxup"?row.rawMaxUpload:row.rawMaxDownload)=value->integer;}}
-    const auto* attrs=node.find("attr");require(!attrs||attrs->type==Node::Type::Dictionary,SavedCategoryError::Attributes);row.attributesPresent=attrs!=nullptr;result.categories.push_back(std::move(row));
+    const auto* attrs=node.find("attr");require(!attrs||attrs->type==Node::Type::Dictionary,SavedCategoryError::Attributes);row.attributesPresent=attrs!=nullptr;
+    const auto* rss=attrs?attrs->find("at_rss_gen"):nullptr;
+    row.rssEnabled=rss&&rss->type==Node::Type::Bytes&&rss->bytes=="true";
+    result.categories.push_back(std::move(row));
   }return result;
 }
 const SavedCategory* user(const SavedCategories& values,std::string_view name){const auto found=std::find_if(values.categories.begin(),values.categories.end(),[&](const auto& row){return row.kind==SavedCategoryKind::User&&row.name==name;});return found==values.categories.end()?nullptr:&*found;}
@@ -121,6 +124,27 @@ std::expected<std::optional<std::string>,SavedCategoryError> retireSavedCategory
 std::expected<SavedCategoryEditResult,SavedCategoryError> editSavedCategories(std::string_view input,const SavedCategoryEdit& edit,SavedCategoryLimits limits){
   try{
     limits=bounded(limits);auto before=categories(input,limits);SavedCategoryEditResult result{before,false,{},{}};
+    if(const auto* rss=std::get_if<SavedCategorySetRssEnabled>(&edit)){
+      const auto selected=std::ranges::find(before.categories,rss->name,&SavedCategory::name);
+      require(selected!=before.categories.end(),SavedCategoryError::MissingCategory);
+      const auto& source=*before.source;
+      const auto& saved=source.find("categories")->children;
+      const auto& record=saved[selected->sourceIndex];
+      const auto* attributes=record.find("attr");
+      const auto* original=attributes?attributes->find("at_rss_gen"):nullptr;
+      require(!original||(original->type==Node::Type::Bytes&&(original->bytes=="true"||original->bytes=="false")),SavedCategoryError::Attributes);
+      if(selected->rssEnabled==rss->enabled){return result;}
+      const auto flags=dictionary(source,attributes,{{"at_rss_gen",bytes(rss->enabled?"true":"false",limits)}},limits);
+      const auto replacement=dictionary(source,&record,{{"attr",flags}},limits);
+      std::string entries="l";
+      for(std::size_t i=0;i<saved.size();++i){
+        append(entries,i==selected->sourceIndex?replacement:raw(source,saved[i]),limits);
+      }
+      append(entries,"e",limits);
+      result.value=categories(dictionary(source,&source.root(),{{"categories",std::move(entries)}},limits),limits);
+      result.changed=true;
+      return result;
+    }
     std::optional<std::string> add,remove;
     std::visit([&](const auto& command){userName(command.name,limits);using Type=std::decay_t<decltype(command)>;const auto* existing=user(before,command.name);
       if constexpr(std::is_same_v<Type,SavedCategoryCreate>){if(!existing){add=command.name;result.createdName=command.name;}}

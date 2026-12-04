@@ -185,6 +185,8 @@ std::expected<SavedDownloadTags, SavedTagError> readSavedDownloadTags(std::strin
         else { issue(SavedTagIssueCode::Type, index); }
       }
       if (const auto* config = record.find("c")) {
+        const auto* rss = config->find("rss.enable");
+        tag.rssEnabled = rss && rss->type == Node::Type::Integer && rss->integer == 1;
         if (config->type != Node::Type::Dictionary) {
           tag.visibilityMalformed = true; issue(SavedTagIssueCode::Type, index);
         } else if (const auto* visible = config->find("vis")) {

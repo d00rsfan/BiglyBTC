@@ -10,6 +10,7 @@ struct SubscriptionSavedRow {
   SavedSubscriptionSelector selected;
   QString name;
   bool subscribed=false,enabled=true,autoDownload=false,anonymous=false;
+  bool searchTemplate=false;
   std::int64_t lastScan=0,lastNew=0,intervalOverride=0,maxResults=-1;
   std::int64_t intervalMinutes=0,defaultCheckMinutes=120,readCount=0,unreadCount=0;
   std::optional<SubscriptionValueError> issue;

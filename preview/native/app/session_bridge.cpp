@@ -51,6 +51,7 @@
 #include "media_content_server.hpp"
 #include "local_media_identity.hpp"
 #include "local_rpc_service.hpp"
+#include "local_rss_publisher.hpp"
 #include "rpc_identity_store.hpp"
 #include "rpc_listener_settings.hpp"
 #include "media_renderer_session.hpp"
@@ -1157,8 +1158,13 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
   std::unique_ptr<media::MediaContentServer> mediaServer;
   std::unique_ptr<MediaRendererSession> mediaRenderers;
   std::unique_ptr<LocalRpcService> localRpc;
+  std::unique_ptr<LocalRssPublisher> localRss;
+  QString rssPublisherIssue;
+  quint16 rssFailedPort=0;
+  std::chrono::steady_clock::time_point rssBindRetryAt{};
 
   void closeLocalServices() {
+    localRss.reset();
     localRpc.reset();
     closeMedia();
   }
@@ -2514,6 +2520,7 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
         pollSubscriptionAcquisition();
         const auto subscriptionReady=storage::requireNoPendingSubscriptionAcquisition(host_->lease);
         const bool fileRecovery=guardedLibraryRecovery(host_->lease);
+        if(!subscriptionReady||fileRecovery||host_->recoveryDrainStarted){host_->localRss.reset();}
         host_->pollSubscriptionSeeds(subscriptionReady.has_value()&&!fileRecovery&&!host_->recoveryDrainStarted);
         if (host_->subscriptionDiscovery) {
           pollSubscriptionDiscovery(subscriptionReady.has_value()&&!fileRecovery&&!host_->recoveryDrainStarted);
@@ -3893,7 +3900,7 @@ bool SessionBridge::manualTagCommand(ui::ManualTagCommand request) {
   switch(request.kind){
     case ui::ManualTagCommandKind::Reload:case ui::ManualTagCommandKind::Create:
     case ui::ManualTagCommandKind::Rename:case ui::ManualTagCommandKind::Remove:
-    case ui::ManualTagCommandKind::Visibility:case ui::ManualTagCommandKind::AddMember:
+    case ui::ManualTagCommandKind::Visibility:case ui::ManualTagCommandKind::SetRssEnabled:case ui::ManualTagCommandKind::AddMember:
     case ui::ManualTagCommandKind::RemoveMember:case ui::ManualTagCommandKind::SetConstraint:case ui::ManualTagCommandKind::SetGroup:case ui::ManualTagCommandKind::SetColour:case ui::ManualTagCommandKind::SetTrackers:case ui::ManualTagCommandKind::SetUntagged:case ui::ManualTagCommandKind::SyncTrackers:case ui::ManualTagCommandKind::SetAssignmentAction:case ui::ManualTagCommandKind::SetRateLimit:break;
     default:return false;
   }
@@ -3938,6 +3945,7 @@ bool SessionBridge::manualTagCommand(ui::ManualTagCommand request) {
           case ui::ManualTagCommandKind::Rename:edit=core::SavedTagRename{request.tagId,name.toStdString()};break;
           case ui::ManualTagCommandKind::Remove:break;
           case ui::ManualTagCommandKind::Visibility:edit=core::SavedTagVisibility{request.tagId,request.visible};break;
+          case ui::ManualTagCommandKind::SetRssEnabled:edit=core::SavedTagSetRssEnabled{request.tagId,request.rssEnabled};break;
           case ui::ManualTagCommandKind::SetGroup:{
             std::optional<std::string> group;
             if(request.group){const auto bytes=request.group->toUtf8();

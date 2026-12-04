@@ -236,6 +236,10 @@ bool savedTagDisplayMetadata(std::string_view key,const Node& value)noexcept{
   return key=="img.so"&&value.type==Node::Type::Integer;
 }
 
+bool savedTagRssProperty(std::string_view key,const Node& value)noexcept{
+  return key=="rss.enable"&&value.type==Node::Type::Integer&&(value.integer==0||value.integer==1);
+}
+
 bool savedTagLifecycleProperty(std::string_view key,const Node& value)noexcept{
   return value.type==Node::Type::Integer&&(key=="pp.2"||key=="pp.4"||key=="pp.8"||key=="pp.16"||key=="pp.64"||key=="pp.128"||key=="pp.32768");
 }
@@ -275,7 +279,7 @@ static bool membershipEffectsPolicy(const SavedDownloadTags& tags,const Node& re
       const auto rate=normalizeSavedTagRateLimit(value.integer);
       if(rate>=-1&&rate<2147483647){continue;}
     }
-    if(savedTagUnlimitedRateProperty(key,value)||savedTagDisplayMetadata(key,value)||savedTagByteTotals(key,value)
+    if(savedTagUnlimitedRateProperty(key,value)||savedTagDisplayMetadata(key,value)||savedTagRssProperty(key,value)||savedTagByteTotals(key,value)
         ||(key=="gr"&&value.type==Node::Type::Bytes)){continue;}
     if(key=="col.rgb"&&readSavedTagColour(record)){continue;}
     if((key=="vis"||key=="pp.enabled.constraint")&&value.type==Node::Type::Integer){continue;}
@@ -626,6 +630,13 @@ std::expected<SavedTagEditResult, SavedTagEditError> editSavedDownloadTags(
             require(!old || old->type == Node::Type::Integer, SavedTagEditError::MalformedConfiguration);
             if (!old || (old->integer == 1) != action.visible) {
               changes.emplace_back("c", dictionary(doc, config, {{"vis", integer(action.visible ? 1 : 0)}}, limits));
+            }
+          } else if constexpr (std::is_same_v<T, SavedTagSetRssEnabled>) {
+            const auto* config = configuration(*record);
+            const auto* old = config ? config->find("rss.enable") : nullptr;
+            require(!old || savedTagRssProperty("rss.enable",*old), SavedTagEditError::MalformedConfiguration);
+            if ((old && old->integer == 1) != action.enabled) {
+              changes.emplace_back("c", dictionary(doc, config, {{"rss.enable", integer(action.enabled ? 1 : 0)}}, limits));
             }
           } else if constexpr (std::is_same_v<T, SavedTagAddMember>) {
             changes = membership(doc, *record, *found, action.hash, true, action.addedTimeSeconds, limits);

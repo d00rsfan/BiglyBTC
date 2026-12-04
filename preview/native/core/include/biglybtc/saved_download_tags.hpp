@@ -36,6 +36,7 @@ struct SavedDownloadTag {
   // Missing or malformed input falls back to getVisibleDefault()==true.
   std::optional<std::int64_t> rawVisibility;
   bool visible = true, visibilityDefaulted = true, visibilityMalformed = false;
+  bool rssEnabled = false;
   bool membersPresent = false, membersMalformed = false;
   std::vector<SavedTagMember> members;
   std::vector<TorrentHash> uniqueHashes;

@@ -16,6 +16,7 @@ struct SavedCategory {
   // These are raw declarations, not current/applied limiter authority.
   std::optional<std::int64_t> rawMaxUpload,rawMaxDownload;
   bool attributesPresent=false;
+  bool rssEnabled=false;
 };
 struct SavedCategories {
   std::shared_ptr<const Document> source;
@@ -37,7 +38,8 @@ std::expected<std::optional<std::string>,SavedCategoryError> retireSavedCategory
     std::string_view tagConfig,std::int32_t originalUserCategoryId,SavedCategoryLimits={});
 struct SavedCategoryCreate {std::string name;};
 struct SavedCategoryDelete {std::string name;};
-using SavedCategoryEdit=std::variant<SavedCategoryCreate,SavedCategoryDelete>;
+struct SavedCategorySetRssEnabled {std::string name;bool enabled;};
+using SavedCategoryEdit=std::variant<SavedCategoryCreate,SavedCategoryDelete,SavedCategorySetRssEnabled>;
 // Value-only deletion work description. categoriesBefore is an owning raw
 // preimage, NOT a file/lease capability or proof of inventory completeness.
 struct SavedCategoryRemovalIntent {

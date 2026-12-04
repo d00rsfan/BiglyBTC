@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "category_editor.hpp"
+#include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QHeaderView>
 #include <QHBoxLayout>
@@ -35,6 +36,19 @@ CategoryManagerDialog::CategoryManagerDialog(quint64 session,QWidget* parent):QD
   table_=new QTableWidget(0,2,this);table_->setObjectName(QStringLiteral("category-table"));table_->setHorizontalHeaderLabels({tr("Name"),tr("Type")});table_->setSelectionBehavior(QAbstractItemView::SelectRows);table_->setSelectionMode(QAbstractItemView::SingleSelection);table_->setEditTriggers(QAbstractItemView::NoEditTriggers);table_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);table_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);layout->addWidget(table_);
   name_=new QLineEdit(this);name_->setObjectName(QStringLiteral("category-name"));name_->setMaxLength(4096);name_->setPlaceholderText(tr("New category name"));layout->addWidget(name_);
   auto* row=new QHBoxLayout;create_=new QPushButton(tr("New"),this);remove_=new QPushButton(tr("Delete…"),this);reload_=new QPushButton(tr("Reload"),this);create_->setObjectName(QStringLiteral("category-new"));remove_->setObjectName(QStringLiteral("category-delete"));reload_->setObjectName(QStringLiteral("category-reload"));resume_=new QPushButton(tr("Resume deletion…"),this);resume_->setObjectName(QStringLiteral("category-resume-delete"));row->addWidget(create_);row->addWidget(remove_);row->addWidget(resume_);row->addStretch();row->addWidget(reload_);layout->addLayout(row);
+  rss_=new QCheckBox(tr("Publish local RSS feed"),this);
+  rss_->setObjectName(QStringLiteral("category-rss-enabled"));
+  layout->addWidget(rss_);
+  connect(rss_,&QCheckBox::clicked,this,[this](bool enabled){
+    const auto* category=selected();
+    if(!category||!rss_->isEnabled()){return;}
+    CategoryCommand command;
+    command.kind=CategoryCommandKind::SetRssEnabled;
+    command.name=QString::fromStdString(category->name);
+    command.rssEnabled=enabled;
+    {const QSignalBlocker blocked(rss_);rss_->setChecked(category->rssEnabled);}
+    intent(std::move(command));
+  });
   status_=new QLabel(tr("Load the saved categories before editing."),this);status_->setObjectName(QStringLiteral("category-status"));status_->setWordWrap(true);layout->addWidget(status_);
   auto* close=new QDialogButtonBox(QDialogButtonBox::Close,this);connect(close,&QDialogButtonBox::rejected,this,&QDialog::reject);layout->addWidget(close);
   connect(table_,&QTableWidget::itemSelectionChanged,this,[this]{updateButtons();});connect(name_,&QLineEdit::textChanged,this,[this]{updateButtons();});connect(create_,&QPushButton::clicked,this,&CategoryManagerDialog::create);connect(remove_,&QPushButton::clicked,this,&CategoryManagerDialog::remove);connect(resume_,&QPushButton::clicked,this,&CategoryManagerDialog::resumeRemove);connect(reload_,&QPushButton::clicked,this,[this]{CategoryCommand command;command.kind=CategoryCommandKind::Reload;intent(std::move(command));});updateButtons();
@@ -44,6 +58,8 @@ void CategoryManagerDialog::updateButtons(){
   const bool idle=available_&&session_&&!pending_;const auto* value=selected();const QPointer<CategoryManagerDialog> guard(this);
   create_->setEnabled(idle&&writable_&&generation_&&name_->text().toUtf8().size()<=4096);if(!guard){return;}
   remove_->setEnabled(idle&&writable_&&generation_&&deletionSupported_&&value&&value->kind==core::SavedCategoryKind::User);if(!guard){return;}reload_->setEnabled(idle);if(!guard){return;}
+  {const QSignalBlocker blocked(rss_);rss_->setChecked(value&&value->rssEnabled);}
+  rss_->setEnabled(idle&&writable_&&generation_&&value&&!value->name.empty());if(!guard){return;}
   resume_->setVisible(recovery_.state!=CategoryRecoveryInfo::State::None);
   if(!guard){return;}
   resume_->setEnabled(idle&&generation_&&deletionSupported_&&recovery_.state==CategoryRecoveryInfo::State::Resumable);
@@ -55,7 +71,7 @@ void CategoryManagerDialog::setPresentation(CategoryCommandPresentation packet){
   const QSignalBlocker blocked(table_);table_->setRowCount(static_cast<int>(categories_->categories.size()));int select=-1;
   for(std::size_t i=0;i<categories_->categories.size();++i){const auto& value=categories_->categories[i];
     const auto label=value.kind==core::SavedCategoryKind::All?tr("All"):value.kind==core::SavedCategoryKind::Uncategorized?tr("Uncategorized"):value.name.empty()?tr("(empty name)"):QString::fromStdString(value.name);
-    table_->setItem(static_cast<int>(i),0,new QTableWidgetItem(label));table_->setItem(static_cast<int>(i),1,new QTableWidgetItem(value.kind==core::SavedCategoryKind::User?tr("User"):tr("Built in (read only)")));
+    table_->setItem(static_cast<int>(i),0,new QTableWidgetItem(label));table_->setItem(static_cast<int>(i),1,new QTableWidgetItem(value.kind==core::SavedCategoryKind::User?tr("User"):tr("Built in")));
     if(previous&&value.name==*previous){select=static_cast<int>(i);}}
   if(select<0&&!categories_->categories.empty()){select=0;}if(select>=0){table_->setCurrentCell(select,0);table_->selectRow(select);}
   if(recovery_.state==CategoryRecoveryInfo::State::Resumable){

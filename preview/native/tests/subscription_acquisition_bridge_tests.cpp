@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "session_bridge.hpp"
+#include "local_rss_publisher.hpp"
 #include "encoded_document.hpp"
 #include "magnet_intake.hpp"
 #include "torrent_intake.hpp"
@@ -20,9 +21,11 @@
 #include <QApplication>
 #include <QCryptographicHash>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFile>
 #include <QDir>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStringList>
@@ -31,8 +34,10 @@
 #include <map>
 #include <QDateTime>
 #include <QSignalSpy>
+#include <QTcpSocket>
 #include <QUdpSocket>
 #include <QUrl>
+#include <QXmlStreamReader>
 #include <QtTest>
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -183,6 +188,274 @@ int originalStateReturn(){
 class SubscriptionAcquisitionBridgeTests final:public QObject {
  Q_OBJECT
 private slots:
+ void emptyRssCategoryUsesAnEphemeralSocketAndHonorsRecovery(){
+  QTemporaryDir area;
+  QVERIFY(area.isValid());
+  auto lease=storage::ProfileLease::acquire(area.path().toStdString());
+  QVERIFY(lease);
+  const auto defaults=app::readLocalRssSettings(*lease);
+  QVERIFY(defaults&&!defaults->enabled);
+  QVERIFY(storage::ConfigFile::createMissing(*lease,"biglybt.config",
+      f::dictionary({{"Plugin.azintrss.Enable",f::integer(1)},
+          {"PluginInfo.azintrss.enabled",f::integer(0)}}).toStdString()));
+  const auto disabled=app::readLocalRssSettings(*lease);
+  QVERIFY(!disabled&&disabled.error().code==storage::ErrorCode::Unsupported);
+  const auto category=f::dictionary({{"name",w::b("__all__")},{"attr",f::dictionary({{"at_rss_gen",w::b("true")}})}});
+  QVERIFY(storage::ConfigFile::createMissing(*lease,"categories.config",f::dictionary({{"categories","l"+category+"e"}}).toStdString()));
+  app::LocalRssPublisher publisher(*lease,1,[]() -> search::SavedSubscriptionService& {
+    throw std::logic_error("Subscription history is unused in this fixture");
+  });
+  QVERIFY(publisher.start(0));
+  app::LocalRssSettings settings;
+  settings.enabled=true;
+  settings.port=publisher.port();
+  auto request=[&]{
+    QTcpSocket socket;
+    QObject::connect(&socket,&QTcpSocket::connected,&socket,[&]{
+      socket.write("GET /categories/__all__ HTTP/1.1\r\nHost: localhost:"+QByteArray::number(settings.port)+"\r\n\r\n");
+    });
+    QByteArray response;
+    QObject::connect(&socket,&QTcpSocket::readyRead,&socket,[&]{response+=socket.readAll();});
+    socket.connectToHost(QHostAddress::LocalHost,settings.port);
+    QElapsedTimer timer;
+    timer.start();
+    while(socket.state()!=QAbstractSocket::UnconnectedState&&timer.elapsed()<5000){
+      publisher.poll(settings,{});
+      QTest::qWait(5);
+    }
+    return response;
+  };
+  const auto empty=request();
+  QVERIFY2(empty.startsWith("HTTP/1.1 200 OK"),empty.constData());
+  QVERIFY(!empty.contains("<item>"));
+  QVERIFY(!QFile::exists(area.filePath("downloads.config")));
+  w::write(area.filePath("BiglyBTC.category-delete.config"),"de");
+  QVERIFY(request().startsWith("HTTP/1.1 503 Service Unavailable"));
+ }
+ void publishesCurrentProfileFeedsOnLoopback(){
+  w::Server origin;
+  f::Profile area(origin.url());
+  prepare(area,origin.url("/owned.torrent"),false,false,"Public");
+  const auto publicDownload=existingStopped(area,destination(area),0);
+  const auto privatePath=area.root.filePath("private-payload");
+  QVERIFY(QDir().mkpath(privatePath));
+  const auto privateDownload=existingStopped(area,privatePath,0,storage::TorrentIntakeNetwork::Public,metainfo(3));
+  constexpr auto PublicId="MZS473EPET5GAO4UBR3NYAG2TYTAT4ZC";
+  constexpr auto PrivateId="DRIH23RNXE2F7AJG4KHVFJ26UQSL5OP5";
+  QCOMPARE(publicDownload.hash.hex(),std::string("6665CFEC8F24FA603B940C76DC00DA9E2609F322"));
+  QCOMPARE(privateDownload.hash.hex(),std::string("1C507D6E2DB9345F8126E28F52A75EA424BEB9FD"));
+  const auto thumbnail=QByteArray::fromBase64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lZkAAAAASUVORK5CYII=");
+  auto publicState=core::Document::parse(bytes(publicDownload.statePath).toStdString());
+  QVERIFY(publicState&&publicState->replaceValue("azureus_properties",f::dictionary(
+      {{"Content",f::dictionary({{"Thumbnail",w::b(thumbnail)}})}}).toStdString()));
+  w::write(publicDownload.statePath,QByteArray::fromStdString(publicState->serialize()));
+  QTcpServer reservation;
+  QVERIFY(reservation.listen(QHostAddress::LocalHost,0));
+  auto port=reservation.serverPort();
+  const auto initialPort=port;
+  const auto path=area.path+"/biglybt.config";
+  {
+    auto lease=storage::ProfileLease::acquire(area.path.toStdString());
+    QVERIFY(lease);
+    auto settings=storage::ConfigFile::load(*lease,"biglybt.config");
+    QVERIFY(settings);
+    auto& document=settings->document();
+    QVERIFY(document.replaceValue("Plugin.azintrss.Enable","i1e"));
+    QVERIFY(document.replaceValue("Plugin.azintrss.Port",f::integer(port).toStdString()));
+    QVERIFY(document.replaceValue("subscriptions.config.rss_enable","i1e"));
+    QVERIFY(settings->save(*lease));
+    const auto category=f::dictionary({{"name",w::b("__all__")},{"attr",f::dictionary({{"at_rss_gen",w::b("true")}})}});
+    QVERIFY(storage::ConfigFile::createMissing(*lease,"categories.config",f::dictionary({{"categories","l"+category+"e"}}).toStdString()));
+    const auto tag=f::dictionary({{"n",w::b("Generated feed tag")},{"c",f::dictionary({{"rss.enable","i1e"}})},
+        {"o","l"+w::b(PublicId)+w::b(PrivateId)+"e"}});
+    QVERIFY(storage::ConfigFile::createMissing(*lease,"tag.config",f::dictionary({{"3",f::dictionary({{"7",tag}})}}).toStdString()));
+  }
+  reservation.close();
+  auto cachedResults=core::Document::parse(bytes(area.resultsPath).toStdString());
+  QVERIFY(cachedResults&&cachedResults->find("results"));
+  auto result=core::Document::parse(*core::encodeValue(cachedResults->find("results")->children.front()));
+  QVERIFY(result&&result->find("result_json"));
+  auto fields=QJsonDocument::fromJson(QByteArray::fromStdString(std::string(result->find("result_json")->bytes))).object();
+  fields["n"]=QStringLiteral("Ow\vned");
+  fields["dbl"]=QStringLiteral("");
+  QVERIFY(result->replaceValue("result_json",w::b(QJsonDocument(fields).toJson(QJsonDocument::Compact)).toStdString()));
+  QVERIFY(cachedResults->replaceValue("results","l"+result->serialize()+"e"));
+  w::write(area.resultsPath,QByteArray::fromStdString(cachedResults->serialize()));
+  auto subscriptions=core::Document::parse(area.configuration.toStdString());
+  auto unsubscribed=core::Document::parse(area.metadataRow.toStdString());
+  QVERIFY(subscriptions&&unsubscribed);
+  QVERIFY(unsubscribed->replaceValue("name",w::b("Unsubscribed fixture").toStdString()));
+  QVERIFY(unsubscribed->replaceValue("public_key",w::b("other generated key").toStdString()));
+  QVERIFY(unsubscribed->eraseValue("sin_details"));
+  QVERIFY(unsubscribed->replaceValue("subscribed","i0e"));
+  QVERIFY(subscriptions->replaceValue("subs","l"+area.metadataRow.toStdString()+unsubscribed->serialize()+"e"));
+  w::write(area.path+"/subscriptions.config",QByteArray::fromStdString(subscriptions->serialize()));
+  const auto results=bytes(area.resultsPath);
+  app::SessionBridge bridge;
+  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),closed(&bridge,&app::SessionBridge::sessionClosed);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+  const auto config=bytes(path);
+
+  auto request=[&](const QByteArray& target,const QByteArray& authority){
+    QTcpSocket socket;
+    QByteArray response;
+    QObject::connect(&socket,&QTcpSocket::connected,&socket,[&]{
+      socket.write("GET "+target+" HTTP/1.1\r\nHost: "+authority+"\r\nConnection: close\r\n\r\n");
+    });
+    QObject::connect(&socket,&QTcpSocket::readyRead,&socket,[&]{response+=socket.readAll();});
+    socket.connectToHost(QHostAddress::LocalHost,port);
+    QElapsedTimer deadline;
+    deadline.start();
+    while(socket.state()!=QAbstractSocket::UnconnectedState&&deadline.elapsed()<6000){QTest::qWait(10);}
+    return response;
+  };
+  auto authority="127.0.0.1:"+QByteArray::number(port);
+  QByteArray listing;
+  const auto ready=[&]{listing=request("/subscriptions",authority);return listing.startsWith("HTTP/1.1 200 OK");};
+  QTRY_VERIFY_WITH_TIMEOUT(ready(),7000);
+  QVERIFY(!listing.contains("Unsubscribed fixture"));
+  const QByteArray anchor="href=\"/subscriptions/";
+  const auto begin=listing.indexOf(anchor);
+  QVERIFY(begin>=0);
+  const QByteArray feed="/subscriptions/"+listing.mid(begin+anchor.size(),16);
+  QVERIFY(request(feed,"external.example").startsWith("HTTP/1.1 403 Forbidden"));
+  const auto response=request(feed,authority);
+  QVERIFY(response.startsWith("HTTP/1.1 200 OK"));
+  const auto boundary=response.indexOf("\r\n\r\n");
+  QVERIFY(boundary>0);
+  QXmlStreamReader xml(response.sliced(boundary+4));
+  bool item=false;
+  bool title=false;
+  bool link=false;
+  while(!xml.atEnd()){
+    xml.readNext();
+    if(xml.isStartElement()&&xml.name()==u"item"){item=true;}
+    if(item&&xml.isStartElement()&&xml.name()==u"title"){title=xml.readElementText()==u"Owned";}
+    if(item&&xml.isStartElement()&&xml.name()==u"link"){link=xml.readElementText().endsWith(u"/owned.torrent");}
+  }
+  QVERIFY(!xml.hasError()&&item&&title&&link);
+  const auto home=request("/",authority);
+  for(const auto* expected:{"/categories","/subscriptions","/tags"}){QVERIFY(home.contains(expected));}
+  for(const auto* target:{"/categories/__all__","/tags/3-7"}){
+    const auto feedResponse=request(target,authority);
+    QVERIFY2(feedResponse.startsWith("HTTP/1.1 200 OK"),feedResponse.constData());
+    QVERIFY(feedResponse.contains(QByteArray("magnet:?xt=urn:btih:")+PublicId));
+    QVERIFY(!feedResponse.contains(PrivateId));
+    QXmlStreamReader reader(feedResponse.sliced(feedResponse.indexOf("\r\n\r\n")+4));
+    bool localGuid=false;
+    while(!reader.atEnd()){
+      reader.readNext();
+      if(reader.isStartElement()&&reader.name()==u"guid"){
+        localGuid=reader.attributes().value(u"isPermaLink")==u"false";
+      }
+    }
+    QVERIFY(!reader.hasError()&&localGuid);
+  }
+  for(const auto& target:{feed,QByteArray("/categories/__all__"),QByteArray("/tags/3-7")}){
+    const auto jsonResponse=request(target+"?format=json",authority);
+    QVERIFY2(jsonResponse.startsWith("HTTP/1.1 200 OK"),jsonResponse.constData());
+    QVERIFY(jsonResponse.contains("Content-Type: application/json; charset=UTF-8"));
+    const auto data=jsonResponse.sliced(jsonResponse.indexOf("\r\n\r\n")+4);
+    const auto json=QJsonDocument::fromJson(data).object();
+    QCOMPARE(json.value("xml-converter").toString(),QStringLiteral("BiglyBT"));
+    const auto rss=json.value("rss").toObject();
+    QCOMPARE(rss.value("version").toDouble(),2.0);
+    const auto items=rss.value("channel").toObject().value("item");
+    QVERIFY(items.isArray());
+    QCOMPARE(items.toArray().size(),1);
+    const auto item=items.toArray().first().toObject();
+    if(target==feed){QCOMPARE(item.value("title").toString(),QStringLiteral("Owned"));}
+    else{
+      QCOMPARE(item.value("vuze:assethash").toString(),QString::fromLatin1(PublicId));
+      QVERIFY(!data.contains(PrivateId));
+    }
+  }
+  QVERIFY(request("/tags/3-999",authority).startsWith("HTTP/1.1 404 Not Found"));
+  const auto torrentPath=QByteArray("/tags/GetTorrent?hash=")+PublicId;
+  const auto imagePath=QByteArray("/tags/GetThumbnail?hash=")+PublicId;
+  const auto torrent=request(torrentPath,authority);
+  QVERIFY(torrent.startsWith("HTTP/1.1 200 OK")&&torrent.contains("Content-Type: application/x-bittorrent"));
+  auto exported=core::Document::parse(torrent.sliced(torrent.indexOf("\r\n\r\n")+4).toStdString());
+  QVERIFY(exported&&exported->find("info")&&!exported->find("azureus_properties")&&!exported->find("attributes"));
+  QCOMPARE(*core::encodeValue(*exported->find("info")),*core::encodeValue(*publicState->find("info")));
+  const auto image=request(imagePath,authority);
+  QVERIFY(image.startsWith("HTTP/1.1 200 OK")&&image.contains("Content-Type: image/png"));
+  QCOMPARE(image.sliced(image.indexOf("\r\n\r\n")+4),thumbnail);
+  QVERIFY(request(QByteArray("/tags/GetTorrent?hash=")+PrivateId,authority).startsWith("HTTP/1.1 404 Not Found"));
+  QCOMPARE(bytes(path),config);
+  QSignalSpy edits(&bridge,&app::SessionBridge::manualTagCommandFinished);
+  ui::ManualTagCommand edit;
+  edit.session=sessions.front().front().toULongLong();
+  edit.request=1;
+  QVERIFY(bridge.manualTagCommand(edit));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&edits.size()==1,10000);
+  const auto loaded=qvariant_cast<ui::ManualTagCommandPresentation>(edits.last().front());
+  QVERIFY(loaded&&loaded->status==ui::ManualTagCommandStatus::Loaded&&loaded->writable);
+  edit.request=2;
+  edit.generation=loaded->generation;
+  edit.kind=ui::ManualTagCommandKind::SetRssEnabled;
+  edit.tagId=7;
+  edit.rssEnabled=false;
+  QVERIFY(bridge.manualTagCommand(edit));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&edits.size()==2,10000);
+  const auto saved=qvariant_cast<ui::ManualTagCommandPresentation>(edits.last().front());
+  QVERIFY(saved&&saved->status==ui::ManualTagCommandStatus::Saved);
+  QVERIFY(request("/tags/3-7",authority).startsWith("HTTP/1.1 404 Not Found"));
+  QVERIFY(request(torrentPath,authority).startsWith("HTTP/1.1 404 Not Found"));
+  QVERIFY(request("/categories/__all__",authority).startsWith("HTTP/1.1 200 OK"));
+  QSignalSpy categoryEdits(&bridge,&app::SessionBridge::categoryCommandFinished);
+  ui::CategoryCommand categoryEdit;
+  categoryEdit.session=edit.session;
+  categoryEdit.request=1;
+  QVERIFY(bridge.categoryCommand(categoryEdit));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&categoryEdits.size()==1,10000);
+  const auto categoryLoaded=qvariant_cast<ui::CategoryCommandPresentation>(categoryEdits.last().front());
+  QVERIFY(categoryLoaded&&categoryLoaded->status==ui::CategoryCommandStatus::Loaded&&categoryLoaded->writable);
+  categoryEdit.request=2;
+  categoryEdit.generation=categoryLoaded->generation;
+  categoryEdit.kind=ui::CategoryCommandKind::SetRssEnabled;
+  categoryEdit.name=QStringLiteral("__all__");
+  categoryEdit.rssEnabled=false;
+  QVERIFY(bridge.categoryCommand(categoryEdit));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&categoryEdits.size()==2,10000);
+  const auto categorySaved=qvariant_cast<ui::CategoryCommandPresentation>(categoryEdits.last().front());
+  QVERIFY(categorySaved&&categorySaved->status==ui::CategoryCommandStatus::Saved);
+  QVERIFY(request("/categories/__all__",authority).startsWith("HTTP/1.1 404 Not Found"));
+  QVERIFY(request(feed,authority).startsWith("HTTP/1.1 200 OK"));
+  QCOMPARE(bytes(area.resultsPath),results);
+  QCOMPARE(origin.connections,0);
+
+  QSignalSpy options(&bridge,&app::SessionBridge::optionsReady),optionSaves(&bridge,&app::SessionBridge::optionsSaved);
+  QVERIFY(bridge.loadOptions({edit.session,1}));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&options.size()==1,10000);
+  const auto settings=qvariant_cast<ui::OptionsPresentation>(options.last().front());
+  QVERIFY(settings&&settings->snapshot);
+  QVERIFY(reservation.listen(QHostAddress::LocalHost,0));
+  const auto changedPort=reservation.serverPort();
+  QVERIFY(changedPort!=initialPort);
+  reservation.close();
+  QVERIFY(bridge.saveOptions({edit.session,1,settings->revision,{{core::SettingId::RssPublishingPort,std::int64_t(changedPort)}}}));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&optionSaves.size()==1,10000);
+  const auto changed=qvariant_cast<ui::OptionsSavePresentation>(optionSaves.last().front());
+  QVERIFY(changed&&changed->saved&&changed->snapshot&&!changed->restartRequired);
+  port=changedPort;
+  authority="127.0.0.1:"+QByteArray::number(port);
+  const auto rebinding=[&]{return request(feed,authority).startsWith("HTTP/1.1 200 OK");};
+  QTRY_VERIFY_WITH_TIMEOUT(rebinding(),7000);
+  QVERIFY(reservation.listen(QHostAddress::LocalHost,initialPort));
+  reservation.close();
+  QVERIFY(bridge.saveOptions({edit.session,1,changed->snapshot->revision,{{core::SettingId::RssPublishingEnabled,false}}}));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&optionSaves.size()==2,10000);
+  const auto stopped=qvariant_cast<ui::OptionsSavePresentation>(optionSaves.last().front());
+  QVERIFY(stopped&&stopped->saved&&!stopped->restartRequired);
+  QTRY_VERIFY_WITH_TIMEOUT(reservation.isListening()||reservation.listen(QHostAddress::LocalHost,changedPort),5000);
+  reservation.close();
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+  QVERIFY(request(feed,authority).isEmpty());
+  QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
+ }
  void actualNormalStoppedImportAssociatesAndReadsWithoutStarting(){
   w::Server server;server.body=metainfo();f::Profile area(server.url());prepare(area,server.url("/owned.torrent?literal=1"),false,true);const auto body=bytes(area.bodyPath),beforeConfig=bytes(area.path+"/subscriptions.config");const auto save=destination(area);std::atomic<int> made{0};app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made));ui::LibraryWindow window;wire(bridge,window);QSignalSpy notices(&bridge,&app::SessionBridge::messageReady);
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),closed(&bridge,&app::SessionBridge::sessionClosed);

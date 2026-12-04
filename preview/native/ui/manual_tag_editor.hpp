@@ -20,6 +20,7 @@ struct ManualTagEditorRow {
   std::optional<core::SavedTagRateLimits> rates;bool ratesEditable=false;
   std::optional<bool> untagged={};bool untaggedEditable=false;
   QStringList trackerNames={};bool trackersEditable=false;
+  bool rssEnabled=false,rssEditable=false;
 };
 struct ManualTagEditorValues {
   std::shared_ptr<const core::SavedDownloadTags> tags;
@@ -53,6 +54,7 @@ private:
   QPointer<QToolButton> assignments_;std::array<QPointer<QAction>,7> assignmentItems_;
   QPointer<QToolButton> speedLimits_;std::array<QPointer<QAction>,2> speedHeaders_,speedDisabled_;
   QPointer<QPushButton> create_,rename_,remove_,reload_;QPointer<QCheckBox> visible_;
+  QPointer<QCheckBox> rss_;
   QPointer<QPlainTextEdit> constraintExpression_;QPointer<QLineEdit> constraintOptions_;
   QPointer<QCheckBox> untagged_;QPointer<QPushButton> untaggedSave_,untaggedDefault_;
   QPointer<QLineEdit> trackers_;QPointer<QPushButton> trackersSave_,trackersSync_;

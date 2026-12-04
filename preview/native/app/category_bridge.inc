@@ -10,7 +10,8 @@ bool SessionBridge::categoryCommand(ui::CategoryCommand request){
       ||busy_||closingSession_||guiCategoryCommand_||request.target.hash.size()>64
       ||(request.name&&request.name->size()>4096)){return false;}
   switch(request.kind){case ui::CategoryCommandKind::Reload:case ui::CategoryCommandKind::Create:
-    case ui::CategoryCommandKind::Assign:case ui::CategoryCommandKind::Remove:case ui::CategoryCommandKind::ResumeRemove:break;default:return false;}
+    case ui::CategoryCommandKind::Assign:case ui::CategoryCommandKind::Remove:case ui::CategoryCommandKind::ResumeRemove:
+    case ui::CategoryCommandKind::SetRssEnabled:break;default:return false;}
   guiCategoryCommand_=request;const QPointer<SessionBridge> alive(this);
   const bool accepted=dispatch([this,request=std::move(request)](std::stop_token stop){
     auto packet=std::make_shared<ui::CategoryCommandPacket>();
@@ -65,6 +66,9 @@ bool SessionBridge::categoryCommand(ui::CategoryCommand request){
           }
           std::expected<storage::CategoryCommit,storage::Error> result=std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"Category command is unavailable"});
           if(request.kind==ui::CategoryCommandKind::Create){attempted=true;result=host.categoryStore->create(host.categorySnapshot,*name,stop);}
+          else if(request.kind==ui::CategoryCommandKind::SetRssEnabled){
+            attempted=true;result=host.categoryStore->setRssEnabled(host.categorySnapshot,*name,request.rssEnabled,stop);
+          }
           else{
             if(!categoryDeletionSupported(*host.categoryStore)){throw Failure{{storage::ErrorCode::Unsupported,"Category deletion requires the journal-enabled backend"}};}
             // Multi-file deletion is not a single-target source publication.
@@ -91,13 +95,14 @@ bool SessionBridge::categoryCommand(ui::CategoryCommand request){
           auto changed=take(std::move(result));
           host.acceptCategories(std::move(changed.snapshot),holder);committedStatus(changed.changed);
           const bool created=request.kind==ui::CategoryCommandKind::Create;
+          const bool definitionChanged=changed.changed&&(created||request.kind==ui::CategoryCommandKind::Remove);
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
-          if(changed.changed&&request.kind!=ui::CategoryCommandKind::ResumeRemove&&host.chats&&(!created||changed.createdName)){
+          if(definitionChanged&&host.chats&&(!created||changed.createdName)){
             host.chats->observeCategoryDefinitionChange(host.lease,before,host.categorySnapshot,
                 created ? *changed.createdName : *name,created);
           }
 #endif
-          if(changed.changed&&request.kind!=ui::CategoryCommandKind::ResumeRemove&&host.normalNetwork
+          if(definitionChanged&&host.normalNetwork
               &&host.constraintNormalReady&&host.tagManagerAtOpen&&host.tagManagerAtOpen->enabled()
               &&before.categories()&&host.categorySource&&(!created||changed.createdName)){
             try{

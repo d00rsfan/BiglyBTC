@@ -3,7 +3,7 @@
 #include "../app/category_commands.hpp"
 #include <QDialog>
 #include <QPointer>
-class QTableWidget;class QLineEdit;class QLabel;class QPushButton;
+class QTableWidget;class QLineEdit;class QLabel;class QPushButton;class QCheckBox;
 namespace biglybtc::ui {
 std::shared_ptr<const core::SavedCategories> categoryEditorValues(CategoryCommandPresentation);
 class CategoryManagerDialog final:public QDialog {
@@ -28,5 +28,6 @@ private:
   std::shared_ptr<const core::SavedCategories> categories_;
   QPointer<QTableWidget> table_;QPointer<QLineEdit> name_;QPointer<QLabel> status_;
   QPointer<QPushButton> create_,remove_,reload_,resume_;
+  QPointer<QCheckBox> rss_;
 };
 } // namespace biglybtc::ui
