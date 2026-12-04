@@ -26,7 +26,7 @@ search::SavedMetasearchService& SessionBridge::ensureMetasearch(){
     if(metasearchFetchFactory_){const auto actual=metasearchFetchFactory_;factory=[actual](const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,const search::SavedMetasearchSelector& selected,const std::string& query,std::stop_token receiver){return actual(lease,path,session,metasearchKey(selected),text(query),receiver);};}
     using Mode=search::MetasearchServiceMode;
     const auto mode=!host_->normalNetwork?Mode::ReadOnlyPreview:host_->i2pOptions?Mode::I2pOnly:Mode::Normal;
-    auto value=search::SavedMetasearchService::open(host_->lease,host_->profile,host_->columnLayoutSession,mode,std::move(factory));
+    auto value=search::SavedMetasearchService::open(host_->lease,host_->profile,host_->columnLayoutSession,mode,std::move(factory),host_->activeIgnoreTemporaryIPv6());
     if(!value){throw Failure{{storage::ErrorCode::Conflict,"Saved search service could not open"}};}host_->metasearch=std::move(*value);
   }
   return *host_->metasearch;
@@ -185,7 +185,7 @@ bool SessionBridge::metasearchDownload(ui::MetasearchDownloadCommand command){
       if(host_->i2pOptions&&!handle->description().i2pProxy){throw Failure{{storage::ErrorCode::Unsupported,"This search session requires an I2P result route"}};}
       const auto profile=std::filesystem::canonical(host_->profile);std::unique_ptr<search::MetasearchMetainfoFetch> fetch;
       if(metasearchMetainfoFactory_){fetch=metasearchMetainfoFactory_(host_->lease,profile,host_->columnLayoutSession,*handle,command.receiver->get_token());}
-      else{auto opened=search::MetasearchMetainfoFetch::openOneShot(host_->lease,profile,host_->columnLayoutSession,*handle,command.receiver->get_token());if(opened){fetch=std::move(*opened);}}
+      else{auto opened=search::MetasearchMetainfoFetch::openOneShot(host_->lease,profile,host_->columnLayoutSession,*handle,command.receiver->get_token(),host_->activeIgnoreTemporaryIPv6());if(opened){fetch=std::move(*opened);}}
       const auto view=fetch?fetch->observation():search::RssFetchObservation{};
       if(!fetch||!fetch->matchesHandle(host_->lease,profile,host_->columnLayoutSession,*handle,command.receiver->get_token())||view.phase!=search::RssFetchPhase::BeforeDNS||view.gets||view.resolverSubmissions||view.failure||command.receiver->stop_requested()||!handle->current(host_->lease,host_->columnLayoutSession)){
         if(fetch){fetch->requestCancel();fetch->close();}throw Failure{{storage::ErrorCode::Conflict,"The result owner does not match this query, source, profile and cancellation token"}};

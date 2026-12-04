@@ -15,6 +15,7 @@
 #include <QMenu>
 #include <QSlider>
 #include <QHeaderView>
+#include <QHelpEvent>
 #include <QLineEdit>
 #include <QSignalSpy>
 #include <QScrollBar>
@@ -62,6 +63,60 @@ private slots:
   QCOMPARE(cell(0,"as"),QStringLiteral("AS13335 Cloudflare, Inc."));
   QCOMPARE(cell(1,"CountryCode"),QStringLiteral("—"));
   QCOMPARE(cell(1,"as"),QStringLiteral("—"));
+ }
+ void countryTooltipsUseTheNameFromThePeerRow(){
+  ui::AllPeersPage page(10);
+  page.resize(800,360);
+  auto packet=std::make_shared<ui::PeerPacket>();
+  packet->session=10;packet->sequence=1;packet->available=true;packet->countryAvailable=true;
+  auto named=peer("named","A","192.0.2.1",100);
+  named.countryCode=QStringLiteral("TT");
+  named.countryName=QStringLiteral("Trinidad & Tobago");
+  auto codeOnly=peer("code-only","B","192.0.2.2",0);
+  codeOnly.countryCode=QStringLiteral("FR");
+  packet->rows={named,codeOnly};
+  page.setSnapshot(packet);
+  page.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&page));
+  auto* view=page.findChild<QTableView*>();
+  QVERIFY(view);
+  const auto* model=page.model();
+  const auto* proxy=qobject_cast<QSortFilterProxyModel*>(view->model());
+  QVERIFY(proxy);
+
+  const auto nameColumn=ui::AllPeersModel::columnFor(QStringLiteral("name"));
+  const auto fallback=model->index(1,nameColumn).data(Qt::ToolTipRole).toString();
+  QVERIFY(fallback.contains(QStringLiteral("192.0.2.2")));
+  for(const auto* id:{"CountryCode","CountryFlag"}){
+   const auto column=ui::AllPeersModel::columnFor(QLatin1String(id));
+   QCOMPARE(model->index(1,column).data(Qt::ToolTipRole).toString(),fallback);
+   const auto index=proxy->mapFromSource(model->index(0,column));
+   QVERIFY(index.isValid());
+   view->scrollTo(index);
+   QCoreApplication::processEvents();
+   const auto position=view->visualRect(index).center();
+   QCOMPARE(view->indexAt(position),index);
+   QHelpEvent hover(QEvent::ToolTip,position,view->viewport()->mapToGlobal(position));
+   QApplication::sendEvent(view->viewport(),&hover);
+   QTRY_VERIFY(QToolTip::isVisible());
+   const auto expected=QLatin1String(id)=="CountryFlag"
+       ? QStringLiteral("<qt>TT - Trinidad &amp; Tobago</qt>")
+       : QStringLiteral("<qt>Trinidad &amp; Tobago</qt>");
+   QCOMPARE(QToolTip::text(),expected);
+   QToolTip::hideText();
+   QTRY_VERIFY(!QToolTip::isVisible());
+  }
+
+  auto offline=std::make_shared<ui::PeerPacket>(*packet);
+  offline->sequence=2;offline->countryAvailable=false;
+  offline->rows[0].countryName.clear();
+  page.setSnapshot(offline);
+  for(const auto* id:{"CountryCode","CountryFlag"}){
+   const auto column=ui::AllPeersModel::columnFor(QLatin1String(id));
+   const auto tip=model->index(0,column).data(Qt::ToolTipRole).toString();
+   QVERIFY(tip.contains(QStringLiteral("Country database is unavailable")));
+   QVERIFY(!tip.contains(QStringLiteral("Trinidad")));
+  }
  }
  void peerRatioSortValueSaturatesBeforeIntegerConversion(){
   ui::AllPeersModel model;

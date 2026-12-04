@@ -13,7 +13,7 @@ class MetasearchMetainfoFetch final {
 public:
   static std::expected<std::unique_ptr<MetasearchMetainfoFetch>,RssFetchError> openOneShot(
       const storage::ProfileLease&,const std::filesystem::path&,std::uint64_t,
-      const SavedMetasearchResultHandle&,std::stop_token receiverStop={});
+      const SavedMetasearchResultHandle&,std::stop_token receiverStop={},std::optional<bool> activeIgnoreTemporaryIPv6={});
   ~MetasearchMetainfoFetch();
   MetasearchMetainfoFetch(const MetasearchMetainfoFetch&)=delete;
   std::expected<std::optional<MetasearchMetainfoCompletion>,RssFetchError> poll(

@@ -2687,7 +2687,16 @@ void SessionBridge::ready(ui::Presentation snapshot, QString message) {
   if (host_ && !host_->intakeDefaultLoaded) {
     host_->intakeDefaultLoaded = true;
     auto settings = storage::readApplicationSettings(host_->lease);
-    if (settings) { host_->intakeDefault = optionDefaultPath(*settings); }
+    if (settings) {
+      host_->intakeDefault = optionDefaultPath(*settings);
+      const auto privacy = std::ranges::find(settings->fields, core::SettingId::IgnoreTemporaryIPv6,
+          &storage::ApplicationSetting::id);
+      if (privacy != settings->fields.end() && privacy->value) {
+        if (const auto* enabled = std::get_if<bool>(&*privacy->value)) {
+          host_->initialIgnoreTemporaryIPv6 = *enabled;
+        }
+      }
+    }
   }
   if (host_) {
     const auto mainline=host_->mainlineNotice();

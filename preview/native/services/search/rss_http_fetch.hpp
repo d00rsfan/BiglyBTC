@@ -41,15 +41,18 @@ class RssHttpFetch final {
 public:
   static std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> openOneShot(
       const storage::ProfileLease&,const std::filesystem::path& profileDirectory,
-      std::uint64_t profileSession,SavedRssSelector,std::stop_token receiverStop={});
+      std::uint64_t profileSession,SavedRssSelector,std::stop_token receiverStop={},
+      std::optional<bool> activeIgnoreTemporaryIPv6={});
   // Reads the actual saved subscription identity itself. The common GET
   // description is never accepted as caller authority or a fabricated RSS row.
   static std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> openSubscriptionOneShot(
       const storage::ProfileLease&,const std::filesystem::path& profileDirectory,
-      std::uint64_t profileSession,SavedSubscriptionSelector,std::stop_token receiverStop={},bool allowMixedDefaults=false);
+      std::uint64_t profileSession,SavedSubscriptionSelector,std::stop_token receiverStop={},bool allowMixedDefaults=false,
+      std::optional<bool> activeIgnoreTemporaryIPv6={});
   static std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> openAutomaticSubscriptionOneShot(
       const storage::ProfileLease&,const std::filesystem::path& profileDirectory,
-      std::uint64_t profileSession,SavedSubscriptionSelector,std::stop_token receiverStop={},bool allowMixedDefaults=false);
+      std::uint64_t profileSession,SavedSubscriptionSelector,std::stop_token receiverStop={},bool allowMixedDefaults=false,
+      std::optional<bool> activeIgnoreTemporaryIPv6={});
   ~RssHttpFetch();
   RssHttpFetch(const RssHttpFetch&)=delete;
   std::expected<std::optional<RssFetchCompletion>,RssFetchError> poll(

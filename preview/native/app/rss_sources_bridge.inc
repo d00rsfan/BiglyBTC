@@ -80,7 +80,8 @@ bool SessionBridge::rssFetch(ui::RssFetchCommand command){
         std::unique_ptr<search::RssHttpFetch> provider;
         if(rssFetchFactory_){provider=rssFetchFactory_(host_->lease,profileDirectory,host_->columnLayoutSession,command.key.target,command.receiver->get_token());}
         else{auto opened=search::RssHttpFetch::openOneShot(host_->lease,profileDirectory,host_->columnLayoutSession,
-            {static_cast<std::size_t>(command.key.target.sourceIndex),command.key.target.id,command.key.target.uid.toStdString()},command.receiver->get_token());if(opened){provider=std::move(*opened);}}
+            {static_cast<std::size_t>(command.key.target.sourceIndex),command.key.target.id,command.key.target.uid.toStdString()},command.receiver->get_token(),
+            host_->activeIgnoreTemporaryIPv6());if(opened){provider=std::move(*opened);}}
         // Fresh factory returns an unapproved concrete owner. Recheck catalog
         // after construction, before any poll can approve its first DNS phase.
         // An injected concrete owner must also retain this exact source/token.

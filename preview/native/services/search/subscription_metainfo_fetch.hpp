@@ -22,11 +22,13 @@ public:
   static std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> openOneShot(
       const storage::ProfileLease&,const std::filesystem::path& canonicalProfile,
       std::uint64_t session,SavedSubscriptionSelector,std::string exactResultKey,
-      std::stop_token receiverStop={},bool allowMixedDefaults=false);
+      std::stop_token receiverStop={},bool allowMixedDefaults=false,
+      std::optional<bool> activeIgnoreTemporaryIPv6={});
   static std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> openAutomaticOneShot(
       const storage::ProfileLease&,const std::filesystem::path& canonicalProfile,
       std::uint64_t session,SavedSubscriptionSelector,std::string exactResultKey,
-      std::stop_token receiverStop={},bool allowMixedDefaults=false);
+      std::stop_token receiverStop={},bool allowMixedDefaults=false,
+      std::optional<bool> activeIgnoreTemporaryIPv6={});
   ~SubscriptionMetainfoFetch();
   SubscriptionMetainfoFetch(const SubscriptionMetainfoFetch&)=delete;
   std::expected<std::optional<SubscriptionMetainfoCompletion>,RssFetchError> poll(

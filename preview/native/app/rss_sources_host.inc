@@ -3,9 +3,13 @@
   quint64 rssCatalogGeneration=0,rssLastRequest=0;
   std::unique_ptr<search::RssHttpFetch> rssFetch;
   std::optional<ui::RssFetchCommand> rssCommand;
+  bool initialIgnoreTemporaryIPv6=engine::NetworkPolicy{}.ignoreTemporaryIPv6;
   void closeRssFetch(bool revokeReceiver=true)noexcept{
     if(revokeReceiver&&rssCommand&&rssCommand->receiver){rssCommand->receiver->request_stop();}
     if(rssFetch){rssFetch->requestCancel();rssFetch->close();rssFetch.reset();}rssCommand.reset();
+  }
+  bool activeIgnoreTemporaryIPv6()const noexcept{
+    return engine?networkPolicy.ignoreTemporaryIPv6:initialIgnoreTemporaryIPv6;
   }
   bool rssFetchAllowed()const{
     return normalNetwork&&!replacementReviewOnly&&!fileRecoveryRequired&&!recoveryDrainStarted

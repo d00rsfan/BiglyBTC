@@ -115,7 +115,7 @@ private slots:
   QVERIFY((**result).engine.rows.empty());QCOMPARE(providers,0);QCOMPARE(direct.connections,0);
   QVERIFY((*service)->close());
  }
- void precommitRevocationUsesActualSourceReceiverAndDestination_data(){QTest::addColumn<int>("mode");QTest::newRow("download-cancel")<<0;QTest::newRow("dispatch-cancel")<<1;QTest::newRow("query-replacement")<<2;QTest::newRow("actual-source-edit")<<3;QTest::newRow("stale-live-policy")<<4;QTest::newRow("other-session")<<5;QTest::newRow("symbolic-destination")<<6;QTest::newRow("detached-download-token")<<7;QTest::newRow("stale-tracker-peer-policy")<<8;}
+ void precommitRevocationUsesActualSourceReceiverAndDestination_data(){QTest::addColumn<int>("mode");QTest::newRow("download-cancel")<<0;QTest::newRow("dispatch-cancel")<<1;QTest::newRow("query-replacement")<<2;QTest::newRow("actual-source-edit")<<3;QTest::newRow("stale-live-policy")<<4;QTest::newRow("other-session")<<5;QTest::newRow("symbolic-destination")<<6;QTest::newRow("detached-download-token")<<7;QTest::newRow("stale-tracker-peer-policy")<<8;QTest::newRow("stale-ipv6-privacy-policy")<<9;}
  void precommitRevocationUsesActualSourceReceiverAndDestination(){
   QFETCH(int,mode);f::w::Server server;reply(server,V1);f::Profile area(server.url("/search?q=%s"));const auto net=policy(area);QString dest=destination(area);int made=0;auto service=s::SavedMetasearchService::open(*area.lease,area.path.toStdString(),301,s::MetasearchServiceMode::Normal,f::factory(area,made));QVERIFY(service);const auto key=performSearch(**service,area);std::stop_source receiver,dispatch;auto handle=(*service)->retainMagnetResult(*area.lease,301,key,receiver.get_token());QVERIFY(handle);
   if(mode==7){QVERIFY(!s::MetasearchMagnetAdmission::prepare(*area.lease,area.path.toStdString(),301,*handle,net,{}));QVERIFY(!(*service)->retainMagnetResult(*area.lease,301,key,{}));}
@@ -123,6 +123,11 @@ private slots:
    auto review=s::MetasearchMagnetAdmission::prepare(*area.lease,area.path.toStdString(),301,*handle,net,receiver.get_token());QVERIFY(review);auto actualNet=net;
    if(mode==0){receiver.request_stop();}else if(mode==1){dispatch.request_stop();}else if(mode==2){QVERIFY((*service)->beginSearch(*area.lease,301,{area.selector()},"replacement"));}else if(mode==3){auto config=storage::ConfigFile::load(*area.lease,"biglybt.config");QVERIFY(config);QVERIFY(config->document().replaceValue("metasearch.config.proxy.type","i1e")&&config->save(*area.lease));}else if(mode==4){actualNet.outgoingTcp=!actualNet.outgoingTcp;}else if(mode==6){const auto link=area.root.filePath("symbolic");QVERIFY(::symlink(dest.toUtf8().constData(),link.toUtf8().constData())==0);dest=link;}
    if(mode==8){actualNet.trackerPeers=!actualNet.trackerPeers;}
+   if(mode==9){
+    actualNet.ignoreTemporaryIPv6=!actualNet.ignoreTemporaryIPv6;
+    const auto stale=s::MetasearchMagnetAdmission::prepare(*area.lease,area.path.toStdString(),301,*handle,actualNet,receiver.get_token());
+    QVERIFY(!stale&&stale.error().code==storage::ErrorCode::Conflict);
+   }
    const auto before=f::bytes(area.path+"/biglybt.config");auto result=(*review)->confirm(*area.lease,mode==5?302:301,dest.toStdString(),actualNet,dispatch.get_token());QCOMPARE(result.state,e::PendingMagnetCommitState::Rejected);QVERIFY(result.failure&&!result.pending);QCOMPARE(f::bytes(area.path+"/biglybt.config"),before);
   }
   auto pending=e::readPendingMagnets(*area.lease,net);QVERIFY(pending&&pending->empty());QVERIFY(!QFile::exists(area.path+"/biglybt.config.saving"));noIntake(area);QVERIFY((*service)->close());

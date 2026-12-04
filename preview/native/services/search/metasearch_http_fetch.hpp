@@ -15,7 +15,7 @@ class MetasearchHttpFetch final {
 public:
   static std::expected<std::unique_ptr<MetasearchHttpFetch>,RssFetchError> openOneShot(
       const storage::ProfileLease&,const std::filesystem::path&,std::uint64_t,
-      SavedMetasearchSelector,std::string queryUtf8,std::stop_token receiverStop={});
+      SavedMetasearchSelector,std::string queryUtf8,std::stop_token receiverStop={},std::optional<bool> activeIgnoreTemporaryIPv6={});
   ~MetasearchHttpFetch();
   MetasearchHttpFetch(const MetasearchHttpFetch&)=delete;
   std::expected<std::optional<MetasearchFetchCompletion>,RssFetchError> poll(

@@ -62,8 +62,21 @@ QVariant AllPeersModel::headerData(int at,Qt::Orientation direction,int role)con
 QVariant AllPeersModel::data(const QModelIndex& index,int role)const{
  const auto* r=row(index.row());if(!r||index.column()<0||index.column()>=Count){return {};}
  const auto id=columnId(index.column());
- if(role==Qt::ToolTipRole){return tr("%1\nRemote: %2\nLocal: %3\n%4; %5\nWe are interested: %6; peer chokes us: %7\nPeer is interested: %8; we choke peer: %9\nPayload received: %10; sent: %11\n%12")
-  .arg(r->name,endpoint(r->address,r->port),endpoint(r->localAddress,r->localPort),stateText(*r),r->protocol,r->interesting?tr("Yes"):tr("No"),r->choked?tr("Yes"):tr("No"),r->remoteInterested?tr("Yes"):tr("No"),r->remoteChoked?tr("Yes"):tr("No"),amount(r->received),amount(r->sent),id=="as"?r->asnStatus:(!packet_->countryAvailable&&(id=="CountryCode"||id=="CountryFlag"||id=="Country")?tr("Country database is unavailable"):QString{}));}
+ if(role==Qt::ToolTipRole){
+  const bool flagCell=id=="CountryFlag";
+  const bool countryCell=id=="CountryCode"||flagCell;
+  if(countryCell){
+   const auto name=r->countryName.trimmed();
+   if(!name.isEmpty()){
+    // Java puts the code and name on the flag. The user requested a name tooltip on the code cell too.
+    const auto tip=flagCell&&!r->countryCode.isEmpty()
+        ? r->countryCode+QStringLiteral(" - ")+name : name;
+    return QStringLiteral("<qt>")+tip.toHtmlEscaped()+QStringLiteral("</qt>");
+   }
+  }
+  return tr("%1\nRemote: %2\nLocal: %3\n%4; %5\nWe are interested: %6; peer chokes us: %7\nPeer is interested: %8; we choke peer: %9\nPayload received: %10; sent: %11\n%12")
+   .arg(r->name,endpoint(r->address,r->port),endpoint(r->localAddress,r->localPort),stateText(*r),r->protocol,r->interesting?tr("Yes"):tr("No"),r->choked?tr("Yes"):tr("No"),r->remoteInterested?tr("Yes"):tr("No"),r->remoteChoked?tr("Yes"):tr("No"),amount(r->received),amount(r->sent),id=="as"?r->asnStatus:(!packet_->countryAvailable&&(countryCell||id=="Country")?tr("Country database is unavailable"):QString{}));
+ }
  if(role==BinsRole){return id=="pieces"?r->availability:QVariant{};}if(role==ProgressRole){return r->progressPpm;}
  if(role==Qt::TextAlignmentRole){return (id=="name"||id=="ip"||id=="client"||id=="state"||id=="as"||id=="localintf")?int(Qt::AlignLeft|Qt::AlignVCenter):int(Qt::AlignRight|Qt::AlignVCenter);}
  if(role!=Qt::DisplayRole&&role!=SortRole){return {};}

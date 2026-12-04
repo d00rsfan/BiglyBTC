@@ -42,7 +42,7 @@ source /etc/os-release
 mkdir -m 700 "$destination"
 exec > >(tee "$destination/bootstrap.log") 2>&1
 compiler_version=16-20260322-1ubuntu1
-packages=("g++-16=$compiler_version" "libstdc++-16-dev=$compiler_version"
+packages=("gcc-16=$compiler_version" "g++-16=$compiler_version" "libstdc++-16-dev=$compiler_version"
   ca-certificates curl cmake ninja-build pkgconf dpkg-dev binutils git python3-venv zlib1g-dev libssl-dev)
 if [[ $variant == bundled-qt || $variant == system-qt ]]; then
   packages+=(libboost1.90-dev=1.90.0-6ubuntu1 libtorrent-rasterbar-dev=2.0.12-1 libtorrent-rasterbar2.0t64=2.0.12-1 libmaxminddb-dev libarchive-dev)
@@ -71,6 +71,7 @@ fi
 printf '%s\n' "${packages[@]}" > "$destination/requested-packages.txt"
 sudo env DEBIAN_FRONTEND=noninteractive timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_options[@]}" install --yes --no-install-recommends "${packages[@]}"
 dpkg-query -W -f='${binary:Package}\t${Version}\n' > "$destination/installed-packages.tsv"
+/usr/bin/gcc-16 --version | tee "$destination/compiler-c.txt"
 /usr/bin/g++-16 --version | tee "$destination/compiler.txt"
 grep -F '16.0.1 20260322' "$destination/compiler.txt" >/dev/null
 grep -F 'r16-8246-g569ace1fa50' "$destination/compiler.txt" >/dev/null

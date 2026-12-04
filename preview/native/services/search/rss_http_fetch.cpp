@@ -509,7 +509,8 @@ struct RssHttpFetch::Impl {
   }
   static std::expected<std::unique_ptr<Impl>,Error> make(const storage::ProfileLease& caller,
       const std::filesystem::path& path,std::uint64_t session,Selected selector,
-      std::stop_token stop,std::optional<Fixture> fixture={},bool allowMixedDefaults=false){
+      std::stop_token stop,std::optional<Fixture> fixture={},bool allowMixedDefaults=false,
+      std::optional<bool> activeIgnoreTemporaryIPv6={}){
     if(stop.stop_requested()){return std::unexpected(Error::Cancelled);}
     bool no=false;if(!activeSlot.compare_exchange_strong(no,true)){return std::unexpected(Error::Busy);}
     std::unique_ptr<Impl> result;
@@ -568,8 +569,10 @@ struct RssHttpFetch::Impl {
         if(!settings&&settings.error().code!=storage::ErrorCode::Missing){return std::unexpected(Error::Source);}
         // Mixed defaults govern the profile. The saved result supplies the URL and proxy.
         const auto readPolicy=allowMixedDefaults?engine::readMixedNetworkPolicy:engine::readNetworkPolicy;
-        const auto policy=readPolicy(document,{.mode=engine::NetworkMode::Normal});
+        auto policy=readPolicy(document,{.mode=engine::NetworkMode::Normal});
         if(!policy||policy->proxy.kind!=engine::NetworkProxyKind::None){return std::unexpected(Error::UnsupportedRoute);}
+        // Keep the privacy-address setting in effect for this running session.
+        if(activeIgnoreTemporaryIPv6){policy->ignoreTemporaryIPv6=*activeIgnoreTemporaryIPv6;}
         auto binding=engine::prepareNetworkBinding(*policy);if(!binding){return std::unexpected(Error::UnsupportedRoute);}
         config.ipv6=binding->effective.ipv6;
         for(const auto& text:binding->effective.bindAddresses){
@@ -645,23 +648,26 @@ std::expected<std::optional<RssHttpFetch::Impl::RawCompletion>,Error> RssHttpFet
 RssHttpFetch::RssHttpFetch(std::unique_ptr<Impl> value):impl_(std::move(value)){}
 RssHttpFetch::~RssHttpFetch(){close();}
 std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> RssHttpFetch::openOneShot(
-    const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,SavedRssSelector selected,std::stop_token stop){
-  auto value=Impl::make(lease,path,session,std::move(selected),stop);if(!value){return std::unexpected(value.error());}
+    const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,SavedRssSelector selected,std::stop_token stop,
+    std::optional<bool> activeIgnoreTemporaryIPv6){
+  auto value=Impl::make(lease,path,session,std::move(selected),stop,{},false,activeIgnoreTemporaryIPv6);if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<RssHttpFetch>(new RssHttpFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
 std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> RssHttpFetch::openSubscriptionOneShot(
     const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
-    SavedSubscriptionSelector selected,std::stop_token stop,bool allowMixedDefaults){
-  auto value=Impl::make(lease,path,session,std::move(selected),stop,{},allowMixedDefaults);
+    SavedSubscriptionSelector selected,std::stop_token stop,bool allowMixedDefaults,
+    std::optional<bool> activeIgnoreTemporaryIPv6){
+  auto value=Impl::make(lease,path,session,std::move(selected),stop,{},allowMixedDefaults,activeIgnoreTemporaryIPv6);
   if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<RssHttpFetch>(new RssHttpFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
 std::expected<std::unique_ptr<RssHttpFetch>,RssFetchError> RssHttpFetch::openAutomaticSubscriptionOneShot(
     const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
-    SavedSubscriptionSelector selected,std::stop_token stop,bool allowMixedDefaults){
-  auto value=Impl::make(lease,path,session,Impl::AutomaticSubscription{std::move(selected)},stop,{},allowMixedDefaults);
+    SavedSubscriptionSelector selected,std::stop_token stop,bool allowMixedDefaults,
+    std::optional<bool> activeIgnoreTemporaryIPv6){
+  auto value=Impl::make(lease,path,session,Impl::AutomaticSubscription{std::move(selected)},stop,{},allowMixedDefaults,activeIgnoreTemporaryIPv6);
   if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<RssHttpFetch>(new RssHttpFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
@@ -804,18 +810,20 @@ SubscriptionMetainfoFetch::SubscriptionMetainfoFetch(std::unique_ptr<RssHttpFetc
 SubscriptionMetainfoFetch::~SubscriptionMetainfoFetch(){close();}
 std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> SubscriptionMetainfoFetch::openOneShot(
     const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
-    SavedSubscriptionSelector selected,std::string resultKey,std::stop_token stop,bool allowMixedDefaults){
+    SavedSubscriptionSelector selected,std::string resultKey,std::stop_token stop,bool allowMixedDefaults,
+    std::optional<bool> activeIgnoreTemporaryIPv6){
   auto value=RssHttpFetch::Impl::make(lease,path,session,
-      SavedSubscriptionResultSelector{std::move(selected),std::move(resultKey)},stop,{},allowMixedDefaults);
+      SavedSubscriptionResultSelector{std::move(selected),std::move(resultKey)},stop,{},allowMixedDefaults,activeIgnoreTemporaryIPv6);
   if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<SubscriptionMetainfoFetch>(new SubscriptionMetainfoFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
 std::expected<std::unique_ptr<SubscriptionMetainfoFetch>,RssFetchError> SubscriptionMetainfoFetch::openAutomaticOneShot(
     const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
-    SavedSubscriptionSelector selected,std::string resultKey,std::stop_token stop,bool allowMixedDefaults){
+    SavedSubscriptionSelector selected,std::string resultKey,std::stop_token stop,bool allowMixedDefaults,
+    std::optional<bool> activeIgnoreTemporaryIPv6){
   auto value=RssHttpFetch::Impl::make(lease,path,session,
-      RssHttpFetch::Impl::AutomaticResult{{std::move(selected),std::move(resultKey)}},stop,{},allowMixedDefaults);
+      RssHttpFetch::Impl::AutomaticResult{{std::move(selected),std::move(resultKey)}},stop,{},allowMixedDefaults,activeIgnoreTemporaryIPv6);
   if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<SubscriptionMetainfoFetch>(new SubscriptionMetainfoFetch(std::move(*value)));}
   catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
@@ -928,8 +936,9 @@ MetasearchHttpFetch::MetasearchHttpFetch(std::unique_ptr<RssHttpFetch::Impl> val
 MetasearchHttpFetch::~MetasearchHttpFetch(){close();}
 std::expected<std::unique_ptr<MetasearchHttpFetch>,RssFetchError> MetasearchHttpFetch::openOneShot(
     const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
-    SavedMetasearchSelector selected,std::string query,std::stop_token stop){
-  auto value=RssHttpFetch::Impl::make(lease,path,session,RssHttpFetch::Impl::MetasearchQuery{std::move(selected),std::move(query)},stop);if(!value){return std::unexpected(value.error());}
+    SavedMetasearchSelector selected,std::string query,std::stop_token stop,
+    std::optional<bool> activeIgnoreTemporaryIPv6){
+  auto value=RssHttpFetch::Impl::make(lease,path,session,RssHttpFetch::Impl::MetasearchQuery{std::move(selected),std::move(query)},stop,{},false,activeIgnoreTemporaryIPv6);if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<MetasearchHttpFetch>(new MetasearchHttpFetch(std::move(*value)));}catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)
@@ -956,8 +965,9 @@ MetasearchMetainfoFetch::MetasearchMetainfoFetch(std::unique_ptr<RssHttpFetch::I
 MetasearchMetainfoFetch::~MetasearchMetainfoFetch(){close();}
 std::expected<std::unique_ptr<MetasearchMetainfoFetch>,RssFetchError> MetasearchMetainfoFetch::openOneShot(
     const storage::ProfileLease& lease,const std::filesystem::path& path,std::uint64_t session,
-    const SavedMetasearchResultHandle& selected,std::stop_token stop){
-  auto value=RssHttpFetch::Impl::make(lease,path,session,RssHttpFetch::Impl::MetasearchResult{&selected},stop);if(!value){return std::unexpected(value.error());}
+    const SavedMetasearchResultHandle& selected,std::stop_token stop,
+    std::optional<bool> activeIgnoreTemporaryIPv6){
+  auto value=RssHttpFetch::Impl::make(lease,path,session,RssHttpFetch::Impl::MetasearchResult{&selected},stop,{},false,activeIgnoreTemporaryIPv6);if(!value){return std::unexpected(value.error());}
   try{return std::unique_ptr<MetasearchMetainfoFetch>(new MetasearchMetainfoFetch(std::move(*value)));}catch(const std::bad_alloc&){return std::unexpected(Error::Memory);}
 }
 #if defined(BIGLYBTC_RSS_FETCH_TEST_FIXTURE)

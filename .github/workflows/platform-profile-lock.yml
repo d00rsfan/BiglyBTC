@@ -31,7 +31,7 @@ jobs:
             arguments: -G Ninja
           - runner: ubuntu-26.04-arm
             arguments: -G Ninja
-          - runner: macos-26
+          - runner: xcode-27
             arguments: -G Ninja
           - runner: windows-2025
             arguments: -A x64
@@ -47,6 +47,15 @@ jobs:
         with:
           distribution: microsoft
           java-version: '21'
+      - name: Record and select the Apple compiler
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          /usr/bin/clang++ --version
+          printf 'CC=/usr/bin/clang\nCXX=/usr/bin/clang++\n' >> "$GITHUB_ENV"
       - name: Check Java and native profile lock exclusion
         shell: bash
         env:

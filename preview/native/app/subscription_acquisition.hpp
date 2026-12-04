@@ -35,15 +35,15 @@ private:
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> begin(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
       std::filesystem::path destination,std::stop_token receiver,bool requireI2p,bool allowMixedDefaults,
-      std::optional<bool> tagManagerEnabled,Factory,RuntimeTargetCheck);
+      std::optional<bool> tagManagerEnabled,std::optional<bool> activeIgnoreTemporaryIPv6,Factory,RuntimeTargetCheck);
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> beginAutomatic(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
       std::stop_token receiver,bool requireI2p,bool allowMixedDefaults,
-      std::optional<bool> tagManagerEnabled,Factory,RuntimeTargetCheck);
+      std::optional<bool> tagManagerEnabled,std::optional<bool> activeIgnoreTemporaryIPv6,Factory,RuntimeTargetCheck);
   static std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> beginImpl(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,search::SavedSubscriptionResultSelector,
       std::filesystem::path,std::stop_token,Factory,RuntimeTargetCheck,bool automatic,bool requireI2p,
-      bool allowMixedDefaults,std::optional<bool> tagManagerEnabled);
+      bool allowMixedDefaults,std::optional<bool> tagManagerEnabled,std::optional<bool> activeIgnoreTemporaryIPv6);
   // Null outcome: pending network or ready for private stopped intake. No effect
   // is imported by poll; Host::publishTarget must surround saveIntake.
   std::expected<std::optional<Outcome>,storage::Error> poll(storage::ProfileLease&,std::uint64_t);

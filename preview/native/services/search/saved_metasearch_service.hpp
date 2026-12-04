@@ -30,7 +30,7 @@ class SavedMetasearchService final {
 public:
   static std::expected<std::unique_ptr<SavedMetasearchService>,MetasearchServiceError> open(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,
-      MetasearchServiceMode,MetasearchFetchFactory={});
+      MetasearchServiceMode,MetasearchFetchFactory={},std::optional<bool> activeIgnoreTemporaryIPv6={});
   ~SavedMetasearchService();
   std::expected<std::vector<MetasearchCatalogRow>,MetasearchServiceError> catalog(
       const storage::ProfileLease&,std::uint64_t);

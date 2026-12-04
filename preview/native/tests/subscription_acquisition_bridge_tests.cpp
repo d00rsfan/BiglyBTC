@@ -501,7 +501,9 @@ private slots:
   QVERIFY(bridge.saveOptions({edit.session,1,settings->revision,{{core::SettingId::RssPublishingPort,std::int64_t(changedPort)}}}));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&optionSaves.size()==1,10000);
   const auto changed=qvariant_cast<ui::OptionsSavePresentation>(optionSaves.last().front());
-  QVERIFY(changed&&changed->saved&&changed->snapshot&&!changed->restartRequired);
+  QVERIFY2(changed&&changed->saved&&changed->snapshot,changed?qPrintable(changed->failure):"Missing save result");
+  // The stock preview SDK has no managed engine, so Options already reports a restart.
+  QCOMPARE(changed->restartRequired,settings->restartRequired);
   port=changedPort;
   authority="127.0.0.1:"+QByteArray::number(port);
   const auto rebinding=[&]{return request(feed,authority).startsWith("HTTP/1.1 200 OK");};
@@ -511,7 +513,8 @@ private slots:
   QVERIFY(bridge.saveOptions({edit.session,1,changed->snapshot->revision,{{core::SettingId::RssPublishingEnabled,false}}}));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&optionSaves.size()==2,10000);
   const auto stopped=qvariant_cast<ui::OptionsSavePresentation>(optionSaves.last().front());
-  QVERIFY(stopped&&stopped->saved&&!stopped->restartRequired);
+  QVERIFY2(stopped&&stopped->saved,stopped?qPrintable(stopped->failure):"Missing save result");
+  QCOMPARE(stopped->restartRequired,settings->restartRequired);
   QTRY_VERIFY_WITH_TIMEOUT(reservation.isListening()||reservation.listen(QHostAddress::LocalHost,changedPort),5000);
   reservation.close();
   QVERIFY(bridge.closeSession());

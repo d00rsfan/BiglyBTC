@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,9 +20,11 @@ struct InterfaceAddress {
   unsigned length = 0;
   bool up = false;
   bool loopback = false;
+  std::optional<bool> temporaryIPv6{};
 };
 
 // Snapshot the addresses assigned to local interfaces without sending packets.
-std::expected<std::vector<InterfaceAddress>, NetworkInterfacesError> readInterfaceAddresses(std::size_t maximum);
+std::expected<std::vector<InterfaceAddress>, NetworkInterfacesError> readInterfaceAddresses(
+    std::size_t maximum, bool classifyTemporaryIPv6 = false);
 
 }

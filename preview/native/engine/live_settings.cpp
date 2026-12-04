@@ -36,7 +36,8 @@ std::expected<LiveSettingsPlan, storage::Error> prepareLiveSettings(const Networ
         || active.incomingUtp != requested.incomingUtp || active.outgoingUtp != requested.outgoingUtp
         || active.ipv6 != requested.ipv6, LiveRestartField::Transports);
     difference(active.listenPort != requested.listenPort || active.bindAddresses != requested.bindAddresses
-        || active.enforceBind != requested.enforceBind || active.checkBindOnStart != requested.checkBindOnStart, LiveRestartField::Binding);
+        || active.enforceBind != requested.enforceBind || active.checkBindOnStart != requested.checkBindOnStart
+        || active.ignoreTemporaryIPv6 != requested.ignoreTemporaryIPv6, LiveRestartField::Binding);
     difference(!sameProxy(active.proxy, requested.proxy), LiveRestartField::Proxy);
     difference(active.dht != requested.dht || active.lsd != requested.lsd || active.upnp != requested.upnp
         || active.natpmp != requested.natpmp || active.mainlineDirectory != requested.mainlineDirectory

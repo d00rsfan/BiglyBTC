@@ -2,6 +2,7 @@
 #include "network_binding.hpp"
 #include "plugin_keys.hpp"
 #include "plugin_settings.hpp"
+#include "biglybtc/application_settings.hpp"
 
 #include <libtorrent/torrent_info.hpp>
 
@@ -312,6 +313,8 @@ static std::expected<NetworkPolicy, NetworkPolicyError> readNetworkPolicyImpl(
         || (defaultPublic && !defaultTor && (mixedDefaults || !defaultI2p)),
         Code::Unsupported, "Network Selection Default");
     p.ipv6 = c.boolean("IPV6 Enable Support", false);
+    const auto& temporaryIpv6 = *core::applicationSetting(core::SettingId::IgnoreTemporaryIPv6);
+    p.ignoreTemporaryIPv6 = c.boolean(temporaryIpv6.key, std::get<bool>(*temporaryIpv6.defaultValue));
     const bool tcp = c.boolean("peercontrol.tcp.public.enable", true);
     const bool udp = c.boolean("peercontrol.udp.public.enable", true);
     p.incomingTcp = tcp && c.boolean("TCP.Listen.Port.Enable", true)

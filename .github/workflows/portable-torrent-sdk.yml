@@ -253,7 +253,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-26
+          - runner: xcode-27
             architecture: arm64
           - runner: windows-2025
             architecture: x64
@@ -293,6 +293,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+          export CC=/usr/bin/clang CXX=/usr/bin/clang++
+          "$CXX" --version
           brew list --versions boost >/dev/null || brew install boost
           brew list --versions openssl@3 >/dev/null || brew install openssl@3
           work="$RUNNER_TEMP/daily-sdk"

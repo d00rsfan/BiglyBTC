@@ -20,6 +20,7 @@ S sourceError(SavedRssSourceError e){switch(e){case SavedRssSourceError::WrongWo
 struct SavedSubscriptionService::Impl {
   std::shared_ptr<const storage::ProfileLease> lease;std::filesystem::path profile;std::uint64_t session=0;std::thread::id worker=std::this_thread::get_id();SubscriptionServiceMode mode=SubscriptionServiceMode::ReadOnlyPreview;SubscriptionFetchFactory factory,automaticFactory;bool automaticEnabled=false;
   SubscriptionCheckRouting routing=SubscriptionCheckRouting::Default;
+  std::optional<bool> activeIgnoreTemporaryIPv6;
   std::optional<SavedSubscriptionSourceSnapshot> source;std::unique_ptr<RssHttpFetch> fetch;std::shared_ptr<std::stop_source> stop;
   using Callback=std::stop_callback<std::function<void()>>;std::unique_ptr<Callback> receiver;
   struct Failure {std::int64_t time=0;unsigned count=0;};std::map<std::string,Failure> failures;
@@ -40,21 +41,21 @@ std::expected<std::unique_ptr<SavedSubscriptionService>,S> SavedSubscriptionServ
     const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,
     SubscriptionServiceMode mode,SubscriptionFetchFactory factory){
   return openImpl(lease,std::move(profile),session,mode,std::move(factory),{},Purpose::ManualOnly,
-      SubscriptionCheckRouting::Default);
+      SubscriptionCheckRouting::Default,{});
 }
 std::expected<std::unique_ptr<SavedSubscriptionService>,S> SavedSubscriptionService::openAutomatic(
     const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,
     SubscriptionServiceMode mode,SubscriptionFetchFactory factory,SubscriptionFetchFactory automaticFactory,
-    SubscriptionCheckRouting routing){
+    SubscriptionCheckRouting routing,std::optional<bool> activeIgnoreTemporaryIPv6){
   return openImpl(lease,std::move(profile),session,mode,std::move(factory),std::move(automaticFactory),
-      Purpose::Automatic,routing);
+      Purpose::Automatic,routing,activeIgnoreTemporaryIPv6);
 }
 std::expected<std::unique_ptr<SavedSubscriptionService>,S> SavedSubscriptionService::openImpl(
     const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,
     SubscriptionServiceMode mode,SubscriptionFetchFactory factory,SubscriptionFetchFactory automaticFactory,
-    Purpose purpose,SubscriptionCheckRouting routing){try{
+    Purpose purpose,SubscriptionCheckRouting routing,std::optional<bool> activeIgnoreTemporaryIPv6){try{
   if(!session||!profile_files::directory(lease,profile)){return std::unexpected(S::Source);}auto retained=lease.retain();if(!retained){return std::unexpected(S::Source);}auto value=std::make_unique<Impl>();value->lease=*retained;value->profile=std::move(profile);value->session=session;value->mode=mode;value->factory=std::move(factory);value->automaticFactory=std::move(automaticFactory);value->automaticEnabled=purpose==Purpose::Automatic;
-  value->routing=routing;
+  value->routing=routing;value->activeIgnoreTemporaryIPv6=activeIgnoreTemporaryIPv6;
   if(mode==SubscriptionServiceMode::Normal){auto recovered=detail::recoverSubscriptionWrite(lease,value->profile);if(!recovered){return std::unexpected(S::PendingWrite);}}
   return std::unique_ptr<SavedSubscriptionService>(new SavedSubscriptionService(std::move(value)));
 }catch(const std::bad_alloc&){return std::unexpected(S::Memory);}}
@@ -93,7 +94,7 @@ std::expected<void,S> SavedSubscriptionService::beginCheck(const storage::Profil
     fetch=factory(caller,impl_->profile,session,source->description().selected,token);
   }else{
     const auto open=automatic?RssHttpFetch::openAutomaticSubscriptionOneShot:RssHttpFetch::openSubscriptionOneShot;
-    auto opened=open(caller,impl_->profile,session,source->description().selected,token,mixed);
+    auto opened=open(caller,impl_->profile,session,source->description().selected,token,mixed,impl_->activeIgnoreTemporaryIPv6);
     if(!opened){return std::unexpected(opened.error()==RssFetchError::Busy?S::Busy:S::Source);}
     fetch=std::move(*opened);
   }

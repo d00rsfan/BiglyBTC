@@ -529,22 +529,22 @@ SavedSubscriptionAcquisition::~SavedSubscriptionAcquisition(){if(impl_){try{(voi
 std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::begin(
     const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,
     search::SavedSubscriptionResultSelector selected,std::filesystem::path destination,std::stop_token receiver,
-    bool requireI2p,bool allowMixedDefaults,std::optional<bool> tagManagerEnabled,Factory factory,RuntimeTargetCheck target){
+    bool requireI2p,bool allowMixedDefaults,std::optional<bool> tagManagerEnabled,std::optional<bool> activeIgnoreTemporaryIPv6,Factory factory,RuntimeTargetCheck target){
   return beginImpl(caller,std::move(profile),session,std::move(selected),std::move(destination),
-      receiver,std::move(factory),std::move(target),false,requireI2p,allowMixedDefaults,tagManagerEnabled);
+      receiver,std::move(factory),std::move(target),false,requireI2p,allowMixedDefaults,tagManagerEnabled,activeIgnoreTemporaryIPv6);
 }
 std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::beginAutomatic(
     const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,
     search::SavedSubscriptionResultSelector selected,std::stop_token receiver,bool requireI2p,bool allowMixedDefaults,
-    std::optional<bool> tagManagerEnabled,Factory factory,RuntimeTargetCheck target){
+    std::optional<bool> tagManagerEnabled,std::optional<bool> activeIgnoreTemporaryIPv6,Factory factory,RuntimeTargetCheck target){
   return beginImpl(caller,std::move(profile),session,std::move(selected),{},receiver,
-      std::move(factory),std::move(target),true,requireI2p,allowMixedDefaults,tagManagerEnabled);
+      std::move(factory),std::move(target),true,requireI2p,allowMixedDefaults,tagManagerEnabled,activeIgnoreTemporaryIPv6);
 }
 std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> SavedSubscriptionAcquisition::beginImpl(
     const storage::ProfileLease& caller,std::filesystem::path profile,std::uint64_t session,
     search::SavedSubscriptionResultSelector selected,std::filesystem::path destination,std::stop_token receiver,
     Factory factory,RuntimeTargetCheck runtimeTargetCheck,bool automatic,bool requireI2p,bool allowMixedDefaults,
-    std::optional<bool> tagManagerEnabled){try{
+    std::optional<bool> tagManagerEnabled,std::optional<bool> activeIgnoreTemporaryIPv6){try{
   require(bool(runtimeTargetCheck),storage::ErrorCode::Unsupported,"Actual Host target admission is required");
   require(session!=0&&!receiver.stop_requested(),storage::ErrorCode::Cancelled,"Acquisition was cancelled");profileCurrent(caller,profile);take(storage::requireNoPendingSubscriptionAcquisition(caller));
   std::error_code error;if(!automatic){require(destination.is_absolute()&&std::filesystem::canonical(destination,error)==destination&&!error,storage::ErrorCode::UnsafePath,"Choose an existing canonical save directory");auto ownedDestination=checkedDirectory(destination);(void)ownedDestination;}
@@ -559,7 +559,7 @@ std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error> Save
     const auto open=automatic?search::SubscriptionMetainfoFetch::openAutomaticOneShot
         :search::SubscriptionMetainfoFetch::openOneShot;
     auto fetch=open(caller,value->profile,session,value->selected.subscription,value->selected.resultKey,
-        token,allowMixedDefaults);
+        token,allowMixedDefaults,activeIgnoreTemporaryIPv6);
     require(bool(fetch),storage::ErrorCode::Unsupported,"Metainfo fetch could not be opened");
     value->fetch=std::move(*fetch);
   }

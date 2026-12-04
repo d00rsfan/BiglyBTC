@@ -75,9 +75,9 @@ std::expected<NetworkBindSelector, NetworkPolicyError> parseNetworkBindSelector(
   } catch (const Failure& error) { return std::unexpected(error.error); }
   catch (const std::bad_alloc&) { return std::unexpected(NetworkPolicyError{Code::Memory, "Bind IP"}); }
 }
-std::expected<std::vector<NetworkInterfaceAddress>, NetworkPolicyError> readNetworkInterfaces() {
+std::expected<std::vector<NetworkInterfaceAddress>, NetworkPolicyError> readNetworkInterfaces(bool classifyTemporaryIPv6) {
   try {
-    const auto snapshot = platform::readInterfaceAddresses(MaximumNetworkInterfaceAddresses);
+    const auto snapshot = platform::readInterfaceAddresses(MaximumNetworkInterfaceAddresses, classifyTemporaryIPv6);
     if (!snapshot) {
       if (snapshot.error() == platform::NetworkInterfacesError::Limit) {
         return std::unexpected(NetworkPolicyError{Code::Limit, "Bind IP interface snapshot"});
@@ -91,7 +91,7 @@ std::expected<std::vector<NetworkInterfaceAddress>, NetworkPolicyError> readNetw
       const int family = entry.length == 4 ? AF_INET : AF_INET6;
       require(::inet_ntop(family, entry.address.data(), text.data(), text.size()),
           Code::BindingUnavailable, "Bind IP interface address");
-      NetworkInterfaceAddress item{entry.name, text.data(), entry.index, entry.up};
+      NetworkInterfaceAddress item{entry.name, text.data(), entry.index, entry.up, entry.temporaryIPv6};
       if (family == AF_INET6 && entry.address[0] == 0xfe && (entry.address[1] & 0xc0) == 0x80) {
         item.address += '%' + std::to_string(entry.scope ? entry.scope : entry.index);
       }
@@ -126,6 +126,19 @@ std::expected<NetworkBinding, NetworkPolicyError> resolveNetworkBinding(
         }
       }
       if (parsed->numeric) { require(choices.size() == 1, Code::BindingUnavailable, "Bind IP address not uniquely assigned"); }
+      if (policy.ipv6 && policy.ignoreTemporaryIPv6 && !parsed->numeric) {
+        auto remaining = std::ranges::count_if(choices, v6);
+        if (remaining > 1) {
+          require(std::ranges::none_of(choices, [](const auto& item) {
+            return v6(item) && !item.temporaryIPv6.has_value();
+          }), Code::BindingUnavailable, "Bind IP IPv6 privacy flags unavailable");
+        }
+        std::erase_if(choices, [&](const auto& item) {
+          if (remaining <= 1 || !v6(item) || !item.temporaryIPv6.value_or(false)) { return false; }
+          --remaining;
+          return true;
+        });
+      }
       if (parsed->addressIndex) {
         require(*parsed->addressIndex < choices.size(), Code::BindingUnavailable, "Bind IP interface index unavailable");
         const auto selected = choices[*parsed->addressIndex];
@@ -145,13 +158,17 @@ std::expected<NetworkBinding, NetworkPolicyError> resolveNetworkBinding(
 }
 bool networkBindingCurrent(const NetworkBinding& binding, std::span<const NetworkInterfaceAddress> interfaces) noexcept {
   if (interfaces.size() > MaximumNetworkInterfaceAddresses || binding.pins.size() > MaximumResolvedNetworkBinds) { return false; }
-  return std::ranges::all_of(binding.pins, [&](const auto& pin) { return pin.up && pin.index
-      && std::ranges::find(interfaces, pin) != interfaces.end(); });
+  return std::ranges::all_of(binding.pins, [&](const auto& pin) {
+    return pin.up && pin.index && std::ranges::any_of(interfaces, [&](const auto& item) {
+      return item.up && item.index == pin.index && item.name == pin.name && item.address == pin.address;
+    });
+  });
 }
 std::expected<NetworkBinding, NetworkPolicyError> prepareNetworkBinding(const NetworkPolicy& policy) {
   if (auto valid = validateNetworkPolicy(policy); !valid) { return std::unexpected(valid.error()); }
   if (!explicitBindings(policy)) { return resolveNetworkBinding(policy, {}); }
-  auto current = readNetworkInterfaces(); if (!current) { return std::unexpected(current.error()); }
+  auto current = readNetworkInterfaces(policy.ipv6 && policy.ignoreTemporaryIPv6);
+  if (!current) { return std::unexpected(current.error()); }
   return resolveNetworkBinding(policy, *current);
 }
 bool networkBindingCurrent(const NetworkBinding& binding) noexcept {

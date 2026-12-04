@@ -7,6 +7,7 @@
 #include <QLocale>
 #include <QFileDialog>
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -252,7 +253,7 @@ OptionsDialog::OptionsDialog(QWidget* parent) : QDialog(parent), impl_(std::make
   auto* tree = new QTreeWidget(this); tree->setObjectName(QStringLiteral("options-sections"));
   tree->setHeaderHidden(true); tree->setMaximumWidth(210); tree->setMinimumWidth(160);
   auto* pages = new QStackedWidget(this); pages->setObjectName(QStringLiteral("options-pages"));
-  const std::array names{QStringLiteral("Connection"), QStringLiteral("Advanced"), QStringLiteral("Proxy"),
+  const std::array names{QStringLiteral("Connection"), tr("Advanced Network Settings"), QStringLiteral("Proxy"),
       QStringLiteral("Transfer"), QStringLiteral("Queue"), QStringLiteral("Files"),
       QStringLiteral("Seeding"), QStringLiteral("First Priority"), QStringLiteral("Ignore"), QStringLiteral("Backup"),
       tr("RSS Publishing")};
@@ -268,7 +269,16 @@ OptionsDialog::OptionsDialog(QWidget* parent) : QDialog(parent), impl_(std::make
     auto* page = new QWidget(scroll); auto* vertical = new QVBoxLayout(page);
     auto* heading = new QLabel(names[index], page); heading->setTextFormat(Qt::PlainText); vertical->addWidget(heading);
     forms[index] = new QFormLayout; forms[index]->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    forms[index]->setRowWrapPolicy(QFormLayout::WrapLongRows); vertical->addLayout(forms[index]); vertical->addStretch();
+    forms[index]->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    if (index == static_cast<std::size_t>(core::SettingsSection::Advanced)) {
+      auto* sockets = new QGroupBox(tr("Socket Options"), page);
+      sockets->setObjectName(QStringLiteral("options-socket-options"));
+      sockets->setLayout(forms[index]);
+      vertical->addWidget(sockets);
+    } else {
+      vertical->addLayout(forms[index]);
+    }
+    vertical->addStretch();
     scroll->setWidget(page); pages->addWidget(scroll);
   }
   connection->setExpanded(true); tree->setCurrentItem(connection);

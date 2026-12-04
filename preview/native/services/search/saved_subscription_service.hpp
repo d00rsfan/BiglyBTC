@@ -30,7 +30,8 @@ public:
   static std::expected<std::unique_ptr<SavedSubscriptionService>,SubscriptionServiceError> openAutomatic(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,
       SubscriptionServiceMode,SubscriptionFetchFactory={},SubscriptionFetchFactory automaticFactory={},
-      SubscriptionCheckRouting=SubscriptionCheckRouting::Default);
+      SubscriptionCheckRouting=SubscriptionCheckRouting::Default,
+      std::optional<bool> activeIgnoreTemporaryIPv6={});
   ~SavedSubscriptionService();
   std::expected<std::vector<SubscriptionSavedRow>,SubscriptionServiceError> catalog(
       const storage::ProfileLease&,std::uint64_t);
@@ -55,7 +56,7 @@ private:
   enum class Purpose {ManualOnly,Automatic};
   static std::expected<std::unique_ptr<SavedSubscriptionService>,SubscriptionServiceError> openImpl(
       const storage::ProfileLease&,std::filesystem::path,std::uint64_t,SubscriptionServiceMode,
-      SubscriptionFetchFactory,SubscriptionFetchFactory,Purpose,SubscriptionCheckRouting);
+      SubscriptionFetchFactory,SubscriptionFetchFactory,Purpose,SubscriptionCheckRouting,std::optional<bool> activeIgnoreTemporaryIPv6);
   std::expected<SavedSubscriptionSourceSnapshot,SavedRssSourceError> readSnapshot(
       const storage::ProfileLease&,std::uint64_t,const SavedSubscriptionSelector&);
   static std::expected<std::vector<SavedSubscriptionResultSelector>,SubscriptionServiceError> candidates(

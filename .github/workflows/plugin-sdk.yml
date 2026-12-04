@@ -12,9 +12,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            arguments: -G Ninja -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
-          - runner: macos-26
+          - runner: ubuntu-26.04
+            arguments: -G Ninja -DCMAKE_C_COMPILER=/usr/bin/gcc-16 -DCMAKE_CXX_COMPILER=/usr/bin/g++-16
+          - runner: xcode-27
             arguments: -G Ninja
           - runner: windows-2025
             arguments: -A x64
@@ -29,6 +29,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the pinned Ubuntu compiler
+        if: runner.os == 'Linux'
+        run: bash migration/tools/hosted_preview_dependencies.sh --install compiler-only "$RUNNER_TEMP/plugin-sdk-deps"
+      - name: Record and select the Apple compiler
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          /usr/bin/clang++ --version
+          printf 'CC=/usr/bin/clang\nCXX=/usr/bin/clang++\n' >> "$GITHUB_ENV"
       - name: Build the SDK contract
         env:
           CMAKE_ARGUMENTS: ${{ matrix.arguments }}

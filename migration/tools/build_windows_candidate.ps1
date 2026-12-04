@@ -87,6 +87,10 @@ foreach ($line in $envLines) {
     }
 }
 
+$compiler = Get-Item -LiteralPath (Get-Command cl.exe -CommandType Application).Path
+Write-Host "Windows $([Environment]::OSVersion.Version), image $env:ImageOS $env:ImageVersion"
+Write-Host "Visual Studio $env:VisualStudioVersion, MSVC $($compiler.VersionInfo.ProductVersion), VC tools $env:VCToolsVersion, target $env:VSCMD_ARG_TGT_ARCH"
+
 $opensslHash = 'b28c91532a8b65a1f983b4c28b7488174e4a01008e29ce8e69bd789f28bc2a89'
 Fetch 'https://github.com/openssl/openssl/releases/download/openssl-3.5.5/openssl-3.5.5.tar.gz' "$work/openssl.tar.gz" $opensslHash
 tar.exe -xf "$work/openssl.tar.gz" -C $work

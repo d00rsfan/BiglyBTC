@@ -65,7 +65,7 @@ struct NetworkPolicy {
   // resolve interface selectors through prepareNetworkBinding before startup.
   std::vector<std::string> bindAddresses{"127.0.0.1"};
   int listenPort = 0;
-  bool enforceBind = false, checkBindOnStart = true;
+  bool enforceBind = false, checkBindOnStart = true, ignoreTemporaryIPv6 = true;
   NetworkProxy proxy;
   // 0 means unlimited. Positive values are exact configured KiB/s * 1024.
   int uploadBytesPerSecond = 0, downloadBytesPerSecond = 0;

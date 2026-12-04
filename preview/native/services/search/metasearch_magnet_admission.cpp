@@ -12,7 +12,7 @@ std::unexpected<Error> failure(Code code,const char* text){return std::unexpecte
 
 auto policyValues(const engine::NetworkPolicy& p){
   return std::tie(p.mode,p.incomingTcp,p.outgoingTcp,p.incomingUtp,p.outgoingUtp,p.httpTrackers,p.udpTrackers,p.trackerPeers,p.dht,p.pex,p.lsd,p.webSeeds,
-      p.upnp,p.natpmp,p.ipv6,p.requireEncryption,p.bindAddresses,p.listenPort,p.enforceBind,p.checkBindOnStart,
+      p.upnp,p.natpmp,p.ipv6,p.requireEncryption,p.bindAddresses,p.listenPort,p.enforceBind,p.checkBindOnStart,p.ignoreTemporaryIPv6,
       p.proxy.kind,p.proxy.host,p.proxy.username,p.proxy.password,p.proxy.port,p.proxy.peers,p.proxy.trackers,p.proxy.remoteDns,
       p.uploadBytesPerSecond,p.downloadBytesPerSecond,p.seedingUploadBytesPerSecond,p.seedingOnlyUpload,p.lanRates,p.lanUploadBytesPerSecond,p.lanDownloadBytesPerSecond,
       p.socks4Capability,p.mainlineDirectory,p.mainlineRestoreIdentity,p.mainlinePort,p.mainlineIpv4,p.mainlineIpv6,p.mainlineBackupOnly,p.mainlinePeerBootstrapOnly,

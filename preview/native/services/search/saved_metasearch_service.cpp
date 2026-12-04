@@ -16,6 +16,7 @@ struct SavedMetasearchService::Impl {
   std::shared_ptr<const storage::ProfileLease> lease;
   std::filesystem::path profile;std::uint64_t session=0,nonce=0,nextRow=1;
   std::thread::id worker=std::this_thread::get_id();MetasearchServiceMode mode=MetasearchServiceMode::ReadOnlyPreview;
+  std::optional<bool> activeIgnoreTemporaryIPv6;
   MetasearchFetchFactory factory;bool closed=false,running=false,failed=false;
   std::vector<SavedMetasearchSelector> selected;std::string query;std::size_t cursor=0;
   std::shared_ptr<std::stop_source> lifetime;
@@ -41,13 +42,15 @@ struct SavedMetasearchService::Impl {
 };
 SavedMetasearchService::SavedMetasearchService(std::unique_ptr<Impl> impl):impl_(std::move(impl)){}
 SavedMetasearchService::~SavedMetasearchService(){if(impl_){impl_->invalidate();}}
-std::expected<std::unique_ptr<SavedMetasearchService>,E> SavedMetasearchService::open(const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,MetasearchServiceMode mode,MetasearchFetchFactory factory){try{
+std::expected<std::unique_ptr<SavedMetasearchService>,E> SavedMetasearchService::open(const storage::ProfileLease& lease,std::filesystem::path profile,std::uint64_t session,MetasearchServiceMode mode,MetasearchFetchFactory factory,
+    std::optional<bool> activeIgnoreTemporaryIPv6){try{
   if(!session||!profile_files::directory(lease,profile)
       ||(mode!=MetasearchServiceMode::Normal&&mode!=MetasearchServiceMode::I2pOnly&&mode!=MetasearchServiceMode::ReadOnlyPreview)){
     return std::unexpected(E::Source);
   }
   auto retained=lease.retain();if(!retained){return std::unexpected(E::Source);}
-  auto value=std::make_unique<Impl>();value->lease=*retained;value->profile=std::move(profile);value->session=session;value->mode=mode;value->factory=std::move(factory);return std::unique_ptr<SavedMetasearchService>(new SavedMetasearchService(std::move(value)));
+  auto value=std::make_unique<Impl>();value->lease=*retained;value->profile=std::move(profile);value->session=session;value->mode=mode;value->factory=std::move(factory);
+  value->activeIgnoreTemporaryIPv6=activeIgnoreTemporaryIPv6;return std::unique_ptr<SavedMetasearchService>(new SavedMetasearchService(std::move(value)));
 }catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
 std::expected<std::vector<MetasearchCatalogRow>,E> SavedMetasearchService::catalog(const storage::ProfileLease& caller,std::uint64_t session){try{
   auto valid=impl_->guard(caller,session);if(!valid){return std::unexpected(valid.error());}auto gate=caller.sourceAccess();if(!gate||!gate->observationsAllowed()){return std::unexpected(E::Source);}
@@ -91,7 +94,7 @@ std::expected<std::optional<MetasearchSearchUpdate>,E> SavedMetasearchService::p
       return std::optional{impl_->finish(std::move(outcome))};
     }
     impl_->source=std::make_shared<const SavedMetasearchSourceSnapshot>(std::move(*actual));const auto token=impl_->lifetime->get_token();
-    if(impl_->factory){impl_->fetch=impl_->factory(caller,impl_->profile,session,outcome.engine,impl_->query,token);}else{auto opened=MetasearchHttpFetch::openOneShot(caller,impl_->profile,session,outcome.engine,impl_->query,token);if(opened){impl_->fetch=std::move(*opened);}}
+    if(impl_->factory){impl_->fetch=impl_->factory(caller,impl_->profile,session,outcome.engine,impl_->query,token);}else{auto opened=MetasearchHttpFetch::openOneShot(caller,impl_->profile,session,outcome.engine,impl_->query,token,impl_->activeIgnoreTemporaryIPv6);if(opened){impl_->fetch=std::move(*opened);}}
     const auto observed=impl_->fetch?impl_->fetch->observation():RssFetchObservation{};
     if(!impl_->fetch||!impl_->fetch->matchesQuery(caller,impl_->profile,session,outcome.engine,impl_->query,impl_->source->description().i2pProxy,token)||observed.phase!=RssFetchPhase::BeforeDNS||observed.gets||observed.resolverSubmissions||observed.failure||impl_->lifetime->stop_requested()||!impl_->source->current(caller,session)){
       outcome.failure=E::Source;outcome.diagnostic="The search owner does not match the selected engine, query and receiver";return std::optional{impl_->finish(std::move(outcome))};

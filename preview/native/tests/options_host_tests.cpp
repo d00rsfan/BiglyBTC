@@ -109,12 +109,19 @@ private slots:
     QVERIFY(bridge.loadOptions({session,1})); QTRY_COMPARE_WITH_TIMEOUT(reads.size(),1,10000);
     auto snapshot=last(reads); QVERIFY(snapshot->snapshot); QVERIFY(ui::validOptionsValues(*snapshot->snapshot));
     QCOMPARE(read(fixture.config()),before); QVERIFY(!QFile::exists(fixture.config()+QStringLiteral(".bak")));
+    QVERIFY(std::get<bool>(value(snapshot,Id::IgnoreTemporaryIPv6)));
     QTRY_VERIFY(!bridge.busy());
-    ui::OptionsSubmission change{session,2,snapshot->revision,{{Id::UploadLimit,std::int64_t{23}},{Id::MaxActive,std::int64_t{6}}}};
+    ui::OptionsSubmission change{session,2,snapshot->revision,{{Id::UploadLimit,std::int64_t{23}},
+        {Id::MaxActive,std::int64_t{6}},{Id::IgnoreTemporaryIPv6,false}}};
     QVERIFY(bridge.saveOptions(change)); QTRY_COMPARE_WITH_TIMEOUT(writes.size(),1,10000);
     const auto result=saved(writes); QVERIFY2(result->saved,qPrintable(result->failure));
     QVERIFY(result->restartRequired); QVERIFY(result->snapshot->revision > snapshot->revision);
     QCOMPARE(std::get<std::int64_t>(value(result->snapshot,Id::UploadLimit)),23);
+    QVERIFY(!std::get<bool>(value(result->snapshot,Id::IgnoreTemporaryIPv6)));
+    const auto disk = core::Document::parse(read(fixture.config()).toStdString());
+    QVERIFY(disk);
+    const auto* temporary = disk->find("Ignore Bind for IPv6 Temporary");
+    QVERIFY(temporary && temporary->type == core::Node::Type::Integer && temporary->integer == 0);
     QVERIFY(read(fixture.config()).contains("7:unknownli7e3:rawe"));
     QCOMPARE(read(fixture.config()+QStringLiteral(".bak")),before);
     QTRY_VERIFY(!bridge.busy());

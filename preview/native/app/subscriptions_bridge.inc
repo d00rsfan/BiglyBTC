@@ -37,7 +37,7 @@ search::SavedSubscriptionService& SessionBridge::ensureSubscriptions(){
     const auto routing=host_->privateOnly()?Routing::I2pOnly
         :host_->mixedCapable()?Routing::MixedDefaults:Routing::Default;
     auto opened=normal?search::SavedSubscriptionService::openAutomatic(host_->lease,profile,host_->columnLayoutSession,
-        search::SubscriptionServiceMode::Normal,std::move(factory),std::move(automaticFactory),routing)
+        search::SubscriptionServiceMode::Normal,std::move(factory),std::move(automaticFactory),routing,host_->activeIgnoreTemporaryIPv6())
         :search::SavedSubscriptionService::open(host_->lease,profile,host_->columnLayoutSession,
             search::SubscriptionServiceMode::ReadOnlyPreview,std::move(factory));
     if(!opened){throw Failure{{storage::ErrorCode::Conflict,"Subscription service cannot open safely"}};}host_->subscriptions=std::move(*opened);host_->subscriptionsNormal=normal;
@@ -113,7 +113,7 @@ bool SessionBridge::subscriptionCommand(ui::SubscriptionCommand command){
         auto opened=SavedSubscriptionAcquisition::begin(host_->lease,profile,command.key.session,
             {selected,command.resultKeys.front().toStdString()},platform::pathFromUtf8(command.destination.toStdString()),
             command.receiver->get_token(),host_->privateOnly(),host_->mixedCapable(),
-            host_->tagManagerAtOpen?std::optional{host_->tagManagerAtOpen->enabled()}:std::nullopt,
+            host_->tagManagerAtOpen?std::optional{host_->tagManagerAtOpen->enabled()}:std::nullopt,host_->activeIgnoreTemporaryIPv6(),
             std::move(factory),
             [owner=host_.get()](const storage::OriginalTorrentIdentity& identity){return owner->subscriptionTargetAvailable(identity,true);});
         if(!opened){packet->message=text(opened.error().message);}else{
@@ -231,7 +231,7 @@ void SessionBridge::pollAutomaticSubscriptionQueue(){
   auto opened=ec?std::expected<std::unique_ptr<SavedSubscriptionAcquisition>,storage::Error>{std::unexpected(storage::Error{storage::ErrorCode::UnsafePath,"Automatic profile path changed"})}
       :SavedSubscriptionAcquisition::beginAutomatic(host_->lease,profile,host_->columnLayoutSession,
           selected,host_->automaticReceiver->get_token(),host_->privateOnly(),host_->mixedCapable(),
-          host_->tagManagerAtOpen?std::optional{host_->tagManagerAtOpen->enabled()}:std::nullopt,
+          host_->tagManagerAtOpen?std::optional{host_->tagManagerAtOpen->enabled()}:std::nullopt,host_->activeIgnoreTemporaryIPv6(),
           std::move(factory),
           [owner=host_.get()](const storage::OriginalTorrentIdentity& identity){return owner->subscriptionTargetAvailable(identity,true);});
   if(!opened){host_->automaticCandidateKeys.erase(selected.subscription.shortId+selected.resultKey);host_->automaticCandidate.reset();automaticSubscriptionCancellation_.store({});host_->automaticReceiver.reset();automaticSubscriptionNotice(tr("Automatic subscription addition refused; the result stays unread. ")+text(opened.error().message));return;}

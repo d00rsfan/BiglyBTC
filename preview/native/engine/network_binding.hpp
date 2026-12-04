@@ -18,6 +18,7 @@ struct NetworkInterfaceAddress {
   std::string name, address;
   unsigned index = 0;
   bool up = false;
+  std::optional<bool> temporaryIPv6 = false;
   bool operator==(const NetworkInterfaceAddress&) const = default;
 };
 struct NetworkBinding {
@@ -27,7 +28,7 @@ struct NetworkBinding {
 constexpr std::size_t MaximumNetworkInterfaceAddresses = 4096;
 constexpr std::size_t MaximumResolvedNetworkBinds = 64;
 // Read the local interface table on the worker, without DNS or socket probes.
-std::expected<std::vector<NetworkInterfaceAddress>, NetworkPolicyError> readNetworkInterfaces();
+std::expected<std::vector<NetworkInterfaceAddress>, NetworkPolicyError> readNetworkInterfaces(bool classifyTemporaryIPv6 = false);
 // Pure snapshot resolution. Index is this OS snapshot's enumeration order;
 // family selectors avoid Java's also explicitly unstable numeric ordering.
 std::expected<NetworkBinding, NetworkPolicyError> resolveNetworkBinding(

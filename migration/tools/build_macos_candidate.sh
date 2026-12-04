@@ -6,6 +6,10 @@ inputs=${1:?Provide the prepared desktop inputs}
 downloads=${2:?Provide an existing output directory}
 [[ $# -eq 2 && $inputs == /* && $downloads == /* && -d $inputs && -d $downloads ]]
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+sw_vers
+xcodebuild -version
+export CC=/usr/bin/clang CXX=/usr/bin/clang++
+"$CXX" --version
 work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/biglybtc-mac-desktop.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 sdk_sources=("$inputs"/libtorrent-*/)

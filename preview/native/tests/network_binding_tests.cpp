@@ -23,6 +23,48 @@ int main(){try{
   auto devices=inventory();const auto bound=take(engine::resolveNetworkBinding(requested,devices));const auto settings=take(engine::makeNetworkSettings(bound.effective));
   check(bound.pins.size()==2&&settings.get_str(libtorrent::settings_pack::listen_interfaces)=="127.0.0.1:6881,[2001:db8::7]:6881"&&settings.get_str(libtorrent::settings_pack::outgoing_interfaces)=="127.0.0.1,2001:db8::7","exact selected TCP/uTP IPv4/6 endpoints, no wildcards");
   check(!settings.get_bool(libtorrent::settings_pack::listen_system_port_fallback)&&settings.get_int(libtorrent::settings_pack::max_retry_port_bind)==0,"bind/port fallback disabled");
+  const auto temporary = engine::NetworkInterfaceAddress{"owned0","2001:db8::8",7,true,true};
+  auto withPrivacy = devices;
+  withPrivacy.insert(withPrivacy.begin()+3,temporary);
+  const auto filtered = take(engine::resolveNetworkBinding(policy("owned0"),withPrivacy));
+  check(filtered.effective.bindAddresses==std::vector<std::string>{"192.0.2.7","2001:db8::7"},
+      "an interface bind omits temporary IPv6 when a stable IPv6 address is available");
+  check(take(engine::makeNetworkSettings(filtered.effective)).get_str(libtorrent::settings_pack::outgoing_interfaces)
+      =="192.0.2.7,2001:db8::7","the filtered address list reaches the transfer engine");
+  check(take(engine::resolveNetworkBinding(policy("owned0[1]"),withPrivacy)).effective.bindAddresses
+      ==std::vector<std::string>{"2001:db8::7"},"filtering happens before taking an interface address index");
+  check(take(engine::resolveNetworkBinding(policy("2001:db8::8"),withPrivacy)).pins
+      ==std::vector<engine::NetworkInterfaceAddress>{temporary},"an explicit numeric temporary bind remains authoritative");
+
+  auto savedPrivacy = document("owned0[v6]");
+  check(savedPrivacy.replaceValue("Ignore Bind for IPv6 Temporary","i0e").has_value(),"original setting is writable");
+  const auto includeTemporary = take(engine::readNetworkPolicy(&savedPrivacy,{engine::NetworkMode::Normal}));
+  check(!includeTemporary.ignoreTemporaryIPv6
+      && take(engine::resolveNetworkBinding(includeTemporary,withPrivacy)).effective.bindAddresses
+          ==std::vector<std::string>{"2001:db8::8","2001:db8::7"},"a saved off value includes stable and temporary IPv6");
+  auto privacyOnly = withPrivacy;
+  privacyOnly.pop_back();
+  const auto soleTemporary = take(engine::resolveNetworkBinding(policy("owned0[v6]"),privacyOnly));
+  check(soleTemporary.pins==std::vector<engine::NetworkInterfaceAddress>{temporary},
+      "an interface with only one IPv6 address can still bind");
+  auto unclassified = withPrivacy;
+  unclassified[3].temporaryIPv6.reset();
+  const auto unknownFlags = engine::resolveNetworkBinding(policy("owned0[v6]"),unclassified);
+  check(!unknownFlags&&unknownFlags.error().code==engine::NetworkPolicyErrorCode::BindingUnavailable,
+      "a multi-address IPv6 interface requires privacy flags when filtering is enabled");
+  check(engine::resolveNetworkBinding(policy("owned0[v4]"),unclassified).has_value()
+      &&engine::resolveNetworkBinding(policy("2001:db8::8"),unclassified).has_value()
+      &&engine::resolveNetworkBinding(includeTemporary,unclassified).has_value(),
+      "numeric, IPv4-only and unfiltered binds do not require privacy flags");
+  check(engine::networkBindingCurrent(soleTemporary,unclassified),
+      "the socket remains pinned when a later snapshot lacks classification");
+  privacyOnly.push_back({"owned0","2001:db8::9",7,true,true});
+  const auto afterRotation = take(engine::resolveNetworkBinding(policy("owned0[v6]"),privacyOnly));
+  check(afterRotation.effective.bindAddresses==std::vector<std::string>{"2001:db8::9"},
+      "only the last IPv6 candidate survives when all are temporary");
+  const auto changedPrivacy = engine::prepareLiveSettings(policy("owned0[v6]"),includeTemporary);
+  check(changedPrivacy&&(changedPrivacy->restartFields&static_cast<std::uint32_t>(engine::LiveRestartField::Binding))
+      &&changedPrivacy->effectivePolicy.ignoreTemporaryIPv6,"privacy preference changes apply on restart");
   const auto indexed=take(engine::resolveNetworkBinding(policy("owned0[1]"),devices));check(indexed.effective.bindAddresses==std::vector<std::string>{"2001:db8::7"},"index selects exactly one entry from same owned snapshot");
   check(!engine::resolveNetworkBinding(policy("owned0[1]",false),devices),"disabled IPv6 index never silently selects another address");
   check(!engine::resolveNetworkBinding(policy("absent[v4]"),devices)&&!engine::resolveNetworkBinding(policy("192.0.2.99"),devices),"missing interface/address never falls back");

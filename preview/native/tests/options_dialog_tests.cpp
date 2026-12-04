@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QDir>
+#include <QGroupBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -107,6 +108,28 @@ private slots:
         QVERIFY(h.dialog.grab().save(capture + QStringLiteral("/options-") + name.toLower().replace(' ', '-') + QStringLiteral(".png")));
       }
     }
+  }
+  void socketOptionsPersistOriginalIPv6PrivacyPreference() {
+    Harness h; h.show(); QTRY_COMPARE(h.loads.size(), std::size_t{1});
+    QVERIFY(h.dialog.setSnapshot(snapshot(h.loads.front(), 10, defaults())));
+    auto* tree = h.dialog.findChild<QTreeWidget*>(QStringLiteral("options-sections"));
+    QVERIFY(tree);
+    auto* advanced = tree->topLevelItem(0)->child(0);
+    QCOMPARE(advanced->text(0), QStringLiteral("Advanced Network Settings"));
+    tree->setCurrentItem(advanced);
+    const auto* sockets = h.dialog.findChild<QGroupBox*>(QStringLiteral("options-socket-options"));
+    QVERIFY(sockets);
+    auto* checkbox = sockets->findChild<QCheckBox*>(id(core::SettingId::IgnoreTemporaryIPv6));
+    QVERIFY(checkbox);
+    QCOMPARE(checkbox->accessibleName(), QStringLiteral("Ignore IPv6 Temporary/Privacy addresses"));
+    QVERIFY(checkbox->isChecked());
+    checkbox->setChecked(false);
+    QVERIFY(h.button("options-apply")->isEnabled());
+    h.button("options-apply")->click();
+    QCOMPARE(h.saves.size(), std::size_t{1});
+    const auto& field = h.saves.front().changes.front();
+    QCOMPARE(field.id, core::SettingId::IgnoreTemporaryIPv6);
+    QVERIFY(!std::get<bool>(field.value));
   }
   void backupStatusUsesPlainTextAndDoesNotBecomeAnEdit() {
     Harness h;
