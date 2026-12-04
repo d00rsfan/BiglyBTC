@@ -15,8 +15,13 @@ namespace f=subscription_http_fixture;namespace w=rss_fixture;namespace s=biglyb
 using namespace biglybtc;
 inline const QByteArray Key="result-key";
 inline QByteArray bytes(const QString& path){QFile file(path);w::require(file.open(QIODevice::ReadOnly),"Cannot read automatic fixture");return file.readAll();}
-inline QByteArray metainfo(bool multi=false){
-  const auto info=multi?f::dictionary({{"files","l"+f::dictionary({{"length",f::integer(1)},{"path","l"+w::b("leaf")+"e"}})+"e"},{"name",w::b("Owned")},{"piece length",f::integer(16384)},{"pieces",w::b(QByteArray(20,'x'))}}):f::dictionary({{"length",f::integer(1)},{"name",w::b("Owned")},{"piece length",f::integer(16384)},{"pieces",w::b(QByteArray(20,'x'))}});
+inline QByteArray metainfo(bool multi=false,bool privateTorrent=false){
+  auto info=multi?f::dictionary({{"files","l"+f::dictionary({{"length",f::integer(1)},{"path","l"+w::b("leaf")+"e"}})+"e"},{"name",w::b("Owned")},{"piece length",f::integer(16384)},{"pieces",w::b(QByteArray(20,'x'))}}):f::dictionary({{"length",f::integer(1)},{"name",w::b("Owned")},{"piece length",f::integer(16384)},{"pieces",w::b(QByteArray(20,'x'))}});
+  if(privateTorrent){
+    auto document=core::Document::parse(info.toStdString());
+    w::require(document&&document->replaceValue("private","i1e"),"Cannot create private torrent fixture");
+    info=QByteArray::fromStdString(document->serialize());
+  }
   return f::dictionary({{"future",w::b("opaque-torrent")},{"info",info}});
 }
 inline quint16 isolatedPort(const std::string& http){

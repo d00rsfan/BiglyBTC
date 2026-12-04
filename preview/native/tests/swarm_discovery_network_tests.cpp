@@ -148,7 +148,19 @@ private slots:
   Seed peer(network);
   Client client(1,peer);
   const auto* publicSeed=fixture->find("new");
-  const std::string controlHash(20,'\x7a');
+  std::string controlHash;
+  if (initialHits==10) {
+   lt::entry controlInfo(lt::entry::dictionary_type{});
+   controlInfo["length"]=1;
+   controlInfo["name"]="Subscription control";
+   controlInfo["piece length"]=16384;
+   controlInfo["pieces"]=std::string(20,'c');
+   const auto info=bytes(controlInfo);
+   const auto raw=QCryptographicHash::hash(QByteArray::fromStdString(info),QCryptographicHash::Sha1);
+   controlHash=raw.toStdString();
+   const auto leaf=QString::fromLatin1(raw.toHex().toUpper());
+   write(client.root.path()+"/active/"+leaf+".dat","d4:info"+info+'e');
+  }
   const auto save=[&](const core::Node& fixtureRow,const std::string& association,bool withControl=false) {
    const auto file=fixtureRow.find("file")->bytes;
    const auto leaf=file.substr(0,file.rfind('.'));
@@ -157,6 +169,7 @@ private slots:
    auto row=core::Document::parse(*core::encodeValue(config->find("subs")->children.front()));
    std::string associations="l";
    if (withControl) { associations+="d1:h20:"+controlHash+"1:wi1ee"; }
+   associations+="d1:h20:"+client.privateHash+"1:wi1ee";
    associations+="d1:h20:"+association+"1:wi2eee";
    QVERIFY(row&&row->replaceValue("is_public","i1e")&&row->replaceValue("rand","i-25e")&&
        row->replaceValue("assoc",associations));
@@ -182,6 +195,8 @@ private slots:
   }));
   const auto associationKey=search::subscriptionAssociationDhtKey(*core::TorrentHash::parse(client.common));
   QVERIFY(associationKey);
+  const auto privateAssociationKey=search::subscriptionAssociationDhtKey(*core::TorrentHash::parse(client.privateHash));
+  QVERIFY(privateAssociationKey);
   const std::string rawAssociationKey(associationKey->data(),associationKey->size());
   const auto sid=presence.applicationKey.substr(std::string_view("subscription:publish:").size(),20);
   search::SubscriptionAssociationHint existingHint;
@@ -275,6 +290,12 @@ private slots:
    QCOMPARE((**stored).values.size(),std::size_t{10});
   } else {
    QTRY_VERIFY_WITH_TIMEOUT(associationReplicated(rawAssociationKey,initialHits==3?0x10:0x30),12000);
+  }
+  {
+   Wall clock;
+   const auto privateAssociation=peer.database->read(
+       {privateAssociationKey->data(),privateAssociationKey->size()},contact(peer.endpoint()),24,0,clock);
+   QVERIFY(privateAssociation&&(!*privateAssociation||(**privateAssociation).values.empty()));
   }
   const auto original=core::Document::parse(std::string(publicSeed->find("config")->bytes));
   QVERIFY(original&&original->find("subs"));

@@ -13,6 +13,17 @@ bool prefixCollision(const OriginalFullInfoHashes& h){return h.v1&&h.v2&&std::eq
 void identityShape(const OriginalTorrentIdentity& identity){require(identity.selected==OriginalSelectedHash::V1||identity.selected==OriginalSelectedHash::V2,ErrorCode::InvalidFormat,"Invalid selected original hash type");require(identity.originalKey.bytes().size()==20&&!prefixCollision(identity.full),ErrorCode::Conflict,"Ambiguous original 20-byte hash prefix");const std::byte* expected=nullptr;if(identity.selected==OriginalSelectedHash::V1){require(identity.full.v1.has_value(),ErrorCode::InvalidFormat,"Selected v1 hash is unavailable");expected=identity.full.v1->data();}else{require(identity.full.v2.has_value(),ErrorCode::InvalidFormat,"Selected v2 hash is unavailable");expected=identity.full.v2->data();}require(std::equal(identity.originalKey.bytes().begin(),identity.originalKey.bytes().end(),expected),ErrorCode::Conflict,"Selected original key differs from full hash evidence");}
 }
 std::expected<std::string_view,Error> originalTorrentInfoSubject(const core::Document& document){return guarded([&]()->std::expected<std::string_view,Error>{const auto* info=one(document.root(),"info");const auto& bytes=document.originalBytes();require(info&&info->type==Node::Type::Dictionary&&!info->changed&&!info->origin&&info->begin<info->end&&info->end<=bytes.size(),ErrorCode::InvalidFormat,"Identity requires unrewritten original info bytes");return std::string_view(bytes).substr(info->begin,info->end-info->begin);});}
+bool isPublicOriginalTorrentInfo(const core::Node& info) noexcept {
+  if(info.type!=Node::Type::Dictionary||info.changed||info.origin||info.children.size()%2!=0){return false;}
+  bool seenPrivate=false;
+  for(std::size_t index=0;index<info.children.size();index+=2){
+    if(info.children[index].bytes!="private"){continue;}
+    const auto& flag=info.children[index+1];
+    if(seenPrivate||flag.type!=Node::Type::Integer||flag.integer!=0){return false;}
+    seenPrivate=true;
+  }
+  return true;
+}
 std::expected<OriginalTorrentIdentity,Error> selectOriginalTorrentIdentity(const core::Document& document,const ComputedOriginalInfoHashes& computed){return guarded([&]()->std::expected<OriginalTorrentIdentity,Error>{
   const auto subject=originalTorrentInfoSubject(document);if(!subject){return std::unexpected(subject.error());}require(*subject==computed.rawInfo,ErrorCode::Conflict,"Computed hashes are bound to different raw info bytes");const auto* info=one(document.root(),"info");require(!one(*info,"hash-override"),ErrorCode::Unsupported,"Metadata-pending hash override is not ordinary torrent identity");
   const auto* pieces=one(*info,"pieces"),*tree=one(*info,"file tree"),*version=one(*info,"meta version");require((!pieces||pieces->type==Node::Type::Bytes)&&(!tree||(tree->type==Node::Type::Dictionary&&version&&version->type==Node::Type::Integer&&version->integer==2)),ErrorCode::InvalidFormat,"Full hash evidence requires validated v1/v2 metadata shape");const bool v1=pieces!=nullptr,v2=tree!=nullptr;require((v1||v2)&&computed.hashes.v1.has_value()==v1&&computed.hashes.v2.has_value()==v2,ErrorCode::InvalidFormat,"Computed full hashes disagree with actual metadata versions");require(!prefixCollision(computed.hashes),ErrorCode::Conflict,"v1 and truncated v2 identities collide");

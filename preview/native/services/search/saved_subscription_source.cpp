@@ -8,6 +8,9 @@
 #include "subscription_literal_filter.hpp"
 #include "subscription_platform.hpp"
 #include "subscription_automatic_values.hpp"
+#include "subscription_association_values.hpp"
+#include "encoded_document.hpp"
+#include "original_identity_digest.hpp"
 #include "subscription_store_internal.hpp"
 #include "subscription_upgrade_values.hpp"
 #include "saved_search_profile.hpp"
@@ -127,8 +130,44 @@ struct VersionedSeedAccess {
   SubscriptionSeedFile operation;
 };
 
+bool publicAssociationTorrent(StateHandle active,StateHandle torrents,const core::TorrentHash& hash,
+    std::size_t& remainingBytes) {
+  constexpr std::size_t metainfoLimit=32*1024*1024;
+  const auto maximum=std::min(remainingBytes,metainfoLimit);
+  if(maximum==0){return false;}
+  const core::Limits limits{maximum,maximum,2000000,128};
+  const auto matches=[&hash](const core::Document& document){
+    const auto* info=document.find("info");
+    if(!info||!storage::isPublicOriginalTorrentInfo(*info)){return false;}
+    const auto identity=storage::digestOriginalTorrentIdentity(document);
+    return identity&&identity->originalKey==hash;
+  };
+  if(active!=state::InvalidStateHandle){
+    auto file=named(active,hash.hex()+".dat",maximum);
+    if(!file){return false;}
+    if(file->present){
+      const auto storedBytes=file->bytes.size();
+      const bool gzip=file->bytes.starts_with("\x1f\x8b");
+      const auto decoded=storage::EncodedDocument::parse(std::move(file->bytes),limits);
+      // A corrupt gzip may have decompressed up to the per-file limit.
+      if(!decoded){
+        remainingBytes-=gzip?maximum:storedBytes;
+        return false;
+      }
+      remainingBytes-=std::max(storedBytes,decoded->document().originalBytes().size());
+      return matches(decoded->document());
+    }
+  }
+  if(torrents==state::InvalidStateHandle){return false;}
+  auto archive=named(torrents,hash.hex()+".torrent",maximum);
+  if(!archive||!archive->present){return false;}
+  remainingBytes-=archive->bytes.size();
+  const auto document=core::Document::parse(std::move(archive->bytes),limits);
+  return document&&matches(*document);
+}
+
 std::expected<std::vector<SavedSubscriptionAssociationPublication>,E> associationPublications(
-    const core::Node& row,std::uint32_t version,const QByteArray& shortId) {
+    StateHandle root,const core::Node& row,std::uint32_t version,const QByteArray& shortId) {
   std::vector<SavedSubscriptionAssociationPublication> result;
   const auto* associations=row.find("assoc");
   if (!associations||!integer(row,"is_public",1,1,0)) { return result; }
@@ -145,6 +184,21 @@ std::expected<std::vector<SavedSubscriptionAssociationPublication>,E> associatio
   const auto wire=encodeSubscriptionAssociationHint(hint);
   if (!wire) { return std::unexpected(E::Unsupported); }
 
+  const auto active=state::openStateDirectory(root,"active");
+  const auto torrents=state::openStateDirectory(root,"torrents");
+  std::size_t remainingBytes=64*1024*1024;
+  std::set<std::string_view> localHashes;
+  if(const auto* local=row.find(detail::LocalAssociationKey)){
+    if(local->type!=core::Node::Type::List){return std::unexpected(E::Malformed);}
+    if(local->children.size()>4096){return std::unexpected(E::Limit);}
+    for(const auto& item:local->children){
+      const auto* hash=item.find("h");
+      if(!hash||hash->type!=core::Node::Type::Bytes||hash->bytes.size()!=20){
+        return std::unexpected(E::Malformed);
+      }
+      localHashes.insert(hash->bytes);
+    }
+  }
   std::set<std::string_view> hashes;
   result.reserve(associations->children.size());
   for (auto item=associations->children.rbegin();item!=associations->children.rend();++item) {
@@ -156,6 +210,9 @@ std::expected<std::vector<SavedSubscriptionAssociationPublication>,E> associatio
     }
     const auto hash=core::TorrentHash::parse(rawHash->bytes);
     if (!hash) { return std::unexpected(E::Malformed); }
+    if(localHashes.contains(rawHash->bytes)
+        ||!publicAssociationTorrent(active?active->get():state::InvalidStateHandle,
+            torrents?torrents->get():state::InvalidStateHandle,*hash,remainingBytes)){continue;}
     auto key=subscriptionAssociationKey(*hash);
     if (!key) { return std::unexpected(E::Unsupported); }
     result.push_back({key->dht,*wire,std::move(key->application)});
@@ -246,7 +303,7 @@ std::expected<std::optional<SavedSubscriptionSeed>,E> subscriptionSeedFromProfil
     versioned->directory=std::move(*path);
     versioned->ddbTransferAllowed=transferEnabled;
     if (network==SubscriptionSeedNetwork::I2P&&seed->presence) {
-      auto records=associationPublications(*selected,seed->presence->version,shortId);
+      auto records=associationPublications(root,*selected,seed->presence->version,shortId);
       if (records) { versioned->associations=std::move(*records); }
       const auto& held=versioned->associations;
       if (!held.empty()&&!selected->find("private_key")&&integer(*selected,"hupv",0,0x00ffffff,0)) {
@@ -264,7 +321,7 @@ std::expected<std::optional<SavedSubscriptionSeed>,E> subscriptionSeedFromProfil
     }
   }
   if (associations&&seed->presence) {
-    auto published=associationPublications(*selected,seed->presence->version,shortId);
+    auto published=associationPublications(root,*selected,seed->presence->version,shortId);
     if (!published) { return std::unexpected(published.error()); }
     *associations=std::move(*published);
   }
@@ -668,7 +725,7 @@ std::expected<std::optional<SavedSingletonSubscriptionPresence>,E> readSavedSing
   if (!publication||!dhtKey) { return std::unexpected(E::Unsupported); }
   auto directory=state::stateDirectoryPath(subs->get());
   if (!directory) { return std::unexpected(E::SourceChanged); }
-  auto associations=associationPublications(*selected,hint.version,sid);
+  auto associations=associationPublications(root,*selected,hint.version,sid);
   if (!associations) { return std::unexpected(associations.error()); }
   auto applicationKey="subscription:publish:"+sid.toHex().toUpper().toStdString()+":1";
   return std::optional{SavedSingletonSubscriptionPresence{*dhtKey,std::move(applicationKey),std::move(*publication),

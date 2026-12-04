@@ -1,4 +1,15 @@
 // Included only for member definitions; sealed Data is in torrent_intake.cpp.
+namespace {
+void validateExistingPrivateFlag(const Node& info,bool allowPrivate) {
+  if(const auto* flag=info.find("private")){
+    // The original tests a Java int, while the SDK tests the full integer.
+    // Accept values for which the two readers agree on the torrent's privacy.
+    require(flag->type==Node::Type::Integer&&(flag->integer==0
+        ||(allowPrivate&&static_cast<std::uint32_t>(flag->integer)!=0)),
+        ErrorCode::Unsupported,"Existing target has an unsupported private flag");
+  }
+}
+}
 ExistingStoppedSubscriptionTarget::ExistingStoppedSubscriptionTarget(std::unique_ptr<Data> data)noexcept:data_(std::move(data)){}
 ExistingStoppedSubscriptionTarget::ExistingStoppedSubscriptionTarget(ExistingStoppedSubscriptionTarget&&)noexcept=default;
 ExistingStoppedSubscriptionTarget& ExistingStoppedSubscriptionTarget::operator=(ExistingStoppedSubscriptionTarget&&)noexcept=default;
@@ -45,7 +56,7 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
     if(!selected){return std::unexpected(Error{ErrorCode::Missing,"No matching actual inventory row"});}
     pathShape(destination);std::error_code pathError;require(fs::canonical(destination,pathError)==destination&&!pathError,ErrorCode::UnsafePath,"Existing target destination is not canonical");data->scope(destination);
     require(!metadata.data_->initialDestinations.size(),ErrorCode::Unsupported,"Existing target refuses metainfo destination overrides");
-    if(const auto* privateFlag=info->find("private")){require(privateFlag->type==Node::Type::Integer&&privateFlag->integer==0,ErrorCode::Unsupported,"Private existing targets are unsupported");}
+    validateExistingPrivateFlag(*info,!sharingVerified);
     require(selected->persistent&&selected->originalState==70&&selected->startup==core::StartupState::Stopped&&!selected->forceStart,ErrorCode::Unsupported,"Existing target must be persistent stopped70 and unforced");
     data->scope(active);data->scope(archives);
     for(const auto& row:library.downloads){
@@ -94,7 +105,7 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
     IntakeFileOptions aliasCheck{};const auto paths=physicalIntakePaths(subject.layout,destination,subject.layout.name,{},metadata.filenameConversions());for(std::size_t n=0;n<paths.size();++n){if(!subject.layout.files[n].padding&&!paths[n].empty()){aliasCheck.destinations.push_back({static_cast<std::uint32_t>(n),pathToUtf8(paths[n])});}}
     require(!aliasCheck.destinations.empty(),ErrorCode::Unsupported,"Existing target has no ordinary payload leaf");data->independence.options=std::move(aliasCheck);
     const auto view=[](const std::optional<File>& value)->std::optional<std::string_view>{return value?std::optional<std::string_view>{value->bytes}:std::nullopt;};
-    data->view={subject.hash,subject.identity,data->rawInfo,inventory->bytes,archive->bytes,state->bytes,data->attributes,state->bytes,state->bytes,view(inventoryBackup),view(archiveBackup),view(stateBackup),destination};
+    data->view={subject.hash,subject.identity,data->rawInfo,inventory->bytes,archive->bytes,state->bytes,data->attributes,state->bytes,state->bytes,view(inventoryBackup),view(archiveBackup),view(stateBackup),destination,!isPublicOriginalTorrentInfo(*info)};
     require(!stop.stop_requested(),ErrorCode::Cancelled,"Existing target capture cancelled");data->verify(lease,session,{});
     // The network temp is authenticated input value, not a permanent target
     // capability. After this full capture, cleanup/crash recovery needs only
@@ -237,7 +248,8 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
     const auto* showAll=record.find("showAll"),*fixed=record.find("preparation"),*files=record.find("files"),*scopes=record.find("directories");require(showAll&&showAll->type==Node::Type::Integer&&(showAll->integer==0||showAll->integer==1)&&fixed&&files&&files->type==Node::Type::Dictionary&&scopes&&scopes->type==Node::Type::Dictionary,ErrorCode::InvalidFormat,"Existing target recovery structure invalid");
     const auto conversions=textField("conversions");const bool decoderShowAll=showAll->integer==1;const auto fetched=textField("metadata");require(fetched.size()<=Data::TotalBytes,ErrorCode::Unsupported,"Existing recovery metainfo exceeds total bound");data->bytes=fetched.size();const auto subject=metadataSubject(fetched,conversions,decoderShowAll);const auto* info=subject.torrent.find("info");
     require(subject.identity.selected==OriginalSelectedHash::V1&&subject.identity.full.v1&&!subject.identity.full.v2&&subject.hash==metadata.hash()&&info&&!info->find("meta version")&&!info->find("file tree")&&initialFileDestinations(subject).empty(),ErrorCode::Unsupported,"Existing target recovery requires its actual pure-v1 identity");
-    if(const auto* privateFlag=info->find("private")){require(privateFlag->type==Node::Type::Integer&&privateFlag->integer==0,ErrorCode::Unsupported,"Private existing target recovery unsupported");}
+    validateExistingPrivateFlag(*info,true);
+    data->view.localAssociation=!isPublicOriginalTorrentInfo(*info);
     data->view.hash=subject.hash;data->view.identity=subject.identity;data->view.destination=destination;data->rawInfo=std::string(take(originalTorrentInfoSubject(subject.torrent)));data->statePath=data->profile/"active"/(subject.hash.hex()+".dat");data->archivePath=data->profile/"torrents"/(subject.hash.hex()+".torrent");
     require(files->children.size()/2<32768,ErrorCode::Unsupported,"Existing recovery candidate set exceeds bound");
     for(std::size_t n=0;n<files->children.size();n+=2){const auto path = pathFromUtf8(std::string(files->children[n].bytes));pathShape(path);const auto relative=path.lexically_relative(data->profile);require(!relative.empty()&&*relative.begin()!="..",ErrorCode::UnsafePath,"Existing recovery observation escaped profile");const auto& value=files->children[n+1];std::optional<File> file;

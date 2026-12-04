@@ -523,10 +523,15 @@ private slots:
   QTest::newRow("restarts-for-explicit-network")<<1;
   QTest::newRow("restarts-for-rate-tag")<<2;
   QTest::newRow("restarts-for-stop-tag")<<3;
+  QTest::newRow("private-preserves-stopped-without-preparation")<<4;
+  QTest::newRow("private-restarts-for-explicit-network")<<5;
  }
  void existingAutomaticTargetKeepsActualLocationAndUsesRestartPolicy(){
   QFETCH(int,mode);
-  a::w::Server server;server.body=a::metainfo();a::f::Profile area(server.url(),nullptr,true);
+  const bool privateTorrent=mode>=4;
+  if(privateTorrent){mode-=4;}
+  a::w::Server server;server.body=a::metainfo(false,privateTorrent);
+  a::f::Profile area(server.url(),nullptr,true,{},false,privateTorrent);
   a::Policy policy;
   if(mode==1){policy.network="Public";}
   const auto paths=a::prepare(area,server.url("/owned.torrent"),policy);
@@ -548,6 +553,12 @@ private slots:
   const auto actions=snapshot->items.front().actionMask;
   QCOMPARE((actions&(1U<<static_cast<unsigned>(core::DownloadAction::Start)))!=0,!restart);
   QCOMPARE((actions&(1U<<static_cast<unsigned>(core::DownloadAction::Stop)))!=0,restart);
+  const auto config=core::Document::parse(a::bytes(area.path+"/subscriptions.config").toStdString());
+  QVERIFY(config&&config->find("subs"));
+  const auto& subscription=config->find("subs")->children.front();
+  const auto* associations=subscription.find(privateTorrent?"BiglyBTC.local.assoc":"assoc");
+  QVERIFY(associations&&associations->children.size()==1);
+  if(privateTorrent){QVERIFY(!subscription.find("assoc"));}
   a::noPending(area);
   QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));
  }

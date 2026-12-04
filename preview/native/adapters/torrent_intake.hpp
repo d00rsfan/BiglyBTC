@@ -87,6 +87,7 @@ private:
     std::optional<std::string_view> beforeInventory,beforeInventoryBackup;
     std::string_view afterInventory,afterState,afterArchive;
     std::string_view afterAssociationState;
+    bool localAssociation;
   };
   struct Data;std::unique_ptr<Data> data_;
   explicit PreparedStoppedSubscriptionIntake(std::unique_ptr<Data>)noexcept;

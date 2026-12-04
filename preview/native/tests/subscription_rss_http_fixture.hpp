@@ -33,7 +33,8 @@ struct Profile {
   std::unique_ptr<EVP_PKEY,decltype(&EVP_PKEY_free)> secret{nullptr,EVP_PKEY_free};
   QByteArray publicKey,shortId,metadataRow,configuration,body,settings="de";
   static constexpr std::int64_t engineId=-7;
-  explicit Profile(const std::string& url,const QSslCertificate* trust=nullptr,bool autoDownload=false,const QJsonObject& filters={},bool anonymous=false){
+  explicit Profile(const std::string& url,const QSslCertificate* trust=nullptr,bool autoDownload=false,
+      const QJsonObject& filters={},bool anonymous=false,bool publicSubscription=false){
     wire::require(root.isValid(),"Cannot create subscription transport fixture");path=root.filePath("profile");
     wire::require(QDir().mkpath(path+"/subs"),"Cannot create real subscription directory");
     secret.reset(EVP_PKEY_Q_keygen(nullptr,nullptr,"EC","prime192v2"));
@@ -49,7 +50,7 @@ struct Profile {
       {"schedule",QJsonObject{{"interval",qint64{60}},{"days",QJsonArray{"1","2","3","4","5","6","7"}}}},
       {"engines",QJsonObject{{QString::number(static_cast<qlonglong>(engineId)),QJsonObject{{"content",QString::fromLatin1(engine.toBase64())}}}}}};
     const auto json=QJsonDocument(definition).toJson(QJsonDocument::Compact);
-    const auto details=dictionary({{"az_version",integer(1)},{"is_anonymous",integer(anonymous?1:0)},{"is_public",integer(0)},
+    const auto details=dictionary({{"az_version",integer(1)},{"is_anonymous",integer(anonymous?1:0)},{"is_public",integer(publicSubscription?1:0)},
       {"json",wire::b(json)},{"name",wire::b("Owned Subscription")},{"public_key",wire::b(publicKey)},{"version",integer(1)}});
     const auto hash=QCryptographicHash::hash(details,QCryptographicHash::Sha1);QByteArray encoded=hash;
     bigEndian32(encoded,1);bigEndian32(encoded,static_cast<quint32>(details.size()));
@@ -59,7 +60,7 @@ struct Profile {
     const auto history=dictionary({{"auto_dl",integer(autoDownload?1:0)},{"auto_dl_supported",integer(0)},{"dl_with_ref",integer(1)},
       {"enabled",integer(1)},{"last_new",integer(0)},{"last_scan",integer(0)},{"max_results",integer(-1)},{"num_read",integer(0)},{"num_unread",integer(0)}});
     metadataRow=dictionary({{"az_version",integer(1)},{"fixture_future",wire::b("preserve")},{"hash",wire::b(hash)},{"history",history},
-      {"is_anonymous",integer(anonymous?1:0)},{"is_public",integer(0)},{"name",wire::b("Owned Subscription")},{"public_key",wire::b(publicKey)},
+      {"is_anonymous",integer(anonymous?1:0)},{"is_public",integer(publicSubscription?1:0)},{"name",wire::b("Owned Subscription")},{"public_key",wire::b(publicKey)},{"rand",integer(0)},
       {"sig",wire::b(signature)},{"sig_data_size",integer(details.size())},{"subscribed",integer(1)},{"version",integer(1)}});
     configuration=dictionary({{"subs","l"+metadataRow+"e"}});restore();wire::write(resultsPath,dictionary({{"results","le"}}));
     if(trust){wire::write(path+"/.certs",wire::jks(*trust));}

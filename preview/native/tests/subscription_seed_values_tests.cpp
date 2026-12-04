@@ -9,6 +9,7 @@
 #include "state_file_io.hpp"
 
 #include <QByteArray>
+#include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -328,6 +329,20 @@ void write(const std::filesystem::path& path,std::string_view bytes) {
   require(bool(file),"Write generated profile fixture");
 }
 
+std::string saveAssociationTorrent(const std::filesystem::path& root,char pieceHash,
+    bool privateTorrent,bool active,std::string_view compressedState={}) {
+  std::string info="d6:lengthi1e4:name7:Payload12:piece lengthi16384e6:pieces20:";
+  info.append(20,pieceHash);
+  if(privateTorrent){info+="7:privatei1e";}
+  info+='e';
+  const auto hash=QCryptographicHash::hash(QByteArray::fromStdString(info),QCryptographicHash::Sha1);
+  const auto stem=hash.toHex().toUpper().toStdString();
+  const auto metainfo="d4:info"+info+'e';
+  write(active?root/"active"/(stem+".dat"):root/"torrents"/(stem+".torrent"),
+      compressedState.empty()?std::string_view(metainfo):compressedState);
+  return hash.toStdString();
+}
+
 std::string read(const std::filesystem::path& path) {
   std::ifstream file(path,std::ios::binary);
   require(bool(file),"Read generated profile fixture");
@@ -339,6 +354,8 @@ void checkSavedSource(const core::Node& fixture,Network route) {
   require(temporary.isValid(),"Isolated profile directory");
   const std::filesystem::path root(temporary.path().toStdU16String());
   std::filesystem::create_directory(root/"subs");
+  std::filesystem::create_directory(root/"active");
+  std::filesystem::create_directory(root/"torrents");
   auto lease=storage::ProfileLease::acquire(root);
   require(lease.has_value(),"Own isolated profile");
   const auto fileName=field(fixture,"file");
@@ -388,12 +405,24 @@ void checkSavedSource(const core::Node& fixture,Network route) {
   const auto& row=originalConfig->find("subs")->children.front();
   const auto rawRow=core::encodeValue(row);
   require(rawRow.has_value(),"Encode original subscription row");
+  const auto compressedPublic=QByteArray::fromBase64(
+      "H4sIAAAAAAAC/0sxscrMS8tPMbPKSc1LL8nINEw1scpLzE01twpIrMzJT0wxNLIqyExNTlWAKTAztjBJNYMIFhsZWCViAampAGwBAR5ZAAAA");
+  const auto previousHash=saveAssociationTorrent(root,'a',false,true,compressedPublic.toStdString());
+  const auto latestHash=saveAssociationTorrent(root,'b',false,false);
   {
-    const std::string previousHash(20,'\x81'), latestHash(20,'\x82');
     auto associated=core::Document::parse(*rawRow);
+    const auto privateHash=saveAssociationTorrent(root,'c',true,true);
+    const auto compressedPrivate=QByteArray::fromBase64(
+        "H4sIAAAAAAAC/0sxscrMS8tPMbPKSc1LL8nINEw1scpLzE01twpIrMzJT0wxNLIqyExNTlWAKTAztjBJNYMIFhsZWKViAeZWBUWZZYklqUDzUlMBIB9ZhmUAAAA=");
+    const auto gzipPrivateHash=saveAssociationTorrent(root,'e',true,true,compressedPrivate.toStdString());
+    const auto localHash=saveAssociationTorrent(root,'d',false,false);
+    const auto unknownHash=std::string(20,'?');
+    const auto entry=[](const std::string& hash){return "d1:h20:"+hash+"1:wi1ee";};
     require(associated&&associated->replaceValue("is_public","i1e")&&associated->replaceValue("rand","i-25e")&&
-        associated->replaceValue("assoc","ld1:h20:"+previousHash+"1:wi1eed1:h20:"+latestHash+"1:wi2eee"),
-        "Bind standard Java association fields to the original signed source");
+        associated->replaceValue("assoc","l"+entry(previousHash)+entry(latestHash)
+            +entry(privateHash)+entry(gzipPrivateHash)+entry(localHash)+entry(unknownHash)+"e")
+        &&associated->replaceValue("BiglyBTC.local.assoc","l"+entry(localHash)+"e"),
+        "Bind public, private, local-only and unknown association records");
     const auto publish=[&](Network lane) {
       auto access=lease->sourceAccess();
       require(access.has_value(),"Acquire the current association permit");
@@ -412,6 +441,11 @@ void checkSavedSource(const core::Node& fixture,Network route) {
         "Prefer the most recent eligible association");
     require(records->at(0).applicationKey=="subscription:assoc:"+newest->hex()&&
         records->at(1).applicationKey=="subscription:assoc:"+oldest->hex(),"Keep both original unhashed keys for the relay");
+    const auto privateId=core::TorrentHash::parse(privateHash);
+    require(privateId&&std::filesystem::remove(root/"active"/(privateId->hex()+".dat")),
+        "Remove the legacy private torrent's state");
+    const auto afterRemoval=publish(route);
+    require(afterRemoval&&*afterRemoval==*records,"Missing metainfo cannot reopen legacy publication");
     const auto& wire=records->front().value;
     const auto hint=search::decodeSubscriptionAssociationHint({wire.data(),wire.size()});
     require(hint&&(**seed).metainfo.presence&&hint->version==(**seed).metainfo.presence->version&&hint->fixedRandom==0xe7,
@@ -490,7 +524,7 @@ void checkSavedSource(const core::Node& fixture,Network route) {
   const auto repeated=resolve(FileOperation::Prepare);
   require(repeated&&*repeated&&readVersioned()==body,"Retry reuses the identical versioned file");
   {
-    const std::string associationHash(20,'\x82');
+    const auto& associationHash=latestHash;
     auto associated=core::Document::parse(*rawRow);
     require(associated&&associated->eraseValue("private_key").has_value()&&associated->replaceValue("is_public","i1e")&&
         associated->replaceValue("rand","i-25e")&&associated->replaceValue("hupv","i6e")&&

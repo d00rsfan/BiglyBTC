@@ -39,10 +39,18 @@ const QStringList Checkpoints{"BeforeIntake","JournalSynced","StatePublished","A
 const QStringList FreshExtraCheckpoints{"DownloadStateSavingSynced","DownloadStatePublished","TemporaryRetired"};
 const QStringList ExistingCheckpoints{"ExistingCachePublished","AssociationPublished","DownloadStateSavingSynced","DownloadStatePublished","ReadPublished","FinalPublished","Done","TemporaryRetired"};
 QByteArray bytes(const QString& path){QFile file(path);w::require(file.open(QIODevice::ReadOnly),"Cannot read private recovery fixture");return file.readAll();}
-QByteArray info(){return f::dictionary({{"length",f::integer(1)},{"name",w::b("Owned")},
-  {"piece length",f::integer(16384)},{"pieces",w::b(QByteArray(20,'x'))}});}
-QByteArray metainfo(){return f::dictionary({{"future",w::b("opaque-torrent")},{"info",info()}});}
-QString targetStem(){return QString::fromLatin1(QCryptographicHash::hash(info(),QCryptographicHash::Sha1).toHex().toUpper());}
+QByteArray info(bool privateTorrent=false){
+  auto value=f::dictionary({{"length",f::integer(1)},{"name",w::b("Owned")},
+      {"piece length",f::integer(16384)},{"pieces",w::b(QByteArray(20,'x'))}});
+  if(privateTorrent){value.chop(1);value+="7:privatei1ee";}
+  return value;
+}
+QByteArray metainfo(bool privateTorrent=false){
+  return f::dictionary({{"future",w::b("opaque-torrent")},{"info",info(privateTorrent)}});
+}
+QString targetStem(bool privateTorrent=false){
+  return QString::fromLatin1(QCryptographicHash::hash(info(privateTorrent),QCryptographicHash::Sha1).toHex().toUpper());
+}
 QJsonValue initialFile(const QString& path){return QFile::exists(path)?QJsonValue(QString::fromLatin1(bytes(path).toBase64())):QJsonValue(QJsonValue::Null);}
 QJsonObject fileIdentity(const QString& path){struct stat value{};w::require(::lstat(path.toLocal8Bit().constData(),&value)==0&&S_ISREG(value.st_mode)&&value.st_nlink==1,"Cannot identify actual regular fixture file");return {{"device",QString::number(static_cast<qulonglong>(value.st_dev))},{"inode",QString::number(static_cast<qulonglong>(value.st_ino))},{"size",QString::number(static_cast<qlonglong>(value.st_size))},{"modified_seconds",QString::number(static_cast<qlonglong>(value.st_mtim.tv_sec))},{"modified_nanos",QString::number(static_cast<qlonglong>(value.st_mtim.tv_nsec))},{"changed_seconds",QString::number(static_cast<qlonglong>(value.st_ctim.tv_sec))},{"changed_nanos",QString::number(static_cast<qlonglong>(value.st_ctim.tv_nsec))}};}
 bool within(const QString& root,const QString& path){const auto relative=QDir(root).relativeFilePath(path);return !relative.isEmpty()&&!QDir::isAbsolutePath(relative)&&relative!=".."&&!relative.startsWith("../");}
@@ -85,12 +93,12 @@ void wire(app::SessionBridge& bridge,ui::LibraryWindow& window){using B=app::Ses
 // Genuine stopped Public intake and public state-store writes construct B and
 // its ordinary backup. The future coordinator still captures its own target;
 // none of these fixture bytes is passed as a witness, receipt or postimage.
-void seedExisting(f::Profile& area,const QString& payload,bool privateNetwork,bool replaceResume=true){
+void seedExisting(f::Profile& area,const QString& payload,bool privateNetwork,bool replaceResume=true,bool privateTorrent=false){
   auto lease=storage::ProfileLease::acquire(area.path.toStdString());w::require(bool(lease),"Cannot acquire existing seed profile");
-  const auto metadata=area.root.filePath("seed.torrent");w::write(metadata,metainfo());
+  const auto metadata=area.root.filePath("seed.torrent");w::write(metadata,metainfo(privateTorrent));
   const auto network=privateNetwork?storage::TorrentIntakeNetwork::I2p:storage::TorrentIntakeNetwork::Public;
   auto imported=storage::importTorrent(*lease,metadata.toStdString(),payload.toStdString(),true,nullptr,false,network);
-  w::require(bool(imported)&&QString::fromStdString(imported->hex())==targetStem(),"Cannot genuinely seed matching stopped torrent");
+  w::require(bool(imported)&&QString::fromStdString(imported->hex())==targetStem(privateTorrent),"Cannot genuinely seed matching stopped torrent");
   auto store=storage::TorrentStateStore::open(*lease);w::require(bool(store),"Cannot open existing seed state store");auto state=store->beginUpdate(*lease,*imported);w::require(bool(state),"Cannot prepare existing seed state");
   const auto* attributes=state->document().find("attributes");w::require(attributes,"Existing seed attributes missing");auto values=core::Document::parse(*core::encodeValue(*attributes));
   const auto subscriptions=f::dictionary({{"s","l"+w::b("other12345")+"e"},{"lc",f::integer(17)},{"future",w::b("retain-map")}});
@@ -101,22 +109,23 @@ void seedExisting(f::Profile& area,const QString& payload,bool privateNetwork,bo
         "Cannot prepare opaque fixture resume section");
   }
   w::require(bool(store->save(*lease,*state)),"Cannot save real seed state and backup");
-  w::require(QFile::exists(area.path+"/active/"+targetStem()+".dat.bak"),"Genuine state write did not retain ordinary backup");
+  w::require(QFile::exists(area.path+"/active/"+targetStem(privateTorrent)+".dat.bak"),"Genuine state write did not retain ordinary backup");
 }
 
-int producer(const QString& checkpoint,bool existing=false,bool privateNetwork=false){
+int producer(const QString& checkpoint,bool existing=false,bool privateNetwork=false,bool privateTorrent=false){
   if(existing?!ExistingCheckpoints.contains(checkpoint):!Checkpoints.contains(checkpoint)&&!FreshExtraCheckpoints.contains(checkpoint)){return 2;}
-  w::Server server;server.body=metainfo();
+  w::Server server;server.body=metainfo(privateTorrent);
   f::Profile area(privateNetwork?"http://feeds.i2p/subscription.xml":server.url(),nullptr,false,{},privateNetwork);
   if(privateNetwork){w::configureI2pProxy(area.path,server.serverPort());}
   const auto resultUrl=privateNetwork?"i2p:http://files.i2p:"+std::to_string(server.serverPort())+"/owned.torrent":server.url("/owned.torrent?recovery=1");
   prepare(area,resultUrl,privateNetwork?QByteArray("I2P"):existing?QByteArray{}:QByteArray("Public"));
   const auto payload=area.root.filePath("payload");w::require(QDir().mkpath(payload),"Cannot create recovery payload directory");
-  if(existing){seedExisting(area,payload,privateNetwork);}
+  if(existing){seedExisting(area,payload,privateNetwork,true,privateTorrent);}
   const auto receiptPath=area.root.filePath("producer-receipt.json");
-  const auto statePath=area.path+"/active/"+targetStem()+".dat",archivePath=area.path+"/torrents/"+targetStem()+".torrent";
+  const auto stem=targetStem(privateTorrent);
+  const auto statePath=area.path+"/active/"+stem+".dat",archivePath=area.path+"/torrents/"+stem+".torrent";
   const QJsonObject initial{{"body",QString::fromLatin1(bytes(area.bodyPath).toBase64())},{"configuration",QString::fromLatin1(bytes(area.path+"/subscriptions.config").toBase64())},{"results",QString::fromLatin1(bytes(area.resultsPath).toBase64())},{"inventory",QString::fromLatin1(bytes(area.path+"/downloads.config").toBase64())},{"inventory_backup",initialFile(area.path+"/downloads.config.bak")},{"state",initialFile(statePath)},{"state_backup",initialFile(statePath+".bak")},{"archive",initialFile(archivePath)},{"archive_backup",initialFile(archivePath+".bak")}};
-  const QJsonObject receipt{{"schema","BiglyBTC.Acquisition.CrashProducer.V2"},{"checkpoint",checkpoint},{"existing",existing},{"profile",area.path},{"body",area.bodyPath},{"results",area.resultsPath},{"payload",payload},{"receipt",receiptPath},{"sid",QString::fromLatin1(area.shortId.toBase64())},{"state_backup_identity",existing?fileIdentity(statePath+".bak"):QJsonObject{}},{"initial",initial}};
+  const QJsonObject receipt{{"schema","BiglyBTC.Acquisition.CrashProducer.V2"},{"checkpoint",checkpoint},{"existing",existing},{"private_torrent",privateTorrent},{"profile",area.path},{"body",area.bodyPath},{"results",area.resultsPath},{"payload",payload},{"receipt",receiptPath},{"sid",QString::fromLatin1(area.shortId.toBase64())},{"state_backup_identity",existing?fileIdentity(statePath+".bak"):QJsonObject{}},{"initial",initial}};
   const auto encoded=QJsonDocument(receipt).toJson(QJsonDocument::Compact);w::write(receiptPath,encoded);const auto output=ReceiptPrefix+encoded+'\n';
   if(std::fwrite(output.constData(),1,static_cast<std::size_t>(output.size()),stdout)!=static_cast<std::size_t>(output.size())||std::fflush(stdout)!=0){return 3;}
   std::atomic<int> made{0};
@@ -149,11 +158,11 @@ int producer(const QString& checkpoint,bool existing=false,bool privateNetwork=f
   report(terminal?"terminal-before-checkpoint":"checkpoint-timeout");return 8;
 }
 
-struct Receipt {QString profile,body,results,payload;QByteArray initialBody,initialConfiguration,initialResults,initialInventory,sid;bool existing=false;std::optional<QByteArray> initialState,initialStateBackup,initialArchive,initialInventoryBackup,initialArchiveBackup;QJsonObject initialStateBackupIdentity;};
-std::expected<Receipt,QString> produce(const QString& ownedRoot,const QString& checkpoint,bool existing=false,bool privateNetwork=false){
+struct Receipt {QString profile,body,results,payload;QByteArray initialBody,initialConfiguration,initialResults,initialInventory,sid;bool existing=false,privateTorrent=false;std::optional<QByteArray> initialState,initialStateBackup,initialArchive,initialInventoryBackup,initialArchiveBackup;QJsonObject initialStateBackupIdentity;};
+std::expected<Receipt,QString> produce(const QString& ownedRoot,const QString& checkpoint,bool existing=false,bool privateNetwork=false,bool privateTorrent=false){
   const auto temporary=ownedRoot+"/tmp";if(!QDir().mkpath(temporary)){return std::unexpected("Cannot create owned child TMPDIR");}
   auto environment=QProcessEnvironment::systemEnvironment();environment.remove("BIGLYBTC_SUBSCRIPTION_ACQUISITION_CRASH_AT");environment.insert("TMPDIR",temporary);environment.insert("QT_QPA_PLATFORM","offscreen");
-  const QString mode=privateNetwork?(existing?"existing-i2p":"i2p"):(existing?"existing":"fresh");
+  const QString mode=privateTorrent?"existing-private":privateNetwork?(existing?"existing-i2p":"i2p"):(existing?"existing":"fresh");
   QElapsedTimer lifetime;lifetime.start();QProcess child;child.setProcessEnvironment(environment);child.setProgram(QCoreApplication::applicationFilePath());child.setArguments({"--acquisition-crash-child",mode,checkpoint});child.start();
   if(!child.waitForStarted(3000)){return std::unexpected("Owned recovery child did not start");}
   const bool ended=until([&]{return child.state()==QProcess::NotRunning;},std::max(0,30000-static_cast<int>(lifetime.elapsed())));if(!ended){child.kill();child.waitForFinished(3000);}
@@ -162,10 +171,13 @@ std::expected<Receipt,QString> produce(const QString& ownedRoot,const QString& c
   QByteArray encoded;int receipts=0;for(const auto& line:output.split('\n')){if(line.startsWith(ReceiptPrefix)){++receipts;encoded=line.mid(ReceiptPrefix.size());}}
   if(receipts!=1||encoded.size()>32768||output.size()>65536||errors.size()>65536){return std::unexpected("Missing or oversized owned producer receipt/output");}
   QJsonParseError error;const auto document=QJsonDocument::fromJson(encoded,&error);if(error.error!=QJsonParseError::NoError||!document.isObject()){return std::unexpected("Invalid producer receipt JSON");}
-  const auto object=document.object();if(object.value("schema").toString()!="BiglyBTC.Acquisition.CrashProducer.V2"||object.value("checkpoint").toString()!=checkpoint||!object.value("existing").isBool()||object.value("existing").toBool()!=existing){return std::unexpected("Producer receipt identity changed");}
+  const auto object=document.object();if(object.value("schema").toString()!="BiglyBTC.Acquisition.CrashProducer.V2"||object.value("checkpoint").toString()!=checkpoint||!object.value("existing").isBool()||object.value("existing").toBool()!=existing
+      ||!object.value("private_torrent").isBool()||object.value("private_torrent").toBool()!=privateTorrent){
+    return std::unexpected("Producer receipt identity changed");
+  }
   for(const auto* name:{"profile","body","results","payload","receipt"}){const auto path=object.value(QLatin1String(name)).toString();if(!within(temporary,path)||QFileInfo(path).isSymLink()||QFileInfo(path).canonicalFilePath()!=path){return std::unexpected("Producer receipt escaped owned temporary root");}}
   if(bytes(object.value("receipt").toString())!=encoded){return std::unexpected("Producer path receipt changed");}
-  const auto initial=object.value("initial").toObject();Receipt receipt;receipt.profile=object.value("profile").toString();receipt.body=object.value("body").toString();receipt.results=object.value("results").toString();receipt.payload=object.value("payload").toString();receipt.existing=existing;receipt.sid=QByteArray::fromBase64(object.value("sid").toString().toLatin1(),QByteArray::AbortOnBase64DecodingErrors);receipt.initialStateBackupIdentity=object.value("state_backup_identity").toObject();
+  const auto initial=object.value("initial").toObject();Receipt receipt;receipt.profile=object.value("profile").toString();receipt.body=object.value("body").toString();receipt.results=object.value("results").toString();receipt.payload=object.value("payload").toString();receipt.existing=existing;receipt.privateTorrent=privateTorrent;receipt.sid=QByteArray::fromBase64(object.value("sid").toString().toLatin1(),QByteArray::AbortOnBase64DecodingErrors);receipt.initialStateBackupIdentity=object.value("state_backup_identity").toObject();
   auto decode=[&](const char* name){return QByteArray::fromBase64(initial.value(QLatin1String(name)).toString().toLatin1(),QByteArray::AbortOnBase64DecodingErrors);};
   receipt.initialBody=decode("body");receipt.initialConfiguration=decode("configuration");receipt.initialResults=decode("results");receipt.initialInventory=decode("inventory");
   for(auto [name,destination]:{std::pair{"state",&receipt.initialState},std::pair{"state_backup",&receipt.initialStateBackup},std::pair{"archive",&receipt.initialArchive},std::pair{"inventory_backup",&receipt.initialInventoryBackup},std::pair{"archive_backup",&receipt.initialArchiveBackup}}){const auto value=initial.value(QLatin1String(name));if(value.isString()){*destination=decode(name);if((*destination)->isEmpty()){return std::unexpected("Empty existing-target initial bytes");}}else if(!value.isNull()){return std::unexpected("Invalid existing-target initial shape");}}
@@ -186,7 +198,7 @@ struct ExternalTemporary {
     const auto prefix=QStringLiteral("/tmp/biglybtc-sub-acq-");const auto suffix=path.mid(prefix.size());
     if(!path.startsWith(prefix)||suffix.size()!=6||!std::ranges::all_of(suffix,[](QChar c){return c.unicode()<128&&c.isLetterOrNumber();})||QFileInfo(path).isSymLink()){path.clear();return false;}
     if(!QFileInfo::exists(path)){alreadyGone=retiredV2||doneV2;return alreadyGone;}if(retiredV2||QFileInfo(path).canonicalFilePath()!=path){path.clear();return false;}
-    struct stat value{};if(::lstat(path.toLocal8Bit().constData(),&value)!=0||!S_ISDIR(value.st_mode)||value.st_uid!=::geteuid()||bytes(path+"/metadata.torrent")!=metainfo()){path.clear();return false;}device=value.st_dev;inode=value.st_ino;return true;
+    struct stat value{};if(::lstat(path.toLocal8Bit().constData(),&value)!=0||!S_ISDIR(value.st_mode)||value.st_uid!=::geteuid()||bytes(path+"/metadata.torrent")!=metainfo(receipt.privateTorrent)){path.clear();return false;}device=value.st_dev;inode=value.st_ino;return true;
   }
   bool remove(){if(alreadyGone){return path.isEmpty()||!QFileInfo::exists(path);}if(path.isEmpty()){return false;}struct stat value{};if(::lstat(path.toLocal8Bit().constData(),&value)!=0){return !QFileInfo::exists(path);}if(!S_ISDIR(value.st_mode)||value.st_uid!=::geteuid()||value.st_dev!=device||value.st_ino!=inode){return false;}return QDir(path).removeRecursively()&&!QFileInfo::exists(path);}
   ~ExternalTemporary(){if(cleanupOnDestruction&&!path.isEmpty()){(void)remove();}}
@@ -211,12 +223,12 @@ std::string excluding(const core::Node& dictionary,std::initializer_list<std::st
 }
 bool absentIntent(const Receipt& receipt){for(const auto* name:{"BiglyBTC.subscription-acquire","BiglyBTC.torrent-import",".subscriptions-native-write"}){for(const auto* suffix:{"",".saving",".bak"}){if(QFile::exists(receipt.profile+"/"+name+suffix)){return false;}}}return true;}
 std::optional<QByteArray> optionalBytes(const QString& path){if(!QFile::exists(path)){return {};}return bytes(path);}
-QString statePath(const Receipt& receipt){return receipt.profile+"/active/"+targetStem()+".dat";}
+QString statePath(const Receipt& receipt){return receipt.profile+"/active/"+targetStem(receipt.privateTorrent)+".dat";}
 bool hasSourceSid(const QByteArray& encoded,const QByteArray& sid){
   auto state=core::Document::parse(encoded.toStdString());w::require(bool(state),"Cannot inspect actual fixed state");const auto* attributes=state->find("attributes");if(!attributes){return false;}const auto* map=attributes->find("Plugin.<internal>.azsubs.subs_info");if(!map){return false;}const auto* members=map->find("s");if(!members){return false;}return std::ranges::any_of(members->children,[&](const core::Node& member){return member.bytes==std::string_view(sid.constData(),static_cast<std::size_t>(sid.size()));});
 }
 bool frozenExistingFiles(const Receipt& receipt){
-  if(!receipt.existing){return true;}const auto state=statePath(receipt);return bytes(receipt.profile+"/downloads.config")==receipt.initialInventory&&optionalBytes(receipt.profile+"/downloads.config.bak")==receipt.initialInventoryBackup&&optionalBytes(receipt.profile+"/torrents/"+targetStem()+".torrent")==receipt.initialArchive&&optionalBytes(receipt.profile+"/torrents/"+targetStem()+".torrent.bak")==receipt.initialArchiveBackup&&optionalBytes(state+".bak")==receipt.initialStateBackup&&fileIdentity(state+".bak")==receipt.initialStateBackupIdentity;
+  if(!receipt.existing){return true;}const auto state=statePath(receipt);return bytes(receipt.profile+"/downloads.config")==receipt.initialInventory&&optionalBytes(receipt.profile+"/downloads.config.bak")==receipt.initialInventoryBackup&&optionalBytes(receipt.profile+"/torrents/"+targetStem(receipt.privateTorrent)+".torrent")==receipt.initialArchive&&optionalBytes(receipt.profile+"/torrents/"+targetStem(receipt.privateTorrent)+".torrent.bak")==receipt.initialArchiveBackup&&optionalBytes(state+".bak")==receipt.initialStateBackup&&fileIdentity(state+".bak")==receipt.initialStateBackupIdentity;
 }
 
 // One separately selected LOCAL mode. No CI skip or profile argument: the
@@ -424,16 +436,23 @@ private slots:
     QTest::newRow("existing-foreign-state-after-S1")<<QString("DownloadStatePublished")<<true<<QString("foreign-state")<<false;
     QTest::newRow("i2p-state-saving")<<QString("DownloadStateSavingSynced")<<false<<QString("none")<<true;
     QTest::newRow("i2p-state-published")<<QString("DownloadStatePublished")<<false<<QString("none")<<true;
+    for(const auto* checkpoint:{"DownloadStateSavingSynced","Done"}){
+      const auto label=QByteArray("existing-private-")+checkpoint;
+      QTest::newRow(label.constData())<<QString::fromLatin1(checkpoint)<<true<<QString("private-torrent")<<false;
+    }
     QTest::newRow("existing-i2p-state-saving")<<QString("DownloadStateSavingSynced")<<true<<QString("none")<<true;
   }
   void actualNormalStartupRecoversOwnedProcessCheckpoints(){
     QFETCH(QString,checkpoint);QFETCH(bool,existing);QFETCH(QString,fault);const bool conflict=fault=="sub-pair"||fault=="foreign-state";QTemporaryDir owned;QVERIFY(owned.isValid());
     QFETCH(bool,privateNetwork);
-    const auto produced=produce(owned.path(),checkpoint,existing,privateNetwork);QVERIFY2(produced.has_value(),qPrintable(produced?QString{}:produced.error()));const auto& receipt=*produced;
+    const bool privateTorrent=fault=="private-torrent";
+    const auto produced=produce(owned.path(),checkpoint,existing,privateNetwork,privateTorrent);QVERIFY2(produced.has_value(),qPrintable(produced?QString{}:produced.error()));const auto& receipt=*produced;
     ExternalTemporary temporary;QVERIFY(temporary.capture(receipt));const auto owner=bytes(receipt.profile+"/BiglyBTC.subscription-acquire");
     if(checkpoint=="DownloadStateSavingSynced"){
       QVERIFY(QFile::exists(statePath(receipt)+".saving"));QVERIFY(!hasSourceSid(bytes(statePath(receipt)),receipt.sid));QVERIFY(hasSourceSid(bytes(statePath(receipt)+".saving"),receipt.sid));QVERIFY(frozenExistingFiles(receipt));QCOMPARE(bytes(receipt.results),receipt.initialResults);
-      const auto prepared=core::Document::parse(bytes(statePath(receipt)).toStdString()),configuration=core::Document::parse(bytes(receipt.profile+"/subscriptions.config").toStdString());QVERIFY(prepared&&configuration&&prepared->find("attributes")&&configuration->find("subs"));const auto* attributes=prepared->find("attributes");QVERIFY(attributes->find("scsrc")&&attributes->find("scrapecache"));QCOMPARE(attributes->find("scsrc")->integer,std::int64_t{1});QCOMPARE(attributes->find("scrapecache")->integer,std::int64_t{4294967298});const auto& row=configuration->find("subs")->children.front();QVERIFY(row.find("assoc")&&row.find("assoc")->children.size()==1&&row.find("history"));QCOMPARE(row.find("history")->find("num_read")->integer,std::int64_t{0});
+      const auto prepared=core::Document::parse(bytes(statePath(receipt)).toStdString()),configuration=core::Document::parse(bytes(receipt.profile+"/subscriptions.config").toStdString());QVERIFY(prepared&&configuration&&prepared->find("attributes")&&configuration->find("subs"));const auto* attributes=prepared->find("attributes");QVERIFY(attributes->find("scsrc")&&attributes->find("scrapecache"));QCOMPARE(attributes->find("scsrc")->integer,std::int64_t{1});QCOMPARE(attributes->find("scrapecache")->integer,std::int64_t{4294967298});const auto& row=configuration->find("subs")->children.front();const auto* associations=row.find(privateTorrent?"BiglyBTC.local.assoc":"assoc");
+      QVERIFY(associations&&associations->children.size()==1&&row.find("history"));
+      QCOMPARE(row.find("history")->find("num_read")->integer,std::int64_t{0});
     }
     if(fault=="sub-pair"){w::write(receipt.results,receipt.initialResults);}
     QByteArray foreignState,proxySettings;
@@ -451,13 +470,13 @@ private slots:
       QCOMPARE(bytes(receipt.profile+"/subscriptions.config"),receipt.initialConfiguration);QCOMPARE(bytes(receipt.results),receipt.initialResults);QCOMPARE(bytes(receipt.profile+"/biglybt.config"),proxySettings);QCOMPARE(library->downloads.size(),std::size_t{1});const auto& target=library->downloads.front();QVERIFY(target.hash&&target.hash->bytes().size()==20&&target.originalState==70&&!target.forceStart&&target.downloaded==0);QCOMPARE(QString::fromStdString(target.saveDirectory),receipt.payload);
       const auto actual=bytes(statePath(receipt));if(existing){QCOMPARE(actual,*receipt.initialState);}else{const auto intent=core::Document::parse(owner.toStdString());QVERIFY(intent&&intent->find("state_base_sha256"));QCOMPARE(QCryptographicHash::hash(actual,QCryptographicHash::Sha256).toHex().toStdString(),intent->find("state_base_sha256")->bytes);}
       QVERIFY(!hasSourceSid(actual,receipt.sid));if(const auto backup=optionalBytes(statePath(receipt)+".bak")){QVERIFY(!hasSourceSid(*backup,receipt.sid));}QVERIFY(!QFile::exists(statePath(receipt)+".saving"));QVERIFY(frozenExistingFiles(receipt));
-      const auto settledInventory=bytes(receipt.profile+"/downloads.config"),settledArchive=bytes(receipt.profile+"/torrents/"+targetStem()+".torrent");diagnostic.clear();QVERIFY2(recoverNormal(receipt,false,diagnostic),qPrintable(diagnostic));QCOMPARE(bytes(statePath(receipt)),actual);QCOMPARE(bytes(receipt.profile+"/subscriptions.config"),receipt.initialConfiguration);QCOMPARE(bytes(receipt.results),receipt.initialResults);QCOMPARE(bytes(receipt.profile+"/biglybt.config"),proxySettings);QCOMPARE(bytes(receipt.profile+"/downloads.config"),settledInventory);QCOMPARE(bytes(receipt.profile+"/torrents/"+targetStem()+".torrent"),settledArchive);QVERIFY(frozenExistingFiles(receipt));QVERIFY(absentIntent(receipt));QVERIFY(QDir(receipt.payload).entryList(QDir::AllEntries|QDir::NoDotAndDotDot).empty());QVERIFY(!QFile::exists(receipt.profile+"/dlhistorya.config"));QVERIFY(!QFile::exists(receipt.profile+"/dlhistoryd.config"));return;
+      const auto settledInventory=bytes(receipt.profile+"/downloads.config"),settledArchive=bytes(receipt.profile+"/torrents/"+targetStem(privateTorrent)+".torrent");diagnostic.clear();QVERIFY2(recoverNormal(receipt,false,diagnostic),qPrintable(diagnostic));QCOMPARE(bytes(statePath(receipt)),actual);QCOMPARE(bytes(receipt.profile+"/subscriptions.config"),receipt.initialConfiguration);QCOMPARE(bytes(receipt.results),receipt.initialResults);QCOMPARE(bytes(receipt.profile+"/biglybt.config"),proxySettings);QCOMPARE(bytes(receipt.profile+"/downloads.config"),settledInventory);QCOMPARE(bytes(receipt.profile+"/torrents/"+targetStem(privateTorrent)+".torrent"),settledArchive);QVERIFY(frozenExistingFiles(receipt));QVERIFY(absentIntent(receipt));QVERIFY(QDir(receipt.payload).entryList(QDir::AllEntries|QDir::NoDotAndDotDot).empty());QVERIFY(!QFile::exists(receipt.profile+"/dlhistorya.config"));QVERIFY(!QFile::exists(receipt.profile+"/dlhistoryd.config"));return;
     }
     if(checkpoint=="BeforeIntake"){
       QVERIFY(library->downloads.empty());QCOMPARE(bytes(receipt.profile+"/downloads.config"),receipt.initialInventory);QCOMPARE(bytes(receipt.profile+"/subscriptions.config"),receipt.initialConfiguration);QCOMPARE(bytes(receipt.results),receipt.initialResults);
     }else{
       QCOMPARE(library->downloads.size(),std::size_t{1});const auto& added=library->downloads.front();QVERIFY(added.hash&&added.hash->bytes().size()==20&&added.persistent&&!added.forceStart&&added.originalState==70&&added.downloaded==0);QCOMPARE(QString::fromStdString(added.saveDirectory),receipt.payload);
-      const auto expected=QCryptographicHash::hash(info(),QCryptographicHash::Sha1);const auto hash=QByteArray(reinterpret_cast<const char*>(added.hash->bytes().data()),20);QCOMPARE(hash,expected);
+      const auto expected=QCryptographicHash::hash(info(privateTorrent),QCryptographicHash::Sha1);const auto hash=QByteArray(reinterpret_cast<const char*>(added.hash->bytes().data()),20);QCOMPARE(hash,expected);
       const auto statePath=receipt.profile+"/active/"+QString::fromLatin1(hash.toHex().toUpper())+".dat";const auto state=core::Document::parse(bytes(statePath).toStdString());QVERIFY(state);const auto* attributes=state->find("attributes");QVERIFY(attributes&&attributes->find("scrapecache")&&attributes->find("scsrc")&&attributes->find("networks"));QCOMPARE(attributes->find("scrapecache")->integer,std::int64_t{4294967298});QCOMPARE(attributes->find("scsrc")->integer,std::int64_t{1});QCOMPARE(attributes->find("networks")->children.size(),std::size_t{1});QCOMPARE(attributes->find("networks")->children[0].bytes,std::string(privateNetwork?"I2P":"Public"));
       const auto* flags=attributes->find("flags");
       QCOMPARE(flags&&flags->type==core::Node::Type::Integer&&(flags->integer&0x1000)!=0,!existing||privateNetwork);
@@ -475,13 +494,14 @@ private slots:
         }
         const auto* oldPlugin=oldAttributes->find("Plugin.<internal>.azsubs.subs_info");QVERIFY(oldPlugin&&oldPlugin->find("s"));QCOMPARE(excluding(*plugin,{"s"}),excluding(*oldPlugin,{"s"}));const auto& beforeMembers=oldPlugin->find("s")->children;QCOMPARE(members.size(),beforeMembers.size()+1);for(std::size_t i=0;i<beforeMembers.size();++i){QCOMPARE(members[i].bytes,beforeMembers[i].bytes);}QCOMPARE(members.back().bytes,receipt.sid.toStdString());
       }else{QCOMPARE(members.size(),std::size_t{1});QVERIFY(!plugin->find("lc"));}
-      const auto archivePath=QString::fromStdString(added.torrentFile);QVERIFY(within(receipt.profile,archivePath));const auto archive=core::Document::parse(bytes(archivePath).toStdString());QVERIFY(archive&&archive->find("info"));const auto* archivedInfo=archive->find("info");QVERIFY(!archivedInfo->find("meta version")&&!archivedInfo->find("file tree"));QCOMPARE(QByteArray::fromStdString(*core::encodeValue(*archivedInfo)),info());
-      const auto config=core::Document::parse(bytes(receipt.profile+"/subscriptions.config").toStdString()),before=core::Document::parse(receipt.initialConfiguration.toStdString());QVERIFY(config&&before);const auto* subscriptions=config->find("subs"),*beforeSubscriptions=before->find("subs");QVERIFY(subscriptions&&beforeSubscriptions&&subscriptions->children.size()==1&&beforeSubscriptions->children.size()==1);const auto& row=subscriptions->children[0];const auto& old=beforeSubscriptions->children[0];const auto* associations=row.find("assoc");QVERIFY(associations&&associations->children.size()==1&&associations->children[0].find("h")&&associations->children[0].find("w"));QCOMPARE(associations->children[0].find("h")->bytes,hash.toStdString());QVERIFY(associations->children[0].find("w")->integer>0);QCOMPARE(excluding(row,{"assoc","history"}),excluding(old,{"assoc","history"}));QVERIFY(row.find("history")&&old.find("history"));QCOMPARE(excluding(*row.find("history"),{"num_read","num_unread"}),excluding(*old.find("history"),{"num_read","num_unread"}));QCOMPARE(row.find("history")->find("num_read")->integer,std::int64_t{1});QCOMPARE(row.find("history")->find("num_unread")->integer,std::int64_t{0});
+      const auto archivePath=QString::fromStdString(added.torrentFile);QVERIFY(within(receipt.profile,archivePath));const auto archive=core::Document::parse(bytes(archivePath).toStdString());QVERIFY(archive&&archive->find("info"));const auto* archivedInfo=archive->find("info");QVERIFY(!archivedInfo->find("meta version")&&!archivedInfo->find("file tree"));QCOMPARE(QByteArray::fromStdString(*core::encodeValue(*archivedInfo)),info(privateTorrent));
+      const auto config=core::Document::parse(bytes(receipt.profile+"/subscriptions.config").toStdString()),before=core::Document::parse(receipt.initialConfiguration.toStdString());QVERIFY(config&&before);const auto* subscriptions=config->find("subs"),*beforeSubscriptions=before->find("subs");QVERIFY(subscriptions&&beforeSubscriptions&&subscriptions->children.size()==1&&beforeSubscriptions->children.size()==1);const auto& row=subscriptions->children[0];const auto& old=beforeSubscriptions->children[0];const auto* associations=row.find(privateTorrent?"BiglyBTC.local.assoc":"assoc");QVERIFY(associations&&associations->children.size()==1&&associations->children[0].find("h")&&associations->children[0].find("w"));QCOMPARE(associations->children[0].find("h")->bytes,hash.toStdString());QVERIFY(associations->children[0].find("w")->integer>0);QCOMPARE(excluding(row,{"assoc","history","BiglyBTC.local.assoc"}),excluding(old,{"assoc","history"}));QVERIFY(row.find("history")&&old.find("history"));QCOMPARE(excluding(*row.find("history"),{"num_read","num_unread"}),excluding(*old.find("history"),{"num_read","num_unread"}));QCOMPARE(row.find("history")->find("num_read")->integer,std::int64_t{1});QCOMPARE(row.find("history")->find("num_unread")->integer,std::int64_t{0});
+      if(privateTorrent){QVERIFY(!row.find("assoc"));}
       const auto results=s::parseSubscriptionResults(bytes(receipt.results).toStdString());QVERIFY(results&&results->rows.size()==1&&results->rows[0].key==Key.toStdString()&&results->rows[0].read&&!results->rows[0].deleted);const auto raw=core::Document::parse(bytes(receipt.results).toStdString()),oldResults=core::Document::parse(receipt.initialResults.toStdString());QVERIFY(raw&&oldResults);QCOMPARE(excluding(raw->root(),{"results"}),excluding(oldResults->root(),{"results"}));QCOMPARE(excluding(raw->find("results")->children[0],{"read"}),excluding(oldResults->find("results")->children[0],{"read"}));
     }
     QVERIFY(QDir(receipt.payload).entryList(QDir::AllEntries|QDir::NoDotAndDotDot).empty());QVERIFY(!QFile::exists(receipt.profile+"/dlhistorya.config"));QVERIFY(!QFile::exists(receipt.profile+"/dlhistoryd.config"));
-    const auto settledConfig=bytes(receipt.profile+"/subscriptions.config"),settledResults=bytes(receipt.results),settledInventory=bytes(receipt.profile+"/downloads.config");const auto settledState=optionalBytes(statePath(receipt)),settledArchive=optionalBytes(receipt.profile+"/torrents/"+targetStem()+".torrent");diagnostic.clear();QVERIFY2(recoverNormal(receipt,false,diagnostic),qPrintable(diagnostic));
-    QCOMPARE(bytes(receipt.profile+"/subscriptions.config"),settledConfig);QCOMPARE(bytes(receipt.results),settledResults);QCOMPARE(bytes(receipt.profile+"/downloads.config"),settledInventory);QCOMPARE(bytes(receipt.body),receipt.initialBody);QVERIFY(optionalBytes(statePath(receipt))==settledState);QVERIFY(optionalBytes(receipt.profile+"/torrents/"+targetStem()+".torrent")==settledArchive);QVERIFY(frozenExistingFiles(receipt));QVERIFY(absentIntent(receipt));
+    const auto settledConfig=bytes(receipt.profile+"/subscriptions.config"),settledResults=bytes(receipt.results),settledInventory=bytes(receipt.profile+"/downloads.config");const auto settledState=optionalBytes(statePath(receipt)),settledArchive=optionalBytes(receipt.profile+"/torrents/"+targetStem(privateTorrent)+".torrent");diagnostic.clear();QVERIFY2(recoverNormal(receipt,false,diagnostic),qPrintable(diagnostic));
+    QCOMPARE(bytes(receipt.profile+"/subscriptions.config"),settledConfig);QCOMPARE(bytes(receipt.results),settledResults);QCOMPARE(bytes(receipt.profile+"/downloads.config"),settledInventory);QCOMPARE(bytes(receipt.body),receipt.initialBody);QVERIFY(optionalBytes(statePath(receipt))==settledState);QVERIFY(optionalBytes(receipt.profile+"/torrents/"+targetStem(privateTorrent)+".torrent")==settledArchive);QVERIFY(frozenExistingFiles(receipt));QVERIFY(absentIntent(receipt));
   }
   void actualAutomaticV3ProcessCutsRestoreOrReview_data(){
     QTest::addColumn<QString>("checkpoint");QTest::addColumn<QString>("fault");QTest::addColumn<bool>("paused");QTest::addColumn<bool>("privateNetwork");
@@ -649,7 +669,7 @@ int main(int argc,char** argv){
   if(application.arguments().size()==2&&application.arguments()[1]=="--legacy-upgrade"){try{return legacyUpgrade();}catch(const std::exception& error){std::fprintf(stderr,"Local legacy upgrade failed: %.256s\n",error.what());return 12;}}
   if(application.arguments().contains("--legacy-upgrade")){return 2;}
   const auto arguments=application.arguments();if(arguments.size()==3&&arguments[1]=="--acquisition-crash-child"){try{return producer(arguments[2]);}catch(const std::exception& error){std::fprintf(stderr,"Owned acquisition producer failed: %.256s\n",error.what());return 9;}}
-  if(arguments.size()==4&&arguments[1]=="--acquisition-crash-child"&&(arguments[2]=="fresh"||arguments[2]=="existing"||arguments[2]=="i2p"||arguments[2]=="existing-i2p")){try{return producer(arguments[3],arguments[2].startsWith("existing"),arguments[2].endsWith("i2p"));}catch(const std::exception& error){std::fprintf(stderr,"Owned acquisition producer failed: %.256s\n",error.what());return 9;}}
+  if(arguments.size()==4&&arguments[1]=="--acquisition-crash-child"&&(arguments[2]=="fresh"||arguments[2]=="existing"||arguments[2]=="i2p"||arguments[2]=="existing-i2p"||arguments[2]=="existing-private")){try{return producer(arguments[3],arguments[2].startsWith("existing"),arguments[2].endsWith("i2p"),arguments[2]=="existing-private");}catch(const std::exception& error){std::fprintf(stderr,"Owned acquisition producer failed: %.256s\n",error.what());return 9;}}
   if(arguments.contains("--acquisition-crash-child")){return 2;}SubscriptionAcquisitionRecoveryTests tests;return QTest::qExec(&tests,argc,argv);
 }
 #include "subscription_acquisition_recovery_tests.moc"

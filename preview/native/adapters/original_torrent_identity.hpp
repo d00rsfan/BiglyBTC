@@ -22,6 +22,8 @@ struct OriginalTorrentIdentity {
 };
 // Borrowed original Document segment. Rejects replaced/rewritten info nodes.
 std::expected<std::string_view,Error> originalTorrentInfoSubject(const core::Document&);
+// Only a pristine, unambiguous absent or zero private flag permits discovery.
+bool isPublicOriginalTorrentInfo(const core::Node& info) noexcept;
 std::expected<OriginalTorrentIdentity,Error> selectOriginalTorrentIdentity(
     const core::Document&,const ComputedOriginalInfoHashes&);
 // Read-only classification of the exact original info subject. The Java mode

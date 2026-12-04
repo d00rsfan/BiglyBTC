@@ -22,6 +22,7 @@ private:
     std::string_view statePrepared,stateAfterAssociation;
     std::optional<std::string_view> inventoryBackup,archiveBackup,stateBackup;
     std::filesystem::path destination;
+    bool localAssociation=false;
   };
   struct Data;
   explicit ExistingStoppedSubscriptionTarget(std::unique_ptr<Data>) noexcept;

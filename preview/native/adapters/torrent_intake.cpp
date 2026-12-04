@@ -1303,9 +1303,12 @@ struct PreparedStoppedSubscriptionIntake::Data {
       admissionInventory=subscriptionAdmissionInventory(plan.inventory,plan.hash,admission);
     }
     refreshFrozen();
+    const auto metadata=parse(plan.metadata,MaximumMetadata);
+    const auto* info=metadata.find("info");
     view={plan.hash,plan.before?std::optional<std::string_view>{*plan.before}:std::nullopt,
           plan.oldBackup?std::optional<std::string_view>{*plan.oldBackup}:std::nullopt,
-          plan.inventory,plan.state,plan.archive,associationState};
+          plan.inventory,plan.state,plan.archive,associationState,
+          !info||!isPublicOriginalTorrentInfo(*info)};
   }
   void refreshFrozen(){
     if(automatic){

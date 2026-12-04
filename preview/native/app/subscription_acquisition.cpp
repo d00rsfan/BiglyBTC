@@ -231,7 +231,9 @@ DownloadStateObserver admissionObserver()noexcept{
 }
 std::int64_t nowMillis(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();}
 std::string resultsName(const search::SavedSubscriptionResultSelector& selected){return hex(selected.subscription.shortId)+".results";}
-void sameValues(const AssociationReadValues& a,const AssociationReadValues& b){require(a.association==b.association&&a.results==b.results&&a.finalConfiguration==b.finalConfiguration,storage::ErrorCode::Conflict,"Acquisition subscription postimages do not match the owned attempt");}
+bool sameValues(const AssociationReadValues& a,const AssociationReadValues& b){
+  return a.association==b.association&&a.results==b.results&&a.finalConfiguration==b.finalConfiguration;
+}
 }
 struct SavedSubscriptionAcquisition::Impl {
   enum class TagPublication {None,Required,Pending,Refreshed};
@@ -269,6 +271,7 @@ struct SavedSubscriptionAcquisition::Impl {
   }
   void persisted(storage::ProfileLease& caller){const auto next=encodeIntent(*intent);{auto access=take(caller.sourceAccess(true));require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested acquisition source write");publishIntent(caller.directoryHandle(),ownerBytes,*intent);}ownerBytes=next;}
   const core::TorrentHash& target()const {return plan?plan->images().hash:existing->images().hash;}
+  bool localAssociation()const {return plan?plan->images().localAssociation:existing->images().localAssociation;}
   std::optional<ResolvedSubscriptionTag> validateValues(const core::Node& frozen)const {
     require((plan||existing)&&intent,storage::ErrorCode::Conflict,"Acquisition plan is absent");
     require(field(frozen,"schema")=="BiglyBTC.Subscription.Acquisition.Source.V1"&&field(frozen,"profile")==platform::pathToUtf8(profile),storage::ErrorCode::Conflict,"Acquisition profile binding changed");
@@ -305,7 +308,21 @@ struct SavedSubscriptionAcquisition::Impl {
       const auto* roots=frozen.find("roots");const auto* settings=roots?roots->find("biglybt.config"):nullptr;require(settings&&settings->type==core::Node::Type::Dictionary,storage::ErrorCode::Conflict,"Automatic frozen settings witness missing");
       auto actual=search::detail::readSubscriptionAutomaticPolicy(document(field(*settings,"bytes")),platform::pathToUtf8(profile));const auto* policy=plan?plan->automaticPolicy():existing->automaticPolicy();require(actual&&policy&&*actual==*policy,storage::ErrorCode::Conflict,"Automatic storage policy differs from the actual frozen source");
     }
-    if(intent->values){require(intent->when.has_value(),storage::ErrorCode::InvalidFormat,"Acquisition time missing");sameValues(*intent->values,associationRead(field(frozen,"configuration"),field(frozen,"results"),selected,target(),*intent->when,automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual));}
+    if(intent->values){
+      require(intent->when.has_value(),storage::ErrorCode::InvalidFormat,"Acquisition time missing");
+      const auto purpose=automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:
+          search::SubscriptionIndexPurpose::Manual;
+      const auto projected=[&](bool localOnly){
+        return associationRead(field(frozen,"configuration"),field(frozen,"results"),
+            selected,target(),*intent->when,localOnly,purpose);
+      };
+      const bool localOnly=localAssociation();
+      // Existing journals may already hold the exact older postimage. The
+      // publisher independently requires public metainfo even for those rows.
+      require(sameValues(*intent->values,projected(localOnly))
+          ||(localOnly&&sameValues(*intent->values,projected(false))),
+          storage::ErrorCode::Conflict,"Acquisition subscription postimages do not match the owned attempt");
+    }
     return tag;
   }
   core::SavedTagAddMember tagEdit(const ResolvedSubscriptionTag& tag)const{
@@ -328,7 +345,8 @@ struct SavedSubscriptionAcquisition::Impl {
     if(!intent->values&&!intent->stopped&&!stopBeforeValues){
       // Initial A/R/F construction requires the unchanged actual before pair.
       {auto access=take(caller.sourceAccess());require(access.observationsAllowed(),storage::ErrorCode::Conflict,"Nested acquisition source observation");knownFamily(caller.directoryHandle(),"subscriptions.config",{beforeConfig},configBackup);knownFamily(child.get(),name,{beforeResults},resultsBackup);require(readFile(caller.directoryHandle(),"subscriptions.config").bytes==beforeConfig&&readFile(child.get(),name).bytes==beforeResults,storage::ErrorCode::Conflict,"Subscription changed before association preparation");}
-      intent->when=nowMillis();intent->values=associationRead(beforeConfig,beforeResults,selected,plan->images().hash,*intent->when);persisted(caller);
+      intent->when=nowMillis();intent->values=associationRead(beforeConfig,beforeResults,selected,
+          plan->images().hash,*intent->when,localAssociation());persisted(caller);
     }
     {
       auto access=take(caller.sourceAccess(true));require(access.observationsAllowed(),storage::ErrorCode::Conflict,"Nested acquisition source publication");if(runtimeTargetCheck){take(runtimeTargetCheck(plan->images().hash));}
@@ -403,7 +421,11 @@ struct SavedSubscriptionAcquisition::Impl {
       {auto access=take(caller.sourceAccess());require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested V2 preparation observation");
         require(contents(readFile(caller.directoryHandle(),"subscriptions.config"))==std::optional{configBefore}&&contents(readFile(caller.directoryHandle(),"subscriptions.config.bak"))==configBackup&&!readFile(caller.directoryHandle(),"subscriptions.config.saving").present&&contents(readFile(child.get(),name))==std::optional{resultsBefore}&&contents(readFile(child.get(),name+".bak"))==resultsBackup&&!readFile(child.get(),name+".saving").present,storage::ErrorCode::Conflict,"Subscription changed before first V2 association write");
         const auto primary=readFile(active.get(),stateName,16*1024*1024),staged=readFile(active.get(),stateName+".saving",16*1024*1024),oldBackup=readFile(active.get(),stateName+".bak",16*1024*1024);require(primary.present&&(primary.bytes==stateBase||(oldTarget&&primary.bytes==prepared))&&(!staged.present||(oldTarget&&staged.bytes==prepared))&&contents(oldBackup)==(backup?std::optional<std::string>{std::string(*backup)}:std::nullopt),storage::ErrorCode::Conflict,"V2 callback state appeared before its association plan");}
-      intent->when=nowMillis();intent->values=associationRead(configBefore,resultsBefore,selected,target(),*intent->when,automaticMode(intent->mode)?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual);require(intent->values->newAssociation==intent->newAssociation,storage::ErrorCode::Conflict,"Association membership changed");persisted(caller);
+      intent->when=nowMillis();intent->values=associationRead(configBefore,resultsBefore,selected,
+          target(),*intent->when,localAssociation(),automaticMode(intent->mode)
+              ?search::SubscriptionIndexPurpose::AutomaticAcquisition:search::SubscriptionIndexPurpose::Manual);
+      require(intent->values->newAssociation==intent->newAssociation,storage::ErrorCode::Conflict,
+          "Association membership changed");persisted(caller);
     }
     {
       auto access=take(caller.sourceAccess(true));require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested V2 acquisition write");if(runtimeTargetCheck&&!publishingTag){take(runtimeTargetCheck(target()));}storageCurrent(caller);
