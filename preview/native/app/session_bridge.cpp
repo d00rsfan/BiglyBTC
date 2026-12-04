@@ -34,6 +34,7 @@
 #include "verified_seeding.hpp"
 #include "allocation_intent.hpp"
 #include "file_operations.hpp"
+#include "biglybtc/download_removal_rules.hpp"
 #include "linear_to_compact.hpp"
 #include "original_storage_defaults.hpp"
 #include "torrent_creator.hpp"
@@ -478,6 +479,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     Route route=Route::Unsupported;
     bool publicOnly=false;
     bool simple=false;
+    bool lowNoise=false;
     std::optional<core::Document> links{};
   };
   std::map<std::string,PrimaryPresentation> primaryPresentations; // Read-only UI facts, never Start authority.
@@ -1193,6 +1195,22 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
   std::map<std::string, Known> known;
   void rememberKnown(const std::string& key,QString name,std::optional<qint64> bytes){auto& value=known[key];value.name=std::move(name);value.bytes=bytes;}
   std::set<std::string> currentHashes;
+  bool loadMissingLowNoiseRule=false;
+  std::chrono::steady_clock::time_point missingLowNoiseRuleDue=std::chrono::steady_clock::time_point::max();
+  bool missingLowNoiseCensusTaken=false;
+  std::set<std::string> missingLowNoiseSeen;
+  std::map<std::string,storage::MissingLowNoiseObservation> missingLowNoiseCandidates;
+  std::map<std::string,std::chrono::steady_clock::time_point> missingLowNoiseRetry;
+  std::string missingLowNoiseCursor;
+  std::expected<storage::PreparedFileOperation,storage::Error> prepareObservedLowNoiseRemoval(
+      const core::TorrentHash& hash,std::stop_token stop)const{
+    const auto observed=missingLowNoiseCandidates.find(hash.hex());
+    if(observed==missingLowNoiseCandidates.end()){
+      return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,
+          "The low-noise torrent has no current startup observation"});
+    }
+    return storage::prepareMissingLowNoiseRemoval(lease,observed->second,stop);
+  }
   // Optional manual-tag cache is worker-only and never loaded by startup.
   bool manualTagsEnabled = false, manualTagCommandActive = false, manualTagEnded = false;
   quint64 manualTagRevision = 0, manualTagSequence = 0;
@@ -1234,6 +1252,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
   void noteFreshIntake(const core::TorrentHash& hash) noexcept {
     noteDonationIntake(hash);
     noteConstraintIntake(hash);
+    try{const auto key=hash.hex();missingLowNoiseSeen.erase(key);missingLowNoiseCandidates.erase(key);missingLowNoiseRetry.erase(key);}catch(const std::bad_alloc&){}
   }
 #include "tag_assignment_host.inc"
 #include "swarm_tag_host.inc"
@@ -1814,7 +1833,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     QStringList preferredTrackerHosts;
     ui::TransferDisplaySettings displayUnits;ui::ClassicStatusSettings statusBarSettings;ui::TagStripSettings stripSettings;
     bool inlineDetails=false,detailsOnDoubleClick=true,confirmExit=false,ratingPersonalSort=false,ratingPluginEnabled=true;
-    if(const auto settings=storage::ConfigFile::load(lease,"biglybt.config")){
+    const auto settings=storage::ConfigFile::load(lease,"biglybt.config");
+    if(settings){
       const auto boolean=[&](std::string_view key,bool fallback){const auto* value=settings->document().find(key);return value&&value->type==core::Node::Type::Integer?static_cast<std::uint32_t>(value->integer)!=0:fallback;};
       if(const auto* sort=settings->document().find("ratingplugin.col.sort");sort&&sort->type==core::Node::Type::Integer){ratingPersonalSort=static_cast<std::uint32_t>(sort->integer)!=0;}
       ratingPluginEnabled=boolean("PluginInfo.azrating.enabled",true);
@@ -1893,6 +1913,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       if(const auto found=primaryPresentations.find(key);stamp&&found!=primaryPresentations.end()&&found->second.stamp==stamp&&found->second.trackerPreferences==preferredTrackerHosts&&found->second.publicOnly==publicOnly){return &found->second;}
       const auto* doc=primaryDocument(hash);if(!doc){primaryPresentations.erase(key);return nullptr;}
       const auto* attributes=doc->find("attributes");PrimaryPresentation value;value.rank=savedRank(attributes);value.bytes=metadataSize(*doc);value.dnd=core::readSavedDndFacts(attributes);value.route=classifyRoute(attributes?attributes->find("networks"):nullptr);value.trackerName=trackerDisplay(doc->find("announce"),doc->find("announce-list"));value.trackerPreferences=preferredTrackerHosts;value.publicOnly=publicOnly;
+      value.lowNoise=core::readLowNoiseRemovalDownloaded(attributes).has_value();
       value.originalValues=originalColumns(attributes);const auto rating=ratingCellFromAttributes(attributes);value.rating=rating.facts;value.ratingAdded=rating.added;
       if(const auto* info=doc->find("info")){value.simple=info->find("length")!=nullptr&&info->find("files")==nullptr;
         if(value.simple){value.originalValues[13]=qint64{1};}else if(const auto* files=info->find("files");files&&files->type==core::Node::Type::List){value.originalValues[13]=QVariant::fromValue(static_cast<qint64>(files->children.size()));}}
@@ -1956,6 +1977,9 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     }
     if (!classified) { movePools.clear(); }
     currentHashes.clear();
+    const bool collectMissingLowNoise=loadMissingLowNoiseRule&&!i2pOptions
+        &&std::chrono::steady_clock::now()>=missingLowNoiseRuleDue;
+    std::set<std::string> currentRemovalSubjects;
     pendingTargets.clear();
     result->items.reserve(source.items.size() + pendingIntents.size() + magnets.size());
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
@@ -2020,6 +2044,19 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       const bool unique = !hash.empty() && counts[hash] == 1;
       const auto selectedRoute=unique?displayedRoute(*saved.hash):Route::Unsupported;
       if (unique) { currentHashes.insert(hash); }
+      const bool newRemovalSubject=collectMissingLowNoise&&unique&&saved.persistent
+          &&currentRemovalSubjects.insert(hash).second&&!missingLowNoiseSeen.contains(hash);
+      if(newRemovalSubject&&stopped&&!saved.forceStart&&selectedRoute==Route::Public){
+        const auto cached=cachedAttributes.find(hash);
+        const auto* entry=cached==cachedAttributes.end()?nullptr:cached->second;
+        const auto* attributes=entry?entry->find("attributes"):nullptr;
+        const auto* primary=attributes?nullptr:primaryPresentation(*saved.hash);
+        const bool lowNoise=attributes?core::readLowNoiseRemovalDownloaded(attributes).has_value():primary&&primary->lowNoise;
+        if(lowNoise){
+          auto observed=storage::observeMissingLowNoiseRemoval(lease,saved,entry);
+          if(observed){missingLowNoiseCandidates.try_emplace(hash,std::move(*observed));}
+        }
+      }
       const auto key = unique ? hash : hash + ":" + std::to_string(saved.sourceIndex);
       quint16 actions = 0;
       const bool retained = active != live.end() && active->second.retained;
@@ -2264,6 +2301,12 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
 #endif
     finishTagStrip(result,stripTags,stripSourceFailure,stop);
     lastSnapshot = result;
+    if(collectMissingLowNoise){
+      std::erase_if(missingLowNoiseCandidates,[&](const auto& item){return !currentRemovalSubjects.contains(item.first);});
+      std::erase_if(missingLowNoiseRetry,[&](const auto& item){return !currentRemovalSubjects.contains(item.first);});
+      missingLowNoiseSeen=std::move(currentRemovalSubjects);
+      missingLowNoiseCensusTaken=true;
+    }
     std::erase_if(primaryPresentations,[&](const auto& value){return !currentHashes.contains(value.first);});
     if(opening){opening(source.items.size(),source.items.size());}
     return result;
@@ -2510,6 +2553,7 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
             }
           }
           host_->scheduleCoexistence();tickScheduler();tickAccounting();pollPublications(stop);
+          if(polled){stepMissingLowNoiseRemoval(stop);}
           auto current = host_->engine->managedDownloads();
           bool changed = releasedQueuedSeed || startupChanged || startupProgressed || host_->coexistence() || current.size() != host_->lastManagedPhases.size();
           for (const auto& item : current) {
@@ -2868,6 +2912,7 @@ bool SessionBridge::openNormal(std::filesystem::path profile) {
     host_->replacementReviewOnly=reviewOnly;host_->fileRecoveryRequired=reviewOnly;
     if(reviewOnly){ready(host_->query(stop),tr("Profile opened read-only. Select the torrent and review its interrupted file replacement. The uncertain directory will be kept."));return;}
     host_->initializeHistoryRemovalTags(stop); // Original tagmanager.enable is a startup fact.
+    host_->loadMissingLowNoiseRule=storage::missingLowNoiseRemovalModeAtOpen(host_->lease,stop).value_or(false);
     auto inventory = storage::ConfigFile::load(host_->lease, "downloads.config");
     if (!inventory && inventory.error().code == storage::ErrorCode::Missing) {
       static_cast<void>(take(storage::ConfigFile::createMissing(host_->lease, "downloads.config", "d9:downloadslee")));
@@ -2938,6 +2983,7 @@ bool SessionBridge::openNormal(std::filesystem::path profile) {
     }
     host_->scheduleCoexistence();tickScheduler();
     const auto current=host_->query(stop,countProgress);host_->constraintNormalReady=true;host_->activateInternalTagNamespace();
+    host_->missingLowNoiseRuleDue=std::chrono::steady_clock::now()+core::DownloadRemovalRulesStartupDelay;
     ready(current,!identityReview.isEmpty()?tr("I2P identity unavailable; review preserved files and reopen: %1").arg(identityReview):!trackerFailure.isEmpty()?trackerFailure:
         host_->admissionFailures.empty()?
           (!host_->i2pOptions?tr("Public network mode. I2P, Tor and Azureus DHT remain inactive; saved settings are preserved."):QString{}):

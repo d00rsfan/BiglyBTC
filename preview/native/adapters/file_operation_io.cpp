@@ -165,7 +165,7 @@ void check(const fs::path& path, const Raw& before, std::size_t maximum) {
       ErrorCode::Conflict, "Document changed after preparation");
 }
 
-void publish(const fs::path& path, const Raw& before, std::string_view data, std::size_t maximum) {
+FileStamp publish(const fs::path& path,const Raw& before,std::string_view data,std::size_t maximum) {
   require(data.size() <= maximum, ErrorCode::InvalidFormat, "File-operation document exceeds bound");
   check(path, before, maximum);
   const auto parent = directory(path.parent_path());
@@ -181,15 +181,22 @@ void publish(const fs::path& path, const Raw& before, std::string_view data, std
       ErrorCode::Conflict, "Document directory changed before publication");
   take(detail::publishStateFile(parent.get(), temporary, path.filename(), staged.get(), before.bytes.has_value(), &held));
   take(detail::syncStateDirectory(parent.get()));
+  return take(stateStamp(staged.get()));
 }
 
-void erase(const fs::path& path, const FileStamp& expected) {
+void erase(const fs::path& path, const FileStamp& expected, bool requirePresent) {
   const auto now = inspectPath(path);
-  if (!now) { return; }
-  require(samePayload(*now, expected), ErrorCode::Conflict, "Removal target identity/content metadata changed");
+  if (!now) {
+    require(!requirePresent, ErrorCode::Conflict, "Removal target disappeared before unlink");
+    return;
+  }
+  const auto matches = [&](const FileStamp& current) {
+    return requirePresent ? sameStateSnapshot(current, expected) : samePayload(current, expected);
+  };
+  require(matches(*now), ErrorCode::Conflict, "Removal target identity/content metadata changed");
   const auto parent = directory(path.parent_path());
   const auto named = inspectAt(parent.get(), path.filename());
-  require(named && samePayload(*named, *now), ErrorCode::Conflict, "Removal name changed before unlink");
+  require(named && matches(*named), ErrorCode::Conflict, "Removal name changed before unlink");
   take(detail::removePayloadName(parent.get(), path.filename(), *named));
   take(detail::syncStateDirectory(parent.get()));
 }

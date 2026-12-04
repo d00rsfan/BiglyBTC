@@ -2,6 +2,7 @@
 #include "state_file_io.hpp"
 #include "original_payload_io.hpp"
 #include "durable_removal_receipt.hpp"
+#include "profile_transaction_pending.hpp"
 #include "encoded_document.hpp"
 #include "original_torrent_identity.hpp"
 #include "biglybtc/state_cache.hpp"
@@ -105,6 +106,9 @@ std::expected<DurableRemovalReceipt,Error> DurableRemovalReceipt::issue(const Pr
   require(primary!=value->sources.end()&&backup!=value->sources.end()&&(primary->bytes||!backup->bytes),ErrorCode::Conflict,"Removal cache candidates became ambiguous");
   for(const auto* suffix:{".dat",".dat.bak",".dat.saving",".dat.bak.saving",".dat.import"}){require(!value->sources[add("active/"+hash.hex()+suffix)].bytes,ErrorCode::Conflict,"Removed target retains active state or candidate");}
   for(const auto* name:{"downloads.config.saving","downloads.config.bak.saving","active/cache.dat.saving","active/cache.dat.bak.saving","BiglyBTC.file-operation","BiglyBTC.file-operation.BiglyBTC.fileop-saving","BiglyBTC.torrent-import","BiglyBTC.torrent-import.saving","BiglyBTC.torrent-import.inventory","BiglyBTC.torrent-import.backup"}){require(!value->sources[add(name)].bytes,ErrorCode::Conflict,"Removal journal/candidate cleanup is not complete");}
+  for(const auto* name:detail::archiveJournal::RecoveryNames){
+    require(!value->sources[add(name)].bytes,ErrorCode::Conflict,"Archive recovery conflicts with removal history");
+  }
   for(const auto* name:{"biglybt.config","biglybt.config.bak","biglybt.config.saving"}){add(name);}
   auto original=document(std::string(acceptedBeforeState));const auto info=take(originalTorrentInfoSubject(original));const auto* node=original.find("info");OriginalFullInfoHashes full;
   const auto digest=[&](const EVP_MD* algorithm,auto& result){unsigned count=0;require(EVP_Digest(info.data(),info.size(),reinterpret_cast<unsigned char*>(result.data()),&count,algorithm,nullptr)==1&&count==result.size(),ErrorCode::Io,"Removal full identity digest failed");};
@@ -127,6 +131,7 @@ std::expected<DurableRemovalReceipt,Error> DurableRemovalReceipt::issue(const Pr
   for(const auto& proof:committed){require(std::any_of(value->sources.begin(),value->sources.end(),[&](const auto& item){return item.name==proof.name;}),ErrorCode::Conflict,"Uncaptured committed removal source");}
   for(const auto& item:value->sources){require(equal(item,capture(lease.directoryHandle(),item.name)),ErrorCode::Conflict,"Removal sources changed while issuing witness");}
   require(Clock::now()<eventEnd,ErrorCode::Conflict,"Removal witness issuance exceeded actual event lifetime");
+  require(!hasPendingKeepDataRecovery(lease),ErrorCode::Conflict,"Profile recovery conflicts with removal history");
   require(sameActive(lease.directoryHandle(),value->active.get(),value->activeStamp),ErrorCode::Conflict,"Removal active directory changed during issuance");
   return DurableRemovalReceipt(std::move(value));
 }catch(const Error& error){return std::unexpected(error);}catch(...){return std::unexpected(Error{ErrorCode::Io,"Removal remains committed; history witness unavailable"});}}
@@ -136,6 +141,7 @@ std::expected<void,Error> DurableRemovalReceipt::current(const ProfileLease& lea
   require(sameActive(lease.directoryHandle(),data_->active.get(),data_->activeStamp),ErrorCode::Conflict,"Removal active directory changed before history consumption");
   if(data_->tags){take(data_->tags->current(lease,data_->selected));}
   for(const auto& item:data_->sources){require(equal(item,capture(lease.directoryHandle(),item.name)),ErrorCode::Conflict,"Removal postimage changed before history consumption");}
+  require(!hasPendingKeepDataRecovery(lease),ErrorCode::Conflict,"Profile recovery conflicts with removal history");
   require(sameActive(lease.directoryHandle(),data_->active.get(),data_->activeStamp)&&Clock::now()<data_->end,ErrorCode::Conflict,"Removal directory/lifetime changed during validation");return {};
 }catch(const Error& error){return std::unexpected(error);}catch(...){return std::unexpected(Error{ErrorCode::Io,"Cannot validate removal witness"});}}
 std::expected<core::TorrentHash,Error> DurableRemovalReceipt::removedTagIdentity(

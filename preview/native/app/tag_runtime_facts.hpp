@@ -78,6 +78,7 @@ private:
  friend class TagConstraintWorker;
  struct Data {std::uint64_t session=0,sequence=0,libraryRevision=0,sourceRevision=0;
    storage::ManualTagSnapshot source;std::vector<std::string> primaryV1;
+   std::optional<core::TorrentHash> acceptedDeleting;
    std::optional<std::int32_t> loadedDownloads;
    // A complete assignment for each loaded primary identity, in hash order.
    std::optional<std::vector<std::pair<std::string,std::int32_t>>> categories;

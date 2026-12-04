@@ -6,6 +6,7 @@
 #include "biglybtc/tag_rate_limits.hpp"
 #include "file_operations.hpp"
 #include "durable_removal_receipt.hpp"
+#include "profile_transaction_pending.hpp"
 #include "original_torrent_identity.hpp"
 #include "biglybtc/original_tag_order.hpp"
 #include "state_directory_listing.hpp"
@@ -433,7 +434,7 @@ std::expected<ManualTagCommit,Error> ManualTagStore::retireRemovedSubject(
     if (!removedState(runtime) || (runtime != original && !removedState(original))
         || !absent(lease.directoryHandle(),"downloads.config.saving")
         || !absent(lease.directoryHandle(),"downloads.config.bak.saving")
-        || hasPendingFileOperation(lease)) {
+        || hasPendingFileOperation(lease) || hasPendingKeepDataRecovery(lease)) {
       return std::unexpected(conflict());
     }
     const core::SavedTagEdit edit = core::SavedTagRetireSubject{original};

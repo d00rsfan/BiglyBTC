@@ -88,7 +88,7 @@ bool SessionBridge::prepareFileOperation(ui::FileOperationRequest request) {
   if(accepted){guiFileOperation_=request;}return accepted;
 }
 std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileOperation(
-    const ui::FileOperationSubmission& value, std::stop_token stop) {
+    const ui::FileOperationSubmission& value, std::stop_token stop,bool requireMissingLowNoiseFile) {
     const auto request=value.plan->request;auto result=std::make_shared<ui::FileOperationResultPacket>();result->request=request;
     try{
       if(!host_||host_->columnLayoutSession!=request.session||!host_->filePlan||!host_->filePlanPacket||!sameFilePlan(*host_->filePlanPacket,*value.plan)){throw Failure{{storage::ErrorCode::Conflict,"This file-operation plan was replaced; prepare it again"}};}
@@ -112,14 +112,21 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
       if(host_->fileRecoveryRequired||storage::hasPendingFileOperation(host_->lease)){throw Failure{{storage::ErrorCode::Conflict,"Interrupted file-operation files require explicit review"}};}
       host_->accepts(request.target);
       const auto stored=storageRequest(request,value.plan->deleteTorrentFile,value.plan->recyclePayload);
+      const auto prepareCurrent=[&]{
+        return take(requireMissingLowNoiseFile?host_->prepareObservedLowNoiseRemoval(stored.hash,stop)
+            :storage::prepareFileOperation(host_->lease,stored,stop));
+      };
       if(request.operation==ui::FileOperation::RemoveKeepData&&host_->route(stored.hash)!=Host::Route::Public){throw Failure{{storage::ErrorCode::Unsupported,"Keep Data removal requires the retained Public route"}};}
       const auto approved=value.plan->approvalScopeDigest.toStdString();
       take(storage::confirmFileOperation(*host_->filePlan,approved,value.deleteConfirmed,value.archiveConfirmed));
       // Revalidate user-visible scope before stopping anything. Ordinary rates,
       // counts and active-time updates do not change this approval digest.
-      auto before=take(storage::prepareFileOperation(host_->lease,stored,stop));
+      auto before=prepareCurrent();
       take(storage::confirmFileOperation(before,approved,value.deleteConfirmed,value.archiveConfirmed));
       host_->filePlan.reset();
+      if(requireMissingLowNoiseFile&&!host_->libraryTargetDetached(stored.hash,true)){
+        throw Failure{{storage::ErrorCode::Busy,"Low-noise removal is waiting for the torrent owner to detach"}};
+      }
       std::optional<storage::CapturedRemovalTags> removalTags;std::optional<storage::Error> removalTagWarning;
       if(request.operation==ui::FileOperation::RemoveKeepData&&host_->normalNetwork){
         // Original will-remove captures before stop destroys the taggable.
@@ -143,28 +150,35 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
       for(const auto& row:library.items){if(row.saved.hash&&*row.saved.hash==stored.hash){force=row.saved.forceStart;queued=row.saved.startup==core::StartupState::Queued;}}
       for(const auto& pause:library.pauses){if(pause.hash==stored.hash){paused=true;}}
       const bool removal=request.operation==ui::FileOperation::RemoveKeepData||request.operation==ui::FileOperation::RemoveDeleteData;
-      if(removal){
+      if(removal&&!requireMissingLowNoiseFile){
         auto& revision=host_->manualRevisions[stored.hash.hex()];if(revision==std::numeric_limits<std::uint64_t>::max()){throw Failure{{storage::ErrorCode::Conflict,"Manual action identity exhausted"}};}++revision;
         host_->schedulerPaused.erase(stored.hash.hex());if(host_->scheduler){take(host_->scheduler->revokeForManual(host_->lease,stored.hash));}
       }
       const bool deleting = request.operation == ui::FileOperation::RemoveKeepData
           && host_->normalNetwork && stored.hash.bytes().size() == 20
           && host_->tagManagerAtOpen && host_->tagManagerAtOpen->enabled();
-      bool removed = false;
+      bool removed=false,deletingPublished=false;
       const auto endDeleting = qScopeGuard([&]() noexcept {
-        if (!deleting) { return; }
+        if (!deletingPublished) { return; }
         host_->deletingTagSubject.clear();
         if (removed) { return; }
         try { host_->retiredDeletingTagSubjects.insert(request.target.hash); }
         catch (const std::bad_alloc&) { /* The optional retirement fact may be unavailable. */ }
       });
-      if (deleting) {
+      const auto publishDeleting=[&](const storage::PreparedFileOperation* accepted){
         host_->retiredDeletingTagSubjects.erase(request.target.hash);
         host_->deletingTagSubject = request.target.hash;
-        // Confirmed scope and scheduler revocation precede the event, and
-        // the exact taggable remains available until SDK retirement.
-        if (host_->tickConstraintTags(stop, removalTags ? &*removalTags : nullptr)) { publishManualTags(); }
-      }
+        deletingPublished=true;
+        std::optional<std::size_t> next;
+        std::size_t offset=0;
+        do{
+          next.reset();
+          if(host_->tickConstraintTags(stop,removalTags?&*removalTags:nullptr,accepted,offset,&next)){publishManualTags();}
+          if(!next||*next<=offset){break;}
+          offset=*next;
+        }while(accepted);
+      };
+      if(deleting&&!requireMissingLowNoiseFile){publishDeleting(nullptr);}
       const bool relocate = request.operation == ui::FileOperation::Relocate && host_->normalNetwork;
       // Use the held original facts and actual current admission counters.
       const bool observed = relocate && stored.hash.bytes().size() == 20;
@@ -184,7 +198,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
         // retained provider. No filesystem gate is held across this turn.
         if (host_->tickConstraintTags(stop)) { publishManualTags(); }
       }
-      if(host_->engine){
+      if(host_->engine&&!requireMissingLowNoiseFile){
         take(host_->engine->stopManaged(stored.hash));const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds{6};
         for(;;){
           checkpoint(stop);const auto rows=host_->engine->managedDownloads();const auto found=std::ranges::find(rows,stored.hash,&engine::ManagedDownloadStatus::hash);
@@ -209,7 +223,15 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
         // from final route/preimage validation through exact journal publication.
         auto access=take(host_->lease.sourceAccess(true));
         if(request.operation==ui::FileOperation::RemoveKeepData&&host_->route(stored.hash)!=Host::Route::Public){throw Failure{{storage::ErrorCode::Conflict,"Saved route changed while retiring the Public torrent"}};}
-        auto current=take(storage::prepareFileOperation(host_->lease,stored,stop));auto confirmed=take(storage::confirmFileOperation(current,approved,value.deleteConfirmed,value.archiveConfirmed));
+        if(requireMissingLowNoiseFile&&!host_->libraryTargetDetached(stored.hash,true)){
+          throw Failure{{storage::ErrorCode::Busy,"Low-noise removal is waiting for the torrent owner to detach"}};
+        }
+        auto current=prepareCurrent();auto confirmed=take(storage::confirmFileOperation(current,approved,value.deleteConfirmed,value.archiveConfirmed));
+        if(deleting&&requireMissingLowNoiseFile){
+          take(current.onMissingLowNoiseRemovalAccepted([&](const auto& accepted){
+            access.outside([&]{publishDeleting(&accepted);});
+          }));
+        }
         const auto removedRpcId = removal && host_->localRpc ?
             host_->localRpc->captureRemovedTorrentId(stored.hash, stop) : std::nullopt;
         storage::RemovalHistoryOutcome history;
@@ -228,7 +250,15 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
             if (binding) { retiredIdentity = *binding; }
           } catch (const std::bad_alloc&) { /* Auxiliary tag cleanup needs review. */ }
         }
-        if(committed){const auto warning=host_->consumeHistoryRemoval(std::move(history),stop);if(!warning.isEmpty()){result->failure=warning;}}
+        if(committed&&!requireMissingLowNoiseFile){
+          const auto warning=host_->consumeHistoryRemoval(std::move(history),stop);
+          if(!warning.isEmpty()){result->failure=warning;}
+        }else if(committed&&(history.warning||history.tagWarning)){
+          // Original history never monitors low-noise torrents. The same
+          // removal receipt still authorizes clearing their tag memberships.
+          const auto& warning=history.warning?*history.warning:*history.tagWarning;
+          result->failure=tr("Torrent removed. Cleanup needs attention. %1").arg(text(warning.message));
+        }
         if (retireTags) {
           const auto warn = [&]() noexcept {
             try {
@@ -260,6 +290,23 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
         removed = true;
         host_->retiredMoveTagSubjects.erase(request.target.hash);
         host_->retiredDeletingTagSubjects.erase(request.target.hash);
+        host_->missingLowNoiseCandidates.erase(stored.hash.hex());
+        host_->missingLowNoiseRetry.erase(stored.hash.hex());
+      }
+      if(requireMissingLowNoiseFile){
+        const auto noteCleanupFailure=[&](const storage::Error& error){
+          if(!result->failure.isEmpty()){result->failure+=QStringLiteral("\n");}
+          result->failure+=tr("Torrent removed. Cleanup needs attention. %1").arg(text(error.message));
+        };
+        host_->schedulerPaused.erase(stored.hash.hex());
+        if(host_->scheduler){
+          const auto cleared=host_->scheduler->revokeForManual(host_->lease,stored.hash);
+          if(!cleared){noteCleanupFailure(cleared.error());}
+        }
+        if(host_->engine){
+          const auto released=host_->engine->forgetManaged(stored.hash,true);
+          if(!released){noteCleanupFailure(released.error());}
+        }
       }
       if (retiredTags) { publishManualTags(); }
       host_->filePlanPacket.reset();host_->known.erase(stored.hash.hex());host_->admissionFailures.erase(stored.hash.hex());host_->lastManagedPhases.erase(stored.hash.hex());host_->schedulerMemberships.erase(stored.hash.hex());
@@ -301,16 +348,24 @@ std::expected<void, storage::Error> SessionBridge::removeLocalRpcDownload(ui::Do
   if (targets.size() != 1) {
     return std::unexpected(storage::Error{Code::Unsupported, "Select one torrent for Keep Data removal"});
   }
+  return removeKeepData(targets.front(),{});
+}
+std::expected<void, storage::Error> SessionBridge::removeKeepData(
+    const ui::Target& target,std::stop_token stop,bool requireMissingLowNoiseFile) {
+  using Code = storage::ErrorCode;
   if (!host_ || !host_->engine || !host_->engine->managedAvailable() || !host_->lastSnapshot ||
       host_->filePlan || host_->fileRecoveryRequired || host_->recoveryDrainStarted) {
     return std::unexpected(storage::Error{Code::Conflict, "A current profile without a prepared file operation is required"});
   }
   try {
-    const auto& target = targets.front();
     host_->accepts(target);
     host_->requireI2pIdle();
     const auto hash = identity(target);
-    if (host_->route(hash) != Host::Route::Public || host_->pendingTargets.contains(hash.hex())) {
+    const auto hashKey=hash.hex();
+    if(requireMissingLowNoiseFile&&!host_->libraryTargetDetached(hash,true)){
+      return std::unexpected(storage::Error{Code::Busy,"Low-noise removal is waiting for the torrent owner to detach"});
+    }
+    if (host_->route(hash) != Host::Route::Public || host_->pendingTargets.contains(hashKey)) {
       return std::unexpected(storage::Error{Code::Unsupported, "Select a current ordinary Public torrent"});
     }
     if (storage::hasPendingFileOperation(host_->lease) || storage::hasPendingCategoryDeletion(host_->lease) ||
@@ -320,7 +375,8 @@ std::expected<void, storage::Error> SessionBridge::removeLocalRpcDownload(ui::Do
     take(storage::requireNoPendingSubscriptionAcquisition(host_->lease));
     const ui::FileOperationRequest request{host_->columnLayoutSession, 0, target.generation, target,
         ui::FileOperation::RemoveKeepData, {}, false};
-    auto prepared = take(storage::prepareFileOperation(host_->lease, storageRequest(request)));
+    auto prepared=take(requireMissingLowNoiseFile?host_->prepareObservedLowNoiseRemoval(hash,stop)
+        :storage::prepareFileOperation(host_->lease,storageRequest(request),stop));
     const auto plan = filePlanPacket(request, prepared.preview());
     const auto clear = qScopeGuard([this] {
       host_->filePlan.reset();
@@ -328,17 +384,63 @@ std::expected<void, storage::Error> SessionBridge::removeLocalRpcDownload(ui::Do
     });
     host_->filePlan.emplace(std::move(prepared));
     host_->filePlanPacket = plan;
-    const auto result = applyPreparedFileOperation({plan, false, false}, {});
+    const auto result = applyPreparedFileOperation({plan, false, false},stop,requireMissingLowNoiseFile);
+    if(requireMissingLowNoiseFile){
+      // The original plugin drops the enrollment when it attempts removal.
+      host_->missingLowNoiseCandidates.erase(hashKey);
+      host_->missingLowNoiseRetry.erase(hashKey);
+    }
     const auto session = host_->columnLayoutSession;
+    if(result->completed||host_->fileRecoveryRequired){
+      auto message=result->failure;
+      if(message.isEmpty()&&requireMissingLowNoiseFile){message=tr("A low-noise torrent with missing data was removed.");}
+      if(!message.isEmpty()){QMetaObject::invokeMethod(this,[this,session,message=std::move(message)]{
+        if(!profileClosed_&&session==publishedColumnLayoutSession_){emit messageReady(message);}
+      },Qt::QueuedConnection);
+      }
+    }
     QMetaObject::invokeMethod(this, [this, session, snapshot = host_->query({})] {
       if (!profileClosed_ && session == publishedColumnLayoutSession_) { emit snapshotReady(snapshot); }
     }, Qt::QueuedConnection);
     if (!result->completed) {
-      return std::unexpected(storage::Error{Code::Io, result->failure.toStdString()});
+      return std::unexpected(storage::Error{result->cancelled?Code::Cancelled:Code::Io,result->failure.toStdString()});
     }
     return {};
   } catch (const Failure& error) {
     return std::unexpected(error.error);
+  }
+}
+
+void SessionBridge::stepMissingLowNoiseRemoval(std::stop_token stop) {
+  const auto now=std::chrono::steady_clock::now();
+  if(!host_->loadMissingLowNoiseRule||now<host_->missingLowNoiseRuleDue
+      ||host_->filePlan||host_->fileRecoveryRequired||host_->i2pOptions){return;}
+  if(!host_->missingLowNoiseCensusTaken){
+    const auto session=host_->columnLayoutSession;
+    QMetaObject::invokeMethod(this,[this,session,snapshot=host_->query(stop)]{
+      if(!profileClosed_&&session==publishedColumnLayoutSession_){emit snapshotReady(snapshot);}
+    },Qt::QueuedConnection);
+  }
+  const auto& candidates=host_->missingLowNoiseCandidates;
+  auto position=candidates.upper_bound(host_->missingLowNoiseCursor);
+  for(std::size_t left=candidates.size();left>0;--left){
+    if(position==candidates.end()){position=candidates.begin();}
+    const auto& candidate=(position++)->first;
+    const auto retry=host_->missingLowNoiseRetry.find(candidate);
+    if(retry!=host_->missingLowNoiseRetry.end()&&now<retry->second){continue;}
+    const auto hash=candidate; // The removal can refresh and replace the candidate set.
+    host_->missingLowNoiseCursor=hash;
+    const ui::Target target{text(hash),host_->revision};
+    const auto removed=removeKeepData(target,stop,true);
+    if(removed||!host_->missingLowNoiseCandidates.contains(hash)){return;}
+    const auto code=removed.error().code;
+    if(code==storage::ErrorCode::Unsupported||code==storage::ErrorCode::UnsafePath||code==storage::ErrorCode::InvalidFormat){
+      host_->missingLowNoiseCandidates.erase(hash);
+      host_->missingLowNoiseRetry.erase(hash);
+    }else if(code!=storage::ErrorCode::Cancelled){
+      host_->missingLowNoiseRetry.insert_or_assign(hash,now+std::chrono::seconds{5});
+    }
+    return;
   }
 }
 

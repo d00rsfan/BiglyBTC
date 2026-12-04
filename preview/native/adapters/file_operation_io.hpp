@@ -20,8 +20,8 @@ bool isOwnedPayloadAlias(const std::filesystem::path&,const std::optional<FileSt
 struct Raw {std::optional<std::string> bytes;std::optional<FileStamp> stamp;};
 Raw read(const std::filesystem::path&,std::size_t);
 void check(const std::filesystem::path&,const Raw&,std::size_t);
-void publish(const std::filesystem::path&,const Raw&,std::string_view,std::size_t);
-void erase(const std::filesystem::path&,const FileStamp&);
+FileStamp publish(const std::filesystem::path&,const Raw&,std::string_view,std::size_t);
+void erase(const std::filesystem::path&,const FileStamp&,bool requirePresent=false);
 FileStamp heldFileStamp(FileHandle);
 bool validJournalFileStamp(const FileStamp&) noexcept;
 bool privateEntry(FileHandle);

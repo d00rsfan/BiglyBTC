@@ -11,7 +11,7 @@ struct OriginalFilenameContext {
 };
 // Both settings are projected from ONE owned config read. This is an explicit
 // registry capability only; no default decoder/chooser/Fallback is inferred.
-std::expected<OriginalFilenameContext,Error> readOriginalFilenameContext(const ProfileLease&);
+std::expected<OriginalFilenameContext,Error> readOriginalFilenameContext(const ProfileLease&,bool requirePrimary=false);
 std::expected<bool,Error> readOriginalDecoderShowAll(const ProfileLease&);
 std::expected<std::string,Error> readOriginalFilenameConversions(const ProfileLease&);
 std::expected<compat::OriginalLayout,Error> readOriginalLayout(const ProfileLease&,

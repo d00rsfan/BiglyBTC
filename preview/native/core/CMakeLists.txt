@@ -64,6 +64,7 @@ target_sources(biglybtc_core PRIVATE src/saved_speed_map.cpp src/passive_speed_m
 target_sources(biglybtc_core PRIVATE src/auto_speed_v1.cpp src/auto_speed_v2.cpp)
 
 target_sources(biglybtc_core PRIVATE src/queue_policy.cpp src/queue_observations.cpp)
+target_sources(biglybtc_core PRIVATE src/download_removal_rules.cpp)
 
 target_sources(biglybtc_core PRIVATE src/queue_slots.cpp)
 

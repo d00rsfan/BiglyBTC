@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stop_token>
@@ -15,6 +16,11 @@ namespace biglybtc::compat { struct OriginalLayout; }
 
 namespace biglybtc::storage {
 enum class FileOperationKind { RemoveKeepData, RemoveDeleteData, Relocate, Relink, SetFilePolicies, MoveFile, RetargetFile, RevertFile, RemoveRecycleData, ReplaceFile };
+struct MissingLowNoiseObservation {
+  core::TorrentHash hash;
+  std::filesystem::path originalPath, mappedPath;
+  std::string incompleteSuffix, infoSha256;
+};
 struct FileOperationRequest {
   core::TorrentHash hash;
   FileOperationKind kind = FileOperationKind::RemoveKeepData;
@@ -99,6 +105,9 @@ public:
   PreparedFileOperation(const PreparedFileOperation&) = delete;
   PreparedFileOperation& operator=(const PreparedFileOperation&) = delete;
   const FileOperationPreview& preview() const noexcept;
+  std::expected<void,Error> onMissingLowNoiseRemovalAccepted(std::function<void(const PreparedFileOperation&)>);
+  bool ownsMissingLowNoiseRemovalJournal(const ProfileLease&,const core::TorrentHash&) const noexcept;
+  std::optional<core::Document> acceptedMissingLowNoiseState(const ProfileLease&,const core::TorrentHash&) const;
 private:
   friend class ManualTagStore;
   std::expected<OriginalTorrentIdentity,Error> historyRemovalIdentity(const ProfileLease&) const;
@@ -107,6 +116,10 @@ private:
   std::unique_ptr<Impl> impl_;
   friend std::expected<PreparedFileOperation,Error> prepareInterruptedReplacementReview(const ProfileLease&,std::stop_token);
   friend std::expected<PreparedFileOperation,Error> prepareFileOperation(const ProfileLease&,const FileOperationRequest&,std::stop_token);
+  friend std::expected<PreparedFileOperation,Error> prepareMissingLowNoiseRemoval(
+      const ProfileLease&,const core::TorrentHash&,std::stop_token);
+  friend std::expected<PreparedFileOperation,Error> prepareMissingLowNoiseRemoval(
+      const ProfileLease&,const MissingLowNoiseObservation&,std::stop_token);
   friend std::expected<FileOperationResult,Error> applyFileOperation(const ProfileLease&,PreparedFileOperation&&,const FileOperationConfirmation&,void(*)(FileOperationStage),std::stop_token,RemovalHistoryOutcome*,CapturedRemovalTags*);
 };
 // Worker-only preparation is read-only. Host may show this scope while live,
@@ -115,6 +128,13 @@ private:
 // exact volatile execution CAS comes from that freshly prepared plan.
 std::expected<PreparedFileOperation,Error> prepareFileOperation(
     const ProfileLease&,const FileOperationRequest&,std::stop_token = {});
+std::expected<PreparedFileOperation,Error> prepareMissingLowNoiseRemoval(
+    const ProfileLease&,const core::TorrentHash&,std::stop_token = {});
+std::expected<PreparedFileOperation,Error> prepareMissingLowNoiseRemoval(
+    const ProfileLease&,const MissingLowNoiseObservation&,std::stop_token = {});
+std::optional<MissingLowNoiseObservation> observeMissingLowNoiseRemoval(
+    const ProfileLease&,const core::SavedDownload&,const core::Node* cacheEntry);
+std::expected<bool,Error> missingLowNoiseRemovalModeAtOpen(const ProfileLease&,std::stop_token = {});
 // Read-only exceptional recovery review: ONLY unsealed replacement directory,
 // exact original payload/control/document preimages, and a fresh backup name.
 // Does not adopt, inspect contents of, or delete the uncertain directory. Caller

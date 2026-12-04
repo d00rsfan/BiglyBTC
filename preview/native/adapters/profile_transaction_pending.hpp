@@ -26,6 +26,8 @@ inline constexpr char CategoriesTemp[] = "BiglyBTC.archive-restore.categories";
 inline constexpr char TrackerTemp[] = "BiglyBTC.archive-restore.tracker";
 inline constexpr char MetainfoJournal[] = "BiglyBTC.archive-restore.metainfo";
 inline constexpr char MetainfoJournalTemp[] = "BiglyBTC.archive-restore.metainfo.saving";
+inline constexpr std::array RecoveryNames{Journal,JournalTemp,CatalogTemp,InventoryTemp,TagsTemp,
+    CategoriesTemp,TrackerTemp,MetainfoJournal,MetainfoJournalTemp};
 }
 
 // ConfigFile accepts non-hidden *.config names. The legacy names may still be
@@ -42,4 +44,5 @@ bool categoryJournalPending(StateHandle) noexcept;
 namespace biglybtc::storage {
 bool hasPendingTorrentIntake(const ProfileLease&) noexcept;
 bool hasPendingCategoryDeletion(const ProfileLease&) noexcept;
+bool hasPendingKeepDataRecovery(const ProfileLease&) noexcept;
 }

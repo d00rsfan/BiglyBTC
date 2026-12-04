@@ -50,7 +50,9 @@ std::optional<std::int32_t> ConstraintNamedMetricCensus::categoryRank(std::int32
  return before;
 }
 std::optional<std::int32_t> ConstraintNamedMetricCensus::stateCount(std::int32_t id) const {
- if (!data_ || !data_->states || id < 0 || id >= 15) { return {}; }
+ if (!data_) { return {}; }
+ if (data_->acceptedDeleting && id == static_cast<int>(core::tags::download_state::Tag::Deleting)) { return 1; }
+ if (!data_->states || id < 0 || id >= 15) { return {}; }
  using Membership = core::tags::runtime::Membership;
  std::int32_t count = 0;
  for (const auto& row : *data_->states) {
@@ -69,6 +71,9 @@ std::optional<std::int32_t> ConstraintNamedMetricCensus::peerSetCount(std::int32
 
 std::optional<std::int32_t> ConstraintNamedMetricCensus::stateRank(
     std::int32_t id, const core::TorrentHash& hash) const {
+ if (data_ && data_->acceptedDeleting && id == static_cast<int>(core::tags::download_state::Tag::Deleting)) {
+  return hash == *data_->acceptedDeleting ? std::optional<std::int32_t>{0} : std::nullopt;
+ }
  const auto position = queuePosition(hash);
  if (!position || !stateCount(id)) { return {}; }
  using Membership = core::tags::runtime::Membership;

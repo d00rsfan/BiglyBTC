@@ -6,11 +6,13 @@
 #include "biglybtc/original_file_links.hpp"
 #include "biglybtc/file_policy.hpp"
 #include "file_operations.hpp"
+#include "biglybtc/download_removal_rules.hpp"
 #include "file_policy_commands.hpp"
 #include "file_storage_selection_source.hpp"
 #include "original_selection_group.hpp"
 #include "torrent_intake.hpp"
 #include "category_store.hpp"
+#include "profile_transaction_pending.hpp"
 #include "application_settings.hpp"
 #include "linear_to_compact.hpp"
 #include "original_torrent_identity.hpp"
@@ -18,6 +20,7 @@
 #include "original_file_io.hpp"
 #include "original_storage_defaults.hpp"
 #include "original_filename_policy.hpp"
+#include "profile_file_snapshot.hpp"
 #include "encoded_document.hpp"
 #include "biglybtc/torrent_layout.hpp"
 #include <openssl/evp.h>
@@ -78,6 +81,7 @@ struct Control {fs::path path;Raw before;};
 struct Archive {fs::path path;Raw before;bool internalState=false;Raw backup;};
 struct Trash {fs::path root;std::string deletionDate;std::array<std::pair<std::uint64_t,std::uint64_t>,3> directories{};};
 struct Replacement {fs::path root;std::string sha256;std::uint64_t directoryDevice=0,directoryInode=0;};
+struct MissingLowNoisePayload {fs::path original;std::string incompleteSuffix;};
 struct Payload {FileOperationEntry view;std::optional<FileStamp> source,destination;std::string sha256;std::optional<FileStamp> temporary;std::string allocationToken;bool caseRename=false;bool selectionRemove=false,selectionAllocate=false;fs::path selectionAnchor;std::uint64_t selectionDevice=0,selectionInode=0;};
 struct Plan {
   FileOperationPreview preview;
@@ -93,6 +97,9 @@ struct Plan {
   std::shared_ptr<const ProfileLease> preparedLease;
   std::thread::id preparedWorker;
   std::vector<Control> removalGuards;
+  std::optional<MissingLowNoisePayload> missingLowNoisePayload;
+  std::function<void(const PreparedFileOperation&)> onMissingLowNoiseAccepted;
+  bool notifyingMissingLowNoiseRemoval=false;
   std::optional<Raw> ownedRemovalJournal;
   std::string removalInfoSha256,removalBeforeState;
   std::optional<core::SavedDownload> removalBeforeSaved;
@@ -137,6 +144,10 @@ FileStamp readStamp(const Node& n){
 std::string canonical(const Plan& p,bool stable){
   auto d=parse("de",MaximumJournal);put(d,"kind",number(static_cast<int>(p.preview.kind)));put(d,"hash",b(p.preview.hash.hex()));put(d,"profile",b(pathToUtf8(p.profile)));put(d,"source",b(pathToUtf8(p.preview.sourceRoot)));put(d,"target",b(pathToUtf8(p.preview.targetRoot)));put(d,"parent",b(pathToUtf8(p.destinationParent)));put(d,"td",b(std::to_string(p.targetDevice)));put(d,"ti",b(std::to_string(p.targetInode)));put(d,"selection",b(p.scopeSelection));
   if(!p.removalInfoSha256.empty()){put(d,"fullInfoSha256",b(p.removalInfoSha256));}
+  if(p.missingLowNoisePayload){
+    auto guard=parse("de");put(guard,"file",b(pathToUtf8(p.missingLowNoisePayload->original)));
+    put(guard,"suffix",b(p.missingLowNoisePayload->incompleteSuffix));put(d,"missingLowNoisePayload",guard.serialize());
+  }
   if(p.postSkip){put(d,"postSkip",number(1));}
   if(p.updateSingleFileSaveRoot){put(d,"updateSingleFileSaveRoot",number(1));}
   if(p.saveRootName){put(d,"saveRootName",b(pathToUtf8(*p.saveRootName)));}
@@ -170,8 +181,13 @@ std::string journal(const Plan& p){
 void saveJournal(Plan& p){const auto path=p.profile/JournalName;auto old=read(path,MaximumJournal);
   require(bool(old.bytes)==p.journalCreated,ErrorCode::Conflict,"File-operation journal appeared/disappeared unexpectedly");
   if(old.bytes){auto outer=parse(*old.bytes,MaximumJournal);const auto body=text(outer.find("payload"));require(digest(body)==text(outer.find("sha256")),ErrorCode::Conflict,"Existing operation journal changed");auto prior=parse(body,MaximumJournal);require(text(prior.find("scope"))==p.preview.approvalScopeDigest&&text(prior.find("cas"))==p.preview.executionCasDigest,ErrorCode::Conflict,"Existing journal belongs to another operation");}
-  publish(path,old,journal(p),MaximumJournal);p.journalCreated=true;
-  if(p.preview.kind==FileOperationKind::RemoveKeepData){p.ownedRemovalJournal=read(path,MaximumJournal);}
+  auto encoded=journal(p);
+  const auto published=publish(path,old,encoded,MaximumJournal);p.journalCreated=true;
+  if(p.preview.kind==FileOperationKind::RemoveKeepData){
+    Raw witness{std::move(encoded),published};
+    check(path,witness,MaximumJournal);
+    p.ownedRemovalJournal=std::move(witness);
+  }
 }
 OriginalTorrentIdentity fullIdentity(const EncodedDocument& doc,const core::TorrentHash& hash){
   const auto subject=originalTorrentInfoSubject(doc.document());require(subject.has_value(),subject?ErrorCode::Io:subject.error().code,subject?"Original info subject":subject.error().message.c_str());
@@ -581,9 +597,92 @@ void restoreStorageProjection(core::Document& attrs,const Plan& p,const compat::
   }
   put(attrs,"storetypes",encoded(*actual));
 }
+fs::path lowNoiseIncompletePath(const fs::path& file,std::string_view suffix,const fs::path& profile){
+  require(!suffix.empty()&&suffix.size()<=200&&suffix.find_first_of("/\\\n")==suffix.npos,
+      ErrorCode::InvalidFormat,"Invalid low-noise incomplete suffix");
+  auto incomplete=pathFromUtf8(pathToUtf8(file)+std::string(suffix));
+  payloadPath(incomplete,profile);
+  require(incomplete.parent_path()==file.parent_path(),ErrorCode::UnsafePath,"Incomplete payload escaped its parent");
+  return incomplete;
+}
 void checkRemovalGuards(const Plan& p){
   for(const auto& c:p.removalGuards){check(c.path,c.before,MaximumDocument);}
-  if(p.ownedRemovalJournal){check(p.profile/JournalName,*p.ownedRemovalJournal,MaximumJournal);}
+  if(p.ownedRemovalJournal){
+    check(p.profile/JournalName,*p.ownedRemovalJournal,MaximumJournal);
+    require(!inspect(p.profile/(std::string(JournalName)+".BiglyBTC.fileop-saving")),
+        ErrorCode::Conflict,"Removal journal publication is uncertain");
+  }
+}
+void checkRemovalRecovery(const ProfileLease& lease){
+  require(!hasPendingKeepDataRecovery(lease),
+      ErrorCode::Conflict,"Resolve pending profile recovery before Keep Data removal");
+}
+void checkRemovalSafety(const ProfileLease& lease,const Plan& p){
+  checkRemovalRecovery(lease);
+  checkRemovalGuards(p);
+  // A restored inventory or state invalidates the remaining removal effects.
+  for(const auto& committed:p.removalPublished){check(committed.path,committed.before,MaximumDocument);}
+}
+void checkAcceptedRemoval(const ProfileLease& lease,const Plan& p){
+  checkRemovalSafety(lease,p);
+  for(const auto& edit:p.edits){check(edit.path,edit.before,MaximumDocument);}
+}
+void checkMissingLowNoisePayload(const Plan& p){
+  if(const auto& guard=p.missingLowNoisePayload){
+    const auto& mapped=p.files.front().view.source;
+    require(!inspect(guard->original)&&(mapped==guard->original||!inspect(mapped)),ErrorCode::Conflict,
+        "The completed low-noise payload returned");
+    if(!guard->incompleteSuffix.empty()){
+      const auto incomplete=lowNoiseIncompletePath(guard->original,guard->incompleteSuffix,p.profile);
+      require(!inspect(incomplete),ErrorCode::Conflict,"The incomplete low-noise payload returned");
+    }
+  }
+}
+void checkLowNoiseFilenameSource(const core::SavedDownload& saved,const compat::OriginalLayout& layout){
+  // A derived filename would need the original Java decoder, OS conversion
+  // and working-directory canonicalization. Use an explicit saved file leaf.
+  require(!layout.multifile&&layout.files.size()==1&&saved.saveFile&&!saved.legacySavePath,
+      ErrorCode::Unsupported,"The missing-file rule needs an explicit saved single-file path");
+}
+void checkLowNoiseSimpleLayout(const core::Document& state,const Node* cached=nullptr){
+  const auto* info=state.find("info");
+  const auto* properties=state.find("azureus_private_properties");
+  const auto* simple=cached?cached->find("simple"):nullptr;
+  require(info&&info->find("length")&&info->find("pieces")&&!info->find("file tree")
+      &&(!properties||(properties->type==Node::Type::Dictionary&&!properties->find("simple_torrent_disable")))
+      &&(!simple||(simple->type==Node::Type::Integer&&simple->integer==1)),
+      ErrorCode::Unsupported,"The missing-file rule needs an original simple v1 torrent");
+}
+void checkExplicitPublicRemovalNetwork(const Node* networks){
+  require(networks&&networks->type==Node::Type::List&&networks->children.size()==1
+      &&networks->children.front().type==Node::Type::Bytes&&networks->children.front().bytes=="Public",
+      ErrorCode::Unsupported,"Keep Data removal requires an exact Public saved network");
+}
+MissingLowNoisePayload captureMissingLowNoisePayload(const core::SavedDownload& saved,
+    const compat::OriginalLayout& layout,const Node& attributes,const std::vector<fs::path>& mapped,
+    const fs::path& profile){
+  checkExplicitPublicRemovalNetwork(attributes.find("networks"));
+  const auto downloaded=core::readLowNoiseRemovalDownloaded(&attributes);
+  require(downloaded&&layout.files.size()==1&&!layout.files.front().padding
+      &&*downloaded==layout.files.front().bytes,ErrorCode::Unsupported,
+      "The original single-file low-noise condition is absent");
+  if(const auto* value=attributes.find("canosavedir")){
+    const auto cached=text(value);
+    const auto separator=cached.find('\n');
+    require(separator!=cached.npos&&separator>0&&cached.substr(0,separator)==cached.substr(separator+1),
+        ErrorCode::Unsupported,"The missing-file rule cannot bind an alternate original canonical path");
+  }
+  // The Java plugin checks getFile(false), even when a file link exists.
+  const auto original=pathFromUtf8(saved.saveDirectory)/pathFromUtf8(*saved.saveFile);
+  payloadPath(original,profile);payloadPath(mapped.front(),profile);
+  require(!inspect(original)&&(original==mapped.front()||!inspect(mapped.front())),
+      ErrorCode::Unsupported,"The completed original file is present");
+  const auto suffix=attributes.find("incompfilesuffix")?text(attributes.find("incompfilesuffix")):std::string{};
+  if(!suffix.empty()){
+    require(!inspect(lowNoiseIncompletePath(original,suffix,profile)),ErrorCode::Unsupported,
+        "The incomplete original file is present");
+  }
+  return {original,suffix};
 }
 bool journalIsKeepData(const Raw& raw){
   require(raw.bytes.has_value(),ErrorCode::Missing,"Removal journal is absent");
@@ -596,7 +695,8 @@ fs::path temporaryPath(const Plan&,const Payload&);
 std::vector<compat::FilePolicy> selectionMovementBefore(std::span<const compat::FilePolicy> before,std::span<const compat::FilePolicy> after,const Node* mask){
   std::vector<compat::FilePolicy> result(before.begin(),before.end());if(mask){auto selected=compat::readOriginalFileSelectionIntent(*mask,before.size());require(selected.has_value(),ErrorCode::InvalidFormat,"Invalid explicit selection movement mask");for(std::size_t n=0;n<before.size();++n){if(!selected->changed[n]){result[n]=after[n];}else{require(after[n].skipped==selected->skipped,ErrorCode::InvalidFormat,"Selection mask differs from requested flags");}}}return result;
 }
-Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::stop_token stop,bool storageSnapshot=false){
+Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::stop_token stop,
+    bool storageSnapshot=false,bool requireMissingLowNoiseFile=false){
   checkpoint(stop);Plan p;
   if(request.kind==FileOperationKind::RemoveKeepData){p.preparedLease=expectedValue(lease.retain());p.preparedWorker=std::this_thread::get_id();}
   p.profile=pathFromUtf8(profilePath(lease));p.preview.kind=request.kind;p.preview.hash=request.hash;const auto profile=heldFileStamp(lease.directoryHandle());p.profileDevice=profile.device;p.profileInode=profile.inode;
@@ -606,19 +706,25 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
   const auto inventoryRaw=read(p.profile/"downloads.config",MaximumDocument);require(inventoryRaw.bytes.has_value(),ErrorCode::Missing,"Saved inventory is absent");auto inventory=parse(*inventoryRaw.bytes);auto library=parsedInventory(inventory);
   std::optional<core::SavedDownload> saved;for(const auto& row:library.downloads){if(row.hash&&*row.hash==request.hash){require(!saved,ErrorCode::Conflict,"Duplicate selected torrent identity");saved=row;}}
   require(saved&&saved->persistent,ErrorCode::Unsupported,"Selected original save mapping is unavailable");const auto rawSaved=*saved;
+  if(requireMissingLowNoiseFile){require(saved->originalState==70&&saved->startup==core::StartupState::Stopped
+      &&!saved->forceStart,ErrorCode::Unsupported,"Low-noise automatic removal needs a stopped download");}
   const auto statePath=p.profile/"active"/(request.hash.hex()+".dat");const auto stateRaw=read(statePath,MaximumDocument);auto state=envelope(stateRaw);
   require(!inspect(pathFromUtf8(pathToUtf8(statePath)+".saving"))&&!inspect(pathFromUtf8(pathToUtf8(statePath)+".bak.saving")),ErrorCode::Conflict,"Active state has unresolved temporary data");
-  const auto cachePath=p.profile/"active/cache.dat";const auto cacheRaw=read(cachePath,MaximumDocument);auto cache=cacheDocument(cacheRaw);hydrate(state,cacheEntry(cache?&*cache:nullptr,request.hash,request.kind==FileOperationKind::RemoveKeepData));hashMatches(state,request.hash);
+  const auto cachePath=p.profile/"active/cache.dat";const auto cacheRaw=read(cachePath,MaximumDocument);auto cache=cacheDocument(cacheRaw);
+  const auto* cached=cacheEntry(cache?&*cache:nullptr,request.hash,request.kind==FileOperationKind::RemoveKeepData);
+  if(requireMissingLowNoiseFile){checkLowNoiseSimpleLayout(state.document(),cached);}
+  hydrate(state,cached);hashMatches(state,request.hash);
+  if(requireMissingLowNoiseFile){checkLowNoiseSimpleLayout(state.document());}
   if(request.kind==FileOperationKind::RemoveKeepData){
     p.removalInfoSha256=digest(expectedValue(originalTorrentInfoSubject(state.document())));
     p.removalBeforeState=serialize(state);p.removalBeforeSaved=rawSaved;
     auto active=directory(p.profile/"active");const auto activeStamp=heldFileStamp(active.get());p.removalActiveDirectory={static_cast<std::uint64_t>(activeStamp.device),static_cast<std::uint64_t>(activeStamp.inode)};
-    require(!hasPendingCategoryDeletion(lease),ErrorCode::Conflict,"Category recovery prevents Keep Data removal");
+    checkRemovalRecovery(lease);
     // A cache backup is an original recovery candidate, never a substitute for
     // an absent primary during a removal. Preserve all foreign/sibling rows.
     const auto backup=read(p.profile/"active/cache.dat.bak",MaximumDocument);
     require(cacheRaw.bytes||!backup.bytes,ErrorCode::Conflict,"State cache recovery requires review before removal");
-    for(const auto& path:{p.profile/"downloads.config.saving",p.profile/"downloads.config.bak.saving",p.profile/"active/cache.dat.saving",p.profile/"active/cache.dat.bak.saving",pathFromUtf8(pathToUtf8(statePath)+".saving"),pathFromUtf8(pathToUtf8(statePath)+".bak.saving"),p.profile/"BiglyBTC.torrent-import"}){
+    for(const auto& path:{p.profile/"downloads.config.saving",p.profile/"downloads.config.bak.saving",p.profile/"active/cache.dat.saving",p.profile/"active/cache.dat.bak.saving",pathFromUtf8(pathToUtf8(statePath)+".saving"),pathFromUtf8(pathToUtf8(statePath)+".bak.saving"),pathFromUtf8(pathToUtf8(statePath)+".import"),p.profile/"BiglyBTC.torrent-import"}){
       auto raw=read(path,MaximumDocument);require(!raw.bytes,ErrorCode::Conflict,"Profile recovery candidate prevents removal");p.removalGuards.push_back({path,std::move(raw)});
     }
     // Filename/storage defaults are inputs too; no callback or SDK wait occurs
@@ -632,8 +738,11 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
       }
     }
   }
-  const auto filenameContext=expectedValue(readOriginalFilenameContext(lease));p.filenameConversions=filenameContext.conversions;p.decoderShowAll=filenameContext.decoderShowAll;auto layout=compat::originalLayout(state.document(),MaximumFiles,*p.filenameConversions,*p.decoderShowAll);require(layout.has_value(),ErrorCode::Unsupported,"Unsupported original payload layout");auto attrs=section(state.document().find("attributes"));const auto originalAttributes=attrs;
-  if(request.kind==FileOperationKind::RemoveKeepData){if(const auto* networks=attrs.find("networks")){require(networks->type==Node::Type::List&&networks->children.size()==1&&networks->children[0].type==Node::Type::Bytes&&networks->children[0].bytes=="Public",ErrorCode::Unsupported,"Keep Data removal requires an exact Public saved network");}}
+  const auto filenameContext=expectedValue(readOriginalFilenameContext(lease,requireMissingLowNoiseFile));p.filenameConversions=filenameContext.conversions;p.decoderShowAll=filenameContext.decoderShowAll;auto layout=compat::originalLayout(state.document(),MaximumFiles,*p.filenameConversions,*p.decoderShowAll);require(layout.has_value(),ErrorCode::Unsupported,"Unsupported original payload layout");auto attrs=section(state.document().find("attributes"));const auto originalAttributes=attrs;
+  if(requireMissingLowNoiseFile){checkLowNoiseFilenameSource(*saved,*layout);}
+  if(request.kind==FileOperationKind::RemoveKeepData&&!requireMissingLowNoiseFile){
+    if(const auto* networks=attrs.find("networks")){checkExplicitPublicRemovalNetwork(networks);}
+  }
   auto root=resolveOriginalSaveRoot(*saved,*layout);require(root.has_value(),root?ErrorCode::Io:root.error().code,root?"Original root resolution":root.error().message.c_str());saved=std::move(*root);
   auto saveParent=pathFromUtf8(saved->saveDirectory);pathShape(saveParent);p.preview.sourceRoot=saveParent/pathFromUtf8(*saved->saveFile);pathShape(p.preview.sourceRoot);require(!intersects(p.preview.sourceRoot,p.profile),ErrorCode::UnsafePath,"Payload may not contain or reside inside the held profile");
   auto defaults=resolveOriginalStorageTypes(lease,request.hash,*layout,attrs.root());require(defaults.has_value(),defaults?ErrorCode::Io:defaults.error().code,defaults?"Storage default resolution":defaults.error().message.c_str());
@@ -709,10 +818,15 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
     p.storageSource.infoSha256=digest(expectedValue(originalTorrentInfoSubject(state.document())));
     p.storageSource.filenameConversions=*p.filenameConversions;p.storageSource.decoderShowAll=*p.decoderShowAll;}
   const auto suffix=attrs.find("incompfilesuffix")?text(attrs.find("incompfilesuffix")):std::string{};require(suffix.find('/')==suffix.npos&&suffix.find('\n')==suffix.npos&&suffix.size()<=200,ErrorCode::Unsupported,"Unsupported incomplete suffix");
+  if(requireMissingLowNoiseFile){
+    p.missingLowNoisePayload=captureMissingLowNoisePayload(*saved,*layout,originalAttributes.root(),paths,p.profile);
+  }
   std::set<fs::path,detail::FilesystemPathLess> unique;std::set<std::pair<std::uint64_t,std::uint64_t>> inodes;
   for(std::size_t index=0;index<layout->files.size();++index){checkpoint(stop);if(layout->files[index].padding||(oneFile&&index!=*request.fileIndex)){continue;}Payload f;f.view.index=index;f.view.logicalBytes=layout->files[index].bytes;f.view.source=paths[index];f.source=inspect(f.view.source);
     const auto base=saveParent/(layout->multifile?pathFromUtf8(*saved->saveFile)/pathFromUtf8(layout->files[index].path):pathFromUtf8(*saved->saveFile));
-    if(!f.source&&paths[index]==base&&!suffix.empty()){f.view.source+=suffix;f.source=inspect(f.view.source);}
+    if(requireMissingLowNoiseFile){
+      require(!f.source,ErrorCode::Unsupported,"The mapped low-noise file returned");
+    }else if(!f.source&&paths[index]==base&&!suffix.empty()){f.view.source+=suffix;f.source=inspect(f.view.source);}
     payloadPath(f.view.source,p.profile);
     if(f.source){auto maximum=physicalMaximum(*layout,attrs.root(),index);
       if(storageSnapshot){if(const auto* pending=attrs.find("BiglyBTC.compactConversion")){for(const auto& item:pending->children){if(static_cast<std::size_t>(integer(item.find("index")))==index){
@@ -865,7 +979,8 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
   captureControlGeometry(p,*layout);validateCompletionControls(p.controls,p.controlGeometry);
   auto checkedDefaults=resolveOriginalStorageTypes(lease,request.hash,*layout,originalAttributes.root());require(checkedDefaults&&*checkedDefaults==*defaults,ErrorCode::Conflict,"Storage controls/defaults changed during file-operation preparation");
   auto checkedRoot=resolveOriginalSaveRoot(rawSaved,*layout);require(checkedRoot&&checkedRoot->saveDirectory==saved->saveDirectory&&checkedRoot->saveFile==saved->saveFile,ErrorCode::Conflict,"Original root changed during file-operation preparation");
-  require(expectedValue(readOriginalFilenameContext(lease))==filenameContext,ErrorCode::Conflict,"Original filename context changed during preparation");
+  require(expectedValue(readOriginalFilenameContext(lease,requireMissingLowNoiseFile))==filenameContext,
+      ErrorCode::Conflict,"Original filename context changed during preparation");
   if(storageSnapshot){for(const auto& c:p.controls){p.storageSource.controls.push_back({c.path,c.before});}}
   const auto material=canonical(p,true);p.preview.approvalScopeDigest=digest(material);p.preview.executionCasDigest=digest(canonical(p,false));
   for(const auto& f:p.files){p.preview.files.push_back(f.view);}checkpoint(stop);return p;
@@ -958,16 +1073,30 @@ void publishEdit(const Plan& p,const Edit& edit){
 }
 FileOperationResult execute(const ProfileLease& lease,Plan& p,bool recovered,void(*observer)(FileOperationStage)){
   acquisitionAvailable(lease);
-  if(p.decoderShowAll){const auto current=expectedValue(readOriginalFilenameContext(lease));require(p.filenameConversions&&current.conversions==*p.filenameConversions&&current.decoderShowAll==*p.decoderShowAll,ErrorCode::Conflict,"Filename context changed before file-operation effects");}
+  if(p.decoderShowAll){const auto current=expectedValue(readOriginalFilenameContext(lease,p.missingLowNoisePayload.has_value()));require(p.filenameConversions&&current.conversions==*p.filenameConversions&&current.decoderShowAll==*p.decoderShowAll,ErrorCode::Conflict,"Filename context changed before file-operation effects");}
   profileIdentity(lease,p);targetIdentity(p);checkControls(p,recovered);const auto notify=[&](FileOperationStage stage){if(observer){observer(stage);}acquisitionAvailable(lease);};
-  if(p.preview.kind==FileOperationKind::RemoveKeepData){require(!recovered&&p.preparedLease&&p.ownedRemovalJournal,ErrorCode::Conflict,"Interrupted Keep Data removal requires explicit review");checkRemovalGuards(p);}
+  if(p.preview.kind==FileOperationKind::RemoveKeepData){
+    require(!recovered&&p.preparedLease&&p.ownedRemovalJournal,ErrorCode::Conflict,"Interrupted Keep Data removal requires explicit review");
+    checkAcceptedRemoval(lease,p);
+  }
   if(p.archive&&!p.archive->internalState){checkArchive(*p.archive,recovered);}
   if(recycling(p.preview.kind)){acquisitionAvailable(lease);ensureTrash(p);}
   if(p.replacement){preserveDestination(lease,p,observer);}
   if(relocating(p.preview.kind)){for(auto& f:p.files){if((p.postSkip||p.saveRootName)&&!effectMoves(f)){continue;}acquisitionAvailable(lease);readyDestination(p,f,notify);if(f.source){notify(FileOperationStage::DestinationPublished);}}}
   if(retargeting(p.preview.kind)){for(const auto& f:p.files){const auto now=inspect(f.view.destination);require(bool(now)==bool(f.destination)&&(!now||(identity(*now,*f.destination)&&p.payloadDigests.digest(f.view.destination,*f.destination)==f.sha256)),ErrorCode::Conflict,"Relink target changed after confirmation");}}
   if(recycling(p.preview.kind)){acquisitionAvailable(lease);publishTrashInfo(p);notify(FileOperationStage::TrashInfoPublished);}
-  for(const auto& e:p.edits){if(e.after){acquisitionAvailable(lease);if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalGuards(p);publish(e.path,e.before,*e.after,MaximumDocument);auto committed=read(e.path,MaximumDocument);require(committed.bytes==e.after,ErrorCode::Conflict,"Fresh removal publication changed");p.removalPublished.push_back({e.path,std::move(committed)});}else{publishEdit(p,e);}notify(e.stage);}}
+  for(const auto& e:p.edits){
+    if(!e.after){continue;}
+    acquisitionAvailable(lease);
+    if(p.preview.kind==FileOperationKind::RemoveKeepData){
+      checkRemovalSafety(lease,p);
+      const auto stamp=publish(e.path,e.before,*e.after,MaximumDocument);
+      Raw committed{*e.after,stamp};
+      check(e.path,committed,MaximumDocument);
+      p.removalPublished.push_back({e.path,std::move(committed)});
+    }else{publishEdit(p,e);}
+    notify(e.stage);
+  }
   executeSelectionEffects(p,notify);
   FileOperationResult result{p.preview.kind,p.preview.hash,0,0,recovered};
   if (relocating(p.preview.kind)||p.preview.kind==FileOperationKind::RemoveDeleteData) {
@@ -1005,12 +1134,39 @@ FileOperationResult execute(const ProfileLease& lease,Plan& p,bool recovered,voi
       notify(FileOperationStage::SourceRemoved);
     }
   }
-  for(const auto& e:p.edits){if(!e.after){acquisitionAvailable(lease);if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalGuards(p);check(e.path,e.before,MaximumDocument);}const auto current=read(e.path,MaximumDocument);if(current.bytes){require(current.bytes==e.before.bytes&&current.stamp&&e.before.stamp&&unchanged(*current.stamp,*e.before.stamp),ErrorCode::Conflict,"Active cleanup source changed");erase(e.path,*current.stamp);}if(p.preview.kind==FileOperationKind::RemoveKeepData){auto removed=read(e.path,MaximumDocument);require(!removed.bytes,ErrorCode::Conflict,"Fresh removed state reappeared");p.removalPublished.push_back({e.path,std::move(removed)});}notify(FileOperationStage::StateRemoved);}}
-  if(!moving(p.preview.kind)){for(const auto& c:p.controls){acquisitionAvailable(lease);if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalGuards(p);check(c.path,c.before,MaximumDocument);}const auto current=read(c.path,MaximumDocument);if(current.bytes){require(current.bytes==c.before.bytes&&current.stamp&&c.before.stamp&&unchanged(*current.stamp,*c.before.stamp),ErrorCode::Conflict,"Original control changed before removal");erase(c.path,*current.stamp);}notify(FileOperationStage::StateRemoved);}}
-  if(p.archive){const auto& a=*p.archive;if(!a.internalState){const auto remove=[&](const fs::path& path,const Raw& before){const auto current=read(path,MaximumDocument);if(current.bytes){check(path,before,MaximumDocument);acquisitionAvailable(lease);erase(path,*current.stamp);result.torrentArchiveDeleted=true;notify(FileOperationStage::ArchiveFileRemoved);}};remove(a.path,a.before);remove(pathFromUtf8(pathToUtf8(a.path)+".bak"),a.backup);}notify(FileOperationStage::ArchiveRemoved);}
+  for(const auto& e:p.edits){
+    if(e.after){continue;}
+    acquisitionAvailable(lease);
+    const bool freshRemoval=p.preview.kind==FileOperationKind::RemoveKeepData;
+    const auto current=read(e.path,MaximumDocument);
+    if(current.bytes){
+      require(current.bytes==e.before.bytes&&current.stamp&&e.before.stamp&&unchanged(*current.stamp,*e.before.stamp),
+          ErrorCode::Conflict,"Active cleanup source changed");
+    }else if(freshRemoval){require(!e.before.bytes,ErrorCode::Conflict,"Active cleanup source disappeared");}
+    if(freshRemoval){checkRemovalSafety(lease,p);checkControls(p);}
+    if(current.bytes){erase(e.path,*current.stamp,freshRemoval);}
+    if(freshRemoval){
+      auto removed=read(e.path,MaximumDocument);
+      require(!removed.bytes,ErrorCode::Conflict,"Fresh removed state reappeared");
+      p.removalPublished.push_back({e.path,std::move(removed)});
+    }
+    notify(FileOperationStage::StateRemoved);
+  }
+  if(!moving(p.preview.kind)){for(const auto& c:p.controls){acquisitionAvailable(lease);if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalSafety(lease,p);check(c.path,c.before,MaximumDocument);}const auto current=read(c.path,MaximumDocument);if(current.bytes){require(current.bytes==c.before.bytes&&current.stamp&&c.before.stamp&&unchanged(*current.stamp,*c.before.stamp),ErrorCode::Conflict,"Original control changed before removal");erase(c.path,*current.stamp);}notify(FileOperationStage::StateRemoved);}}
+  const auto checkRetiredControls=[&]{
+    for(const auto& c:p.controls){require(!inspect(c.path),ErrorCode::Conflict,"Retired storage control reappeared");}
+  };
+  if(p.archive){const auto& a=*p.archive;if(!a.internalState){const auto remove=[&](const fs::path& path,const Raw& before){const auto current=read(path,MaximumDocument);if(current.bytes){check(path,before,MaximumDocument);acquisitionAvailable(lease);if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalSafety(lease,p);checkRetiredControls();}erase(path,*current.stamp);result.torrentArchiveDeleted=true;notify(FileOperationStage::ArchiveFileRemoved);}};remove(a.path,a.before);remove(pathFromUtf8(pathToUtf8(a.path)+".bak"),a.backup);}notify(FileOperationStage::ArchiveRemoved);}
   if(p.replacement){validatePreimage(p);result.retainedPreimage=p.replacement->root/"data";}
-  if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalGuards(p);for(const auto& committed:p.removalPublished){check(committed.path,committed.before,MaximumDocument);}}
-  acquisitionAvailable(lease);const auto raw=read(p.profile/JournalName,MaximumJournal);require(raw.stamp.has_value(),ErrorCode::Conflict,"File-operation journal disappeared");erase(p.profile/JournalName,*raw.stamp);if(p.preview.kind==FileOperationKind::RemoveKeepData){p.removalEventMillis=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();p.removalEventEnd=std::chrono::steady_clock::now()+std::chrono::seconds(30);}
+  acquisitionAvailable(lease);
+  if(p.preview.kind==FileOperationKind::RemoveKeepData){
+    checkRemovalSafety(lease,p);checkRetiredControls();
+    erase(p.profile/JournalName,*p.ownedRemovalJournal->stamp,/*requirePresent=*/true);
+    p.removalEventMillis=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    p.removalEventEnd=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+  }else{
+    const auto raw=read(p.profile/JournalName,MaximumJournal);require(raw.stamp.has_value(),ErrorCode::Conflict,"File-operation journal disappeared");erase(p.profile/JournalName,*raw.stamp);
+  }
   notify(FileOperationStage::Completed);return result;
 }
 }
@@ -1075,6 +1231,17 @@ Plan decode(const Raw& journalRaw,const fs::path& profile){
     if(moving(p.preview.kind)||recycling(p.preview.kind)){pathShape(f.view.destination);require((selecting(p.preview.kind)||within(f.view.destination,p.destinationParent))&&!intersects(f.view.destination,p.profile),ErrorCode::UnsafePath,"Recovery destination escapes selected parent");payloadPath(f.view.destination,p.profile);}
     if(p.postSkip){const auto remove=integer(n.find("remove")),allocate=integer(n.find("allocate"));require((remove==0||remove==1)&&(allocate==0||allocate==1)&&!(remove&&allocate),ErrorCode::InvalidFormat,"Invalid selection effects flags");f.selectionRemove=remove;f.selectionAllocate=allocate;if(remove||allocate){f.selectionAnchor=readJournalPath(n.find("anchor"));pathShape(f.selectionAnchor);require(within(f.view.destination,f.selectionAnchor),ErrorCode::InvalidFormat,"Selection effect ancestor escapes target");f.selectionDevice=unsignedText(n.find("anchorDevice"));f.selectionInode=unsignedText(n.find("anchorInode"));require(f.selectionInode,ErrorCode::InvalidFormat,"Missing selection ancestor identity");}}
     f.sha256=text(runtime.children[i].find("sha"));if((f.source&&p.preview.kind!=FileOperationKind::RemoveKeepData&&(!p.postSkip||effectMoves(f)||f.selectionRemove))||(f.destination&&retargeting(p.preview.kind))){require(digestShape(f.sha256),ErrorCode::InvalidFormat,"Missing recovery content digest");}if(const auto* t=runtime.children[i].find("temp")){f.temporary=readStamp(*t);require(f.temporary->links==1&&(!f.caseRename||identity(*f.temporary,*f.source)),ErrorCode::InvalidFormat,"Recovery scratch has invalid identity or link count");}if(const auto* token=runtime.children[i].find("allocationToken")){f.allocationToken=text(token);require(p.postSkip&&f.selectionAllocate&&f.temporary&&f.allocationToken.size()==64,ErrorCode::InvalidFormat,"Invalid empty-file allocation receipt");}p.files.push_back(std::move(f));
+  }
+  if(const auto* guard=d.find("missingLowNoisePayload")){
+    require(p.preview.kind==FileOperationKind::RemoveKeepData&&p.files.size()==1&&!p.files.front().source,
+        ErrorCode::InvalidFormat,"Unexpected low-noise guard in a file-operation journal");
+    auto original=readJournalPath(guard->find("file"));auto suffix=text(guard->find("suffix"));
+    payloadPath(original,p.profile);payloadPath(p.files.front().view.source,p.profile);
+    require(within(original,p.preview.sourceRoot),ErrorCode::UnsafePath,"Low-noise payload escapes its original save root");
+    if(!suffix.empty()){
+      static_cast<void>(lowNoiseIncompletePath(original,suffix,p.profile));
+    }
+    p.missingLowNoisePayload=MissingLowNoisePayload{std::move(original),std::move(suffix)};
   }
   if(p.preview.kind==FileOperationKind::ReplaceFile){
     const auto& replacement=field(d.root(),"replacement",Node::Type::Dictionary);require((replacement.children.size()==6||replacement.children.size()==8)&&p.files.size()==1&&p.files.front().destination&&p.files.front().source,ErrorCode::InvalidFormat,"Invalid replacement scope");
@@ -1210,6 +1377,35 @@ PreparedFileOperation::PreparedFileOperation(PreparedFileOperation&&) noexcept=d
 PreparedFileOperation& PreparedFileOperation::operator=(PreparedFileOperation&&) noexcept=default;
 PreparedFileOperation::~PreparedFileOperation()=default;
 const FileOperationPreview& PreparedFileOperation::preview()const noexcept{return impl_->plan.preview;}
+std::expected<void,Error> PreparedFileOperation::onMissingLowNoiseRemovalAccepted(
+    std::function<void(const PreparedFileOperation&)> observer){
+  if(!impl_||!impl_->plan.missingLowNoisePayload||impl_->plan.attempted
+      ||impl_->plan.preparedWorker!=std::this_thread::get_id()){
+    return std::unexpected(Error{ErrorCode::Conflict,"A fresh automatic Keep Data plan is required"});
+  }
+  impl_->plan.onMissingLowNoiseAccepted=std::move(observer);
+  return {};
+}
+bool PreparedFileOperation::ownsMissingLowNoiseRemovalJournal(const ProfileLease& lease,
+    const core::TorrentHash& hash)const noexcept {
+  try{
+    if(!impl_){return false;}
+    const auto& p=impl_->plan;
+    if(!p.missingLowNoisePayload||!p.notifyingMissingLowNoiseRemoval||!p.ownedRemovalJournal||p.preview.hash!=hash
+        ||!p.preparedLease||!p.preparedLease->sharesOwnership(lease)
+        ||p.preparedWorker!=std::this_thread::get_id()){return false;}
+    auto access=expectedValue(lease.sourceAccess());
+    profileIdentity(lease,p);checkControls(p);checkAcceptedRemoval(lease,p);
+    return true;
+  }catch(...){return false;}
+}
+std::optional<core::Document> PreparedFileOperation::acceptedMissingLowNoiseState(
+    const ProfileLease& lease,const core::TorrentHash& hash)const{
+  if(!ownsMissingLowNoiseRemovalJournal(lease,hash)){return std::nullopt;}
+  auto state=EncodedDocument::parse(impl_->plan.removalBeforeState,limits());
+  if(!state){return std::nullopt;}
+  return state->document();
+}
 std::expected<OriginalTorrentIdentity,Error> PreparedFileOperation::historyRemovalIdentity(const ProfileLease& lease)const{
   return guarded([&]()->std::expected<OriginalTorrentIdentity,Error>{
     require(impl_&&impl_->plan.preview.kind==FileOperationKind::RemoveKeepData,ErrorCode::Conflict,"Tag capture needs an actual prepared Keep Data removal");const auto& p=impl_->plan;
@@ -1227,6 +1423,76 @@ std::expected<detail::StorageSelectionSource,Error> detail::readStorageSelection
   });
 }
 std::expected<PreparedFileOperation,Error> prepareFileOperation(const ProfileLease& lease,const FileOperationRequest& request,std::stop_token stop){return guarded([&]()->std::expected<PreparedFileOperation,Error>{require(!hasPendingOriginalCompaction(lease),ErrorCode::Conflict,"Recover pending explicit compaction before file operations");return PreparedFileOperation(std::make_unique<PreparedFileOperation::Impl>(prepare(lease,request,stop)));});}
+std::expected<PreparedFileOperation,Error> prepareMissingLowNoiseRemoval(
+    const ProfileLease& lease,const core::TorrentHash& hash,std::stop_token stop){
+  return guarded([&]()->std::expected<PreparedFileOperation,Error>{
+    require(!hasPendingOriginalCompaction(lease),ErrorCode::Conflict,
+        "Recover pending explicit compaction before automatic removal");
+    const FileOperationRequest request{hash,FileOperationKind::RemoveKeepData};
+    return PreparedFileOperation(std::make_unique<PreparedFileOperation::Impl>(prepare(lease,request,stop,false,true)));
+  });
+}
+std::expected<PreparedFileOperation,Error> prepareMissingLowNoiseRemoval(
+    const ProfileLease& lease,const MissingLowNoiseObservation& observed,std::stop_token stop){
+  auto operation=prepareMissingLowNoiseRemoval(lease,observed.hash,stop);
+  if(!operation){return operation;}
+  const auto& p=operation->impl_->plan;
+  const auto& missing=p.missingLowNoisePayload;
+  if(!missing||missing->original!=observed.originalPath||p.files.front().view.source!=observed.mappedPath
+      ||missing->incompleteSuffix!=observed.incompleteSuffix||p.removalInfoSha256!=observed.infoSha256){
+    return std::unexpected(Error{ErrorCode::Unsupported,"The initially observed low-noise file mapping changed"});
+  }
+  return operation;
+}
+std::optional<MissingLowNoiseObservation> observeMissingLowNoiseRemoval(
+    const ProfileLease& lease,const core::SavedDownload& saved,
+    const core::Node* cacheEntryAtObservation){
+  auto observed=guarded([&]()->std::expected<MissingLowNoiseObservation,Error>{
+    auto access=expectedValue(lease.sourceAccess());
+    const auto profile=pathFromUtf8(profilePath(lease));
+    if(!saved.hash){return std::unexpected(Error{ErrorCode::Missing,"Low-noise observation requires a saved hash"});}
+    const auto active=profile/"active";
+    require(!inspect(active/(saved.hash->hex()+".dat.import")),ErrorCode::Conflict,"Active import recovery prevents removal");
+    auto state=envelope(read(active/(saved.hash->hex()+".dat"),MaximumDocument));
+    checkLowNoiseSimpleLayout(state.document(),cacheEntryAtObservation);
+    hydrate(state,cacheEntryAtObservation);hashMatches(state,*saved.hash);
+    checkLowNoiseSimpleLayout(state.document());
+    const auto context=expectedValue(readOriginalFilenameContext(lease,/*requirePrimary=*/true));
+    const auto layout=compat::originalLayout(state.document(),MaximumFiles,context.conversions,context.decoderShowAll);
+    require(layout.has_value(),ErrorCode::Unsupported,"Unsupported original low-noise payload layout");
+    checkLowNoiseFilenameSource(saved,*layout);
+    const auto resolved=expectedValue(resolveOriginalSaveRoot(saved,*layout));
+    const auto attrs=section(state.document().find("attributes"));
+    auto mapped=resolveFileMapping(resolved,*layout,attrs.find("filelinks2"));
+    auto missing=captureMissingLowNoisePayload(resolved,*layout,attrs.root(),mapped,profile);
+    return MissingLowNoiseObservation{*saved.hash,std::move(missing.original),std::move(mapped.front()),
+        std::move(missing.incompleteSuffix),digest(expectedValue(originalTorrentInfoSubject(state.document())))};
+  });
+  if(!observed){return std::nullopt;}
+  return std::move(*observed);
+}
+std::expected<bool,Error> missingLowNoiseRemovalModeAtOpen(const ProfileLease& lease,std::stop_token stop){
+  return guarded([&]()->std::expected<bool,Error>{
+    auto access=expectedValue(lease.sourceAccess());
+    const auto root=lease.directoryHandle();
+    constexpr std::array names{"biglybt.config","biglybt.config.bak","biglybt.config.saving"};
+    std::array<detail::ProfileFileSnapshot,names.size()> before;
+    for(std::size_t n=0;n<names.size();++n){
+      checkpoint(stop);
+      before[n]=expectedValue(detail::captureProfileFile(root,names[n],n==0?std::optional{MaximumDocument}:std::nullopt));
+    }
+    require(!before[2].stamp&&(before[0].stamp||!before[1].stamp),ErrorCode::Conflict,
+        "Settings recovery prevents low-noise removal at startup");
+    bool enabled=true;
+    if(before[0].bytes){enabled=core::missingLowNoiseRemovalEnabled(parse(*before[0].bytes));}
+    for(std::size_t n=0;n<names.size();++n){
+      checkpoint(stop);
+      const auto current=expectedValue(detail::captureProfileFile(root,names[n],n==0?std::optional{MaximumDocument}:std::nullopt));
+      require(before[n].matches(current),ErrorCode::Conflict,"Settings changed during low-noise rule startup");
+    }
+    return enabled;
+  });
+}
 std::expected<PreparedFileOperation,Error> prepareInterruptedReplacementReview(const ProfileLease& lease,std::stop_token stop){
   return guarded([&]()->std::expected<PreparedFileOperation,Error>{
     checkpoint(stop);require(!hasPendingOriginalCompaction(lease)&&!hasPendingTorrentIntake(lease),ErrorCode::Conflict,"Another profile recovery must finish first");
@@ -1259,22 +1525,46 @@ std::expected<FileOperationResult,Error> applyFileOperation(const ProfileLease& 
     // state/journal/retry semantics unchanged.
     struct ClearDigests {PayloadDigestCache& cache;~ClearDigests(){cache.clear();}} clearDigests{p.payloadDigests};
     checkpoint(stop);require(!p.attempted&&confirmation.approvalScopeDigest==p.preview.approvalScopeDigest&&(!(deleting(p.preview.kind)||p.preview.kind==FileOperationKind::ReplaceFile)||confirmation.deleteConfirmed)&&(!p.archive||confirmation.archiveConfirmed),ErrorCode::Conflict,"File-operation confirmation is stale or missing");profileIdentity(lease,p);targetIdentity(p);if(p.reviewedJournal){check(p.profile/JournalName,*p.reviewedJournal,MaximumJournal);require(!inspect(p.profile/(std::string(JournalName)+".BiglyBTC.fileop-saving")),ErrorCode::Conflict,"Journal publication is uncertain");validateCurrentIndependence(lease,p);}else{require(!hasPendingFileOperation(lease),ErrorCode::Conflict,"Existing file operation needs recovery");}
-    const auto currentContext=expectedValue(readOriginalFilenameContext(lease));
+    const auto currentContext=expectedValue(readOriginalFilenameContext(lease,p.missingLowNoisePayload.has_value()));
     if(p.filenameConversions){require(currentContext.conversions==*p.filenameConversions,ErrorCode::Conflict,"Original filename policy changed after preparation");}
     if(p.decoderShowAll){require(currentContext.decoderShowAll==*p.decoderShowAll,ErrorCode::Conflict,"Original decoder context changed after preparation");}
-    if(p.preview.kind==FileOperationKind::RemoveKeepData){require(!hasPendingCategoryDeletion(lease),ErrorCode::Conflict,"Category recovery prevents Keep Data removal");}
+    if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalRecovery(lease);}
     checkRemovalGuards(p);if(p.archive){checkArchive(*p.archive,false);}checkControls(p);for(const auto& e:p.edits){check(e.path,e.before,MaximumDocument);}for(auto it=p.files.rbegin();it!=p.files.rend();++it){auto& f=*it;checkpoint(stop);const auto& expected=retargeting(p.preview.kind)?f.destination:f.source;const auto& path=retargeting(p.preview.kind)?f.view.destination:f.view.source;const auto now=inspect(path);require(bool(now)==bool(expected)&&(!now||unchanged(*now,*expected)),ErrorCode::Conflict,"Payload changed after preparation");if(expected&&p.preview.kind!=FileOperationKind::RemoveKeepData&&(!p.postSkip||effectMoves(f)||f.selectionRemove)){f.sha256=p.payloadDigests.digest(path,*expected,stop);}}
     if(p.postSkip){for(const auto& f:p.files){if(f.selectionRemove||f.selectionAllocate){checkSelectionAnchor(f);}}}
     if(p.replacement){checkReplacementBeforeJournal(p,stop);}
-    checkpoint(stop);acquisitionAvailable(lease);p.attempted=true;if(p.reviewedJournal){
+    // Automatic acceptance is the durable journal plus the live missing-file
+    // check below. Its notification begins only after both have succeeded.
+    checkpoint(stop);acquisitionAvailable(lease);checkMissingLowNoisePayload(p);p.attempted=true;if(p.reviewedJournal){
       // Replace ONLY the exact confirmed old journal, before any new payload or
       // profile effect. The old uncertain directory is never adopted or removed.
       publish(p.profile/JournalName,*p.reviewedJournal,journal(p),MaximumJournal);p.reviewedJournal.reset();p.journalCreated=true;
-    }else{saveJournal(p);}if(observer){observer(FileOperationStage::JournalSynced);}auto result=execute(lease,p,false,observer);
+    }else{saveJournal(p);}
+    if(p.missingLowNoisePayload){
+      require(p.ownedRemovalJournal&&p.ownedRemovalJournal->stamp,ErrorCode::Conflict,
+          "Automatic removal needs the exact newly published journal");
+      try{checkMissingLowNoisePayload(p);}
+      catch(...){
+        const auto path=p.profile/JournalName;
+        check(path,*p.ownedRemovalJournal,MaximumJournal);
+        erase(path,*p.ownedRemovalJournal->stamp,/*requirePresent=*/true);
+        p.ownedRemovalJournal.reset();p.journalCreated=false;
+        throw;
+      }
+    }
+    if(observer){observer(FileOperationStage::JournalSynced);}
+    bool removalNotificationFailed=false;
+    if(p.onMissingLowNoiseAccepted){
+      checkControls(p);checkAcceptedRemoval(lease,p);
+      p.notifyingMissingLowNoiseRemoval=true;
+      try{p.onMissingLowNoiseAccepted(prepared);}catch(...){removalNotificationFailed=true;}
+      p.notifyingMissingLowNoiseRemoval=false;
+    }
+    auto result=execute(lease,p,false,observer);
     // No receipt exists until this exact fresh apply has completed and removed
     // its own journal. Errors here are auxiliary to the already durable removal.
     if(history&&p.preview.kind==FileOperationKind::RemoveKeepData){
       try{
+        checkRemovalRecovery(lease);
         require(p.removalBeforeSaved.has_value(),ErrorCode::Conflict,"Prepared removal history source absent");
         std::vector<DurableRemovalReceipt::Postimage> postimages;
         const auto add=[&](const Control& source){DurableRemovalReceipt::Postimage out;out.name=source.path.lexically_relative(p.profile).generic_string();if(source.before.bytes){out.bytes=*source.before.bytes;}if(source.before.stamp){const auto& v=*source.before.stamp;out.metadata=std::array<std::uint64_t,11>{static_cast<std::uint64_t>(v.device),static_cast<std::uint64_t>(v.inode),static_cast<std::uint64_t>(v.mode),static_cast<std::uint64_t>(v.owner),static_cast<std::uint64_t>(v.group),static_cast<std::uint64_t>(v.links),static_cast<std::uint64_t>(v.size),static_cast<std::uint64_t>(v.modified.tv_sec),static_cast<std::uint64_t>(v.modified.tv_nsec),static_cast<std::uint64_t>(v.changed.tv_sec),static_cast<std::uint64_t>(v.changed.tv_nsec)};}postimages.push_back(std::move(out));};
@@ -1282,6 +1572,9 @@ std::expected<FileOperationResult,Error> applyFileOperation(const ProfileLease& 
         auto issued=DurableRemovalReceipt::issue(lease,*p.removalBeforeSaved,p.removalBeforeState,postimages,p.removalActiveDirectory,p.removalEventMillis,p.removalEventEnd,tags);
         if(issued){history->tagWarning=issued->tagWarning();history->receipt.emplace(std::move(*issued));}else{history->warning=issued.error();}
       }catch(const Failure& failure){try{history->warning=failure.error;}catch(...){}}catch(...){try{history->warning=Error{ErrorCode::Io,"Removal committed; history witness unavailable"};}catch(...){}}
+      if(removalNotificationFailed&&!history->tagWarning){
+        try{history->tagWarning=Error{ErrorCode::Io,"Removal committed; the deleting tag notification failed"};}catch(...){}
+      }
     }
     return result;
   });

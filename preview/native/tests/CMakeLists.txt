@@ -1377,9 +1377,13 @@ if(BIGLYBTC_DESKTOP AND BIGLYBTC_LOCAL_ENGINE AND NOT BIGLYBTC_PERSISTENT_RUNTIM
     biglybtc_desktop_host biglybtc_local_engine biglybtc_profile Qt6::Test
     LibtorrentRasterbar::torrent-rasterbar)
   target_compile_options(biglybtc-file-operations-host-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(biglybtc-file-operations-host-tests PRIVATE "LINKER:--wrap=fsync")
+  endif()
   add_test(NAME file-operations-host COMMAND biglybtc-file-operations-host-tests)
+  # Removal-rule cases exercise the original one-minute enrollment delay.
   set_tests_properties(file-operations-host PROPERTIES
-    LABELS "unit;integration;fileops;runtime-bound" TIMEOUT 240
+    LABELS "unit;integration;fileops;runtime-bound" TIMEOUT 360
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
@@ -1808,7 +1812,7 @@ endif()
 # Keep existing --wrap=linkat and every assertion/TIMEOUT unchanged.
 if(TARGET biglybtc-file-operations-tests)
   target_link_options(biglybtc-file-operations-tests PRIVATE
-    "LINKER:--wrap=read" "LINKER:--wrap=__read_chk")
+    "LINKER:--wrap=read" "LINKER:--wrap=__read_chk" "LINKER:--wrap=fsync")
 endif()
 
 # Root merges at the existing targets; this file is a recipe, not auto-included.

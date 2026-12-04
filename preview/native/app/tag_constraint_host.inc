@@ -66,10 +66,16 @@
       (void)take(constraintWorker->recordUntaggedPropertyChange(*manualTagStore,before,manualTagSnapshot,lastSnapshot));
     }catch(...){constraintPaused=true;manualTagFailure=SessionBridge::tr("Automatic Untagged processing paused; reload tags before retrying");}
   }
-  bool tickConstraintTags(std::stop_token stop, storage::CapturedRemovalTags* removalTags = nullptr){
+  bool tickConstraintTags(std::stop_token stop,storage::CapturedRemovalTags* removalTags=nullptr,
+      const storage::PreparedFileOperation* acceptedLowNoiseRemoval=nullptr,std::size_t removalRuleOffset=0,
+      std::optional<std::size_t>* nextRemovalRule=nullptr){
     // Category-derived membership may be partial; do not persist rules from
     // it while ANY category journal candidate remains unresolved.
-    if((storage::hasPendingCategoryDeletion(lease)||storage::hasPendingFileOperation(lease))){return false;}
+    if(storage::hasPendingCategoryDeletion(lease)){return false;}
+    if(acceptedLowNoiseRemoval){
+      const auto hash=constraintFactHash(deletingTagSubject);
+      if(!hash||!acceptedLowNoiseRemoval->ownsMissingLowNoiseRemovalJournal(lease,*hash)){return false;}
+    }else if(storage::hasPendingFileOperation(lease)){return false;}
     if(!normalNetwork||!constraintNormalReady||!tagManagerAtOpen||!tagManagerAtOpen->enabled()||replacementReviewOnly||fileRecoveryRequired||manualTagEnded
         ||constraintPaused||!lastSnapshot||lastSnapshot->revision!=revision||stop.stop_requested()){
       return false;
@@ -126,6 +132,8 @@
       frame.retiredMoveTagSubjects = retiredMoveTagSubjects;
       std::erase_if(retiredDeletingTagSubjects,[&](const auto& key){return !currentHashes.contains(key.toStdString());});
       frame.deletingTagSubject = deletingTagSubject;
+      frame.acceptedLowNoiseRemoval=acceptedLowNoiseRemoval;
+      frame.acceptedRemovalRuleOffset=removalRuleOffset;
       frame.retiredDeletingTagSubjects = retiredDeletingTagSubjects;
       if(internalTagNamespace){auto source=internalTagNamespace->snapshot();if(source&&*source){frame.internalNamespace=std::move(**source);}}
       std::erase_if(constraintPeerObservations,[&](const auto& value){return now-value.sampled>std::chrono::seconds(3);});
@@ -177,6 +185,7 @@
       }
       constraintSequence=frame.sequence;
       auto update=take(std::move(outcome));
+      if(nextRemovalRule){*nextRemovalRule=update.nextAcceptedRemovalRule;}
       if(update.changed){
         // Do not add a post-commit cancellation checkpoint. The real save wins
         // and shared membership must reflect it before publishing statistics.

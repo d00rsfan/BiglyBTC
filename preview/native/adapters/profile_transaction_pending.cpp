@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "profile_transaction_pending.hpp"
 #include "download_archive.hpp"
+#include "linear_to_compact.hpp"
 
 namespace biglybtc::storage {
 namespace {
@@ -23,10 +24,7 @@ bool hasPendingTorrentIntake(const ProfileLease& lease) noexcept {
 }
 
 bool hasPendingArchiveRestore(const ProfileLease& lease) noexcept {
-  using namespace detail::archiveJournal;
-  return !lease.valid() || pending(lease.directoryHandle(),
-      std::array{Journal, JournalTemp, CatalogTemp, InventoryTemp, TagsTemp, CategoriesTemp, TrackerTemp, MetainfoJournal,
-          MetainfoJournalTemp});
+  return !lease.valid() || pending(lease.directoryHandle(),detail::archiveJournal::RecoveryNames);
 }
 
 bool detail::categoryJournalPending(StateHandle root) noexcept {
@@ -35,6 +33,11 @@ bool detail::categoryJournalPending(StateHandle root) noexcept {
 
 bool hasPendingCategoryDeletion(const ProfileLease& lease) noexcept {
   return !lease.valid()||detail::categoryJournalPending(lease.directoryHandle());
+}
+
+bool hasPendingKeepDataRecovery(const ProfileLease& lease) noexcept {
+  return hasPendingCategoryDeletion(lease)||hasPendingTorrentIntake(lease)
+      ||hasPendingArchiveRestore(lease)||hasPendingOriginalCompaction(lease);
 }
 
 } // namespace biglybtc::storage

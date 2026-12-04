@@ -7,29 +7,51 @@
 #include "persistent_session.hpp"
 #include "profile.hpp"
 #include "file_operations.hpp"
+#include "encoded_document.hpp"
 #include "network_policy.hpp"
+#include "magnet_intake.hpp"
 #include "biglybtc/saved_download_history.hpp"
 #include "biglybtc/saved_download_tag_edits.hpp"
 #include <QAction>
 #include <QApplication>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTableView>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QtTest>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <initializer_list>
 #include <sys/stat.h>
 
 using namespace biglybtc;
 namespace {
+#ifdef __linux__
+std::string startupJournalTemporary;
+QString startupRestoredPayload,startupInventory,startupHeldInventory;
+std::atomic<bool> restoreDuringStartupJournal=false, restoredDuringStartupJournal=false;
+void restorePayloadDuringStartupJournal(int fd){
+ if(!restoreDuringStartupJournal.load()){return;}
+ struct stat held{},named{};
+ if(::fstat(fd,&held)!=0||::stat(startupJournalTemporary.c_str(),&named)!=0
+     ||held.st_dev!=named.st_dev||held.st_ino!=named.st_ino){return;}
+ restoreDuringStartupJournal=false;
+ QFile file(startupRestoredPayload);
+ const QByteArray bytes("user restored payload");
+ const bool written=file.open(QIODevice::WriteOnly)&&file.write(bytes)==bytes.size()&&file.flush();
+ file.close();
+ restoredDuringStartupJournal=written&&QFile::rename(startupInventory,startupHeldInventory);
+}
+#endif
 QString interruptedDirectory;
 void interruptKeepData(storage::FileOperationStage stage){if(stage==storage::FileOperationStage::JournalSynced){throw std::runtime_error("simulated Keep Data pre-effect crash");}}
 void interruptUnsealedReplacement(storage::FileOperationStage stage){if(stage==storage::FileOperationStage::JournalSynced){test::require(QDir().mkdir(interruptedDirectory),"Create owned unsealed crash fixture");test::write(interruptedDirectory+"/unknown","preserved");throw std::runtime_error("simulated unsealed replacement interruption");}}
@@ -87,6 +109,15 @@ ui::TorrentCreationRequest creation(const test::OwnedEngineFixture& f,quint64 se
  return {session,id,1,std::move(options)};
 }
 }
+
+#ifdef __linux__
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd){
+ const auto result=__real_fsync(fd);
+ if(result==0){restorePayloadDuringStartupJournal(fd);}
+ return result;
+}
+#endif
 
 // Actual generated profiles and real Bridge worker/held-lease boundaries.
 // Engine cases require approved source runtime: no skips/unbound substitution.
@@ -285,6 +316,251 @@ private slots:
   QVERIFY(bridge.open(f.native(),0));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!sessions.empty()&&latest(rows),10000);QVERIFY(bridge.prepareFileOperation(request(rows,sessions[0][0].toULongLong(),950,*f.hash,ui::FileOperation::RemoveKeepData)));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&prepared(plans),10000);QVERIFY(!prepared(plans)->failure.isEmpty());
   QCOMPARE(test::read(f.stateFile),before);QCOMPARE(test::read(f.profile+"/downloads.config"),inventoryBytes);QCOMPARE(test::read(f.payload+'/'+f.files[0].relative),payload);QVERIFY(!QFileInfo::exists(f.profile+"/BiglyBTC.file-operation"));QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.count(),1,10000);
  }
+
+ void normalSessionRetiresMissingLowNoiseTorrentAfterOriginalDelay_data(){
+  QTest::addColumn<bool>("stopped");
+  QTest::newRow("deleting-tag-skips-history")<<true;
+  QTest::newRow("late-stop-does-not-reenroll")<<false;
+ }
+ void normalSessionRetiresMissingLowNoiseTorrentAfterOriginalDelay(){
+  QFETCH(bool,stopped);
+  test::OwnedEngineFixture f(false,true);
+  const auto payload=f.payload+'/'+f.files.front().relative;
+  if(stopped){QVERIFY(QFile::remove(payload));}
+  auto state=parse(test::read(f.stateFile));
+  auto attributes=parse(QByteArray::fromStdString(encoded(*state.find("attributes"))));
+  QVERIFY(attributes.replaceValue("flags","i16e"));
+  const auto fileProgress="d10:downloadedli"+std::to_string(f.files.front().expected.size())+"eee";
+  QVERIFY(attributes.replaceValue("filedownloaded",fileProgress));
+  if(stopped){
+    auto primaryAttributes=attributes;
+    QVERIFY(primaryAttributes.replaceValue("flags","i0e"));
+    QVERIFY(primaryAttributes.eraseValue("filedownloaded").value_or(false));
+    QVERIFY(state.replaceValue("attributes",primaryAttributes.serialize()));
+    const auto hash=f.hash->bytes();
+    libtorrent::entry cacheRow(libtorrent::entry::dictionary_type{});
+    cacheRow["hash"]=std::string(reinterpret_cast<const char*>(hash.data()),hash.size());
+    cacheRow["simple"]=std::int64_t{1};
+    auto entry=parse(QByteArray::fromStdString(test::encoded(cacheRow)));
+    QVERIFY(entry.replaceValue("attributes",attributes.serialize()));
+    const std::string emptyGzip("\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\x49\x05\x00\x8b\x29\x90\x7d\x02\x00\x00\x00",22);
+    auto cache=storage::EncodedDocument::parse(emptyGzip);
+    QVERIFY(cache&&cache->compressed());
+    QVERIFY(cache->replaceValue("state","l"+entry.serialize()+'e'));
+    const auto bytes=cache->serialize();
+    QVERIFY(bytes);
+    test::write(f.profile+"/active/cache.dat",QByteArray::fromStdString(*bytes));
+  }else{
+    QVERIFY(state.replaceValue("attributes",attributes.serialize()));
+  }
+  test::write(f.stateFile,QByteArray::fromStdString(state.serialize()));
+  const auto archive=f.profile+"/torrents/"+QString::fromStdString(f.hash->hex())+".torrent";
+  const auto archiveBytes=QByteArray::fromStdString(state.serialize());
+  test::write(archive,archiveBytes);
+  const auto archivePath=archive.toUtf8().toStdString();
+  edit(f,{{"state",stopped?"i70e":"i0e"},{"forceStart","i0e"},{"torrent",std::to_string(archivePath.size())+':'+archivePath}});
+  const auto preserved=f.payload+"/preserved.txt";
+  test::write(preserved,"Unrelated data");
+  const auto tagPath=f.profile+"/tag.config";
+  std::unique_ptr<test::OwnedEngineFixture> sibling,activeSibling,queuedSibling;
+  QString siblingState,siblingPayload;
+  std::optional<core::TorrentHash> pendingHash;
+  constexpr int deletingRules=35; // Cross the recurring automation addition cap.
+  if(stopped){
+    sibling=std::make_unique<test::OwnedEngineFixture>(false,false,QByteArray(131072,'a'));
+    activeSibling=std::make_unique<test::OwnedEngineFixture>(false,false,QByteArray(131072,'d'));
+    queuedSibling=std::make_unique<test::OwnedEngineFixture>(false,false,QByteArray(131072,'e'));
+    activeSibling->requestSavedRecheck();
+    queuedSibling->requestSavedRecheck();
+    QVERIFY(f.hash->hex()<sibling->hash->hex());
+    siblingState=f.profile+"/active/"+QString::fromStdString(sibling->hash->hex())+".dat";
+    siblingPayload=sibling->payload+'/'+sibling->files.front().relative;
+    auto siblingDocument=parse(test::read(sibling->stateFile));
+    QVERIFY(siblingDocument.replaceValue("attributes",attributes.serialize()));
+    test::write(siblingState,QByteArray::fromStdString(siblingDocument.serialize()));
+    const auto activeState=f.profile+"/active/"+QString::fromStdString(activeSibling->hash->hex())+".dat";
+    test::write(activeState,test::read(activeSibling->stateFile));
+    const auto queuedState=f.profile+"/active/"+QString::fromStdString(queuedSibling->hash->hex())+".dat";
+    test::write(queuedState,test::read(queuedSibling->stateFile));
+    const auto savedRow=[&](test::OwnedEngineFixture& other,const QString& path,const char* state,const char* position){
+      const auto pathBytes=path.toUtf8().toStdString();
+      edit(other,{{"state",state},{"forceStart","i0e"},{"position",position},
+          {"torrent",std::to_string(pathBytes.size())+':'+pathBytes}});
+      const auto document=parse(test::read(other.profile+"/downloads.config"));
+      return encoded(document.find("downloads")->children.front());
+    };
+    auto primaryInventory=parse(test::read(f.profile+"/downloads.config"));
+    const auto downloads="l"+encoded(primaryInventory.find("downloads")->children.front())
+        +savedRow(*sibling,siblingState,"i70e","i2e")+savedRow(*activeSibling,activeState,"i75e","i3e")
+        +savedRow(*queuedSibling,queuedState,"i75e","i4e")+'e';
+    QVERIFY(primaryInventory.replaceValue("downloads",downloads));
+    test::write(f.profile+"/downloads.config",QByteArray::fromStdString(primaryInventory.serialize()));
+    const auto path=f.profile+"/biglybt.config";
+    auto settings=parse(QFile::exists(path)?test::read(path):QByteArray("de"));
+    QVERIFY(settings.replaceValue("Download History Enabled","i1e"));
+    QVERIFY(settings.replaceValue("locale","5:en_GB"));
+    QVERIFY(settings.replaceValue("tagmanager.enable","i1e"));
+    QVERIFY(settings.replaceValue("max downloads","i1e"));
+    QVERIFY(settings.replaceValue("max active torrents","i1e"));
+    QVERIFY(settings.replaceValue("StartStopManager_iMinSpeedForActiveDL","i0e"));
+    QVERIFY(settings.replaceValue("Bind IP","9:127.0.0.1"));
+    QVERIFY(settings.replaceValue("Enforce Bind IP","i1e"));
+    for(const auto* name:{"TCP.Listen.Port.Enable","peercontrol.udp.public.enable","Server Enable UDP",
+        "IPV6 Enable Support","Peer Source Selection Default.Tracker","Peer Source Selection Default.DHT",
+        "Peer Source Selection Default.PeerExchange","Plugin.DHT.dht.enabled","Plugin.mldht.enable",
+        "PluginInfo.mldht.enabled","Plugin.UPnP.upnp.enable","Plugin.UPnP.natpmp.enable"}){
+      QVERIFY(settings.replaceValue(name,"i0e"));
+    }
+    test::write(path,QByteArray::fromStdString(settings.serialize()));
+    {
+      auto lease=storage::ProfileLease::acquire(f.native());
+      const auto policy=engine::readNetworkPolicy(&settings,{.mode=engine::NetworkMode::Normal});
+      QVERIFY(lease&&policy);
+      const auto unresolved=engine::parseMagnetIntent(
+          "magnet:?xt=urn:btih:6666666666666666666666666666666666666666",f.payload.toStdString(),true,*policy);
+      QVERIFY(unresolved);
+      const auto saved=engine::queuePendingMagnet(*lease,*unresolved,*policy);
+      QVERIFY2(saved,saved?"":saved.error().message.c_str());
+      pendingHash=saved->hash;
+      auto config=storage::ConfigFile::load(*lease,"biglybt.config");
+      QVERIFY(config);
+      const auto* pending=config->document().find("MagnetPlugin.active.magnets");
+      QVERIFY(pending&&pending->children.size()==2);
+      auto legacy=core::Document::parse(encoded(pending->children.back()));
+      QVERIFY(legacy&&legacy->eraseValue("other_metadata").value_or(false));
+      const auto originals="d"+encoded(pending->children.front())+legacy->serialize()+'e';
+      QVERIFY(config->document().replaceValue("MagnetPlugin.active.magnets",originals));
+      QVERIFY(config->save(*lease));
+    }
+    libtorrent::entry tags(libtorrent::entry::dictionary_type{});
+    for(int id=1;id<=deletingRules;++id){
+      const auto key=std::to_string(id);
+      auto& rule=tags["3"][key];
+      rule["n"]=std::string("Generated low-noise Deleting rule ")+key;
+      rule["o"]=libtorrent::entry::list_type{};
+      rule["c"]["pp.constraint"]=libtorrent::entry::list_type{
+          libtorrent::entry("hasTag(\"Deleting\")&&isLowNoise()&&countTag(\"Deleting\")==1&&tagPosition(\"Deleting\")==0"),
+          libtorrent::entry("am=0;")};
+    }
+    test::write(tagPath,QByteArray::fromStdString(test::encoded(tags)));
+  }
+
+  app::SessionBridge bridge;
+  QSignalSpy rows(&bridge,&app::SessionBridge::snapshotReady),closed(&bridge,&app::SessionBridge::sessionClosed),
+      notices(&bridge,&app::SessionBridge::messageReady);
+  QElapsedTimer elapsed;
+  elapsed.start();
+  QVERIFY(bridge.openNormal(f.native()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&item(rows,*f.hash),15000);
+  QVERIFY(QFile::exists(f.stateFile));
+  if(stopped){
+    QVERIFY(pendingHash&&item(rows,*pendingHash));
+    const auto activeAdmission=[&]{
+      const auto active=item(rows,*activeSibling->hash);
+      return active?active->providerAdmission:quint64{0};
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(activeAdmission()!=0,15000);
+    const auto admission=activeAdmission();
+    const auto detachedQueue=[&]{
+      const auto queued=item(rows,*queuedSibling->hash);
+      return queued&&queued->providerAdmission==0&&queued->state==QStringLiteral("Queued");
+    };
+    QVERIFY(detachedQueue());
+    test::write(f.profile+"/dlhistorya.config","not a history dictionary");
+    QTRY_VERIFY_WITH_TIMEOUT(latest(rows)&&!item(rows,*f.hash)&&!QFile::exists(f.stateFile),66000);
+    QVERIFY(elapsed.elapsed()>=60000);
+    QVERIFY(item(rows,*sibling->hash)&&QFile::exists(siblingPayload));
+    QVERIFY(QFile::remove(siblingPayload));
+    QVERIFY(!notices.empty());
+    QCOMPARE(notices.last()[0].toString(),QStringLiteral("A low-noise torrent with missing data was removed."));
+    QCOMPARE(test::read(f.profile+"/dlhistorya.config"),QByteArray("not a history dictionary"));
+    const auto backup=core::readSavedDownloadTags(test::read(tagPath+".bak").toStdString());
+    const auto final=core::readSavedDownloadTags(test::read(tagPath).toStdString());
+    const std::vector<core::TorrentHash> removed{*f.hash};
+    QVERIFY(backup&&backup->tags.size()==deletingRules);
+    QVERIFY(std::ranges::all_of(backup->tags,[&](const auto& tag){return tag.uniqueHashes==removed;}));
+    QVERIFY(final&&final->tags.size()==deletingRules);
+    QVERIFY(std::ranges::all_of(final->tags,[](const auto& tag){return tag.uniqueHashes.empty();}));
+    QTest::qWait(2000);
+    QVERIFY(item(rows,*sibling->hash)&&QFile::exists(siblingState));
+    QCOMPARE(activeAdmission(),admission);
+    QVERIFY(detachedQueue());
+    QVERIFY(item(rows,*pendingHash));
+    const auto remaining=inventory(f);
+    QCOMPARE(remaining.downloads.size(),std::size_t{3});
+    QVERIFY(std::ranges::any_of(remaining.downloads,[&](const auto& saved){return saved.hash==sibling->hash;}));
+  }else{
+    QTRY_VERIFY_WITH_TIMEOUT(elapsed.elapsed()>=61000,66000);
+    QVERIFY(bridge.downloadAction({target(rows,*f.hash)},core::DownloadAction::Stop));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&item(rows,*f.hash)&&item(rows,*f.hash)->state==QStringLiteral("Stopped"),10000);
+    QVERIFY(QFile::remove(payload));
+    QVERIFY(bridge.refresh());
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(),10000);
+    QTest::qWait(2000);
+    QVERIFY(item(rows,*f.hash)&&QFile::exists(f.stateFile));
+    QCOMPARE(inventory(f).downloads.size(),std::size_t{1});
+  }
+  QCOMPARE(test::read(archive),archiveBytes);
+  QCOMPARE(test::read(preserved),QByteArray("Unrelated data"));
+  QVERIFY(!QFile::exists(f.profile+"/BiglyBTC.file-operation"));
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.count(),1,10000);
+ }
+
+#ifdef __linux__
+ void normalSessionDoesNotRetryLowNoiseRemovalAfterThePayloadReturns(){
+  test::OwnedEngineFixture f(false,true);
+  const auto payload=f.payload+'/'+f.files.front().relative;
+  QVERIFY(QFile::remove(payload));
+  auto state=parse(test::read(f.stateFile));
+  auto attrs=parse(QByteArray::fromStdString(encoded(*state.find("attributes"))));
+  QVERIFY(attrs.replaceValue("flags","i16e"));
+  QVERIFY(attrs.replaceValue("filedownloaded","d10:downloadedli"+std::to_string(f.files.front().expected.size())+"eee"));
+  QVERIFY(state.replaceValue("attributes",attrs.serialize()));
+  test::write(f.stateFile,QByteArray::fromStdString(state.serialize()));
+  edit(f,{{"state","i70e"},{"forceStart","i0e"}});
+  auto settings=parse(QByteArray("de"));
+  QVERIFY(settings.replaceValue("Bind IP","9:127.0.0.1"));
+  QVERIFY(settings.replaceValue("Enforce Bind IP","i1e"));
+  for(const auto* name:{"IPV6 Enable Support","Plugin.DHT.dht.enabled","Plugin.mldht.enable",
+      "PluginInfo.mldht.enabled","Plugin.UPnP.upnp.enable","Plugin.UPnP.natpmp.enable"}){
+    QVERIFY(settings.replaceValue(name,"i0e"));
+  }
+  test::write(f.profile+"/biglybt.config",QByteArray::fromStdString(settings.serialize()));
+  const auto journal=f.profile+"/BiglyBTC.file-operation";
+  startupJournalTemporary=(journal+".BiglyBTC.fileop-saving").toStdString();
+  startupRestoredPayload=payload;
+  startupInventory=f.profile+"/downloads.config";
+  startupHeldInventory=startupInventory+".held-by-test";
+  const auto savedInventory=test::read(startupInventory);
+  restoredDuringStartupJournal=false;
+  restoreDuringStartupJournal=true;
+  const auto disarm=qScopeGuard([]{restoreDuringStartupJournal=false;});
+  app::SessionBridge bridge;
+  QSignalSpy rows(&bridge,&app::SessionBridge::snapshotReady),closed(&bridge,&app::SessionBridge::sessionClosed);
+  QElapsedTimer startup;
+  startup.start();
+  QVERIFY(bridge.openNormal(f.native()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&item(rows,*f.hash),15000);
+  QTRY_VERIFY_WITH_TIMEOUT(restoredDuringStartupJournal.load(),75000);
+  QVERIFY(!QFile::exists(startupInventory));
+  QVERIFY(!QFile::exists(startupInventory+".bak"));
+  QVERIFY(bridge.refresh());
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(),3000);
+  QCOMPARE(test::read(payload),QByteArray("user restored payload"));
+  QVERIFY(!QFile::exists(journal));
+  QVERIFY(QFile::rename(startupHeldInventory,startupInventory));
+  QCOMPARE(test::read(startupInventory),savedInventory);
+  QVERIFY(QFile::rename(payload,payload+".moved"));
+  QVERIFY(startup.elapsed()<65000);
+  QTest::qWait(6500);
+  QCOMPARE(test::read(payload+".moved"),QByteArray("user restored payload"));
+  QVERIFY(item(rows,*f.hash)&&QFile::exists(f.stateFile)&&!QFile::exists(journal));
+  QCOMPARE(inventory(f).downloads.size(),std::size_t{1});
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.count(),1,10000);
+ }
+#endif
 
  void actualNormalWindowTransferRemovalMovesOnlyExistingHistory_data(){QTest::addColumn<int>("historyMode");QTest::newRow("enabled-actual-active-to-dead")<<0;QTest::newRow("unicode-common-literal-names-and-groups")<<3;QTest::newRow("disabled-no-event-write")<<1;QTest::newRow("corrupt-auxiliary-warning-removal-stays-saved")<<2;}
  void actualNormalWindowTransferRemovalMovesOnlyExistingHistory(){

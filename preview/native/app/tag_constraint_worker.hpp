@@ -69,6 +69,8 @@ struct ConstraintWorkerFrame {
   using TagWrite=std::function<std::expected<storage::ManualTagCommit,storage::Error>()>;
   std::function<std::expected<storage::ManualTagCommit,storage::Error>(const TagWrite&)> publishTagChange;
   storage::TagAssignmentOwner* assignmentOwner=nullptr; // Actual normal Host only;never a source grant.
+  const storage::PreparedFileOperation* acceptedLowNoiseRemoval=nullptr;
+  std::size_t acceptedRemovalRuleOffset=0;
 };
 struct ConstraintWorkerUpdate {
   storage::ManualTagSnapshot snapshot;
@@ -80,6 +82,7 @@ struct ConstraintWorkerUpdate {
   std::optional<ConstraintPeerRequest> peerRequest; // At most one SDK query after step releases its FS gate.
   std::optional<ConstraintAssignmentRequest> assignmentRequest;
   std::optional<storage::TagAssignmentReceipt> assignmentReceipt; // Only a changed committed assignment.
+  std::optional<std::size_t> nextAcceptedRemovalRule;
 };
 // Worker-only optional rule executor. Host activates it ONLY after normal
 // startup; opening the offline preview must never construct/drive this service.

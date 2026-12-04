@@ -684,7 +684,17 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
     if(!snapshot.valid()||latest->generation()!=snapshot.generation()||latest->rawBytes()!=snapshot.rawBytes()
         ||!snapshot.writable()||!snapshot.tags()){return std::unexpected(error(storage::ErrorCode::Conflict,"Constraint tag preimage is stale or read-only"));}
     if(!self.enabledAtOpen){result.kept=unavailable("Original tag manager is disabled at startup");return result;}
-    if(storage::hasPendingCategoryDeletion(*self.lease)||storage::hasPendingFileOperation(*self.lease)){
+    std::optional<core::TorrentHash> acceptedRemoval;
+    std::optional<core::Document> acceptedRemovalState;
+    if(frame.acceptedLowNoiseRemoval){
+      const auto hash=constraintFactHash(frame.deletingTagSubject);
+      if(hash){acceptedRemovalState=frame.acceptedLowNoiseRemoval->acceptedMissingLowNoiseState(*self.lease,*hash);}
+      if(!acceptedRemovalState){
+        result.kept=unavailable("Automatic removal journal changed before Deleting notification");return result;
+      }
+      acceptedRemoval=*hash;
+    }
+    if(storage::hasPendingCategoryDeletion(*self.lease)||(!acceptedRemoval&&storage::hasPendingFileOperation(*self.lease))){
       result.kept=unavailable("Automatic tags require settled category/file journals");return result;}
     if(frame.internalNamespace&&!frame.internalNamespace->current(*self.lease,self.session)){result.kept=unavailable("Internal tag namespace frame is stale/foreign");return result;}
     const bool internalChanged=bool(frame.internalNamespace)!=bool(self.lastInternalNamespace)||(frame.internalNamespace&&self.lastInternalNamespace&&!frame.internalNamespace->sameRevision(*self.lastInternalNamespace));
@@ -705,7 +715,7 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
     const bool pendingAutomation=std::ranges::any_of(automationReady,[](bool value){return value;});
     const auto echoKind=frame.assignmentObservation?std::optional{frame.assignmentObservation->request.kind}:std::nullopt;
     const bool echoAutomation=echoKind&&*echoKind!=ConstraintAssignmentKind::Constraint;
-    const bool automationTurn=pendingAutomation&&(echoAutomation||(!echoKind&&(self.nextTrackerTurn||self.rules.empty())));
+    const bool automationTurn=!acceptedRemoval&&pendingAutomation&&(echoAutomation||(!echoKind&&(self.nextTrackerTurn||self.rules.empty())));
     if(pendingAutomation&&!echoKind){self.nextTrackerTurn=!automationTurn;}
     if(automationTurn){for(unsigned offset=0;offset<3;++offset){
       const auto lane=echoAutomation?(*echoKind==ConstraintAssignmentKind::Tracker?0U:*echoKind==ConstraintAssignmentKind::TrackerBirth?1U:2U):(self.nextTagAutomation+offset)%3;
@@ -722,7 +732,7 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
     const bool pendingNormal=!self.started||rulesChanged||self.rowCursor<self.rows.size()||self.fullPending;
     const bool pendingTime=self.timePending||self.timeRowCursor<self.timeRows.size()||
         self.peerTickFull.has_value()||self.peerRowCursor<self.peerRows.size();
-    if(!pendingNormal&&!pendingTime&&self.newDownloads.empty()&&!self.cadence.ready(now)&&!frame.refreshSettings){return result;}
+    if(!acceptedRemoval&&!pendingNormal&&!pendingTime&&self.newDownloads.empty()&&!self.cadence.ready(now)&&!frame.refreshSettings){return result;}
     // All provider values are already owning. From here until apply returns,
     // only synchronous FS, pure parser/evaluator/editor and CAS operations run.
     auto gate=self.lease->sourceAccess();if(!gate){return std::unexpected(gate.error());}
@@ -761,7 +771,7 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
       }
     }
     const bool pendingTimer=self.timeRowCursor<self.timeRows.size()||self.peerRowCursor<self.peerRows.size();
-    if(!normalWork&&!pendingTimer&&!self.peerTickFull&&self.newDownloads.empty()){return result;}
+    if(!acceptedRemoval&&!normalWork&&!pendingTimer&&!self.peerTickFull&&self.newDownloads.empty()){return result;}
     auto inventory=storage::ConfigFile::load(*self.lease,"downloads.config");if(!inventory){return std::unexpected(inventory.error());}
     if(inventory->recoverySource()!=storage::RecoverySource::Primary){return std::unexpected(error(storage::ErrorCode::Conflict,"Constraint inventory recovery requires explicit review"));}
     const auto library=core::readLibrary(inventory->document());if(!library||!library->issues.empty()){return std::unexpected(error(storage::ErrorCode::Conflict,"Constraint inventory is ambiguous"));}
@@ -779,10 +789,17 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
     std::optional<Impl::PeerCensusProjection> peerProjection;
     const auto captureNamedCensus=[&]{
       if(namedCensusAttempted){return;}namedCensusAttempted=true;
-      if(library->downloads.size()>ui::LibraryModel::MaximumRows){return;}
       auto data=std::make_shared<ConstraintNamedMetricCensus::Data>();
       data->session=self.session;data->sequence=frame.sequence;data->libraryRevision=frame.library->revision;
       data->sourceRevision=frame.sourceRevision;data->source=snapshot;
+      if(acceptedRemoval){
+        // The journal proves the sole Deleting member even when the rest of
+        // the library cannot supply a complete census or live queue positions.
+        data->acceptedDeleting=acceptedRemoval;
+        namedCensus.emplace();
+        namedCensus->data_=std::make_shared<const ConstraintNamedMetricCensus::Data>(*data);
+      }
+      if(library->downloads.size()>ui::LibraryModel::MaximumRows){return;}
       std::set<QString> visible;for(const auto& row:frame.library->items){if(!visible.insert(row.hash).second){return;}}
       std::set<std::string> identities;
       for(const auto& row:library->downloads){if(!row.persistent){continue;}
@@ -809,7 +826,7 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
         }
         std::ranges::sort(data->positions);
       }
-      namedCensus.emplace();namedCensus->data_=std::move(data);
+      if(!namedCensus){namedCensus.emplace();}namedCensus->data_=std::move(data);
     };
     std::vector<CategoryMetricState> categoryMetricStates;
     bool categoryCensusAttempted = false;
@@ -860,13 +877,13 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
     }
     const bool timeWork=self.timeRowCursor<self.timeRows.size();
     const bool peerWork=self.peerRowCursor<self.peerRows.size();
-    const bool eventTurn=!self.newDownloads.empty()&&(self.nextEventTurn||!(normalWork||timeWork||peerWork));
-    self.nextEventTurn=!eventTurn;
-    const bool timedTurn=!eventTurn&&(timeWork||peerWork)&&(self.nextTimedTurn||!normalWork);
+    const bool eventTurn=!acceptedRemoval&&!self.newDownloads.empty()&&(self.nextEventTurn||!(normalWork||timeWork||peerWork));
+    if(!acceptedRemoval){self.nextEventTurn=!eventTurn;}
+    const bool timedTurn=!acceptedRemoval&&!eventTurn&&(timeWork||peerWork)&&(self.nextTimedTurn||!normalWork);
     const bool usePeerWork=timedTurn&&peerWork&&(!timeWork||self.nextPeerTurn);
-    if(!eventTurn){self.nextTimedTurn=!timedTurn;}
+    if(!eventTurn&&!acceptedRemoval){self.nextTimedTurn=!timedTurn;}
     if(timedTurn){self.nextPeerTurn=!usePeerWork;}
-    if(!eventTurn&&!timedTurn&&self.rowCursor>=self.rows.size()){return result;}
+    if(!acceptedRemoval&&!eventTurn&&!timedTurn&&self.rowCursor>=self.rows.size()){return result;}
     auto& scheduledRows=usePeerWork?self.peerRows:self.timeRows;
     auto& scheduledRules=usePeerWork?self.peerRules:self.timeRules;
     auto& scheduledRow=usePeerWork?self.peerRowCursor:self.timeRowCursor;
@@ -986,19 +1003,31 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
     std::optional<core::TorrentHash> selectedHash;
     std::string capturedStateBytes;std::optional<std::int64_t> capturedAdded;
     std::optional<std::string> capturedCategoryState;
-    for(unsigned budget=0;budget<32&&result.evaluated<32&&(eventTurn?!self.newDownloads.empty():timedTurn?scheduledRow<scheduledRows.size():self.rowCursor<self.rows.size());++budget){
+    auto removalRule=frame.acceptedRemovalRuleOffset;
+    const auto hasWork=[&]{
+      if(acceptedRemoval){return removalRule<self.rules.size();}
+      return eventTurn?!self.newDownloads.empty():timedTurn?scheduledRow<scheduledRows.size():self.rowCursor<self.rows.size();
+    };
+    for(unsigned budget=0;budget<32&&result.evaluated<32&&hasWork();++budget){
       if(stop.stop_requested()){return std::unexpected(error(storage::ErrorCode::Cancelled,"Constraint turn cancelled before publication"));}
       QString hashText;Impl::Rule* selectedRule=nullptr;std::optional<std::int64_t> eventAdded;
       std::optional<std::chrono::steady_clock::time_point> eventEnd;
       const auto rowBefore=self.rowCursor,ruleBefore=self.ruleCursor;
       const auto scheduledRowBefore=scheduledRow,scheduledRuleBefore=scheduledRule;
       const auto eventBefore=eventTurn?self.newDownloads.front().cursor:0;
+      const auto removalBefore=removalRule;
       const auto retryRow=[&]{
         self.rowCursor=rowBefore;self.ruleCursor=ruleBefore;
         scheduledRow=scheduledRowBefore;scheduledRule=scheduledRuleBefore;
         if(eventTurn){self.newDownloads.front().cursor=eventBefore;}
+        removalRule=removalBefore;
+        result.nextAcceptedRemovalRule.reset();
       };
-      if(eventTurn){
+      if(acceptedRemoval){
+        hashText=frame.deletingTagSubject;
+        selectedRule=&self.rules[removalRule++];
+        result.nextAcceptedRemovalRule=removalRule<self.rules.size()?std::optional{removalRule}:std::nullopt;
+      }else if(eventTurn){
         auto& event=self.newDownloads.front();
         if(!event.rules){event.rules=self.newRules();if(!event.rules){result.kept=unavailable("New-download rule versions are busy");break;}}
         if(event.cursor==event.rules->size()){self.newDownloads.finishTurn();continue;}
@@ -1067,8 +1096,16 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
         }
         auto stateStore=storage::TorrentStateStore::open(*self.lease);if(!stateStore){continue;}
         auto state=stateStore->load(*self.lease,*hash);if(!state||state->recoveredBackup()){continue;}
-        capturedStateBytes=state->document().originalBytes();capturedAdded=addedTime(state->document());
-        auto original=captureConstraintOriginalState(stamp,*state);if(!original){factProblem=original.error();result.kept=factProblem;continue;}input.original=std::move(*original);
+        capturedStateBytes=state->document().originalBytes();
+        if(acceptedRemovalState){
+          input.original=ConstraintOriginalState{stamp,*acceptedRemovalState};
+        }else{
+          auto original=captureConstraintOriginalState(stamp,*state);
+          if(!original){factProblem=original.error();result.kept=factProblem;continue;}
+          input.original=std::move(*original);
+        }
+        const auto& effectiveState=input.original->document;
+        capturedAdded=addedTime(effectiveState);
         if (currentCategories) {
           if (auto effective = categoryStateSource(*stateStore, *self.lease, *hash, std::string_view(capturedStateBytes))) {
             if (const auto assignment = core::readSavedCategoryAssignment(*currentCategories, *effective)) {
@@ -1080,7 +1117,7 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
         auto detail=engine::queryTorrent(*self.lease,*hash);if(!detail){continue;}
         if (!input.managed && !input.i2p && !selected.providerAdmission) {
           const auto progress = core::projectSavedDndProgress(detail->bytes, saved->completedBytes,
-              core::readSavedDndFacts(state->document().find("attributes")));
+              core::readSavedDndFacts(effectiveState.find("attributes")));
           auto members = savedLifecycleTags(*saved, library->paused, progress.controllerNoDiskCompleteExcludingDnd);
           if (currentManagedEngine(frame, self.session) && frame.retiredRecheckTags.contains(hashText)) {
             if (!members) { members.emplace().fill(StateMembership::Unknown); }
@@ -1299,12 +1336,15 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
       if(decision.membership==c::Membership::Add){
         const auto monotone=std::chrono::steady_clock::now();
         std::erase_if(self.recentAdds,[&](const auto& value){return monotone-value.at>=std::chrono::seconds(1);});
-        if(self.recentAdds.size()==32||std::any_of(self.recentAdds.begin(),self.recentAdds.end(),[&](const auto& value){return value.id==rule.id&&value.hash==*selectedHash;})){
+        const bool recentPair=std::ranges::any_of(self.recentAdds,[&](const auto& value){return value.id==rule.id&&value.hash==*selectedHash;});
+        if(recentPair||(!acceptedRemoval&&self.recentAdds.size()>=32)){
           result.kept=unavailable("Recent automatic addition deferred");continue;
         }
-        // Allocate before publication; never report a committed save as an
-        // allocation error while recording this short-lived observation.
-        self.recentAdds.push_back({rule.id,*selectedHash,monotone});reservedAdd=true;
+        // Accepted removal visits each rule once. Keep the per-rule cooldown
+        // without spending recurring slots on a subject about to be removed.
+        if(!acceptedRemoval){
+          self.recentAdds.push_back({rule.id,*selectedHash,monotone});reservedAdd=true;
+        }
       }
       if(dependencyPlan){try{for(const auto id:dependencyPlan->additions){self.recentAdds.push_back({id,*selectedHash,std::chrono::steady_clock::now()});}}
         catch(...){while(self.recentAdds.size()>recentBefore){self.recentAdds.pop_back();}throw;}}
@@ -1318,6 +1358,9 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
       else if(const auto* remove=std::get_if<core::SavedTagRemoveMember>(&edit)){privateEdits.emplace_back(*remove);}
       auto committed=detail::publishCurrentTagCommit(frame,*self.lease,gate,
       [&](const storage::ProfileSourceAccess& current)->std::expected<void,storage::Error>{
+      if(acceptedRemoval&&!frame.acceptedLowNoiseRemoval->ownsMissingLowNoiseRemovalJournal(*self.lease,*acceptedRemoval)){
+        return std::unexpected(error(storage::ErrorCode::Conflict,"Automatic removal journal changed before tag publication"));
+      }
 auto finalInventory=storage::ConfigFile::load(*self.lease,"downloads.config");
       if(!finalInventory||finalInventory->recoverySource()!=storage::RecoverySource::Primary
           ||finalInventory->document().originalBytes()!=inventory->document().originalBytes()){

@@ -407,10 +407,13 @@ private:
   std::expected<void, storage::Error> controlLocalRpcDownloads(ui::DownloadTargets, core::DownloadAction);
   std::expected<void, storage::Error> recheckLocalRpcDownloads(ui::DownloadTargets);
   std::expected<void, storage::Error> removeLocalRpcDownload(ui::DownloadTargets);
+  std::expected<void, storage::Error> removeKeepData(const ui::Target&,std::stop_token,
+      bool requireMissingLowNoiseFile=false);
+  void stepMissingLowNoiseRemoval(std::stop_token);
   std::expected<void, storage::Error> setLocalRpcTorrentRates(ui::DownloadTargets, const std::array<std::optional<int>, 2>&);
   void applyTorrentOptions(const core::TorrentHash&, bool rates, std::array<int, 2> expected, std::array<int, 2> desired);
   std::shared_ptr<ui::FileOperationResultPacket> applyPreparedFileOperation(
-      const ui::FileOperationSubmission&, std::stop_token);
+      const ui::FileOperationSubmission&, std::stop_token,bool requireMissingLowNoiseFile=false);
   std::expected<qint64, storage::Error> allocateLocalRpcIdentity(
       const ui::Target&, const std::string&, storage::RpcIdentityMember);
   void openLocalRpc(quint16 port, plugins::rpc::HttpCredentials, std::string originalPluginDirectory,

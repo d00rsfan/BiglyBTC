@@ -1,4 +1,5 @@
 #include "file_operations.hpp"
+#include "file_operation_io.hpp"
 #include "file_policy_commands.hpp"
 #include "download_history_store.hpp"
 #include "encoded_document.hpp"
@@ -53,6 +54,28 @@ bool forceCopy=false;dev_t copyFromDev=0,copyToDev=0;ino_t copyFromIno=0,copyToI
 struct ReadCounter {dev_t device=0;ino_t inode=0;std::uint64_t bytes=0;};
 std::array<ReadCounter,64> readCounters{};std::size_t watchedReads=0;
 bool countingReads=false,readCounterFailed=false;
+fs::path activeRemovalRead,controlDuringActiveRead;
+std::string pendingControlDuringActiveRead;
+bool publishControlOnActiveRead=false;
+void publishPendingControlDuringRead(int fd,ssize_t count){
+  if(!publishControlOnActiveRead||count<=0){return;}
+  struct stat held{},named{};
+  if(::fstat(fd,&held)!=0||::stat(activeRemovalRead.c_str(),&named)!=0
+      ||held.st_dev!=named.st_dev||held.st_ino!=named.st_ino){return;}
+  publishControlOnActiveRead=false;
+  write(controlDuringActiveRead,pendingControlDuringActiveRead);
+}
+fs::path journalSyncPath,journalSyncPayload,journalSyncPublished;
+bool returnPayloadOnJournalSync=false;
+void restorePayloadOnJournalSync(int fd){
+  if(!returnPayloadOnJournalSync){return;}
+  struct stat held{},named{};
+  if(::fstat(fd,&held)!=0||::stat(journalSyncPath.c_str(),&named)!=0
+      ||held.st_dev!=named.st_dev||held.st_ino!=named.st_ino){return;}
+  if(S_ISDIR(held.st_mode)&&!fs::exists(journalSyncPublished)){return;}
+  returnPayloadOnJournalSync=false;
+  write(journalSyncPayload,"user restored file");
+}
 std::size_t watchReads(const fs::path& path){
   struct stat stamp{};check(::stat(path.c_str(),&stamp)==0&&watchedReads<readCounters.size(),"read counter fixture identity");
   const auto index=watchedReads++;readCounters[index]={stamp.st_dev,stamp.st_ino,0};return index;
@@ -68,6 +91,345 @@ st::FileOperationStage interruptAt=st::FileOperationStage::Completed;bool interr
 void interrupt(st::FileOperationStage stage){if(interruptArmed&&stage==interruptAt){interruptArmed=false;throw std::runtime_error("injected stage interruption");}}
 std::string hashBytes(const core::TorrentHash& hash){const auto bytes=hash.bytes();return {reinterpret_cast<const char*>(bytes.data()),bytes.size()};}
 std::string pauseRow(const core::TorrentHash& hash,bool force,std::int64_t owner){auto row=doc("de");put(row,"hash",b(hashBytes(hash)));put(row,"force",force?"i1e":"i0e");put(row,"owner","i"+std::to_string(owner)+'e');put(row,"opaque.pause","li7e3:rawe");return row.serialize();}
+fs::path returningLowNoisePayload;
+st::FileOperationStage returnLowNoisePayloadAt;
+void restoreLowNoisePayload(st::FileOperationStage stage){
+  if(stage==returnLowNoisePayloadAt){write(returningLowNoisePayload,"user restored file");}
+}
+void missingLowNoiseRemovalUsesOriginalSavedFileProgress(){
+  for(const int mode:{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}){
+    Fixture f(mode==4);
+    if(mode!=10){
+      auto stopped=doc(f.selected.row);put(stopped,"state","i70e");put(stopped,"forceStart","i0e");
+      f.selected.row=stopped.serialize();f.inventory();
+    }
+    const auto savedArchive=read(f.selected.archive);
+    auto state=doc(read(f.selected.state));
+    auto attrs=doc(*core::encodeValue(*state.find("attributes")));
+    put(attrs,"networks","l6:Publice");
+    if(mode!=1){put(attrs,"flags","i16e");}
+    if(mode==2){put(attrs,"filedownloaded","d10:downloadedli4eee");}
+    else if(mode==8){put(attrs,"filedownloaded","d10:downloadedli5ei0eee");}
+    else if(mode==9){put(attrs,"filedownloaded","d10:downloadedl1:5ee");}
+    else{put(attrs,"filedownloaded","d10:downloadedli5eee");}
+    if(mode==6||mode==7||mode==11||mode==12){put(attrs,"incompfilesuffix","5:.part");}
+    if(mode>=13&&mode<=15){
+      const auto linked=f.destination/"linked.bin";
+      put(attrs,"filelinks2","l"+b("0\n"+f.selected.files.front().string()+"\n"+linked.string())+'e');
+    }
+    put(state,"attributes",attrs.serialize());
+    write(f.selected.state,state.serialize());
+    if(mode!=3&&mode!=13&&mode!=16){check(fs::remove(f.selected.files.front()),"Generated missing payload");}
+    if(mode==16){fs::create_hard_link(f.selected.files.front(),f.destination/"same-data.bin");}
+    auto prepared=st::prepareMissingLowNoiseRemoval(f.lease,f.selected.hash);
+    if((mode>=1&&mode<=4)||mode==9||mode==10||mode==13||mode==16){
+      check(!prepared&&!st::hasPendingFileOperation(f.lease)&&fs::exists(f.selected.state),
+          "The rule preserves nonqualifying state and malformed progress");
+      if(mode==16){check(prepared.error().code==st::ErrorCode::Unsupported,
+          "An existing hard-linked payload is ineligible before path ownership checks");}
+      continue;
+    }
+    check(bool(prepared),"Missing single low-noise torrent with original complete file progress");
+    auto confirmed=take(st::confirmFileOperation(*prepared,prepared->preview().approvalScopeDigest,false));
+    bool accepted=false;
+    check(!prepared->ownsMissingLowNoiseRemovalJournal(f.lease,f.selected.hash),"Preparation has no durable removal authority");
+    take(prepared->onMissingLowNoiseRemovalAccepted([&](const auto& operation){
+      accepted=operation.ownsMissingLowNoiseRemovalJournal(f.lease,f.selected.hash);
+    }));
+    auto restored=f.selected.files.front();
+    if(mode==7||mode==12){restored+=".part";}
+    const bool beforeJournal=(mode>=5&&mode<=7)||mode==14;
+    if(beforeJournal){write(restored,"user restored file");}
+    const bool afterJournal=mode==11||mode==12;
+    if(afterJournal){
+      returningLowNoisePayload=restored;
+      returnLowNoisePayloadAt=mode==11?st::FileOperationStage::JournalSynced:st::FileOperationStage::InventoryPublished;
+    }
+    const auto applied=st::applyFileOperation(f.lease,std::move(*prepared),confirmed,afterJournal?restoreLowNoisePayload:nullptr);
+    check(read(f.selected.archive)==savedArchive&&!st::hasPendingFileOperation(f.lease),
+        "Removal rule preserves separate torrent metadata and never leaves an unowned journal");
+    check(accepted==!beforeJournal&&!prepared->ownsMissingLowNoiseRemovalJournal(f.lease,f.selected.hash),
+        "Deleting notification only has authority inside the exact durable operation");
+    if(beforeJournal){
+      check(!applied&&fs::exists(f.selected.state)&&read(restored)=="user restored file",
+          "Reappearing payload invalidates the prepared automatic removal");
+    }else{
+      check(applied&&applied->filesDeleted==0&&!fs::exists(f.selected.state),
+          "Eligible missing-data rule removes only the saved torrent");
+      if(afterJournal){check(read(restored)=="user restored file","A payload returning after the journal survives completed removal");}
+    }
+  }
+}
+void missingLowNoiseRemovalStartupNeedsSettledSettings(){
+  for(const auto* pending:{"biglybt.config.bak","biglybt.config.saving"}){
+    Fixture f;
+    check(take(st::missingLowNoiseRemovalModeAtOpen(f.lease)),"Clean absent config keeps the default startup rule");
+    write(f.profile/pending,"d4:cut");
+    check(!st::missingLowNoiseRemovalModeAtOpen(f.lease),"An unreadable recovery candidate blocks startup authorization");
+  }
+  Fixture f;
+  auto settings=doc("de");
+  put(settings,"PluginInfo.azbpremovalrules.enabled","i1e");
+  write(f.profile/"biglybt.config",settings.serialize());
+  write(f.profile/"biglybt.config.saving","de");
+  check(!st::missingLowNoiseRemovalModeAtOpen(f.lease),"A settings writer blocks an otherwise enabled primary");
+  check(fs::remove(f.profile/"biglybt.config.saving"),"Fixture removes the staged settings");
+  put(settings,"PluginInfo.azbpremovalrules.enabled","i0e");
+  write(f.profile/"biglybt.config",settings.serialize());
+  check(!take(st::missingLowNoiseRemovalModeAtOpen(f.lease)),"A disabled original plugin stays disabled");
+}
+void saveCompletedLowNoiseFixture(Fixture& f,core::Document state,std::string_view canonical={}){
+  auto attrs=doc(*core::encodeValue(*state.find("attributes")));
+  put(attrs,"flags","i16e");put(attrs,"filedownloaded","d10:downloadedli5eee");put(attrs,"networks","l6:Publice");
+  if(!canonical.empty()){put(attrs,"canosavedir",b(canonical));}
+  put(state,"attributes",attrs.serialize());
+  write(f.selected.state,state.serialize());write(f.selected.archive,state.serialize());
+  auto row=doc(f.selected.row);
+  put(row,"torrent_hash",b(hashBytes(f.selected.hash)));put(row,"state","i70e");put(row,"forceStart","i0e");
+  f.selected.row=row.serialize();f.inventory();
+}
+void missingLowNoiseRemovalChecksAgainAtDurableAcceptance(){
+  for(const bool syncingDirectory:{false,true}){
+    Fixture f;
+    saveCompletedLowNoiseFixture(f,doc(f.selected.metadata));
+    journalSyncPayload=f.selected.files.front();
+    check(fs::remove(journalSyncPayload),"Remove the generated completed payload");
+    journalSyncPublished=f.profile/"BiglyBTC.file-operation";
+    journalSyncPath=syncingDirectory?f.profile:fs::path(journalSyncPublished.string()+".BiglyBTC.fileop-saving");
+    auto prepared=take(st::prepareMissingLowNoiseRemoval(f.lease,f.selected.hash));
+    const auto confirmed=take(st::confirmFileOperation(prepared,prepared.preview().approvalScopeDigest,false));
+    bool notified=false;
+    take(prepared.onMissingLowNoiseRemovalAccepted([&](const auto&){notified=true;}));
+    const auto inventory=read(f.profile/"downloads.config");
+    returnPayloadOnJournalSync=true;
+    const auto result=st::applyFileOperation(f.lease,std::move(prepared),confirmed);
+    check(!returnPayloadOnJournalSync&&!notified&&!result&&result.error().code==st::ErrorCode::Conflict,
+        "Payload restored while the journal is syncing prevents acceptance");
+    check(!st::hasPendingFileOperation(f.lease)&&fs::exists(f.selected.state)
+        &&read(f.profile/"downloads.config")==inventory&&read(journalSyncPayload)=="user restored file",
+        "Failed acceptance retires only its own journal and keeps the row and restored file");
+  }
+}
+void missingLowNoiseRemovalKeepsTheInitiallyObservedMapping(){
+  for(const int mode:{0,1,2}){
+    Fixture f;
+    saveCompletedLowNoiseFixture(f,doc(f.selected.metadata));
+    check(fs::remove(f.selected.files.front()),"Remove the generated original payload");
+    const auto saved=core::readLibrary(doc(read(f.profile/"downloads.config")));
+    check(saved&&saved->downloads.size()==1,"Read the initial saved row");
+    const auto observed=st::observeMissingLowNoiseRemoval(f.lease,saved->downloads.front(),nullptr);
+    check(observed&&st::prepareMissingLowNoiseRemoval(f.lease,*observed),"Prepare the initially observed mapping");
+    if(mode==0){
+      auto row=doc(f.selected.row);
+      put(row,"save_file",b("different.bin"));
+      f.selected.row=row.serialize();f.inventory();
+    }else{
+      auto state=doc(read(f.selected.state));
+      auto attrs=doc(*core::encodeValue(*state.find("attributes")));
+      if(mode==1){
+        put(attrs,"filelinks2","l"+b("0\n"+f.selected.files.front().string()+"\n"+(f.destination/"different.bin").string())+'e');
+      }else{
+        put(attrs,"incompfilesuffix","5:.part");
+      }
+      put(state,"attributes",attrs.serialize());
+      write(f.selected.state,state.serialize());
+    }
+    const auto inventory=read(f.profile/"downloads.config");
+    const auto refused=st::prepareMissingLowNoiseRemoval(f.lease,*observed);
+    check(st::prepareMissingLowNoiseRemoval(f.lease,f.selected.hash)&&!refused
+        &&refused.error().code==st::ErrorCode::Unsupported,"A different missing path cannot reuse startup enrollment");
+    check(fs::exists(f.selected.state)&&read(f.profile/"downloads.config")==inventory
+        &&!st::hasPendingFileOperation(f.lease),"The stale observation leaves the saved row untouched");
+  }
+}
+void missingLowNoiseRemovalNeedsCurrentFilenameSettings(){
+  Fixture f;
+  saveCompletedLowNoiseFixture(f,doc(f.selected.metadata));
+  const auto payload=f.selected.files.front();
+  check(fs::remove(payload),"The explicit original file is missing");
+  const auto settings=f.profile/"biglybt.config";
+  constexpr std::string_view primary="d26:File.Character.Conversions3:\"=Qe";
+  write(settings,primary);
+  write(f.profile/"biglybt.config.bak","d26:File.Character.Conversions3:\"=Xe");
+  const auto inventory=read(f.profile/"downloads.config");
+  const auto saved=core::readLibrary(doc(inventory));
+  check(saved&&saved->downloads.size()==1&&take(st::missingLowNoiseRemovalModeAtOpen(f.lease)),
+      "Load the original rule with an authoritative conversion");
+  const auto& download=saved->downloads.front();
+  check(st::observeMissingLowNoiseRemoval(f.lease,download,nullptr)
+      &&st::prepareMissingLowNoiseRemoval(f.lease,f.selected.hash),"The settled primary allows genuine absence");
+  check(fs::remove(settings),"Remove the primary after startup");
+  for(bool damaged:{false,true}){
+    if(damaged){write(settings,"d4:cut");}
+    const auto refused=st::prepareMissingLowNoiseRemoval(f.lease,f.selected.hash);
+    check(!st::observeMissingLowNoiseRemoval(f.lease,download,nullptr)&&!refused
+        &&refused.error().code==st::ErrorCode::Conflict&&fs::exists(f.selected.state)
+        &&read(f.profile/"downloads.config")==inventory&&!st::hasPendingFileOperation(f.lease),
+        "A backup filename policy cannot authorize automatic removal");
+  }
+  write(settings,primary);
+  check(st::observeMissingLowNoiseRemoval(f.lease,download,nullptr)
+      &&st::prepareMissingLowNoiseRemoval(f.lease,f.selected.hash),"Settled settings can observe a genuinely missing payload");
+}
+void missingLowNoiseRemovalRequiresAnExplicitOriginalPath(){
+  for(const int mode:{0,1,2,3}){
+    Fixture f;
+    auto state=doc(f.selected.metadata);
+    const auto nominal=f.selected.files.front();
+    auto original=f.destination/"original.bin";
+    check(fs::remove(nominal),"Remove the nominal leaf from the generated fixture");
+    std::string canonical;
+    if(mode==0){
+      // Java on Unix can canonicalize a relative filename using its working directory.
+      auto info=doc(*core::encodeValue(*state.find("info")));
+      check(info.eraseValue("length").value_or(false),"Create a single-entry bundle");
+      put(info,"files","ld6:lengthi5e4:pathl2:sheee");
+      const auto rawInfo=info.serialize();
+      check(fs::remove(f.selected.state),"Retire the generated old identity");
+      f.selected.hash=*core::TorrentHash::parse(sha1(rawInfo));
+      f.selected.state=f.profile/"active"/(f.selected.hash.hex()+".dat");
+      put(state,"info",rawInfo);put(state,"encoding",b("UTF-8"));
+      original=nominal/"dash";
+    }else if(mode==1){
+      canonical=nominal.string()+'\n'+original.string();
+    }else if(mode==2){
+      auto row=doc(f.selected.row);
+      check(row.eraseValue("save_dir").value_or(false)&&row.eraseValue("save_file").value_or(false),
+          "Remove the explicit original path fields");
+      put(row,"path",b(nominal.string()));f.selected.row=row.serialize();
+    }else{
+      put(state,"azureus_private_properties","d22:simple_torrent_disablei0ee");
+    }
+    saveCompletedLowNoiseFixture(f,std::move(state),canonical);
+    write(original,"hello");
+    const auto inventory=read(f.profile/"downloads.config");
+    const auto saved=core::readLibrary(doc(inventory));
+    const auto refused=st::prepareMissingLowNoiseRemoval(f.lease,f.selected.hash);
+    check(saved&&saved->downloads.size()==1&&!st::observeMissingLowNoiseRemoval(f.lease,saved->downloads.front(),nullptr)
+        &&!refused&&refused.error().code==st::ErrorCode::Unsupported,
+        "A derived or alternate saved path cannot authorize automatic removal");
+    check(read(original)=="hello"&&read(f.profile/"downloads.config")==inventory
+        &&!st::hasPendingFileOperation(f.lease),"The original payload and row survive an unqualified path");
+  }
+}
+void missingLowNoiseRemovalPreservesAnActiveImportCandidate(){
+  Fixture f;
+  saveCompletedLowNoiseFixture(f,doc(f.selected.metadata));
+  check(fs::remove(f.selected.files.front()),"Missing original download for import guard");
+  const auto candidate=fs::path(f.selected.state.string()+".import");
+  write(candidate,"retained intake evidence");
+  const auto inventory=read(f.profile/"downloads.config");
+  const auto saved=core::readLibrary(doc(inventory));
+  check(saved&&saved->downloads.size()==1&&!st::observeMissingLowNoiseRemoval(f.lease,saved->downloads.front(),nullptr),
+      "A target import candidate prevents enrollment");
+  check(!st::prepareMissingLowNoiseRemoval(f.lease,f.selected.hash)&&fs::exists(f.selected.state)
+      &&read(candidate)=="retained intake evidence"&&read(f.profile/"downloads.config")==inventory
+      &&!st::hasPendingFileOperation(f.lease),"A target import candidate prevents preparation and remains intact");
+}
+void freshJournalRetirementRequiresAnExistingFile(){
+  Area area;
+  const auto path=area.root/"journal";
+  write(path,"accepted journal");
+  const auto source=st::fileop::inspect(path);
+  check(source&&fs::remove(path),"Lose the original journal before retirement");
+  st::fileop::erase(path,*source);
+  bool refused=false;
+  try { st::fileop::erase(path,*source,/*requirePresent=*/true); }
+  catch(const st::fileop::Failure& failure){refused=failure.error.code==st::ErrorCode::Conflict;}
+  check(refused,"Missing journal cannot certify durable retirement");
+}
+void exactPublicationRejectsAnIdenticalReplacement(){
+  Area area;
+  const auto path=area.root/"downloads.config";
+  constexpr std::size_t limit=1024;
+  const std::string bytes="d9:downloadslee";
+  const auto stamp=st::fileop::publish(path,{},bytes,limit);
+  const st::fileop::Raw published{bytes,stamp};
+  fs::rename(path,area.root/"retained-publication");
+  write(path,bytes);
+  bool refused=false;
+  try { st::fileop::check(path,published,limit); }
+  catch(const st::fileop::Failure& failure){refused=failure.error.code==st::ErrorCode::Conflict;}
+  check(refused&&read(path)==bytes,"Same-byte replacement cannot certify the original publication");
+}
+fs::path lowNoiseJournal,lowNoiseState;
+bool replaceLowNoiseJournal=false;
+void alterLowNoiseJournal(st::FileOperationStage stage){
+  if(stage!=st::FileOperationStage::JournalSynced){return;}
+  if(replaceLowNoiseJournal){
+    const auto content=read(lowNoiseJournal);
+    fs::rename(lowNoiseJournal,lowNoiseJournal.string()+".retained");
+    write(lowNoiseJournal,content);
+    check(::chmod(lowNoiseJournal.c_str(),0600)==0,"Replacement test journal is private");
+  }else{check(fs::remove(lowNoiseJournal),"Test deletes the journal publication");}
+}
+void replaceLowNoiseState(st::FileOperationStage stage){
+  if(stage!=st::FileOperationStage::JournalSynced){return;}
+  auto state=doc(read(lowNoiseState));
+  put(state,"concurrent fixture","i1e");
+  write(lowNoiseState,state.serialize());
+}
+void startArchiveRecoveryAfterRemovalInventory(st::FileOperationStage stage){
+  if(stage==st::FileOperationStage::InventoryPublished){
+    write(lowNoiseJournal.parent_path()/"BiglyBTC.archive-restore","de");
+  }
+}
+void lowNoiseDeletingAuthorityRequiresItsAcceptedSource(){
+  constexpr std::array recoveryMarkers{"BiglyBTC.category-delete.config",
+      "BiglyBTC.file-operation.BiglyBTC.fileop-saving",".BiglyBTC.linear-to-compact.saving",
+      "BiglyBTC.torrent-import.saving","BiglyBTC.archive-restore"};
+  constexpr int markerFirst=4, changedBefore=markerFirst+recoveryMarkers.size();
+  constexpr int archiveAfterInventory=changedBefore+1;
+  constexpr int importDuringNotification=archiveAfterInventory+1;
+  for(int mode=0;mode<=importDuringNotification;++mode){
+    const bool addsMarker=mode>=markerFirst&&mode<changedBefore;
+    Fixture f;
+    auto row=doc(f.selected.row);put(row,"state","i70e");put(row,"forceStart","i0e");
+    f.selected.row=row.serialize();f.inventory();
+    auto state=doc(read(f.selected.state));auto attrs=doc(*core::encodeValue(*state.find("attributes")));
+    put(attrs,"flags","i16e");put(attrs,"filedownloaded","d10:downloadedli5eee");put(attrs,"networks","l6:Publice");
+    put(state,"attributes",attrs.serialize());write(f.selected.state,state.serialize());
+    check(fs::remove(f.selected.files.front()),"Generated missing payload for journal ownership");
+    const auto inventory=read(f.profile/"downloads.config");
+    lowNoiseJournal=f.profile/"BiglyBTC.file-operation";
+    lowNoiseState=f.selected.state;
+    const auto stateImport=fs::path(f.selected.state.string()+".import");
+    auto prepared=take(st::prepareMissingLowNoiseRemoval(f.lease,f.selected.hash));
+    auto confirmed=take(st::confirmFileOperation(prepared,prepared.preview().approvalScopeDigest,false));
+    bool notificationCalled=false,authority=false,authorityAfter=false;
+    take(prepared.onMissingLowNoiseRemovalAccepted([&](const auto& operation){
+      notificationCalled=true;authority=operation.ownsMissingLowNoiseRemovalJournal(f.lease,f.selected.hash);
+      if(mode==3){replaceLowNoiseState(st::FileOperationStage::JournalSynced);}
+      if(addsMarker){write(f.profile/recoveryMarkers[mode-markerFirst],"de");}
+      if(mode==importDuringNotification){write(stateImport,"retained target import evidence");}
+      authorityAfter=operation.ownsMissingLowNoiseRemovalJournal(f.lease,f.selected.hash);
+    }));
+    replaceLowNoiseJournal=mode==1;
+    interruptAt=st::FileOperationStage::InventoryPublished;interruptArmed=mode==2;
+    void (*observer)(st::FileOperationStage)=nullptr;
+    if(mode<2){observer=alterLowNoiseJournal;}
+    if(mode==2){observer=interrupt;}
+    if(mode==changedBefore){observer=replaceLowNoiseState;}
+    if(mode==archiveAfterInventory){observer=startArchiveRecoveryAfterRemovalInventory;}
+    st::RemovalHistoryOutcome history;
+    const auto applied=st::applyFileOperation(f.lease,std::move(prepared),confirmed,observer,{},&history);
+    check(!applied&&fs::exists(f.selected.state),"Loss of ownership or interruption preserves active state");
+    check(!history.receipt,"An interrupted removal cannot issue a receipt");
+    check(!prepared.ownsMissingLowNoiseRemovalJournal(f.lease,f.selected.hash),"Deleting authority cannot outlive apply");
+    const bool entered=(mode>=2&&mode<changedBefore)||mode==archiveAfterInventory||mode==importDuringNotification;
+    check(notificationCalled==entered&&authority==entered,"Only the actual accepted source gives the callback authority");
+    check(authorityAfter==(mode==2||mode==archiveAfterInventory),"Change during notification immediately revokes the authority");
+    if(mode!=2&&mode!=archiveAfterInventory){check(read(f.profile/"downloads.config")==inventory,"Changed journal or callback inputs cannot publish inventory");}
+    if(mode==archiveAfterInventory){
+      check(read(f.profile/"downloads.config")!=inventory&&read(f.profile/"BiglyBTC.archive-restore")=="de",
+          "An archive marker published after inventory prevents remaining effects");
+    }
+    if(mode==importDuringNotification){check(read(stateImport)=="retained target import evidence","Preserve the new target import candidate");}
+    if(mode==3||mode==changedBefore){check(doc(read(f.selected.state)).find("concurrent fixture"),"Keep the replacement state for the same hash");}
+    if(addsMarker){check(read(f.profile/recoveryMarkers[mode-markerFirst])=="de","Keep the concurrent recovery marker");}
+    check(st::hasPendingFileOperation(f.lease)==(mode!=0),"The application preserves a foreign or interrupted journal");
+  }
+}
 void keepAndDelete(){
   {Fixture f;const auto bytes=read(f.selected.files[0]),archive=read(f.selected.archive);auto p=f.plan(st::FileOperationKind::RemoveKeepData);check(p.preview().presentFiles==1&&p.preview().presentBytes==5,"keep preview facts");auto confirmation=take(st::confirmFileOperation(p,p.preview().approvalScopeDigest,false));auto result=take(st::applyFileOperation(f.lease,std::move(p),confirmation));check(result.filesDeleted==0&&read(f.selected.files[0])==bytes&&read(f.selected.archive)==archive,"keep preserves bytes/archive");check(!fs::exists(f.selected.state)&&!st::hasPendingFileOperation(f.lease),"active state removed last and journal gone");auto inventory=doc(read(f.profile/"downloads.config"));check(inventory.find("downloads")->children.empty()&&inventory.find("opaque")->bytes=="raw","selected row removed unknown preserved");}
   {Fixture f(true);write(f.source/"bundle/foreign.txt","foreign");auto p=f.plan(st::FileOperationKind::RemoveDeleteData);check(p.preview().presentFiles==2,"delete plan exact leaf count");check(!st::confirmFileOperation(p,p.preview().approvalScopeDigest,false),"delete requires explicit confirmation");check(fs::exists(f.selected.files[0]),"rejection no mutation");auto c=take(st::confirmFileOperation(p,p.preview().approvalScopeDigest,true));auto r=take(st::applyFileOperation(f.lease,std::move(p),c));check(r.filesDeleted==2&&!fs::exists(f.selected.files[0])&&!fs::exists(f.selected.files[1])&&read(f.source/"bundle/foreign.txt")=="foreign"&&fs::exists(f.selected.archive),"delete touches only owned listed leaves");}
@@ -626,8 +988,18 @@ void realCopyBranch(){
 }
 extern "C" ssize_t __real_read(int,void*,std::size_t);
 extern "C" ssize_t __real___read_chk(int,void*,std::size_t,std::size_t);
-extern "C" ssize_t __wrap_read(int fd,void* data,std::size_t bytes){const auto count=__real_read(fd,data,bytes);countRead(fd,count);return count;}
-extern "C" ssize_t __wrap___read_chk(int fd,void* data,std::size_t bytes,std::size_t bound){const auto count=__real___read_chk(fd,data,bytes,bound);countRead(fd,count);return count;}
+extern "C" ssize_t __wrap_read(int fd,void* data,std::size_t bytes){
+  const auto count=__real_read(fd,data,bytes);countRead(fd,count);publishPendingControlDuringRead(fd,count);return count;
+}
+extern "C" ssize_t __wrap___read_chk(int fd,void* data,std::size_t bytes,std::size_t bound){
+  const auto count=__real___read_chk(fd,data,bytes,bound);countRead(fd,count);publishPendingControlDuringRead(fd,count);return count;
+}
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd){
+  const auto result=__real_fsync(fd);
+  if(result==0){restorePayloadOnJournalSync(fd);}
+  return result;
+}
 extern "C" int __real_linkat(int,const char*,int,const char*,int);
 extern "C" int __wrap_linkat(int a,const char* x,int b,const char* y,int flags){struct stat from{},to{};if(forceCopy&&std::string_view(x)=="file.bin"&&std::string_view(y)=="file.bin"&&::fstat(a,&from)==0&&::fstat(b,&to)==0&&from.st_dev==copyFromDev&&from.st_ino==copyFromIno&&to.st_dev==copyToDev&&to.st_ino==copyToIno){++copyHits;errno=EXDEV;return -1;}return __real_linkat(a,x,b,y,flags);}
 void canonicalLatin1MoveUsesActualDecodedLeaves() {
@@ -795,11 +1167,75 @@ void replaceRemovalJournal(st::FileOperationStage stage){
   if(stage!=st::FileOperationStage::JournalSynced){return;}
   const auto bytes=read(mutationPath);fs::rename(mutationPath,mutationPath.string()+".retained-test-prefix");write(mutationPath,bytes);check(::chmod(mutationPath.c_str(),0600)==0,"private replacement journal");
 }
+std::string replacementAfterInventoryPublication;
+void replaceSourceAfterRemovalInventoryPublication(st::FileOperationStage stage){
+  if(stage!=st::FileOperationStage::InventoryPublished){return;}
+  if(activeRemovalRead.empty()){write(mutationPath,replacementAfterInventoryPublication);}
+  else{publishControlOnActiveRead=true;}
+}
+void keepDataPreservesActiveStateWhenRemovalSourceChangesDuringPublication(){
+  enum class Change { Inventory, ControlAfterInventory, ControlWhileReadingState };
+  for(const auto change:{Change::Inventory,Change::ControlAfterInventory,Change::ControlWhileReadingState}){
+    Fixture f;
+    const bool restoredInventory=change==Change::Inventory;
+    mutationPath=restoredInventory?f.profile/"downloads.config":control(f,0,true);
+    replacementAfterInventoryPublication=restoredInventory?read(mutationPath)
+        :"d"+b("BiglyBTC.reorderedCompletion")+"d7:versioni1eee";
+    activeRemovalRead=change==Change::ControlWhileReadingState?f.selected.state:fs::path{};
+    controlDuringActiveRead=mutationPath;pendingControlDuringActiveRead=replacementAfterInventoryPublication;
+    const auto state=read(f.selected.state);
+    const auto backup=fs::path(f.selected.state.string()+".bak");
+    write(backup,state);
+    auto plan=f.plan(st::FileOperationKind::RemoveKeepData);
+    const auto confirmation=take(st::confirmFileOperation(plan,plan.preview().approvalScopeDigest,false));
+    st::RemovalHistoryOutcome history;
+    const auto result=st::applyFileOperation(f.lease,std::move(plan),confirmation,
+        replaceSourceAfterRemovalInventoryPublication,{},&history);
+    check(!publishControlOnActiveRead,"The state-read boundary ran");
+    check(!result&&result.error().code==st::ErrorCode::Conflict&&!history.receipt
+        &&st::keepDataRemovalNeedsReview(f.lease),"Changed inventory or storage control invalidates the removal prefix");
+    check(read(mutationPath)==replacementAfterInventoryPublication&&read(f.selected.state)==state&&read(backup)==state
+        &&read(f.selected.files.front())=="hello","The active state, backup and original payload remain available");
+  }
+}
 std::string compressedRemovalCache(std::string rows){
   const std::string emptyGzip("\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\x49\x05\x00\x8b\x29\x90\x7d\x02\x00\x00\x00",22);
   auto compressed=st::EncodedDocument::parse(emptyGzip);check(compressed&&compressed->compressed(),"original gzip cache fixture");
   check(compressed->replaceValue("state",std::move(rows)).has_value()&&compressed->replaceValue("opaque","3:raw").has_value(),"gzip owning rows");
   const auto saved=compressed->serialize();check(saved.has_value(),"gzip fixture serialization");return *saved;
+}
+void missingLowNoiseRemovalNeedsExplicitPublicAndSimpleCache(){
+  for(const std::string_view layout:{"", "i0e", "i1e", "1:1", "disabled"}){
+    Fixture f;
+    auto state=doc(f.selected.metadata);
+    put(state,"announce",b("http://tracker.i2p/announce"));
+    saveCompletedLowNoiseFixture(f,std::move(state));
+    check(fs::remove(f.selected.files.front()),"The generated completed payload is missing");
+    auto entry=doc("de");
+    put(entry,"hash",b(hashBytes(f.selected.hash)));
+    if(layout=="disabled"){
+      put(entry,"azpp","d22:simple_torrent_disablei0ee");
+    }else if(!layout.empty()){
+      put(entry,"simple",std::string(layout));
+    }else{
+      auto primary=doc(read(f.selected.state));
+      auto attrs=doc(*core::encodeValue(*primary.find("attributes")));
+      check(attrs.eraseValue("networks").value_or(false),"Remove the explicit saved networks");
+      put(primary,"attributes",attrs.serialize());
+      write(f.selected.state,primary.serialize());
+    }
+    write(f.profile/"active/cache.dat",compressedRemovalCache("l"+entry.serialize()+'e'));
+    const auto inventory=read(f.profile/"downloads.config");
+    const auto saved=core::readLibrary(doc(inventory));
+    check(saved&&saved->downloads.size()==1,"Read the generated saved row");
+    const auto expected=layout=="i1e";
+    const auto observed=st::observeMissingLowNoiseRemoval(f.lease,saved->downloads.front(),&entry.root());
+    const auto prepared=st::prepareMissingLowNoiseRemoval(f.lease,f.selected.hash);
+    check(observed.has_value()==expected&&prepared.has_value()==expected,
+        "Both automatic checks require an explicit Public route and a compatible cached layout");
+    check(read(f.profile/"downloads.config")==inventory&&fs::exists(f.selected.state)
+        &&!st::hasPendingFileOperation(f.lease),"Observation and preparation preserve the profile");
+  }
 }
 void keepDataOwnerBackupsAndRecoveryCandidates(){
   for(const bool gzip:{false,true}){
@@ -869,7 +1305,9 @@ void actualRemovalHistoryIsSingleUseAndSourceBound(){
     Fixture f;const auto active=removalHistoryFixture(f);auto plan=f.plan(st::FileOperationKind::RemoveKeepData);const auto confirmation=take(st::confirmFileOperation(plan,plan.preview().approvalScopeDigest,false));st::RemovalHistoryOutcome history;mutationPath=f.profile/"downloads.config";
     const auto removed=st::applyFileOperation(f.lease,std::move(plan),confirmation,changeRemovedPostimage,{},&history);check(removed&&history.warning&&!history.receipt&&!fs::exists(f.selected.state)&&!st::hasPendingFileOperation(f.lease)&&read(f.profile/"dlhistorya.config")==active,"postcommit external inventory replacement refuses witness without falsifying successful removal");
   }
-  for(const int mode:{0,1,2,3,4,5}){
+  constexpr std::array postRemovalMarkers{"BiglyBTC.category-delete.config",".BiglyBTC.linear-to-compact.saving",
+      "BiglyBTC.subscription-acquire.saving","BiglyBTC.archive-restore.saving"};
+  for(const int mode:{0,1,2,3,4,5,6,7,8,9}){
     Fixture f;const auto original=removalHistoryFixture(f),payload=read(f.selected.files[0]);
     if(mode==1){write(f.profile/"biglybt.config","d24:Download History Enabledi0ee");}
     if(mode==2){fs::remove(f.profile/"dlhistorya.config");fs::remove(f.profile/"dlhistoryd.config");}
@@ -879,6 +1317,10 @@ void actualRemovalHistoryIsSingleUseAndSourceBound(){
     if(mode==3){snapshot=take(store->reload());auto inventory=doc(read(f.profile/"downloads.config"));put(inventory,"opaque.external","i1e");write(f.profile/"downloads.config",inventory.serialize());}
     if(mode==4){auto changed=f.lease.sourceAccess(true);check(changed.has_value(),"actual unrelated source epoch");}
     if(mode==5){const auto current=take(store->reload());check(current.generation()!=snapshot.generation(),"actual store generation invalidates stale snapshot");}
+    if(mode>=6){
+      const auto marker=f.profile/postRemovalMarkers[mode-6];
+      write(marker,"de");
+    }
     const auto moved=store->remove(snapshot,std::move(*history.receipt));
     if(mode>=3){check(!moved&&read(f.profile/"dlhistorya.config")==original&&read(f.profile/"dlhistoryd.config")=="d6:opaque4:deade"&&!fs::exists(f.selected.state)&&read(f.selected.files[0])==payload,"foreign postimage/epoch/stale history refuses without undoing actual removal or editing history");continue;}
     check(moved.has_value(),"actual removal history consumption");
@@ -898,4 +1340,4 @@ void actualRemovalHistoryIsSingleUseAndSourceBound(){
 }
 
 
-int main(){try{actualRemovalHistoryIsSingleUseAndSourceBound();keepDataOwnerBackupsAndRecoveryCandidates();coldPerFileJournalKeepsRootAndAuthenticatesEachDestination();showAllFileOperationBindsOriginalRootAndRecoveryContext();interruptedUnsealedReplacementNeedsFreshReviewAndJournalCas();interruptedReplacementReviewRefusesChangedPreimages();explicitReplacementPreservesReviewedPriorInodeAndOriginalIntent();explicitReplacementColdRecoveryAndUnknownSources();trashDirectoryReplacementNeverFallsBackToDelete();perFileNonlinearMoveKeepsControlAndRetargetRefuses();individualFileMappingsAndRevert();individualFileMappingRecoveryAndRefusals();ownedTrashPublicationAndRecovery();manyPayloadDigestTraversal();canonicalLatin1MoveUsesActualDecodedLeaves();archiveControlsAndRecovery();digestReceiptsEndWithApply();payloadDigestWorkAndInterference();selectionPoliciesMoveAndRecover();selectionCollisionAndStaleSource();keepAndDelete();relocationRecoveryPreservesBothUntilPublication();relinkAndScope();protectionAndConflicts();realCopyBranch();nonlinearControlsAndRecovery();nonlinearBoundaryRefusals();authenticatedExternalLinks();legacyRootsAndDefaultStoreRecovery();pendingReorderedCompletionGuards();std::cout<<"ten generated file-operation families passed\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{missingLowNoiseRemovalUsesOriginalSavedFileProgress();missingLowNoiseRemovalStartupNeedsSettledSettings();missingLowNoiseRemovalChecksAgainAtDurableAcceptance();missingLowNoiseRemovalKeepsTheInitiallyObservedMapping();missingLowNoiseRemovalNeedsCurrentFilenameSettings();missingLowNoiseRemovalRequiresAnExplicitOriginalPath();missingLowNoiseRemovalPreservesAnActiveImportCandidate();missingLowNoiseRemovalNeedsExplicitPublicAndSimpleCache();lowNoiseDeletingAuthorityRequiresItsAcceptedSource();freshJournalRetirementRequiresAnExistingFile();exactPublicationRejectsAnIdenticalReplacement();actualRemovalHistoryIsSingleUseAndSourceBound();keepDataPreservesActiveStateWhenRemovalSourceChangesDuringPublication();keepDataOwnerBackupsAndRecoveryCandidates();coldPerFileJournalKeepsRootAndAuthenticatesEachDestination();showAllFileOperationBindsOriginalRootAndRecoveryContext();interruptedUnsealedReplacementNeedsFreshReviewAndJournalCas();interruptedReplacementReviewRefusesChangedPreimages();explicitReplacementPreservesReviewedPriorInodeAndOriginalIntent();explicitReplacementColdRecoveryAndUnknownSources();trashDirectoryReplacementNeverFallsBackToDelete();perFileNonlinearMoveKeepsControlAndRetargetRefuses();individualFileMappingsAndRevert();individualFileMappingRecoveryAndRefusals();ownedTrashPublicationAndRecovery();manyPayloadDigestTraversal();canonicalLatin1MoveUsesActualDecodedLeaves();archiveControlsAndRecovery();digestReceiptsEndWithApply();payloadDigestWorkAndInterference();selectionPoliciesMoveAndRecover();selectionCollisionAndStaleSource();keepAndDelete();relocationRecoveryPreservesBothUntilPublication();relinkAndScope();protectionAndConflicts();realCopyBranch();nonlinearControlsAndRecovery();nonlinearBoundaryRefusals();authenticatedExternalLinks();legacyRootsAndDefaultStoreRecovery();pendingReorderedCompletionGuards();std::cout<<"ten generated file-operation families passed\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
