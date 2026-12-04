@@ -1,4 +1,5 @@
 #include "original_torrent_identity.hpp"
+#include "biglybtc/state_cache.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
@@ -23,6 +24,21 @@ bool isPublicOriginalTorrentInfo(const core::Node& info) noexcept {
     seenPrivate=true;
   }
   return true;
+}
+bool matchesOriginalTorrentKeyPrefix(const OriginalTorrentIdentity& identity,
+    std::span<const std::byte> key) noexcept {
+  if(key.size()!=20&&key.size()!=32){return false;}
+  const auto matches=[key](const auto& hash){
+    return hash.size()>=20&&std::equal(key.begin(),key.begin()+20,hash.begin());
+  };
+  return matches(identity.originalKey.bytes())||(identity.full.v1&&matches(*identity.full.v1))
+      ||(identity.full.v2&&matches(*identity.full.v2));
+}
+bool stateCacheContainsOriginalIdentity(const core::StateCache& cache,
+    const OriginalTorrentIdentity& identity) noexcept {
+  return std::ranges::any_of(cache.torrents,[&](const auto& item){
+    return matchesOriginalTorrentKeyPrefix(identity,item.second.hash.bytes());
+  });
 }
 std::expected<OriginalTorrentIdentity,Error> selectOriginalTorrentIdentity(const core::Document& document,const ComputedOriginalInfoHashes& computed){return guarded([&]()->std::expected<OriginalTorrentIdentity,Error>{
   const auto subject=originalTorrentInfoSubject(document);if(!subject){return std::unexpected(subject.error());}require(*subject==computed.rawInfo,ErrorCode::Conflict,"Computed hashes are bound to different raw info bytes");const auto* info=one(document.root(),"info");require(!one(*info,"hash-override"),ErrorCode::Unsupported,"Metadata-pending hash override is not ordinary torrent identity");

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "session_bridge.hpp"
+#include "encoded_document.hpp"
+#include "magnet_intake.hpp"
 #include "torrent_intake.hpp"
 #include "subscription_metainfo_fetch.hpp"
+#include "saved_subscription_seed.hpp"
 #include "saved_web_route.hpp"
 #include "library_window.hpp"
 #include "library_commands.hpp"
@@ -9,6 +12,7 @@
 #include "torrent_state.hpp"
 #include "category_store.hpp"
 #include "subscription_rss_http_fixture.hpp"
+#include "subscription_versioned_metainfo_fixture.hpp"
 #include "biglybtc/library.hpp"
 #include "biglybtc/saved_download_history.hpp"
 #include "biglybtc/saved_download_tag_edits.hpp"
@@ -89,9 +93,9 @@ ui::SubscriptionCommand command(const QSignalSpy& catalogs,const QString& destin
 QString destination(f::Profile& area){const auto path=area.root.filePath("payload");w::require(QDir().mkpath(path),"Cannot create private save directory");return path;}
 struct ExistingFiles {core::TorrentHash hash;QString archivePath,statePath;QByteArray inventory,archive,state;};
 ExistingFiles existingStopped(f::Profile& area,const QString& save,int mode,storage::TorrentIntakeNetwork network=storage::TorrentIntakeNetwork::Public,
-    bool privateTorrent=false){
+    const QByteArray& metadata=metainfo()){
   auto held=storage::ProfileLease::acquire(area.path.toStdString());w::require(bool(held),"Cannot own actual existing-target fixture");
-  const auto input=area.root.filePath("existing-input.torrent");w::write(input,metainfo(privateTorrent?3:0));auto hash=storage::importTorrent(*held,input.toStdString(),save.toStdString(),true,nullptr,false,network);w::require(bool(hash),"Genuine prior stopped intake failed");
+  const auto input=area.root.filePath("existing-input.torrent");w::write(input,metadata);auto hash=storage::importTorrent(*held,input.toStdString(),save.toStdString(),true,nullptr,false,network);w::require(bool(hash),"Genuine prior stopped intake failed");
   const auto encoded=QByteArray(reinterpret_cast<const char*>(hash->bytes().data()),static_cast<qsizetype>(hash->bytes().size()));const auto upper=QString::fromLatin1(encoded.toHex().toUpper());const auto statePath=area.path+"/active/"+upper+".dat",archivePath=area.path+"/torrents/"+upper+".torrent";
   auto store=storage::TorrentStateStore::open(*held);w::require(bool(store),"Actual existing state store failed");auto state=store->loadAttributes(*held,*hash);if(!state){throw std::runtime_error("Actual existing attribute snapshot failed: code="+std::to_string(static_cast<int>(state.error().code))+" "+state.error().message);}const auto* attributes=state->document().find("attributes");auto encodedAttributes=core::encodeValue(*attributes);w::require(bool(encodedAttributes),"Actual existing attributes missing");auto attrs=core::Document::parse(*encodedAttributes);w::require(bool(attrs)&&bool(attrs->replaceValue("fixture_existing_unknown","li17e3:rawe")),"Cannot retain unknown existing state");
   if(mode==1){w::require(bool(attrs->replaceValue("Plugin.<internal>.azsubs.subs_info",f::dictionary({{"lc",f::integer(17)},{"s","l"+w::b("other12345")+w::b(area.shortId)+"e"},{"unknown",w::b("retained-map")}}).toStdString())),"Cannot seed actual existing membership");
@@ -296,14 +300,19 @@ private slots:
   QTest::addColumn<QString>("existingNetwork");
   QTest::addColumn<bool>("privateSession");
   QTest::addColumn<bool>("privateTorrent");
-  QTest::newRow("fresh")<<QString{}<<false<<false;
-  QTest::newRow("fresh-private-v1-on-i2p")<<QString{}<<false<<true;
-  QTest::newRow("existing-i2p")<<QString("I2P")<<false<<false;
-  QTest::newRow("existing-private-v1-on-i2p")<<QString("I2P")<<false<<true;
-  QTest::newRow("reject-existing-public")<<QString("Public")<<false<<false;
+  QTest::addColumn<int>("versioned");
+  QTest::newRow("fresh")<<QString{}<<false<<false<<-1;
+  QTest::newRow("fresh-private-v1-on-i2p")<<QString{}<<false<<true<<-1;
+  QTest::newRow("existing-i2p")<<QString("I2P")<<false<<false<<-1;
+  QTest::newRow("existing-private-v1-on-i2p")<<QString("I2P")<<false<<true<<-1;
+  for(std::size_t i=0;i<subscription_versioned_fixture::Torrents.size();++i){
+    const auto& fixture=subscription_versioned_fixture::Torrents.at(i);
+    QTest::newRow(qPrintable(QString("reject-")+fixture.name))<<QString{}<<false<<false<<int(i);
+  }
+  QTest::newRow("reject-existing-public")<<QString("Public")<<false<<false<<-1;
 #if BIGLYBTC_HOST_I2P_OWNER
-  QTest::newRow("active-private-owner")<<QString{}<<true<<false;
-  QTest::newRow("existing-private-v1-with-active-i2p-owner")<<QString("I2P")<<true<<true;
+  QTest::newRow("active-private-owner")<<QString{}<<true<<false<<-1;
+  QTest::newRow("existing-private-v1-with-active-i2p-owner")<<QString("I2P")<<true<<true<<-1;
 #endif
  }
  void subscriptionTagLookupUsesSavedUidAndMembership_data(){
@@ -508,8 +517,10 @@ private slots:
   QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
  }
  void stoppedI2pResultUsesSavedProxyAndNetwork(){
-  QFETCH(QString,existingNetwork);QFETCH(bool,privateSession);QFETCH(bool,privateTorrent);
-  w::Server proxy;proxy.body=metainfo(privateTorrent?3:0);
+  QFETCH(QString,existingNetwork);QFETCH(bool,privateSession);QFETCH(bool,privateTorrent);QFETCH(int,versioned);
+  w::Server proxy;
+  proxy.body=versioned<0?metainfo(privateTorrent?3:0)
+      :subscription_versioned_fixture::Torrents.at(static_cast<std::size_t>(versioned)).metadata;
   f::Profile area("http://feeds.i2p/subscription.xml",nullptr,false,{},true,privateTorrent);
   w::configureI2pProxy(area.path,proxy.serverPort());
   const auto url="http://files.i2p:"+std::to_string(proxy.serverPort())+"/owned.torrent";
@@ -518,9 +529,10 @@ private slots:
   std::optional<ExistingFiles> existing;
   if(!existingNetwork.isEmpty()){
     const auto network=existingNetwork=="I2P"?storage::TorrentIntakeNetwork::I2p:storage::TorrentIntakeNetwork::Public;
-    existing=existingStopped(area,save,0,network,privateTorrent);
+    existing=existingStopped(area,save,0,network,proxy.body);
   }
   const auto beforeResults=bytes(area.resultsPath),beforeConfig=bytes(area.path+"/subscriptions.config");
+  const auto initialInventory=bytes(area.path+"/downloads.config");
   QTcpServer router;
   unsigned routerConnections=0;
   std::optional<app::I2pServiceOptions> options;
@@ -587,10 +599,11 @@ private slots:
     QCOMPARE(bytes(area.path+"/downloads.config"),beforeInventory);
     QCOMPARE(bytes(existing->archivePath),existing->archive);
   }
-  if(existingNetwork=="Public"){
+  if(existingNetwork=="Public"||versioned>=0){
     QCOMPARE(last(packets)->state,ui::SubscriptionState::Rejected);
     QVERIFY(!last(packets)->committed);
-    QCOMPARE(bytes(existing->statePath),existing->state);
+    if(existing){QCOMPARE(bytes(existing->statePath),existing->state);}
+    else{QCOMPARE(bytes(area.path+"/downloads.config"),initialInventory);}
     QCOMPARE(bytes(area.resultsPath),beforeResults);
     QCOMPARE(bytes(area.path+"/subscriptions.config"),beforeConfig);
     absentIntent(area);
@@ -653,17 +666,241 @@ private slots:
   QVERIFY(library&&library->downloads.size()==1);
   QCOMPARE(QDir::fromNativeSeparators(QString::fromStdString(library->downloads.front().saveDirectory)),save);
  }
- void unsupportedMetainfoLeavesSourceAndInventoryUntouched_data(){QTest::addColumn<int>("mode");QTest::newRow("v2-only")<<1;QTest::newRow("hybrid-not-pure-v1")<<2;QTest::newRow("saved-hash-mismatch")<<3;}
+ void unsupportedMetainfoLeavesSourceAndInventoryUntouched_data(){QTest::addColumn<int>("mode");QTest::newRow("saved-hash-mismatch")<<3;}
  void unsupportedMetainfoLeavesSourceAndInventoryUntouched(){QFETCH(int,mode);w::Server server;server.body=metainfo(mode==3?0:mode);f::Profile area(server.url());prepare(area,server.url("/owned.torrent"),mode==3);const auto config=bytes(area.path+"/subscriptions.config"),results=bytes(area.resultsPath),inventory=bytes(area.path+"/downloads.config");const auto save=destination(area);std::atomic<int> made{0};app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made));ui::LibraryWindow window;wire(bridge,window);QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),closed(&bridge,&app::SessionBridge::sessionClosed);QVERIFY(bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);window.findChild<QAction*>("classic-subscriptions")->trigger();QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty()&&!packets.empty(),10000);QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),15000);QCOMPARE(last(packets)->state,ui::SubscriptionState::Rejected);QVERIFY(!last(packets)->committed);QCOMPARE(bytes(area.path+"/downloads.config"),inventory);QCOMPARE(bytes(area.path+"/subscriptions.config"),config);QCOMPARE(bytes(area.resultsPath),results);absentIntent(area);QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));}
  void previewAndDetachedReceiverDoNotAcquire_data(){QTest::addColumn<int>("mode");QTest::newRow("preview-zero-factory")<<0;QTest::newRow("genuine-owner-other-result")<<1;QTest::newRow("genuine-owner-detached-receiver")<<2;}
  void previewAndDetachedReceiverDoNotAcquire(){QFETCH(int,mode);const bool preview=mode==0;w::Server server;server.body=metainfo();f::Profile area(server.url());prepare(area,server.url("/owned.torrent"));if(mode==1){auto values=core::Document::parse(bytes(area.resultsPath).toStdString());w::require(bool(values),"Private results missing");const auto* rows=values->find("results");auto original=core::encodeValue(rows->children[0]);w::require(bool(original),"Private result missing");auto second=core::Document::parse(*original);w::require(bool(second)&&bool(second->replaceValue("key",w::b(QByteArray(10,'q')).toStdString()))&&bool(values->replaceValue("results","l"+*original+second->serialize()+"e")),"Cannot save a second genuine unread result");w::write(area.resultsPath,QByteArray::fromStdString(values->serialize()));}const auto config=bytes(area.path+"/subscriptions.config"),results=bytes(area.resultsPath),inventory=bytes(area.path+"/downloads.config");const auto save=destination(area);std::atomic<int> made{0};app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made,mode==1?1:2));ui::LibraryWindow window;wire(bridge,window,preview);QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),closed(&bridge,&app::SessionBridge::sessionClosed);QVERIFY(preview?bridge.open(area.path.toStdString(),0):bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);window.findChild<QAction*>("classic-subscriptions")->trigger();QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty()&&!packets.empty(),10000);QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),10000);QCOMPARE(last(packets)->state,ui::SubscriptionState::Rejected);QCOMPARE(made.load(),preview?0:1);QCOMPARE(server.connections,0);QCOMPARE(bytes(area.path+"/downloads.config"),inventory);QCOMPARE(bytes(area.path+"/subscriptions.config"),config);QCOMPARE(bytes(area.resultsPath),results);absentIntent(area);QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);QVERIFY(storage::ProfileLease::acquire(area.path.toStdString()));}
+ void versionedSubscriptionKeepsOriginalKey_data(){
+  QTest::addColumn<int>("kind");
+  QTest::addColumn<int>("existingKind");
+  QTest::addColumn<QString>("obstruction");
+  for(std::size_t i=0;i<subscription_versioned_fixture::Torrents.size();++i){
+    const auto& fixture=subscription_versioned_fixture::Torrents[i];
+    QTest::newRow(qPrintable(QString("fresh-")+fixture.name))<<int(i)<<-1<<QString{};
+    QTest::newRow(qPrintable(QString("existing-")+fixture.name))<<int(i)<<int(i)<<QString{};
+  }
+  QTest::newRow("hybrid-alternate-key-collision")<<2<<1<<QString{};
+  QTest::newRow("v2-full-cache-key")<<0<<-1<<QString("cache-full-v2");
+  QTest::newRow("hybrid-fresh-alternate-v1-cache-key")<<2<<-1<<QString("cache-v1");
+  QTest::newRow("hybrid-fresh-alternate-v2-cache-key")<<1<<-1<<QString("cache-full-v2");
+  QTest::newRow("hybrid-existing-alternate-v2-cache-key")<<1<<1<<QString("cache-full-v2");
+  QTest::newRow("hybrid-fresh-alternate-v1-pending")<<2<<-1<<QString("magnet-v1");
+  QTest::newRow("hybrid-fresh-alternate-v2-pending")<<1<<-1<<QString("magnet-full-v2");
+  QTest::newRow("hybrid-existing-alternate-v2-pending")<<1<<1<<QString("magnet-full-v2");
+  QTest::newRow("hybrid-disabled-i2p-magnet")<<2<<-1<<QString("magnet-disabled-v1");
+  QTest::newRow("hybrid-alternate-pause-prefix")<<1<<-1<<QString("pause-full-v2");
+  QTest::newRow("hybrid-v2-with-rss-sha1")<<2<<-1<<QString("rss-sha1");
+  QTest::newRow("hybrid-v2-with-wrong-rss-sha1")<<2<<-1<<QString("rss-sha1-mismatch");
+  QTest::newRow("pure-v2-prefix-is-not-rss-sha1")<<0<<-1<<QString("rss-pure-v2-prefix");
+  QTest::newRow("full-already-associated-hybrid")<<2<<2<<QString("rss-capacity-associated");
+  QTest::newRow("full-needs-new-hybrid-association")<<2<<-1<<QString("rss-capacity-new");
+  QTest::newRow("unrelated-maggot-request")<<2<<-1<<QString("magnet-maggot-other-v1");
+  QTest::newRow("matching-maggot-owner")<<2<<-1<<QString("magnet-maggot-matching-v1");
+ }
+ void versionedSubscriptionKeepsOriginalKey(){
+  QFETCH(int,kind);
+  QFETCH(int,existingKind);
+  QFETCH(QString,obstruction);
+  const bool existing=existingKind>=0;
+  const auto& fixture=subscription_versioned_fixture::Torrents.at(static_cast<std::size_t>(kind));
+  w::Server server;
+  server.body=fixture.metadata;
+  f::Profile area(server.url(),nullptr,false,{},false,true);
+  prepare(area,server.url("/owned.torrent"),false,true,"Public");
+  const auto save=destination(area);
+  std::optional<ExistingFiles> prior;
+  if(existing){
+    const auto& previous=subscription_versioned_fixture::Torrents.at(static_cast<std::size_t>(existingKind));
+    prior=existingStopped(area,save,0,storage::TorrentIntakeNetwork::Public,previous.metadata);
+    QCOMPARE(prior->hash.hex(),std::string(previous.key));
+  }
+  if(obstruction.startsWith("rss-")){
+    auto results=core::Document::parse(bytes(area.resultsPath).toStdString());
+    QVERIFY(results&&results->find("results"));
+    const auto& row=results->find("results")->children.front();
+    auto document=core::Document::parse(*core::encodeValue(row));
+    QVERIFY(document&&document->find("result_json"));
+    auto object=QJsonDocument::fromJson(QByteArray::fromStdString(std::string(document->find("result_json")->bytes))).object();
+    auto hash=QString("J73YSTWPEHX7UBFZAQWQKO7HL4JYQNNL");
+    if(obstruction.endsWith("-mismatch")){hash=QString(32,'A');}
+    if(kind==0){hash=QString("4LZBBGRVSUW57TSPMIGRP2LWIGPE27AJ");}
+    object["h"]=hash;
+    QVERIFY(document->replaceValue("result_json",w::b(QJsonDocument(object).toJson(QJsonDocument::Compact)).toStdString()));
+    QVERIFY(results->replaceValue("results","l"+document->serialize()+"e"));
+    w::write(area.resultsPath,QByteArray::fromStdString(results->serialize()));
+  }
+  const bool atCapacity=obstruction.startsWith("rss-capacity-");
+  const bool alreadyAssociated=obstruction=="rss-capacity-associated";
+  if(atCapacity){
+    const auto path=area.path+"/subscriptions.config";
+    auto config=core::Document::parse(bytes(path).toStdString());
+    QVERIFY(config&&config->find("subs"));
+    auto row=core::Document::parse(*core::encodeValue(config->find("subs")->children.front()));
+    QVERIFY(row);
+    QByteArray associations="l";
+    for(int n=0;n<256;++n){
+      QByteArray key(20,'q');key.front()=static_cast<char>(n);
+      if(n==0&&alreadyAssociated){key=QByteArray::fromHex(fixture.key);}
+      associations+=f::dictionary({{"h",w::b(key)},{"w",f::integer(123)}});
+    }
+    QVERIFY(row->replaceValue("assoc",(associations+'e').toStdString())&&config->replaceValue("subs","l"+row->serialize()+"e"));
+    w::write(path,QByteArray::fromStdString(config->serialize()));
+  }
+  QByteArray alternate;
+  if(!obstruction.isEmpty()&&!obstruction.startsWith("rss-")){
+    const auto document=core::Document::parse(fixture.metadata.toStdString());
+    QVERIFY(document);
+    auto info=storage::originalTorrentInfoSubject(*document);
+    QVERIFY(info);
+    const auto algorithm=obstruction.endsWith("-v1")?QCryptographicHash::Sha1:QCryptographicHash::Sha256;
+    alternate=QCryptographicHash::hash(QByteArrayView(info->data(),qsizetype(info->size())),algorithm);
+  }
+  const auto cachePath=area.path+"/active/cache.dat";
+  const bool cacheObstruction=obstruction.startsWith("cache-");
+  if(cacheObstruction){
+    QVERIFY(QDir().mkpath(area.path+"/active"));
+    const auto empty=QByteArray::fromHex("1f8b08000000000002ff4b4905008b29907d02000000");
+    auto cache=storage::EncodedDocument::parse(empty.toStdString());
+    QVERIFY(cache&&cache->compressed());
+    QVERIFY(cache->replaceValue("state",("ld4:hash"+w::b(alternate)+"ee").toStdString()));
+    auto encoded=cache->serialize();
+    QVERIFY(encoded);
+    w::write(cachePath,QByteArray::fromStdString(*encoded));
+  }
+  if(obstruction.startsWith("pause-")){
+    alternate.back()=static_cast<char>(alternate.back()^1);
+    const auto path=area.path+"/downloads.config";
+    auto inventory=core::Document::parse(bytes(path).toStdString());
+    QVERIFY(inventory&&inventory->replaceValue("pause_data",("l"+w::b(alternate)+"e").toStdString()));
+    w::write(path,QByteArray::fromStdString(inventory->serialize()));
+  }
+  const bool pendingMagnet=obstruction.startsWith("magnet-");
+  const bool maggot=obstruction.startsWith("magnet-maggot-");
+  const bool unrelatedMaggot=obstruction=="magnet-maggot-other-v1";
+  const bool dormantMagnet=maggot||obstruction.startsWith("magnet-disabled-");
+  if(unrelatedMaggot){alternate.back()=static_cast<char>(alternate.back()^1);}
+  const auto magnetUri=[&]{
+    const auto prefix=obstruction.endsWith("-v1")?QString("magnet:?xt=urn:btih:"):QString("magnet:?xt=urn:btmh:1220");
+    return prefix+QString::fromLatin1(alternate.toHex());
+  };
+  if(dormantMagnet){
+    auto lease=storage::ProfileLease::acquire(area.path.toStdString());
+    QVERIFY(lease);
+    const engine::NetworkPolicy policy;
+    auto parsed=engine::parseMagnetIntent((magnetUri()+"&net=I2P").toStdString(),save.toStdString(),true,policy,engine::MagnetNetwork::I2p);
+    QVERIFY(parsed&&engine::queuePendingMagnet(*lease,*parsed,policy,engine::MagnetNetwork::I2p));
+    auto config=storage::ConfigFile::load(*lease,"biglybt.config");
+    QVERIFY(config&&config->document().replaceValue("Plugin.Magnet URI Handler.MagnetPlugin.recover.magnets","i0e"));
+    if(maggot){
+      const auto* active=config->document().find("MagnetPlugin.active.magnets");
+      QVERIFY(active&&active->children.size()==2);
+      const auto key=QByteArray::fromStdString(std::string(active->children.front().bytes));
+      auto row=core::Document::parse(*core::encodeValue(active->children[1]));
+      QVERIFY(row&&row->find("args"));
+      auto args=QByteArray::fromStdString(std::string(row->find("args")->bytes));
+      args+="&maggot_sha1=fixture";
+      QVERIFY(row->replaceValue("args",w::b(args).toStdString()));
+      QVERIFY(config->document().replaceValue("MagnetPlugin.active.magnets","d"+w::b(key).toStdString()+row->serialize()+"e"));
+    }
+    QVERIFY(config->save(*lease));
+  }
+  const auto beforeInventory=bytes(area.path+"/downloads.config");
+  const auto beforeResults=bytes(area.resultsPath),beforeConfig=bytes(area.path+"/subscriptions.config");
+  std::atomic<int> made{0};
+  app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made));
+  QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),
+      catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),
+      packets(&bridge,&app::SessionBridge::subscriptionReady),notices(&bridge,&app::SessionBridge::messageReady),
+      closed(&bridge,&app::SessionBridge::sessionClosed),snapshots(&bridge,&app::SessionBridge::snapshotReady);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);
+  if(pendingMagnet&&!dormantMagnet){
+    QVERIFY(bridge.magnetImport(magnetUri(),save));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!snapshots.empty(),15000);
+  }
+  if(pendingMagnet){
+    const auto config=core::Document::parse(bytes(area.path+"/biglybt.config").toStdString());
+    QVERIFY(config&&config->find("MagnetPlugin.active.magnets"));
+    QCOMPARE(config->find("MagnetPlugin.active.magnets")->children.size(),std::size_t{2});
+  }
+  const auto beforeCache=cacheObstruction?bytes(cachePath):QByteArray{};
+  const auto pendingSettings=pendingMagnet?bytes(area.path+"/biglybt.config"):QByteArray{};
+  QVERIFY(bridge.subscriptionCatalog({sessions.front().front().toULongLong(),1,1}));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&catalogs.size()==1,10000);
+  QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));
+  QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),15000);
+  if((existing&&existingKind!=kind)||(!obstruction.isEmpty()&&obstruction!="rss-sha1"&&!alreadyAssociated&&!unrelatedMaggot)){
+    QCOMPARE(last(packets)->state,ui::SubscriptionState::Rejected);
+    QVERIFY(!last(packets)->committed);
+    QCOMPARE(bytes(area.path+"/downloads.config"),beforeInventory);
+    if(prior){
+      QCOMPARE(bytes(prior->archivePath),prior->archive);
+      QCOMPARE(bytes(prior->statePath),prior->state);
+    }
+    if(cacheObstruction){QCOMPARE(bytes(cachePath),beforeCache);}
+    if(pendingMagnet){QCOMPARE(bytes(area.path+"/biglybt.config"),pendingSettings);}
+    QVERIFY(!QFile::exists(area.path+"/dlhistorya.config"));
+    QCOMPARE(bytes(area.resultsPath),beforeResults);
+    QCOMPARE(bytes(area.path+"/subscriptions.config"),beforeConfig);
+    absentIntent(area);
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+    return;
+  }
+  QVERIFY2(last(packets)->state==ui::SubscriptionState::Ready,
+      qPrintable(terminalDiagnostic(packets,made.load(),server,notices)));
+  QCOMPARE(made.load(),1);
+  const auto inventory=bytes(area.path+"/downloads.config");
+  if(prior){QCOMPARE(inventory,prior->inventory);}
+  const auto saved=core::Document::parse(inventory.toStdString());
+  QVERIFY(saved);
+  const auto library=core::readLibrary(*saved);
+  QVERIFY(library&&library->downloads.size()==1&&library->downloads.front().hash);
+  const auto& row=library->downloads.front();
+  QCOMPARE(row.hash->hex(),std::string(fixture.key));
+  QCOMPARE(row.originalState,std::int64_t{70});
+  QCOMPARE(bytes(QString::fromStdString(row.torrentFile)),fixture.metadata);
+  const auto config=core::Document::parse(bytes(area.path+"/subscriptions.config").toStdString());
+  QVERIFY(config&&config->find("subs")&&config->find("subs")->children.size()==1);
+  const auto* associations=config->find("subs")->children.front().find("assoc");
+  QVERIFY(associations&&associations->children.size()==(alreadyAssociated?256U:1U));
+  const auto* associated=associations->children.front().find("h");
+  QVERIFY(associated);
+  QCOMPARE(QByteArray::fromStdString(std::string(associated->bytes)).toHex().toUpper(),QByteArray(fixture.key));
+  if(alreadyAssociated){QCOMPARE(associations->children.front().find("w")->integer,std::int64_t{123});}
+  if(unrelatedMaggot){
+    const auto beforePending=core::Document::parse(pendingSettings.toStdString());
+    const auto afterPending=core::Document::parse(bytes(area.path+"/biglybt.config").toStdString());
+    QVERIFY(beforePending&&afterPending&&beforePending->find("MagnetPlugin.active.magnets")
+        &&afterPending->find("MagnetPlugin.active.magnets"));
+    const auto afterMap=core::encodeValue(*afterPending->find("MagnetPlugin.active.magnets"));
+    const auto beforeMap=core::encodeValue(*beforePending->find("MagnetPlugin.active.magnets"));
+    QVERIFY(beforeMap&&afterMap);
+    QCOMPARE(*afterMap,*beforeMap);
+  }
+  QCOMPARE(QFile::exists(area.path+"/dlhistorya.config"),!existing);
+  absentIntent(area);
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);
+  auto lease=storage::ProfileLease::acquire(area.path.toStdString());
+  QVERIFY(lease);
+  const auto permit=lease->sourceAccess();
+  QVERIFY(permit);
+  const auto& subscription=config->find("subs")->children.front();
+  const auto* publication=subscription.find("hash");
+  QVERIFY(publication);
+  const auto records=s::savedSubscriptionAssociationPublications(*lease,*permit,publication->bytes,
+      s::SubscriptionSeedNetwork::Public,1000);
+  QVERIFY(records&&records->size()==1);
+  QCOMPARE(records->front().applicationKey,"subscription:assoc:"+std::string(fixture.key));
+ }
  void actualExistingStoppedTargetLinksWithoutImportOrNewHistory_data(){QTest::addColumn<int>("mode");QTest::newRow("new-association-new-download-sid")<<0;QTest::newRow("new-association-existing-download-sid")<<1;QTest::newRow("duplicate-sub-association-no-sid-repair")<<2;QTest::newRow("duplicate-sub-association-missing-counts-keeps-cache")<<3;QTest::newRow("private-v1-existing-member")<<4;QTest::newRow("private-v1-existing-legacy-association")<<5;}
  void actualExistingStoppedTargetLinksWithoutImportOrNewHistory(){
   QFETCH(int,mode);
   const bool privateTorrent=mode>=4;
   if(privateTorrent){mode=mode==4?0:2;}
   w::Server server;server.body=metainfo(privateTorrent?3:0);f::Profile area(server.url(),nullptr,false,{},false,privateTorrent);prepare(area,server.url("/owned.torrent"),false,true,mode==1?QByteArray("Public"):QByteArray{});const auto save=destination(area);
-  const auto existing=existingStopped(area,save,mode,storage::TorrentIntakeNetwork::Public,privateTorrent);const auto body=bytes(area.bodyPath);std::atomic<int> made{0};app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made));ui::LibraryWindow window;wire(bridge,window);QSignalSpy notices(&bridge,&app::SessionBridge::messageReady);QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),closed(&bridge,&app::SessionBridge::sessionClosed);
+  const auto existing=existingStopped(area,save,mode,storage::TorrentIntakeNetwork::Public,server.body);const auto body=bytes(area.bodyPath);std::atomic<int> made{0};app::SessionBridge bridge(nullptr,{},{},{},{},{},{},factory(area,made));ui::LibraryWindow window;wire(bridge,window);QSignalSpy notices(&bridge,&app::SessionBridge::messageReady);QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady),catalogs(&bridge,&app::SessionBridge::subscriptionCatalogReady),packets(&bridge,&app::SessionBridge::subscriptionReady),closed(&bridge,&app::SessionBridge::sessionClosed);
   QVERIFY(bridge.openNormal(area.path.toStdString()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&sessions.size()==1,15000);window.findChild<QAction*>("classic-subscriptions")->trigger();QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!catalogs.empty()&&!packets.empty(),10000);QVERIFY(bridge.subscriptionCommand(command(catalogs,save)));QTRY_VERIFY_WITH_TIMEOUT(terminal(packets),15000);QVERIFY2(last(packets)->state==ui::SubscriptionState::Ready,qPrintable(terminalDiagnostic(packets,made.load(),server,notices)));QVERIFY(last(packets)->committed);QVERIFY(last(packets)->message.startsWith("Already present; linked and marked read."));QCOMPARE(made.load(),1);QCOMPARE(server.requests.size(),qsizetype{1});QCOMPARE(bytes(area.path+"/downloads.config"),existing.inventory);QCOMPARE(bytes(existing.archivePath),existing.archive);QCOMPARE(bytes(area.bodyPath),body);QVERIFY(!QFile::exists(area.path+"/dlhistorya.config"));QVERIFY(QDir(save).entryList(QDir::AllEntries|QDir::NoDotAndDotDot).empty());
   auto state=storage::EncodedDocument::parse(bytes(existing.statePath).toStdString());QVERIFY(state);const auto* attrs=state->document().find("attributes");QVERIFY(attrs&&attrs->find("fixture_existing_unknown"));QCOMPARE(core::encodeValue(*attrs->find("fixture_existing_unknown")).value(),std::string("li17e3:rawe"));const auto* map=attrs->find("Plugin.<internal>.azsubs.subs_info");
   if(mode==1){const auto* flags=attrs->find("flags");QVERIFY(flags&&flags->type==core::Node::Type::Integer);QCOMPARE(flags->integer,std::int64_t{0x3000});}

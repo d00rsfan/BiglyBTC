@@ -41,7 +41,7 @@ struct AutomaticIntakeContext {
     auto config=read(root,"biglybt.config",MaximumMetadata);require(config.has_value(),ErrorCode::Unsupported,"Automatic acquisition needs actual primary settings");out.settings=std::move(*config);out.settingsBackup=read(root,"biglybt.config.bak",MaximumMetadata);
     const auto values=search::detail::readSubscriptionAutomaticPolicy(parse(out.settings.bytes,MaximumMetadata),pathToUtf8(out.profile));require(values.has_value(),ErrorCode::Unsupported,"Automatic saved policy or save location is unsupported");out.policy=*values;
     const auto saveRoot = pathFromUtf8(out.policy.defaultSaveDirectory);pathShape(saveRoot);out.defaultScope=automaticDirectoryStamp(saveRoot);
-    require(metadata.identity.selected==OriginalSelectedHash::V1&&metadata.identity.full.v1&&!metadata.identity.full.v2,ErrorCode::Unsupported,"Automatic intake needs actual pure v1");
+    require(metadata.hash.bytes().size()==20,ErrorCode::InvalidFormat,"Automatic intake needs the canonical 20-byte key");
     std::array<std::byte,20> hash{};std::copy(metadata.hash.bytes().begin(),metadata.hash.bytes().end(),hash.begin());
     auto initial=search::detail::subscriptionAutomaticGeometry(out.policy,metadata.layout.name,hash,metadata.layout.multifile,metadata.layout.bytes,filenameConversions,out.policy.addHashNames?search::detail::AutomaticDataLocationKind::Absent:search::detail::AutomaticDataLocationKind::Directory);
     require(initial.has_value(),ErrorCode::Unsupported,"Automatic saved geometry is unsupported");
@@ -72,7 +72,7 @@ struct AutomaticIntakeContext {
     const auto stamp=[&](std::string_view key)->std::optional<StateStamp>{const auto* node=value.find(key);require(node,ErrorCode::InvalidFormat,"Automatic scope witness missing");if(node->type==Node::Type::Integer){require(node->integer==0,ErrorCode::InvalidFormat,"Automatic missing scope malformed");return {};}return existingStampValue(*node);};
     auto rootScope=stamp("defaultScope");require(rootScope&&rootScope->directory&&rootScope->owned,ErrorCode::InvalidFormat,"Automatic save root scope malformed");out.defaultScope=*rootScope;out.copyParentScope=stamp("copyParentScope");out.probeBefore=stamp("probeBefore");
     if(out.copyParentScope){require(out.copyParentScope->directory&&out.copyParentScope->owned,ErrorCode::InvalidFormat,"Automatic torrent parent scope malformed");}
-    require(metadata.identity.selected==OriginalSelectedHash::V1&&metadata.identity.full.v1&&!metadata.identity.full.v2,ErrorCode::Unsupported,"Automatic recovery requires full pure v1 metadata");
+    require(metadata.hash.bytes().size()==20,ErrorCode::InvalidFormat,"Automatic recovery needs the canonical 20-byte key");
     std::array<std::byte,20> hash{};std::copy(metadata.hash.bytes().begin(),metadata.hash.bytes().end(),hash.begin());
     auto initial=search::detail::subscriptionAutomaticGeometry(out.policy,metadata.layout.name,hash,metadata.layout.multifile,metadata.layout.bytes,filenameConversions,out.policy.addHashNames?search::detail::AutomaticDataLocationKind::Absent:search::detail::AutomaticDataLocationKind::Directory);require(initial.has_value(),ErrorCode::InvalidFormat,"Automatic frozen geometry malformed");
     out.probePath=out.policy.addHashNames?pathFromUtf8(metadata.layout.multifile?initial->destinationDirectory:initial->dataLocation):pathFromUtf8(out.policy.defaultSaveDirectory);

@@ -4,6 +4,8 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <span>
+namespace biglybtc::core { struct StateCache; }
 namespace biglybtc::storage {
 struct OriginalFullInfoHashes {
   std::optional<std::array<std::byte,20>> v1;
@@ -20,6 +22,9 @@ struct OriginalTorrentIdentity {
   OriginalSelectedHash selected;
   OriginalFullInfoHashes full;
 };
+// A 20-byte or full v2 key can reserve the same original state namespace.
+bool matchesOriginalTorrentKeyPrefix(const OriginalTorrentIdentity&,std::span<const std::byte>) noexcept;
+bool stateCacheContainsOriginalIdentity(const core::StateCache&,const OriginalTorrentIdentity&) noexcept;
 // Borrowed original Document segment. Rejects replaced/rewritten info nodes.
 std::expected<std::string_view,Error> originalTorrentInfoSubject(const core::Document&);
 // Only a pristine, unambiguous absent or zero private flag permits discovery.

@@ -3,6 +3,7 @@
 #include "subscription_acquisition.hpp"
 #include "subscription_association_values.hpp"
 #include "existing_subscription_target.hpp"
+#include "magnet_intake.hpp"
 #include "category_store.hpp"
 #include "manual_tag_store.hpp"
 #include "subscription_values.hpp"
@@ -271,6 +272,7 @@ struct SavedSubscriptionAcquisition::Impl {
   }
   void persisted(storage::ProfileLease& caller){const auto next=encodeIntent(*intent);{auto access=take(caller.sourceAccess(true));require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested acquisition source write");publishIntent(caller.directoryHandle(),ownerBytes,*intent);}ownerBytes=next;}
   const core::TorrentHash& target()const {return plan?plan->images().hash:existing->images().hash;}
+  const storage::OriginalTorrentIdentity& targetIdentity()const {return plan?plan->images().identity:existing->images().identity;}
   bool localAssociation()const {return plan?plan->images().localAssociation:existing->images().localAssociation;}
   std::optional<ResolvedSubscriptionTag> validateValues(const core::Node& frozen)const {
     require((plan||existing)&&intent,storage::ErrorCode::Conflict,"Acquisition plan is absent");
@@ -349,7 +351,7 @@ struct SavedSubscriptionAcquisition::Impl {
           plan->images().hash,*intent->when,localAssociation());persisted(caller);
     }
     {
-      auto access=take(caller.sourceAccess(true));require(access.observationsAllowed(),storage::ErrorCode::Conflict,"Nested acquisition source publication");if(runtimeTargetCheck){take(runtimeTargetCheck(plan->images().hash));}
+      auto access=take(caller.sourceAccess(true));require(access.observationsAllowed(),storage::ErrorCode::Conflict,"Nested acquisition source publication");if(runtimeTargetCheck){take(runtimeTargetCheck(targetIdentity()));}
       const auto progress=logicalProgress(caller.directoryHandle(),child.get(),name,beforeConfig,configBackup,beforeResults,resultsBackup,intent->values,intent->stopped,intent->done);
       const auto persistHere=[&]{publishIntent(caller.directoryHandle(),ownerBytes,*intent);ownerBytes=encodeIntent(*intent);};
       const auto revoked=[&]{return stopped->stop_requested()||!staticBindings(caller.directoryHandle(),child.get(),frozen.root());};
@@ -428,10 +430,10 @@ struct SavedSubscriptionAcquisition::Impl {
           "Association membership changed");persisted(caller);
     }
     {
-      auto access=take(caller.sourceAccess(true));require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested V2 acquisition write");if(runtimeTargetCheck&&!publishingTag){take(runtimeTargetCheck(target()));}storageCurrent(caller);
+      auto access=take(caller.sourceAccess(true));require(validSourceBoundary(access),storage::ErrorCode::Conflict,"Nested V2 acquisition write");if(runtimeTargetCheck&&!publishingTag){take(runtimeTargetCheck(targetIdentity()));}storageCurrent(caller);
       const auto progress=logicalCallbackProgress(caller.directoryHandle(),child.get(),active.get(),name,stateName,configBefore,configBackup,resultsBefore,resultsBackup,stateBase,prepared,associated,backup,*intent->values,oldTarget,intent->stopped,intent->done,inventoryChange);
       const auto persistHere=[&]{publishIntent(caller.directoryHandle(),ownerBytes,*intent);ownerBytes=encodeIntent(*intent);};
-      const auto revoked=[&]{if(runtimeTargetCheck){take(runtimeTargetCheck(target()));}return stopped->stop_requested()||!sourceCurrent||!staticBindings(caller.directoryHandle(),child.get(),frozen.root());};
+      const auto revoked=[&]{if(runtimeTargetCheck){take(runtimeTargetCheck(targetIdentity()));}return stopped->stop_requested()||!sourceCurrent||!staticBindings(caller.directoryHandle(),child.get(),frozen.root());};
       const auto artifactCurrent=[&]{if(automaticMode(intent->mode)){require(plan?take(plan->automaticArtifactPresent(caller,ownerBytes)):take(existing->automaticArtifactPresent(caller,session,ownerBytes)),storage::ErrorCode::Conflict,"Automatic named artifact changed before durable completion");}};
       const auto publishAdmission=[&](bool forward,DownloadStateObserver observer=nullptr){
         if(plan){take(plan->publishAdmissionState(caller,ownerBytes,forward,observer));}
@@ -510,7 +512,7 @@ struct SavedSubscriptionAcquisition::Impl {
         storage::ErrorCode::Conflict,"Subscription tag has no resolved owner");
     // A private source refresh holds its own controller lock. Check the target
     // before entering it, and limit its callback to the profile and sealed owner.
-    if(runtimeTargetCheck){take(runtimeTargetCheck(target()));}
+    if(runtimeTargetCheck){take(runtimeTargetCheck(targetIdentity()));}
     const TagWrite write=[&]()->std::expected<void,storage::Error>{try{
       (void)settle(caller,true,true);
       return {};
@@ -598,8 +600,12 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   auto context = take(storage::readOriginalFilenameContext(caller));
   auto metadata = take(storage::inspectTorrentIntake(path / "metadata.torrent", impl_->stopped->get_token(),
       context.conversions, context.decoderShowAll));
-  const auto expected=impl_->source->description().result.expectedV1Hash;if(expected){require(metadata.hash().bytes().size()==expected->size()&&std::equal(expected->begin(),expected->end(),metadata.hash().bytes().begin()),storage::ErrorCode::Conflict,"Fetched metainfo does not match the saved result hash");}
-  take(impl_->runtimeTargetCheck(metadata.hash()));
+  if(const auto& expected=impl_->source->description().result.expectedV1Hash){
+    const auto& identity=metadata.identity();
+    require(identity.full.v1&&*identity.full.v1==*expected,
+        storage::ErrorCode::Conflict,"Fetched metainfo does not match the saved result hash");
+  }
+  take(impl_->runtimeTargetCheck(metadata.identity()));
   auto frozen=impl_->source->freezeAcquisitionSource(caller,session,impl_->tagManagerEnabled);
   if(!frozen&&frozen.error()==search::SavedRssSourceError::Unsupported){
     throw AcquisitionFailure{{storage::ErrorCode::Unsupported,"This subscription tag type is unsupported"}};
@@ -659,6 +665,7 @@ bool SavedSubscriptionAcquisition::requiresTagPublication()const noexcept{return
 bool SavedSubscriptionAcquisition::tagPublicationPending()const noexcept{return impl_->tagPublication==Impl::TagPublication::Pending;}
 const SavedSubscriptionAcquisition::Outcome& SavedSubscriptionAcquisition::outcome()const noexcept{return impl_->result;}
 const core::TorrentHash& SavedSubscriptionAcquisition::intakeHash()const noexcept{return *impl_->hash;}
+const storage::OriginalTorrentIdentity& SavedSubscriptionAcquisition::intakeIdentity()const noexcept{return impl_->targetIdentity();}
 std::expected<void,storage::Error> SavedSubscriptionAcquisition::verifySourceBeforeIntake(
     const storage::ProfileLease& caller,std::uint64_t session)const{try{
   impl_->guard(caller,session);
@@ -670,17 +677,17 @@ std::expected<void,storage::Error> SavedSubscriptionAcquisition::verifySourceBef
 catch(const std::bad_alloc&){return std::unexpected(storage::Error{storage::ErrorCode::Io,"Acquisition source observation failed"});}}
 std::expected<void,storage::Error> SavedSubscriptionAcquisition::saveIntake(storage::ProfileLease& caller,std::uint64_t session,storage::IntakeHistoryOutcome* history,bool withOwnerBarrier){try{
   impl_->guard(caller,session);require(impl_->ready&&(impl_->plan||impl_->existing)&&impl_->source&&impl_->metadata&&!impl_->intent,storage::ErrorCode::Conflict,"Acquisition is not ready for stopped intake");require(!impl_->stopped->stop_requested(),storage::ErrorCode::Cancelled,"Acquisition cancelled before intake");
-  take(impl_->runtimeTargetCheck(*impl_->hash));
+  take(impl_->runtimeTargetCheck(impl_->targetIdentity()));
   if(!withOwnerBarrier){take(verifySourceBeforeIntake(caller,session));}
   const QScopedValueRollback boundary(impl_->withinOwnerBarrier,withOwnerBarrier);
   Intent intent;intent.source=impl_->preparedSource;intent.selection=selectedBytes(impl_->selected);intent.mode=impl_->automatic?(impl_->plan?IntentMode::AutomaticFresh:IntentMode::AutomaticExisting):(impl_->plan?IntentMode::Fresh:IntentMode::Existing);intent.plan=impl_->plan?impl_->plan->frozenJournal():impl_->existing->frozenRecipe();intent.destination=platform::pathToUtf8(impl_->destination);intent.ownerSession=std::to_string(session);const auto key=impl_->target().bytes();intent.targetHash.assign(reinterpret_cast<const char*>(key.data()),key.size());intent.filenameConversions=impl_->metadata->filenameConversions();intent.decoderShowAll=impl_->metadata->decoderShowAll();intent.newAssociation=impl_->newAssociation;intent.stateBaseSha256=digest(impl_->plan?impl_->plan->images().afterState:impl_->existing->images().state);intent.nonce=std::to_string(QRandomGenerator::system()->generate64());intent.tempDirectory=impl_->tempDirectory;intent.tempScope=impl_->tempScope;intent.tempHash=impl_->tempHash;impl_->intent=std::move(intent);
   {auto frozen=document(impl_->intent->source);impl_->validateValues(frozen.root());}
   // The owner marker is published only here, inside Host::publishTarget.
   if(impl_->existing){
-    auto frozen=document(impl_->intent->source);auto child=sourceDirectory(caller,frozen.root());auto access=take(caller.sourceAccess(true));require(impl_->validSourceBoundary(access)&&staticBindings(caller.directoryHandle(),child.get(),frozen.root()),storage::ErrorCode::Conflict,"Source changed at existing target publication");take(impl_->runtimeTargetCheck(*impl_->hash));take(impl_->existing->current(caller,session));require(contents(readFile(caller.directoryHandle(),"subscriptions.config"))==optionalField(frozen.root(),"configuration")&&contents(readFile(child.get(),resultsName(impl_->selected)))==optionalField(frozen.root(),"results"),storage::ErrorCode::Conflict,"Existing result changed before effects");publishIntent(caller.directoryHandle(),{},*impl_->intent);impl_->ownerBytes=encodeIntent(*impl_->intent);impl_->result.needsReview=true;take(impl_->existing->publishPreparedState(caller,session,impl_->ownerBytes));crashCheckpoint("ExistingCachePublished");return {};
+    auto frozen=document(impl_->intent->source);auto child=sourceDirectory(caller,frozen.root());auto access=take(caller.sourceAccess(true));require(impl_->validSourceBoundary(access)&&staticBindings(caller.directoryHandle(),child.get(),frozen.root()),storage::ErrorCode::Conflict,"Source changed at existing target publication");take(impl_->runtimeTargetCheck(impl_->targetIdentity()));take(impl_->existing->current(caller,session));require(contents(readFile(caller.directoryHandle(),"subscriptions.config"))==optionalField(frozen.root(),"configuration")&&contents(readFile(child.get(),resultsName(impl_->selected)))==optionalField(frozen.root(),"results"),storage::ErrorCode::Conflict,"Existing result changed before effects");publishIntent(caller.directoryHandle(),{},*impl_->intent);impl_->ownerBytes=encodeIntent(*impl_->intent);impl_->result.needsReview=true;take(impl_->existing->publishPreparedState(caller,session,impl_->ownerBytes));crashCheckpoint("ExistingCachePublished");return {};
   }
   std::expected<core::TorrentHash,storage::Error> committed=std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Stopped intake has not committed"});
-  {auto frozen=document(impl_->intent->source);auto child=sourceDirectory(caller,frozen.root());auto access=take(caller.sourceAccess(true));require(impl_->validSourceBoundary(access)&&staticBindings(caller.directoryHandle(),child.get(),frozen.root()),storage::ErrorCode::Conflict,"Source changed at stopped intake publication");require(contents(readFile(caller.directoryHandle(),"subscriptions.config"))==optionalField(frozen.root(),"configuration")&&contents(readFile(child.get(),resultsName(impl_->selected)))==optionalField(frozen.root(),"results"),storage::ErrorCode::Conflict,"Acquisition result changed before intake");take(impl_->runtimeTargetCheck(*impl_->hash));publishIntent(caller.directoryHandle(),{},*impl_->intent);impl_->ownerBytes=encodeIntent(*impl_->intent);impl_->result.needsReview=true;
+  {auto frozen=document(impl_->intent->source);auto child=sourceDirectory(caller,frozen.root());auto access=take(caller.sourceAccess(true));require(impl_->validSourceBoundary(access)&&staticBindings(caller.directoryHandle(),child.get(),frozen.root()),storage::ErrorCode::Conflict,"Source changed at stopped intake publication");require(contents(readFile(caller.directoryHandle(),"subscriptions.config"))==optionalField(frozen.root(),"configuration")&&contents(readFile(child.get(),resultsName(impl_->selected)))==optionalField(frozen.root(),"results"),storage::ErrorCode::Conflict,"Acquisition result changed before intake");take(impl_->runtimeTargetCheck(impl_->targetIdentity()));publishIntent(caller.directoryHandle(),{},*impl_->intent);impl_->ownerBytes=encodeIntent(*impl_->intent);impl_->result.needsReview=true;
     // No observer/network/parser/UI runs under this gate. The private raw-FD
     // publisher consumes exactly the storage-built plan frozen above.
     crashCheckpoint("BeforeIntake");
@@ -699,7 +706,7 @@ std::expected<void,storage::Error> SavedSubscriptionAcquisition::saveIntake(stor
 std::expected<SavedSubscriptionAcquisition::Outcome,storage::Error> SavedSubscriptionAcquisition::finishSubscription(
     storage::ProfileLease& caller,std::uint64_t session,bool withOwnerBarrier){try{
   impl_->guard(caller,session);
-  take(impl_->runtimeTargetCheck(*impl_->hash));
+  take(impl_->runtimeTargetCheck(impl_->targetIdentity()));
   require(impl_->intent.has_value(),storage::ErrorCode::Conflict,"Acquisition intake has no owned intent");
   const QScopedValueRollback boundary(impl_->withinOwnerBarrier,withOwnerBarrier);
   // Publication under the barrier rechecks the frozen source through raw file witnesses
@@ -750,11 +757,17 @@ std::expected<std::optional<SavedSubscriptionAcquisition::Outcome>,storage::Erro
   std::optional<Intent> previous;if(primary.present){previous=parseIntent(primary.bytes);}auto intent=saving.present?parseIntent(saving.bytes):*previous;if(previous&&saving.present){require(extends(*previous,intent),storage::ErrorCode::Conflict,"Acquisition saving is not a monotone owned state");}
   auto value=std::make_unique<Impl>();value->profile=profile;value->runtimeTargetCheck=runtimeTargetCheck;value->selected=selectedFrom(intent.selection);value->intent=std::move(intent);value->ownerBytes=encodeIntent(*value->intent);
   value->automatic=automaticMode(value->intent->mode);value->result.automatic=value->automatic;
+  const auto checkTarget=[&](const storage::OriginalTorrentIdentity& identity){
+    if(runtimeTargetCheck){take(runtimeTargetCheck(identity));return;}
+    require(!take(engine::hasSavedPendingMagnetIdentity(caller,identity)),storage::ErrorCode::Conflict,
+        "The subscription recovery target has a saved pending magnet");
+  };
   if(existingMode(value->intent->mode)){
-    value->session=attemptSession(*value->intent);const auto hash=intentTarget(*value->intent);if(runtimeTargetCheck){take(runtimeTargetCheck(hash));}
+    value->session=attemptSession(*value->intent);const auto hash=intentTarget(*value->intent);
     const auto archive=profile/"torrents"/(hash.hex()+".torrent");auto metadata=take(storage::inspectTorrentIntake(archive,{},value->intent->filenameConversions,value->intent->decoderShowAll));
+    checkTarget(metadata.identity());
     value->existing.emplace(take(storage::ExistingStoppedSubscriptionTarget::restore(caller,metadata,platform::pathFromUtf8(value->intent->destination),value->session,value->intent->plan,value->ownerBytes)));value->metadata.emplace(std::move(metadata));
-  }else{value->plan.emplace(take(storage::PreparedStoppedSubscriptionIntake::restore(caller,value->intent->plan)));if(runtimeTargetCheck){take(runtimeTargetCheck(value->plan->images().hash));}}
+  }else{value->plan.emplace(take(storage::PreparedStoppedSubscriptionIntake::restore(caller,value->intent->plan)));checkTarget(value->targetIdentity());}
   auto frozen=document(value->intent->source);value->validateValues(frozen.root());auto child=sourceDirectory(caller,frozen.root());(void)child;
   if (saving.present) {
     auto access = take(caller.sourceAccess(true));

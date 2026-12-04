@@ -115,7 +115,7 @@ bool SessionBridge::subscriptionCommand(ui::SubscriptionCommand command){
             command.receiver->get_token(),host_->privateOnly(),host_->mixedCapable(),
             host_->tagManagerAtOpen?std::optional{host_->tagManagerAtOpen->enabled()}:std::nullopt,
             std::move(factory),
-            [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash,true);});
+            [owner=host_.get()](const storage::OriginalTorrentIdentity& identity){return owner->subscriptionTargetAvailable(identity,true);});
         if(!opened){packet->message=text(opened.error().message);}else{
           host_->subscriptionAcquisition=std::move(*opened);host_->acquisitionCommand=command;host_->acquisitionCommitted=receipt;
           packet->state=ui::SubscriptionState::Started;packet->message=tr("Fetching torrent metadata…");
@@ -233,7 +233,7 @@ void SessionBridge::pollAutomaticSubscriptionQueue(){
           selected,host_->automaticReceiver->get_token(),host_->privateOnly(),host_->mixedCapable(),
           host_->tagManagerAtOpen?std::optional{host_->tagManagerAtOpen->enabled()}:std::nullopt,
           std::move(factory),
-          [owner=host_.get()](const core::TorrentHash& hash){return owner->subscriptionTargetAvailable(hash,true);});
+          [owner=host_.get()](const storage::OriginalTorrentIdentity& identity){return owner->subscriptionTargetAvailable(identity,true);});
   if(!opened){host_->automaticCandidateKeys.erase(selected.subscription.shortId+selected.resultKey);host_->automaticCandidate.reset();automaticSubscriptionCancellation_.store({});host_->automaticReceiver.reset();automaticSubscriptionNotice(tr("Automatic subscription addition refused; the result stays unread. ")+text(opened.error().message));return;}
   host_->subscriptionAcquisition=std::move(*opened);automaticSubscriptionNotice(tr("Fetching an unread automatic subscription result…"));
 }
@@ -280,7 +280,7 @@ std::expected<bool,storage::Error> SessionBridge::recoverTorrentIntakeAfterSubsc
   std::error_code ec;const auto canonical=std::filesystem::canonical(owner.profile,ec);
   if(ec){return std::unexpected(storage::Error{storage::ErrorCode::UnsafePath,"Subscription profile directory changed"});}
   const auto recovered=SavedSubscriptionAcquisition::recover(owner.lease,canonical,
-      [&owner](const core::TorrentHash& hash){return owner.subscriptionTargetAvailable(hash);},
+      [&owner](const storage::OriginalTorrentIdentity& identity){return owner.subscriptionTargetAvailable(identity);},
       [&owner](const auto& write){return owner.publishSubscriptionTag(write);});
   if(!recovered){return std::unexpected(recovered.error());}
   if(*recovered){
@@ -431,7 +431,7 @@ void SessionBridge::pollSubscriptionAcquisition(){
         return result;
       };
       if(withOwnerBarrier){
-        take(host_->subscriptionTargetAvailable(hash,true));
+        take(host_->subscriptionTargetAvailable(host_->subscriptionAcquisition->intakeIdentity(),true));
         take(host_->subscriptionAcquisition->verifySourceBeforeIntake(host_->lease,host_->columnLayoutSession));
       }
       const auto imported=host_->publishTarget(hash,[&]{

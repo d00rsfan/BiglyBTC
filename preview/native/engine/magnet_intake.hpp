@@ -17,6 +17,7 @@
 
 namespace biglybtc::storage {struct IntakeHistoryOutcome;}
 
+namespace biglybtc::storage { struct OriginalTorrentIdentity; }
 namespace biglybtc::engine {
 
 // Context PublicAndI2p is a capability ceiling, with missing net still Public.
@@ -40,6 +41,9 @@ struct PendingMagnet {
   // Owned raw original row for stale-intent detection. Empty before queue.
   std::string sourceEntry;
 };
+bool magnetMatchesOriginalTorrentIdentity(const PendingMagnet&,const storage::OriginalTorrentIdentity&) noexcept;
+std::expected<bool,storage::Error> hasSavedPendingMagnetIdentity(
+    const storage::ProfileLease&,const storage::OriginalTorrentIdentity&);
 
 std::expected<PendingMagnet, storage::Error> parseMagnetIntent(std::string_view uri,
     const std::filesystem::path& destination, bool stopped, const NetworkPolicy&, MagnetNetwork context=MagnetNetwork::Public);

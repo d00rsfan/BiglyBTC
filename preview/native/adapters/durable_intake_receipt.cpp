@@ -30,7 +30,7 @@ DurableIntakeReceipt::DurableIntakeReceipt(std::unique_ptr<Data> data):data_(std
 DurableIntakeReceipt::DurableIntakeReceipt(DurableIntakeReceipt&&)noexcept=default;
 DurableIntakeReceipt& DurableIntakeReceipt::operator=(DurableIntakeReceipt&&)noexcept=default;
 DurableIntakeReceipt::~DurableIntakeReceipt()=default;
-std::expected<DurableIntakeReceipt,Error> DurableIntakeReceipt::issue(const ProfileLease& lease,const core::TorrentHash& hash,std::string_view acceptedInventory,std::string_view acceptedState,std::string_view acceptedArchive,bool cachedSwarmTags){try{
+std::expected<DurableIntakeReceipt,Error> DurableIntakeReceipt::issue(const ProfileLease& lease,const core::TorrentHash& hash,std::string_view acceptedInventory,std::string_view acceptedState,std::string_view acceptedArchive,bool cachedSwarmTags,const OriginalTorrentIdentity* subscriptionIdentity){try{
   auto access=take(lease.sourceAccess());auto value=std::make_unique<Data>();value->lease=take(lease.retain());value->epoch=lease.sourceRevision();value->end=Clock::now()+std::chrono::seconds(30);
   std::size_t total=0;
   const auto add=[&](std::string name)->std::size_t{auto item=take(captureHistorySource(lease.directoryHandle(),std::move(name)));const auto size=item.bytes?item.bytes->size():0;require(size<=128U*1024U*1024U-total,ErrorCode::Unsupported,"History receipt exceeds bounded owning source budget");total+=size;value->sources.push_back(std::move(item));return value->sources.size()-1;};
@@ -46,12 +46,17 @@ std::expected<DurableIntakeReceipt,Error> DurableIntakeReceipt::issue(const Prof
   const HistorySource* cache=nullptr;const HistorySource* cacheBackup=nullptr;
   for(const auto& item:value->sources){if(item.name=="active/cache.dat"){cache=&item;}if(item.name=="active/cache.dat.bak"){cacheBackup=&item;}}
   require(cache&&cacheBackup&& (cache->bytes||!cacheBackup->bytes),ErrorCode::Conflict,"Original selected cache primary unavailable");
-  if(cache->bytes){auto cached=document(*cache->bytes);auto projection=core::readStateCache(cached);require(projection&&projection->issues.empty()&&!projection->torrents.contains(hash.hex()),ErrorCode::Conflict,"Fresh history row has conflicting cache authority");}
+  if(cache->bytes){auto cached=document(*cache->bytes);auto projection=core::readStateCache(cached);
+    require(projection&&projection->issues.empty()&&(subscriptionIdentity
+        ? !stateCacheContainsOriginalIdentity(*projection,*subscriptionIdentity)
+        : !projection->torrents.contains(hash.hex())),ErrorCode::Conflict,"Fresh history row has conflicting cache authority");}
   auto original=document(*value->sources[state].bytes);auto source=document(*value->sources[archive].bytes);auto info=take(originalTorrentInfoSubject(original));require(info==take(originalTorrentInfoSubject(source)),ErrorCode::Conflict,"Committed intake archive/info mismatch");
   OriginalFullInfoHashes full;const auto* infoNode=source.find("info");
   if(infoNode&&infoNode->find("pieces")){full.v1.emplace();unsigned size=0;require(EVP_Digest(info.data(),info.size(),reinterpret_cast<unsigned char*>(full.v1->data()),&size,EVP_sha1(),nullptr)==1&&size==full.v1->size(),ErrorCode::Io,"History v1 digest failed");}
   if(const auto* version=infoNode?infoNode->find("meta version"):nullptr;version&&version->type==core::Node::Type::Integer&&version->integer==2){full.v2.emplace();unsigned size=0;require(EVP_Digest(info.data(),info.size(),reinterpret_cast<unsigned char*>(full.v2->data()),&size,EVP_sha256(),nullptr)==1&&size==full.v2->size(),ErrorCode::Io,"History v2 digest failed");}
   const auto identity=take(selectOriginalTorrentIdentity(source,{info,std::move(full)}));require(identity.originalKey==hash,ErrorCode::Conflict,"Committed history full identity mismatch");
+  if(subscriptionIdentity){require(take(compareOriginalTorrentIdentities(identity,*subscriptionIdentity))==OriginalIdentityRelation::SameSelected,
+      ErrorCode::Conflict,"Committed history differs from the subscription identity");}
   const auto context=take(readOriginalFilenameContext(lease));auto layout=compat::originalLayout(original,100000,context.conversions,context.decoderShowAll);require(bool(layout),ErrorCode::InvalidFormat,"Committed original layout unavailable");
   const auto* attrs=original.find("attributes");const auto* params=attrs?attrs->find("parameters"):nullptr;
   value->subject=hash;

@@ -49,6 +49,7 @@ std::expected<core::TorrentHash, Error> importTorrent(ProfileLease&,
 class TorrentIntakeMetadata final {
 public:
   const core::TorrentHash& hash() const noexcept;
+  const OriginalTorrentIdentity& identity() const noexcept;
   const compat::OriginalLayout& layout() const noexcept;
   const std::optional<core::TorrentIntakeTrackerFields>& trackers() const noexcept;
   const core::TorrentIntakeFileDestinations& initialDestinations() const noexcept;
@@ -84,6 +85,7 @@ private:
   enum class State { Before, Pending, Committed };
   struct Images {
     core::TorrentHash hash;
+    OriginalTorrentIdentity identity;
     std::optional<std::string_view> beforeInventory,beforeInventoryBackup;
     std::string_view afterInventory,afterState,afterArchive;
     std::string_view afterAssociationState;

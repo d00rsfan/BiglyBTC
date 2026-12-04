@@ -216,7 +216,8 @@ libtorrent::add_torrent_params parameters(const PendingMagnet& intent, const Net
   }
   return params;
 }
-PendingMagnet parse(std::string_view uri, std::optional<fs::path> destination, bool stopped, const NetworkPolicy& network, MagnetNetwork context=MagnetNetwork::Public) {
+PendingMagnet parse(std::string_view uri,std::optional<fs::path> destination,bool stopped,
+    const NetworkPolicy& network,MagnetNetwork context=MagnetNetwork::Public,bool identityOnly=false) {
   require(uri.size() <= MaximumUri && uri.starts_with("magnet:?") && uri.find('#') == std::string_view::npos,
       Code::InvalidFormat, "Invalid or over-limit magnet URI");
   if (destination) { pathShape(*destination); }
@@ -230,10 +231,15 @@ PendingMagnet parse(std::string_view uri, std::optional<fs::path> destination, b
     require(++fields <= 512, Code::InvalidFormat, "Too many magnet parameters");
     const auto ampersand = query.find('&');
     const auto field = query.substr(0, ampersand);
-    require(!field.starts_with("maggot_sha1"),Code::Unsupported,"Maggot metadata requires its own I2P adapter");
     const auto equals = field.find('=');
     require(equals != std::string_view::npos && equals != 0, Code::InvalidFormat, "Malformed magnet query field");
     const auto key = magnetArgumentName(field.substr(0,equals));
+    if(identityOnly&&key!="xt"){
+      if(ampersand==std::string_view::npos){break;}
+      query.remove_prefix(ampersand+1);
+      continue;
+    }
+    require(!field.starts_with("maggot_sha1"),Code::Unsupported,"Maggot metadata requires its own I2P adapter");
     const auto value = decode(field.substr(equals + 1));
     if (key == "xt") {
       const auto lc = lower(value);
@@ -276,6 +282,7 @@ PendingMagnet parse(std::string_view uri, std::optional<fs::path> destination, b
   const auto& original = v1 ? *v1 : *v2;
   auto shortHash = core::TorrentHash::parse(std::string_view(original).substr(0, 20));
   require(shortHash.has_value(), Code::InvalidFormat, "Invalid original magnet recovery identity"); result.hash = *shortHash;
+  if(identityOnly){return result;}
   result.networks=selectedNetworks.empty()?choices(context==MagnetNetwork::I2p?MagnetNetwork::I2p:MagnetNetwork::Public):std::move(selectedNetworks);
   result.network=selection(result.networks);
   require(context==MagnetNetwork::PublicAndI2p||result.network==context,Code::Unsupported,"Magnet network exceeds explicit import context");
@@ -593,6 +600,42 @@ std::expected<PendingMagnet, Error> attachPendingMagnetDestination(storage::Prof
     return result;
   } catch (const Failure& error) { return std::unexpected(error.error); }
   catch (const std::exception&) { return std::unexpected(Error{Code::Io, "Pending destination save may be indeterminate; reload before retry"}); }
+}
+bool magnetMatchesOriginalTorrentIdentity(const PendingMagnet& magnet,
+    const storage::OriginalTorrentIdentity& identity) noexcept {
+  const auto matches=[&](const auto& hash){
+    return storage::matchesOriginalTorrentKeyPrefix(identity,
+        {reinterpret_cast<const std::byte*>(hash.data()),static_cast<std::size_t>(hash.size())});
+  };
+  return storage::matchesOriginalTorrentKeyPrefix(identity,magnet.hash.bytes())
+      ||(magnet.requested.has_v1()&&matches(magnet.requested.v1))
+      ||(magnet.requested.has_v2()&&matches(magnet.requested.v2));
+}
+std::expected<bool,Error> hasSavedPendingMagnetIdentity(const storage::ProfileLease& lease,
+    const storage::OriginalTorrentIdentity& identity) {
+  try{
+    const auto saving=files::stateStampAt(lease.directoryHandle(),"biglybt.config.saving");
+    require(saving&&!*saving,Code::Conflict,"Resolve configuration recovery before checking pending magnet ownership");
+    const auto config=load(lease);
+    const auto* map=active(config);
+    if(!map){return false;}
+    const NetworkPolicy unusedNetwork;
+    for(std::size_t n=0;n<map->children.size();n+=2){
+      const auto& row=map->children[n+1];
+      require(row.type==Node::Type::Dictionary,Code::InvalidFormat,"Pending magnet row is not a map");
+      const auto hash=core::TorrentHash::parse(text(row.find("hash")));
+      require(hash&&hash->bytes().size()==20&&base32(*hash)==map->children[n].bytes,
+          Code::InvalidFormat,"Original pending hash/key mismatch");
+      auto args=text(row.find("args"));
+      if(args.starts_with('?')){args.erase(args.begin());}
+      const auto magnet=parse(args.starts_with("magnet:?")?args:"magnet:?"+args,{},false,unusedNetwork,
+          MagnetNetwork::PublicAndI2p,true);
+      require(magnet.hash==*hash,Code::Conflict,"Pending full URI and original short hash disagree");
+      if(magnetMatchesOriginalTorrentIdentity(magnet,identity)){return true;}
+    }
+    return false;
+  }catch(const Failure& error){return std::unexpected(error.error);}
+  catch(const std::exception&){return std::unexpected(Error{Code::Io,"Cannot check saved pending magnet ownership"});}
 }
 std::expected<std::vector<PendingMagnet>, Error> readPendingMagnets(const storage::ProfileLease& lease,
     const NetworkPolicy& network,MagnetNetwork context) {

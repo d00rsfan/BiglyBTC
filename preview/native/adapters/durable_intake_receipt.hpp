@@ -8,6 +8,7 @@
 namespace biglybtc::app { class SessionBridge; }
 
 namespace biglybtc::storage {
+struct OriginalTorrentIdentity;
 class DownloadHistoryStore;
 // A single-use owning witness of a NEW completed import, never a hash/UI grant.
 // Only fresh imports or the private fresh stopped-plan commit can issue one. Recovery and
@@ -22,7 +23,8 @@ public:
 private:
   struct Data;std::unique_ptr<Data> data_;
   explicit DurableIntakeReceipt(std::unique_ptr<Data>);
-  static std::expected<DurableIntakeReceipt,Error> issue(const ProfileLease&,const core::TorrentHash&,std::string_view inventory,std::string_view state,std::string_view archive,bool cachedSwarmTags=false);
+  static std::expected<DurableIntakeReceipt,Error> issue(const ProfileLease&,const core::TorrentHash&,std::string_view inventory,std::string_view state,std::string_view archive,bool cachedSwarmTags=false,
+      const OriginalTorrentIdentity* subscriptionIdentity=nullptr);
   std::expected<void,Error> current(const ProfileLease&,bool exactEpoch)const;
   const core::DownloadHistoryNewRecord& record()const;
   bool monitored()const;

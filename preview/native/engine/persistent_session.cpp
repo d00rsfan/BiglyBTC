@@ -3440,6 +3440,18 @@ std::vector<ManagedDownloadStatus> PersistentSession::managedDownloads() const {
   for (const auto& [key, value] : impl_->managed) { static_cast<void>(key); result.push_back(value->status); }
   return result;
 }
+bool PersistentSession::retainsSubscriptionIdentity(const storage::OriginalTorrentIdentity& identity) const {
+  if(!managedAvailable()){return true;}
+  for(const auto& [key,entry]:impl_->managed){
+    const auto& retained=entry->storage.identity();
+    if(storage::matchesOriginalTorrentKeyPrefix(identity,retained.originalKey.bytes())
+        ||(retained.full.v1&&storage::matchesOriginalTorrentKeyPrefix(identity,*retained.full.v1))
+        ||(retained.full.v2&&storage::matchesOriginalTorrentKeyPrefix(identity,*retained.full.v2))){return true;}
+  }
+  return std::ranges::any_of(impl_->magnets,[&](const auto& item){
+    return magnetMatchesOriginalTorrentIdentity(item.second->intent,identity);
+  });
+}
 std::expected<bool,storage::Error> PersistentSession::pauseForProfileBackup() {
   if (!impl_->onWorker()||impl_->closed||impl_->poisoned||impl_->closingAdmission) {
     return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"The Public engine is closing"});

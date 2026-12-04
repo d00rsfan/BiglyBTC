@@ -583,6 +583,7 @@ bool stockEnglishTagMode(const TagManagerStartupMode* mode,const ProfileLease& l
 
 struct Plan {
   core::TorrentHash hash;
+  OriginalTorrentIdentity identity;
   std::string metadata, archive, destination, profile, state, inventory;
   std::optional<std::string> before, oldBackup;
   bool stopped, forceStart;
@@ -627,13 +628,15 @@ Plan plan(std::string metadata, std::string destination, std::string profile,
   const auto* digest=reinterpret_cast<const char*>(key.data());
   const auto& identity=subject.identity;
   if(subscriptionAcquisition){
-    require(identity.full.v1&&!identity.full.v2,ErrorCode::Unsupported,"Acquisition requires pure v1 metadata, never hybrid or v2");
+    require(network==TorrentIntakeNetwork::Public||(identity.full.v1&&!identity.full.v2),
+        ErrorCode::Unsupported,"I2P subscription acquisition requires pure v1 metadata");
     std::vector<compat::FilePolicy> selected;for(const auto& file:subject.layout.files){selected.push_back({file.padding,0});}
     const auto policy=compat::encodeOriginalFilePolicy(selected);
     require(policy&&*policy==options->policy&&initialFileDestinations(subject).empty(),ErrorCode::Unsupported,"Acquisition requires storage-derived default file choices");
   }
   const auto knownAlias=[&](const core::TorrentHash& candidate){
     const auto value=candidate.bytes();
+    if(subscriptionAcquisition){return matchesOriginalTorrentKeyPrefix(identity,value);}
     return (value.size()==20&&((identity.full.v1&&std::equal(value.begin(),value.end(),identity.full.v1->begin()))
         ||(identity.full.v2&&std::equal(value.begin(),value.end(),identity.full.v2->begin()))))
         ||(value.size()==32&&identity.full.v2&&std::equal(value.begin(),value.end(),identity.full.v2->begin()));
@@ -770,7 +773,7 @@ Plan plan(std::string metadata, std::string destination, std::string profile,
   const bool paused=options&&options->paused;
   require((pause!=verify->paused.end())==paused&&verify->paused.size()==saved->paused.size()+(paused?1U:0U)
       &&(!paused||(!pause->forceStart&&pause->owner==1)),ErrorCode::InvalidFormat,"New paused intent failed its original reader");
-  return {*hash, std::move(metadata), std::move(archive), std::move(destination), std::move(profile), std::move(state), std::move(after),
+  return {*hash, identity, std::move(metadata), std::move(archive), std::move(destination), std::move(profile), std::move(state), std::move(after),
       std::move(before), std::move(oldBackup), stopped, forceStart, mode & 0777,std::move(options),std::move(alias),std::move(filenameConversions),decoderShowAll,network,addedTime,subscriptionAcquisition,initialScrapeCache,automaticGeometry,cachedSwarmTags};
 }
 std::string journalBytes(const Plan& p) {
@@ -1109,7 +1112,8 @@ void apply(ProfileLease& lease, const Plan& p, std::string_view journal, void (*
   removeExact(root, JournalSaving, journal);
   removeExact(root, Journal, journal);
 }
-void cacheAbsent(StateHandle root, const core::TorrentHash& hash) {
+void cacheAbsent(StateHandle root, const core::TorrentHash& hash,
+    const OriginalTorrentIdentity* subscriptionIdentity=nullptr) {
   auto active = childDirectory(root, "active", false);
   if (active.get() == InvalidStateHandle) { return; }
   const auto input = read(active.get(), "cache.dat", MaximumInventory);
@@ -1117,7 +1121,9 @@ void cacheAbsent(StateHandle root, const core::TorrentHash& hash) {
   auto document = EncodedDocument::parse(input->bytes, compatibleConfigLimits());
   require(document && document->compressed(), ErrorCode::InvalidFormat, "Resolve invalid original state cache before intake");
   const auto cache = core::readStateCache(document->document());
-  require(cache && cache->issues.empty() && !cache->torrents.contains(hash.hex()),
+  require(cache && cache->issues.empty() && (subscriptionIdentity
+      ? !stateCacheContainsOriginalIdentity(*cache,*subscriptionIdentity)
+      : !cache->torrents.contains(hash.hex())),
       ErrorCode::Conflict, "Existing cached identity conflicts with new intake");
 }
 core::TorrentHash commitIntakePlan(ProfileLease& lease,Plan& p,void(*observer)(TorrentIntakeStage),std::stop_token stop,bool ownedAcquisition=false,std::string_view ownerIntent={}) {
@@ -1136,7 +1142,7 @@ core::TorrentHash commitIntakePlan(ProfileLease& lease,Plan& p,void(*observer)(T
         absent(archive.get(), p.hash.hex() + suffix);
       }
     }
-    cacheAbsent(root, p.hash);
+    cacheAbsent(root,p.hash,p.subscriptionAcquisition?&p.identity:nullptr);
     if(p.alias){hybridSourceCurrent(root,*p.alias,p.filenameConversions?std::optional<std::string_view>{*p.filenameConversions}:std::nullopt,p.decoderShowAll.value_or(false));}
     const auto journal = journalBytes(p);
     require(journal.size() <= MaximumJournal, ErrorCode::InvalidFormat, "Intake journal exceeds its bounded limit");
@@ -1257,10 +1263,11 @@ static std::expected<core::TorrentHash, Error> importImpl(ProfileLease& lease,
 }
 
 struct TorrentIntakeMetadata::Data {
-  fs::path path;File input;compat::OriginalLayout layout;core::TorrentHash hash;std::optional<core::TorrentIntakeTrackerFields> trackers;std::string filenameConversions;core::TorrentIntakeFileDestinations initialDestinations;bool decoderShowAll=false;
+  fs::path path;File input;compat::OriginalLayout layout;OriginalTorrentIdentity identity;std::optional<core::TorrentIntakeTrackerFields> trackers;std::string filenameConversions;core::TorrentIntakeFileDestinations initialDestinations;bool decoderShowAll=false;
 };
 TorrentIntakeMetadata::TorrentIntakeMetadata(std::shared_ptr<const Data> data):data_(std::move(data)){}
-const core::TorrentHash& TorrentIntakeMetadata::hash()const noexcept{return data_->hash;}
+const core::TorrentHash& TorrentIntakeMetadata::hash()const noexcept{return data_->identity.originalKey;}
+const OriginalTorrentIdentity& TorrentIntakeMetadata::identity()const noexcept{return data_->identity;}
 const compat::OriginalLayout& TorrentIntakeMetadata::layout()const noexcept{return data_->layout;}
 const fs::path& TorrentIntakeMetadata::source()const noexcept{return data_->path;}
 const std::optional<core::TorrentIntakeTrackerFields>& TorrentIntakeMetadata::trackers()const noexcept{return data_->trackers;}
@@ -1276,7 +1283,7 @@ std::expected<TorrentIntakeMetadata,Error> inspectTorrentIntake(const fs::path& 
     auto initial=initialFileDestinations(subject);
     require(!stop.stop_requested(),ErrorCode::Cancelled,"Torrent preview cancelled");
     return TorrentIntakeMetadata(std::make_shared<const TorrentIntakeMetadata::Data>(
-        TorrentIntakeMetadata::Data{path,std::move(*input),std::move(subject.layout),subject.hash,trackerFields(subject.torrent),std::move(conversions),std::move(initial),decoderShowAll}));
+        TorrentIntakeMetadata::Data{path,std::move(*input),std::move(subject.layout),subject.identity,trackerFields(subject.torrent),std::move(conversions),std::move(initial),decoderShowAll}));
   } catch(const Failure& failure){return std::unexpected(failure.error);}
   catch(...){return std::unexpected(Error{ErrorCode::Io,"Cannot inspect torrent metadata"});}
 }
@@ -1305,7 +1312,7 @@ struct PreparedStoppedSubscriptionIntake::Data {
     refreshFrozen();
     const auto metadata=parse(plan.metadata,MaximumMetadata);
     const auto* info=metadata.find("info");
-    view={plan.hash,plan.before?std::optional<std::string_view>{*plan.before}:std::nullopt,
+    view={plan.hash,plan.identity,plan.before?std::optional<std::string_view>{*plan.before}:std::nullopt,
           plan.oldBackup?std::optional<std::string_view>{*plan.oldBackup}:std::nullopt,
           plan.inventory,plan.state,plan.archive,associationState,
           !info||!isPublicOriginalTorrentInfo(*info)};
@@ -1346,6 +1353,7 @@ std::expected<PreparedStoppedSubscriptionIntake,Error> PreparedStoppedSubscripti
         &metadata.data_->decoderShowAll,core::TorrentAllocationMode::None,&prepared,initialScrapeCache);
     if(!result){return std::unexpected(result.error());}
     require(prepared.has_value(),ErrorCode::Conflict,"Private acquisition plan was not prepared");
+    cacheAbsent(lease.directoryHandle(),prepared->hash,&prepared->identity);
     auto data=std::make_unique<Data>(take(lease.retain()),std::move(*prepared),std::move(preparation));
     require(data->frozen.size()<=MaximumJournal,ErrorCode::Unsupported,"Frozen acquisition intake plan exceeds bounds");
     data->source=metadata.data_->path;data->input=metadata.data_->input;data->fresh=true;
@@ -1370,6 +1378,7 @@ std::expected<PreparedStoppedSubscriptionIntake,Error> PreparedStoppedSubscripti
     const auto before=read(lease.directoryHandle(),"downloads.config",MaximumInventory),backup=read(lease.directoryHandle(),"downloads.config.bak",MaximumInventory);require(before||!backup,ErrorCode::Conflict,"Automatic intake refuses backup-only inventory");
     const auto network=preparation.network==SubscriptionDownloadNetwork::I2p?TorrentIntakeNetwork::I2p:TorrentIntakeNetwork::Public;
     auto value=plan(source->bytes,automatic.geometry.destinationDirectory,profile,contents(before),contents(backup),true,before?detail::stateWriteMode(before->info):0600,false,std::move(options),{},filename.conversions,filename.decoderShowAll,network,intakeAddedTime(),true,search::detail::subscriptionRawScrapeCache(preparation.rawCounts),true);
+    cacheAbsent(lease.directoryHandle(),value.hash,&value.identity);
     checkSaveNameScope(lease,value);automatic.verify(lease,true);
     auto data=std::make_unique<Data>(take(lease.retain()),std::move(value),std::move(preparation),std::move(automatic));
     require(data->frozen.size()<=MaximumJournal,ErrorCode::Unsupported,"Automatic frozen plan exceeds bound");data->source=metadata.data_->path;data->input=metadata.data_->input;data->fresh=true;return PreparedStoppedSubscriptionIntake(std::move(data));
@@ -1484,7 +1493,7 @@ std::expected<PreparedStoppedSubscriptionIntake::State,Error> PreparedStoppedSub
       if(context.queueBound){require(bool(backup)==bool(context.inventoryBackup)&&(!backup||(backup->bytes==context.inventoryBackup->bytes&&unchanged(backup->info,context.inventoryBackup->info))),ErrorCode::Conflict,"Frozen automatic inventory backup changed");}
       else{require(contents(read(root,"downloads.config",MaximumInventory))!=std::optional{this->admissionInventory}||this->admissionInventory==p.inventory,ErrorCode::Conflict,"Queued inventory appeared before its closed witness");absent(root,"downloads.config.saving");}
     }
-    if(strictSourceSettings){checkSaveNameScope(profileLease,p);}cacheAbsent(root,p.hash);
+    if(strictSourceSettings){checkSaveNameScope(profileLease,p);}cacheAbsent(root,p.hash,&p.identity);
     auto active=childDirectory(root,"active",false),archive=childDirectory(root,"torrents",false);
     if(active.get() != InvalidStateHandle){
       require(read(active.get(),"cache.dat",MaximumInventory).has_value()||!read(active.get(),"cache.dat.bak",MaximumInventory),
@@ -1555,7 +1564,7 @@ std::expected<core::TorrentHash,Error> PreparedStoppedSubscriptionIntake::commit
       data_->fresh=false;data_->input.reset();
       require(take(inspect(lease,ownerIntent))==State::Committed,ErrorCode::Conflict,"New acquisition intake lacks its exact committed postimages");
       if(freshHistory){
-        auto issued=DurableIntakeReceipt::issue(lease,imported,data_->plan.inventory,data_->plan.state,data_->plan.archive);
+        auto issued=DurableIntakeReceipt::issue(lease,imported,data_->plan.inventory,data_->plan.state,data_->plan.archive,false,&data_->plan.identity);
         if(issued){history->receipt.emplace(std::move(*issued));}else{history->warning=std::move(issued.error());}
       }
       return imported;

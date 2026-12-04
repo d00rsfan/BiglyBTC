@@ -375,6 +375,7 @@ public:
       storage::ProfileLease&, const core::TorrentHash&, storage::OriginalSelectedHash, std::stop_token = {},storage::IntakeHistoryOutcome* history=nullptr);
   bool retainsDownload(const std::string& key)const;
   std::vector<ManagedDownloadStatus> managedDownloads() const;
+  bool retainsSubscriptionIdentity(const storage::OriginalTorrentIdentity&) const;
   std::vector<storage::ProfileBackupTransferStatistics> backupTransferStatistics(std::stop_token stop={});
   std::expected<bool,storage::Error> pauseForProfileBackup();
   void resumeAfterProfileBackup() noexcept;

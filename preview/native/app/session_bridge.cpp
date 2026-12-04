@@ -596,6 +596,39 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     }
     return {};
   }
+  std::expected<void,storage::Error> subscriptionTargetAvailable(
+      const storage::OriginalTorrentIdentity& identity,bool allowPrivateSession=false)const{
+    const auto conflict=[] {
+      return std::unexpected(storage::Error{storage::ErrorCode::Conflict,
+          "The subscription target or an alternate key is still controlled by a live or pending operation"});
+    };
+    const bool publishing=allowPrivateSession&&subscriptionPublicationTarget==identity.originalKey;
+    const auto available=[&](const core::TorrentHash& key){
+      return publishing?libraryTargetDetached(key,false):targetDetached(key,false,allowPrivateSession);
+    };
+    if(!available(identity.originalKey)||(engine&&engine->retainsSubscriptionIdentity(identity))){return conflict();}
+    const auto availableDigest=[&](const auto& digest,std::size_t size){
+      const auto key=core::TorrentHash::parse({reinterpret_cast<const char*>(digest.data()),size});
+      return key&&(*key==identity.originalKey||available(*key));
+    };
+    if((identity.full.v1&&!availableDigest(*identity.full.v1,20))
+        ||(identity.full.v2&&(!availableDigest(*identity.full.v2,20)||!availableDigest(*identity.full.v2,32)))){
+      return conflict();
+    }
+    const auto matches=[&](const engine::PendingMagnet& intent){
+      return engine::magnetMatchesOriginalTorrentIdentity(intent,identity);
+    };
+    if(std::ranges::any_of(privateImports,[&](const auto& entry){return matches(entry.second.intent);})
+        ||std::ranges::any_of(pendingIntents,[&](const auto& entry){return matches(entry.second);})){return conflict();}
+    // The held owner barrier cannot admit new controller work. Before entering
+    // it, also check the saved intents that have yet to reach a controller.
+    if(!publishing){
+      const auto saved=engine::hasSavedPendingMagnetIdentity(lease,identity);
+      if(!saved){return std::unexpected(saved.error());}
+      if(*saved){return conflict();}
+    }
+    return {};
+  }
   std::expected<void,storage::Error> publishPositions(const std::function<std::expected<void,storage::Error>()>& f){
     const auto acquisition=storage::requireNoPendingSubscriptionAcquisition(lease);if(!acquisition){return std::unexpected(acquisition.error());}
     if(recoveryDrainStarted||guardedLibraryRecovery(lease)){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Guarded inventory/state writes require explicit profile recovery or review"});}

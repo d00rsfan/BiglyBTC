@@ -9,6 +9,16 @@ void validateExistingPrivateFlag(const Node& info,bool allowPrivate) {
         ErrorCode::Unsupported,"Existing target has an unsupported private flag");
   }
 }
+bool supportedExistingSubscriptionIdentity(const OriginalTorrentIdentity& identity,const Node& info,
+    bool allowVersioned) {
+  return allowVersioned||(identity.selected==OriginalSelectedHash::V1&&identity.full.v1&&!identity.full.v2
+      &&!info.find("meta version")&&!info.find("file tree"));
+}
+
+bool hasExistingSubscriptionAlias(const OriginalTorrentIdentity& identity,const core::TorrentHash& hash) {
+  return hash!=identity.originalKey&&matchesOriginalTorrentKeyPrefix(identity,hash.bytes());
+}
+
 }
 ExistingStoppedSubscriptionTarget::ExistingStoppedSubscriptionTarget(std::unique_ptr<Data> data)noexcept:data_(std::move(data)){}
 ExistingStoppedSubscriptionTarget::ExistingStoppedSubscriptionTarget(ExistingStoppedSubscriptionTarget&&)noexcept=default;
@@ -41,14 +51,17 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
     for(const auto* name:ExistingSettingsPending){data->missing(root/name);}
     const auto& fetched=data->observe(metadata.data_->path,MaximumMetadata);require(fetched&&fetched->bytes==metadata.data_->input.bytes&&unchanged(fetched->info,metadata.data_->input.info),ErrorCode::Conflict,"Fetched existing-target metainfo changed");
     const auto subject=metadataSubject(fetched->bytes,metadata.data_->filenameConversions,metadata.data_->decoderShowAll);const auto* info=subject.torrent.find("info");
-    require(subject.identity.selected==OriginalSelectedHash::V1&&subject.identity.full.v1&&!subject.identity.full.v2&&subject.hash==metadata.hash()&&info&&!info->find("meta version")&&!info->find("file tree"),ErrorCode::Unsupported,"Existing target requires a full pure-v1 metainfo identity");
+    require(subject.hash==metadata.hash()&&info&&supportedExistingSubscriptionIdentity(
+        subject.identity,*info,!sharingVerified&&network!=SubscriptionDownloadNetwork::I2p),
+        ErrorCode::Unsupported,"Existing target has an unsupported metainfo identity");
     const auto& inventory=data->observe(root/"downloads.config");const auto& inventoryBackup=data->observe(root/"downloads.config.bak");
     if(!inventory){require(!inventoryBackup,ErrorCode::Conflict,"Existing target refuses backup-only inventory");return std::unexpected(Error{ErrorCode::Missing,"No matching actual inventory row"});}auto source=parse(inventory->bytes,Data::DocumentBytes);uniqueKeys(source.root());
     const auto library=take([&]()->std::expected<core::LibrarySnapshot,Error>{auto value=core::readLibrary(source,{Data::MaximumRows,Data::MaximumRows});if(!value||!value->issues.empty()){return std::unexpected(Error{ErrorCode::InvalidFormat,"Existing target inventory is malformed"});}return std::move(*value);}());
     const core::SavedDownload* selected=nullptr;std::set<std::string> hashes;
     for(const auto& row:library.downloads){
       require(row.hash.has_value()&&hashes.insert(row.hash->hex()).second,ErrorCode::Conflict,"Existing target inventory has unresolved/duplicate identities");
-      const auto key=row.hash->bytes(),wanted=subject.hash.bytes();require(key.size()!=32||!std::equal(wanted.begin(),wanted.end(),key.begin()),ErrorCode::Conflict,"Existing target has a selected20/full32 alias collision");
+      require(!hasExistingSubscriptionAlias(subject.identity,*row.hash),ErrorCode::Conflict,
+          "Existing target has an alias collision");
       data->knownHashes.push_back(row.hash->hex());
       if(*row.hash==subject.hash){require(!selected,ErrorCode::Conflict,"Existing target is not unique");selected=&row;}
 
@@ -63,7 +76,8 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
       const auto stateName=row.hash->hex()+".dat";require(data->observe(active/stateName).has_value(),ErrorCode::Conflict,"Alias checking requires every primary state");data->observe(active/(stateName+".bak"));
       for(const auto* suffix:ExistingStatePending){data->missing(active/(stateName+suffix));}
     }
-    for(const auto& pause:library.paused){require(pause.hash!=subject.hash,ErrorCode::Unsupported,"Paused existing target is unsupported");}
+    for(const auto& pause:library.paused){require(pause.hash!=subject.hash&&!hasExistingSubscriptionAlias(subject.identity,pause.hash),
+        ErrorCode::Unsupported,"Paused existing target or alias is unsupported");}
     const Node* row=nullptr;if(library.legacyMap){row=&source.root().children.at(selected->sourceIndex*2+1);}else{const auto* rows=source.find("downloads");require(rows&&rows->type==Node::Type::List,ErrorCode::InvalidFormat,"Existing target rows are missing");row=&rows->children.at(selected->sourceIndex);}
     if(sharingVerified){
       const auto intent=take(readVerifiedSeedIntent(lease,subject.hash));
@@ -79,14 +93,14 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
     const auto& archive=data->observe(archivePath,MaximumMetadata);const auto& archiveBackup=data->observe(withSuffix(archivePath, ".bak"),MaximumMetadata);require(archive.has_value(),ErrorCode::Conflict,"Existing target has no primary archive");
     for(const auto* suffix:ExistingStatePending){data->missing(withSuffix(archivePath, suffix));}
     const auto archiveSubject=metadataSubject(archive->bytes,metadata.data_->filenameConversions,metadata.data_->decoderShowAll);
-    existingSameLayout(archiveSubject.layout,subject.layout);take(matchOriginalFullHashes(archiveSubject.identity.full,subject.identity.full));require(archiveSubject.identity.selected==OriginalSelectedHash::V1&&archiveSubject.hash==subject.hash,ErrorCode::Conflict,"Existing archive selected identity differs");
+    existingSameLayout(archiveSubject.layout,subject.layout);take(matchOriginalFullHashes(archiveSubject.identity.full,subject.identity.full));require(archiveSubject.identity.selected==subject.identity.selected&&archiveSubject.hash==subject.hash,ErrorCode::Conflict,"Existing archive selected identity differs");
     data->rawInfo=std::string(take(originalTorrentInfoSubject(subject.torrent)));require(take(originalTorrentInfoSubject(archiveSubject.torrent))==data->rawInfo,ErrorCode::Conflict,"Existing archive raw info differs from fetched metainfo");
     const auto statePath=active/(subject.hash.hex()+".dat");data->statePath=statePath;data->archivePath=archivePath;const auto& state=data->observe(statePath);const auto& stateBackup=data->observe(withSuffix(statePath, ".bak"));
     require(supportsFixedStatePermissions(state->info),ErrorCode::Unsupported,"Existing fixed state does not support special permission bits");
     auto envelope=EncodedDocument::parse(state->bytes,compatibleConfigLimits());require(envelope.has_value(),ErrorCode::InvalidFormat,"Existing primary state cannot be decoded");const auto& stateDoc=envelope->document();uniqueKeys(stateDoc.root());
     const auto stateLayout=compat::originalLayout(stateDoc,100000,metadata.data_->filenameConversions,metadata.data_->decoderShowAll);require(stateLayout.has_value(),ErrorCode::InvalidFormat,"Existing state layout is unavailable");existingSameLayout(*stateLayout,subject.layout);
     require(take(originalTorrentInfoSubject(stateDoc))==data->rawInfo,ErrorCode::Conflict,"Existing state raw info differs from fetched metainfo");const auto stateIdentity=take(selectOriginalTorrentIdentity(stateDoc,{data->rawInfo,subject.identity.full}));
-    take(matchOriginalFullHashes(stateIdentity.full,subject.identity.full));require(stateIdentity.selected==OriginalSelectedHash::V1&&stateIdentity.originalKey==subject.hash,ErrorCode::Conflict,"Existing state identity is an alias");
+    take(matchOriginalFullHashes(stateIdentity.full,subject.identity.full));require(stateIdentity.selected==subject.identity.selected&&stateIdentity.originalKey==subject.hash,ErrorCode::Conflict,"Existing state identity is an alias");
     const auto* attributes=stateDoc.find("attributes");
     require(attributes&&attributes->type==Node::Type::Dictionary&&hasSubscriptionNetwork(*attributes,network),
         ErrorCode::Unsupported,"Existing target must match the subscription download network");
@@ -95,8 +109,14 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
     data->missing(active/subject.hash.hex());data->attributes=raw(stateDoc,*attributes);
     for(const auto* name:{"cache.dat","cache.dat.bak"}){data->observe(active/name);}
     for(const auto* name:ExistingCachePending){data->missing(active/name);}
-    require(data->inputs.at(active/"cache.dat").has_value()||!data->inputs.at(active/"cache.dat.bak"),ErrorCode::Conflict,"Existing target refuses backup-only cache resolution");cacheAbsent(lease.directoryHandle(),subject.hash);
-    if(const auto& cache=data->inputs.at(active/"cache.dat")){auto decoded=EncodedDocument::parse(cache->bytes,compatibleConfigLimits());require(decoded.has_value(),ErrorCode::InvalidFormat,"Existing cache cannot be decoded");auto cached=core::readStateCache(decoded->document());require(cached&&cached->issues.empty(),ErrorCode::InvalidFormat,"Existing cache is malformed");for(const auto& [key,value]:cached->torrents){static_cast<void>(value);require(key.size()!=64||!key.starts_with(subject.hash.hex()),ErrorCode::Conflict,"Existing target cache has a full32 prefix collision");}}
+    require(data->inputs.at(active/"cache.dat").has_value()||!data->inputs.at(active/"cache.dat.bak"),ErrorCode::Conflict,"Existing target refuses backup-only cache resolution");
+    if(const auto& cache=data->inputs.at(active/"cache.dat")){
+      auto decoded=EncodedDocument::parse(cache->bytes,compatibleConfigLimits());
+      require(decoded&&decoded->compressed(),ErrorCode::InvalidFormat,"Existing cache cannot be decoded");
+      auto cached=core::readStateCache(decoded->document());
+      require(cached&&cached->issues.empty()&&!stateCacheContainsOriginalIdentity(*cached,subject.identity),
+          ErrorCode::Conflict,"Existing target cache has an identity collision");
+    }
     auto store=take(TorrentStateStore::open(lease));for(const auto& saved:library.downloads){auto actual=take(store.load(lease,*saved.hash));require(!actual.recoveredBackup(),ErrorCode::Conflict,"Alias checking refuses backup-state fallback");}
     auto otherInventory=source;
     if(library.legacyMap){std::string encoded="d";for(std::size_t n=0;n<source.root().children.size();n+=2){if(n/2!=selected->sourceIndex){encoded+=raw(source,source.root().children[n])+raw(source,source.root().children[n+1]);}}data->independence.before=encoded+'e';}
@@ -247,7 +267,10 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
     auto data=std::make_unique<Data>();data->lease=take(lease.retain());data->session=session;data->profile=pathFromUtf8(profilePath(lease));require(textField("profile")==pathToUtf8(data->profile)&&textField("destination")==pathToUtf8(destination),ErrorCode::Conflict,"Existing target recovery path changed");pathShape(destination);std::error_code pathError;require(fs::canonical(destination,pathError)==destination&&!pathError,ErrorCode::Conflict,"Existing target destination changed");
     const auto* showAll=record.find("showAll"),*fixed=record.find("preparation"),*files=record.find("files"),*scopes=record.find("directories");require(showAll&&showAll->type==Node::Type::Integer&&(showAll->integer==0||showAll->integer==1)&&fixed&&files&&files->type==Node::Type::Dictionary&&scopes&&scopes->type==Node::Type::Dictionary,ErrorCode::InvalidFormat,"Existing target recovery structure invalid");
     const auto conversions=textField("conversions");const bool decoderShowAll=showAll->integer==1;const auto fetched=textField("metadata");require(fetched.size()<=Data::TotalBytes,ErrorCode::Unsupported,"Existing recovery metainfo exceeds total bound");data->bytes=fetched.size();const auto subject=metadataSubject(fetched,conversions,decoderShowAll);const auto* info=subject.torrent.find("info");
-    require(subject.identity.selected==OriginalSelectedHash::V1&&subject.identity.full.v1&&!subject.identity.full.v2&&subject.hash==metadata.hash()&&info&&!info->find("meta version")&&!info->find("file tree")&&initialFileDestinations(subject).empty(),ErrorCode::Unsupported,"Existing target recovery requires its actual pure-v1 identity");
+    data->preparation=fixedPreparationValue(*fixed);
+    require(subject.hash==metadata.hash()&&info&&initialFileDestinations(subject).empty()
+        &&supportedExistingSubscriptionIdentity(subject.identity,*info,data->preparation->network!=SubscriptionDownloadNetwork::I2p),
+        ErrorCode::Unsupported,"Existing target recovery requires its actual supported metainfo identity");
     validateExistingPrivateFlag(*info,true);
     data->view.localAssociation=!isPublicOriginalTorrentInfo(*info);
     data->view.hash=subject.hash;data->view.identity=subject.identity;data->view.destination=destination;data->rawInfo=std::string(take(originalTorrentInfoSubject(subject.torrent)));data->statePath=data->profile/"active"/(subject.hash.hex()+".dat");data->archivePath=data->profile/"torrents"/(subject.hash.hex()+".torrent");
@@ -258,21 +281,29 @@ std::expected<ExistingStoppedSubscriptionTarget,Error> ExistingStoppedSubscripti
       require(data->inputs.emplace(path,std::move(file)).second,ErrorCode::InvalidFormat,"Duplicate existing observation path");
     }
     const auto inventoryAt=data->inputs.find(data->profile/"downloads.config");require(inventoryAt!=data->inputs.end()&&inventoryAt->second,ErrorCode::InvalidFormat,"Existing recovery inventory missing");auto source=parse(inventoryAt->second->bytes,Data::DocumentBytes);uniqueKeys(source.root());const auto library=core::readLibrary(source,{Data::MaximumRows,Data::MaximumRows});require(library&&library->issues.empty(),ErrorCode::InvalidFormat,"Existing recovery inventory invalid");
-    const core::SavedDownload* selected=nullptr;std::set<std::string> hashes;for(const auto& row:library->downloads){require(row.hash&&hashes.insert(row.hash->hex()).second,ErrorCode::Conflict,"Existing recovery identities unresolved/duplicated");const auto key=row.hash->bytes(),wanted=subject.hash.bytes();require(key.size()!=32||!std::equal(wanted.begin(),wanted.end(),key.begin()),ErrorCode::Conflict,"Existing recovery has a full32 prefix collision");data->knownHashes.push_back(row.hash->hex());if(*row.hash==subject.hash){selected=&row;}}
-    require(selected&&selected->persistent&&selected->originalState==70&&selected->startup==core::StartupState::Stopped&&!selected->forceStart,ErrorCode::Conflict,"Existing recovery target is no longer stopped/unforced");for(const auto& pause:library->paused){require(pause.hash!=subject.hash,ErrorCode::Conflict,"Existing recovery target is paused");}
+    const core::SavedDownload* selected=nullptr;std::set<std::string> hashes;for(const auto& row:library->downloads){require(row.hash&&hashes.insert(row.hash->hex()).second,ErrorCode::Conflict,"Existing recovery identities unresolved/duplicated");require(!hasExistingSubscriptionAlias(subject.identity,*row.hash),ErrorCode::Conflict,"Existing recovery has an alias collision");data->knownHashes.push_back(row.hash->hex());if(*row.hash==subject.hash){selected=&row;}}
+    require(selected&&selected->persistent&&selected->originalState==70&&selected->startup==core::StartupState::Stopped&&!selected->forceStart,ErrorCode::Conflict,"Existing recovery target is no longer stopped/unforced");for(const auto& pause:library->paused){require(pause.hash!=subject.hash&&!hasExistingSubscriptionAlias(subject.identity,pause.hash),
+        ErrorCode::Conflict,"Existing recovery target or alias is paused");}
     const Node* selectedRow=library->legacyMap?&source.root().children.at(selected->sourceIndex*2+1):&source.find("downloads")->children.at(selected->sourceIndex);for(const auto* key:{VerifiedSeedKey,VerifiedSeedGoalKey,AllocationModeKey,AllocationStateKey,AllocationSnapshotKey}){require(!selectedRow->find(key),ErrorCode::Conflict,"Existing recovery target has controller intent");}
     const auto resolved=take(resolveOriginalSaveRoot(*selected,subject.layout));require(!selected->legacySavePath&&resolved.saveFile&&resolved.saveDirectory==pathToUtf8(destination)&&*resolved.saveFile==subject.layout.name&&pathFromUtf8(selected->torrentFile)==data->archivePath&&!intersectsSaveName(destination/pathFromUtf8(subject.layout.name),data->profile),ErrorCode::Conflict,"Existing recovery target location changed");
     data->closedPaths();const auto& archive=data->inputs.at(data->archivePath),&base=data->inputs.at(data->statePath);require(archive&&base&&supportsFixedStatePermissions(base->info)&&metadata.data_->path==data->archivePath&&metadata.data_->input.bytes==archive->bytes&&unchanged(metadata.data_->input.info,archive->info),ErrorCode::Conflict,"Existing recovery needs its actual canonical archive descriptor");
-    const auto archived=metadataSubject(archive->bytes,conversions,decoderShowAll);existingSameLayout(archived.layout,subject.layout);require(archived.identity.selected==OriginalSelectedHash::V1&&archived.hash==subject.hash&&take(originalTorrentInfoSubject(archived.torrent))==data->rawInfo,ErrorCode::Conflict,"Existing archive differs from full frozen metainfo identity");take(matchOriginalFullHashes(archived.identity.full,subject.identity.full));
-    auto state=EncodedDocument::parse(base->bytes,compatibleConfigLimits());require(state.has_value(),ErrorCode::InvalidFormat,"Existing recovery base state malformed");uniqueKeys(state->document().root());require(take(originalTorrentInfoSubject(state->document()))==data->rawInfo,ErrorCode::Conflict,"Existing recovery base raw info differs");const auto identity=take(selectOriginalTorrentIdentity(state->document(),{data->rawInfo,subject.identity.full}));require(identity.selected==OriginalSelectedHash::V1&&identity.originalKey==subject.hash,ErrorCode::Conflict,"Existing recovery base identity is aliased");take(matchOriginalFullHashes(identity.full,subject.identity.full));
+    const auto archived=metadataSubject(archive->bytes,conversions,decoderShowAll);existingSameLayout(archived.layout,subject.layout);require(archived.identity.selected==subject.identity.selected&&archived.hash==subject.hash&&take(originalTorrentInfoSubject(archived.torrent))==data->rawInfo,ErrorCode::Conflict,"Existing archive differs from full frozen metainfo identity");take(matchOriginalFullHashes(archived.identity.full,subject.identity.full));
+    auto state=EncodedDocument::parse(base->bytes,compatibleConfigLimits());require(state.has_value(),ErrorCode::InvalidFormat,"Existing recovery base state malformed");uniqueKeys(state->document().root());require(take(originalTorrentInfoSubject(state->document()))==data->rawInfo,ErrorCode::Conflict,"Existing recovery base raw info differs");const auto identity=take(selectOriginalTorrentIdentity(state->document(),{data->rawInfo,subject.identity.full}));require(identity.selected==subject.identity.selected&&identity.originalKey==subject.hash,ErrorCode::Conflict,"Existing recovery base identity is aliased");take(matchOriginalFullHashes(identity.full,subject.identity.full));
     const auto stateLayout=compat::originalLayout(state->document(),100000,conversions,decoderShowAll);require(stateLayout.has_value(),ErrorCode::InvalidFormat,"Existing recovery geometry unavailable");existingSameLayout(*stateLayout,subject.layout);
-    data->preparation=fixedPreparationValue(*fixed);
     const auto* attributes=state->document().find("attributes");
     require(attributes&&attributes->type==Node::Type::Dictionary&&hasSubscriptionNetwork(*attributes,data->preparation->network),
         ErrorCode::Conflict,"Existing recovery target differs from its fixed network");
     if(const auto* links=attributes->find("filelinks2")){require(links->type==Node::Type::List&&links->children.empty(),ErrorCode::Conflict,"Existing recovery target has file aliases");}if(const auto* alternate=attributes->find("dnd_al")){require(alternate->type==Node::Type::Bytes&&alternate->bytes.empty(),ErrorCode::Conflict,"Existing recovery target has DND alias");}
     const auto frozenAbsent=[&](const fs::path& path){const auto found=data->inputs.find(path);require(found!=data->inputs.end()&&!found->second,ErrorCode::InvalidFormat,"Existing recipe contains a pending recovery observation");};for(const auto* name:ExistingRootPending){frozenAbsent(data->profile/name);}for(const auto* name:ExistingSettingsPending){frozenAbsent(data->profile/name);}for(const auto& hash:data->knownHashes){for(const auto* suffix:ExistingStatePending){frozenAbsent(data->profile/"active"/(hash+".dat"+suffix));}}for(const auto* suffix:ExistingStatePending){frozenAbsent(withSuffix(data->archivePath, suffix));}for(const auto* name:ExistingCachePending){frozenAbsent(data->profile/"active"/name);}frozenAbsent(data->profile/"active"/subject.hash.hex());
-    const auto& cache=data->inputs.at(data->profile/"active/cache.dat"),&cacheBackup=data->inputs.at(data->profile/"active/cache.dat.bak");require(cache||!cacheBackup,ErrorCode::Conflict,"Existing recovery has backup-only cache");if(cache){auto decoded=EncodedDocument::parse(cache->bytes,compatibleConfigLimits());require(decoded.has_value(),ErrorCode::InvalidFormat,"Existing recovery cache invalid");auto values=core::readStateCache(decoded->document());require(values&&values->issues.empty()&&!values->torrents.contains(subject.hash.hex()),ErrorCode::Conflict,"Existing recovery attributes are shadowed by cache");for(const auto& [key,value]:values->torrents){static_cast<void>(value);require(key.size()!=64||!key.starts_with(subject.hash.hex()),ErrorCode::Conflict,"Existing recovery cache has a prefix collision");}}
+    const auto& cache=data->inputs.at(data->profile/"active/cache.dat"),&cacheBackup=data->inputs.at(data->profile/"active/cache.dat.bak");
+    require(cache||!cacheBackup,ErrorCode::Conflict,"Existing recovery has backup-only cache");
+    if(cache){
+      auto decoded=EncodedDocument::parse(cache->bytes,compatibleConfigLimits());
+      require(decoded&&decoded->compressed(),ErrorCode::InvalidFormat,"Existing recovery cache invalid");
+      auto values=core::readStateCache(decoded->document());
+      require(values&&values->issues.empty()&&!stateCacheContainsOriginalIdentity(*values,subject.identity),
+          ErrorCode::Conflict,"Existing recovery cache has an identity collision");
+    }
     const std::set<fs::path> expectedScopes{data->profile,data->profile/"active",data->profile/"torrents",destination};std::set<fs::path> actualScopes;for(std::size_t n=0;n<scopes->children.size();n+=2){auto path = pathFromUtf8(std::string(scopes->children[n].bytes));require(expectedScopes.contains(path)&&actualScopes.insert(path).second,ErrorCode::InvalidFormat,"Unknown existing recovery directory scope");auto saved=existingStampValue(scopes->children[n+1]);require(saved.directory&&saved.owned,ErrorCode::InvalidFormat,"Existing recovery directory ownership invalid");auto held=directory(path);data->directories.push_back({path,std::move(held),saved});}require(actualScopes==expectedScopes,ErrorCode::InvalidFormat,"Missing existing recovery directory scope");
     auto otherInventory=source;if(library->legacyMap){std::string encoded="d";for(std::size_t n=0;n<source.root().children.size();n+=2){if(n/2!=selected->sourceIndex){encoded+=raw(source,source.root().children[n])+raw(source,source.root().children[n+1]);}}data->independence.before=encoded+'e';}else{const auto* rows=source.find("downloads");std::string encoded="l";for(std::size_t n=0;n<rows->children.size();++n){if(n!=selected->sourceIndex){encoded+=raw(source,rows->children[n]);}}put(otherInventory,"downloads",encoded+'e');data->independence.before=otherInventory.serialize();}
     require(subject.layout.files.size()<=4096,ErrorCode::Unsupported,"Existing recovery file count exceeds bound");data->independence.hash=subject.hash;data->independence.metadata=fetched;data->independence.destination=pathToUtf8(destination);data->independence.profile=pathToUtf8(data->profile);data->independence.filenameConversions=conversions;data->independence.decoderShowAll=decoderShowAll;IntakeFileOptions aliasCheck{};const auto paths=physicalIntakePaths(subject.layout,destination,subject.layout.name,{},conversions);for(std::size_t n=0;n<paths.size();++n){if(!subject.layout.files[n].padding&&!paths[n].empty()){aliasCheck.destinations.push_back({static_cast<std::uint32_t>(n),pathToUtf8(paths[n])});}}require(!aliasCheck.destinations.empty(),ErrorCode::Unsupported,"Existing recovery has no payload leaf");data->independence.options=std::move(aliasCheck);

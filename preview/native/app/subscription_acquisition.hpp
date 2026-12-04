@@ -28,7 +28,7 @@ public:
   std::expected<void,storage::Error> close();
 private:
   friend class SessionBridge;
-  using RuntimeTargetCheck=std::function<std::expected<void,storage::Error>(const core::TorrentHash&)>;
+  using RuntimeTargetCheck=std::function<std::expected<void,storage::Error>(const storage::OriginalTorrentIdentity&)>;
   using TagWrite=std::function<std::expected<void,storage::Error>()>;
   using TagPublisher=std::function<std::expected<void,storage::Error>(const TagWrite&)>;
   using Factory=std::function<std::unique_ptr<search::SubscriptionMetainfoFetch>(const storage::ProfileLease&,const std::filesystem::path&,std::uint64_t,const search::SavedSubscriptionResultSelector&,std::stop_token)>;
@@ -53,6 +53,7 @@ private:
   bool tagPublicationPending()const noexcept;
   const Outcome& outcome()const noexcept;
   const core::TorrentHash& intakeHash()const noexcept;
+  const storage::OriginalTorrentIdentity& intakeIdentity()const noexcept;
   std::expected<void,storage::Error> verifySourceBeforeIntake(const storage::ProfileLease&,std::uint64_t)const;
   std::expected<void,storage::Error> saveIntake(storage::ProfileLease&,std::uint64_t,
       storage::IntakeHistoryOutcome*,bool withOwnerBarrier);

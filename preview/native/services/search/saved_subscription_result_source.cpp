@@ -91,7 +91,9 @@ std::expected<SavedSubscriptionResultSnapshot,E> SavedSubscriptionResultSnapshot
   SavedSubscriptionResultValue value;value.name=(*name).value_or(QString{});value.size=*size;value.seeds=savedCount(*seeds);value.peers=savedCount(*peers);value.expectedV1Hash=std::move(*hash);
   auto rawCounts=rawScrapeCounts(object);if(!rawCounts){return std::unexpected(rawCounts.error());}value.rawScrapeCounts=std::move(*rawCounts);
   if(*seeds>=0&&*peers>=0){value.initialScrapeCache=static_cast<std::int64_t>(((static_cast<std::uint64_t>(*seeds)&0x00ffffffULL)<<32)|(static_cast<std::uint64_t>(*peers)&0x00ffffffULL));}
-  auto associations=detail::parseSubscriptionAssociations(std::string(parent->selectedSourceBytes()));if(!associations){return std::unexpected(associations.error()==SubscriptionValueError::Memory?E::Memory:E::Malformed);}if(detail::subscriptionAssociationCapacity(*associations,value.expectedV1Hash)==detail::SubscriptionAssociationCapacity::OriginalRandomEvictionRequired){return std::unexpected(E::Unsupported);}
+  // The saved v1 assertion may differ from the selected association key of a
+  // hybrid. Check capacity against authenticated metainfo at preparation time.
+  auto associations=detail::parseSubscriptionAssociations(std::string(parent->selectedSourceBytes()));if(!associations){return std::unexpected(associations.error()==SubscriptionValueError::Memory?E::Memory:E::Malformed);}
   if(!parent->literalFilter()){return std::unexpected(E::Unsupported);}auto literalFiltered=isSubscriptionLiteralFiltered(*parent->literalFilter(),*name);if(!literalFiltered){return std::unexpected(literalFiltered.error()==SubscriptionValueError::Memory?E::Memory:literalFiltered.error()==SubscriptionValueError::Limit?E::Limit:E::Unsupported);}if(*literalFiltered){return std::unexpected(E::Unsupported);}
   if(!*name||!parent->numericFilter()||isSubscriptionNumericFiltered(*parent->numericFilter(),{true,value.size,value.seeds,value.peers})){return std::unexpected(E::Unsupported);}
   // Original getDownloadLink: dbl first; magnet dbl chooses any nonnull dl;
