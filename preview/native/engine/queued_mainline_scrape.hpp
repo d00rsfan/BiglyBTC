@@ -39,8 +39,8 @@ struct SavedMainlineScrapeTarget {
   // Original declared tier/URL order; the owner applies its retained Java seed.
   // Active announcer multi-URL selection remains outside this saved-only seam.
   std::vector<SavedMainlineTracker> configuredTrackers{};
-  bool privateV1=false;
-  bool completePrivateV1Resume=false;
+  bool dormantPrivateSeed=false;
+  bool completePrivateSeedResume=false;
   bool publishedStopped=false; // Publish supplies a stopped scrape only.
 };
 // Resolve a member only from a freshly authenticated complete URL inventory.

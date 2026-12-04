@@ -2735,8 +2735,7 @@ std::expected<void, storage::Error> PersistentSession::startManagedImpl(
       impl_->selectedLightSeeds.erase(reservation);
       value->reservedLightSeed=value->queueBeforeCheck&&!value->manualPaused&&parameters.ti->priv()
           &&value->storage.queueMetadata().savedSelectedComplete
-          &&value->storage.identity().selected==storage::OriginalSelectedHash::V1
-          &&impl_->currentDormantTracker(options.hash,receipt);
+          &&impl_->currentDormantTracker(options.hash,receipt,value->storage.identity(),parameters);
     }
     if(const auto mapped=value->storage.mappedFiles()) {
       const auto virtualPath=std::filesystem::path(parameters.save_path)/".BiglyBTC-original-storage"/(options.hash.hex()+"-"+std::to_string(impl_->operation));
@@ -4005,7 +4004,7 @@ std::map<std::string,PersistentSession::SavedTrackerSwarm> PersistentSession::sa
     if(row.observedWallMillis>latest.observedWallMillis){
       const auto* receipt=impl_->confirmedDormantTracker(row.hash);
       latest={core::QueueSwarm{counts.seeds,counts.peers,true,true},row.observedWallMillis,
-          receipt&&receipt->wallMillis==row.observedWallMillis&&counts.peers>0,row.completePrivateV1Resume};
+          receipt&&receipt->wallMillis==row.observedWallMillis&&counts.peers>0,row.completePrivateSeedResume};
     }
   }
   if(impl_->mainline&&impl_->network&&impl_->network->dht){

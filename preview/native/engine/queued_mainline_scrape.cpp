@@ -484,14 +484,19 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       if(trackers.size()==1){trackers.clear();} // Keep the established single-URL scope/API.
       const auto* resume=doc.find("resume");const auto* data=resume?resume->find("data"):nullptr;
       const auto* valid=data?data->find("valid"):nullptr;const auto* pieces=data?data->find("resume data"):nullptr;
-      const bool privateV1=regular&&!publishedStopped&&!observation&&metadata.priv()&&identity->selected==storage::OriginalSelectedHash::V1;
+      const bool httpTrackers=configured&&!configured->empty()&&std::ranges::all_of(*configured,[](const auto& tracker){
+        return tracker.url.starts_with("http://")||tracker.url.starts_with("https://");
+      });
+      // The HTTP tracker uses the original selected 20-byte key for v1 and v2.
+      const bool dormantPrivateSeed=regular&&!publishedStopped&&!observation&&metadata.priv()
+          &&(identity->selected==storage::OriginalSelectedHash::V1||(!identity->full.v1&&httpTrackers));
       // This saved classification only enables listener observation after startup.
       // The managed owner independently authenticates and verifies payload at admission.
-      const bool completeResume=privateV1&&row.saved.completedBytes==layout->bytes&&resume&&data&&unique(*resume)
+      const bool completeResume=dormantPrivateSeed&&row.saved.completedBytes==layout->bytes&&resume&&data&&unique(*resume)
           &&unique(*data)&&valid&&valid->type==Node::Type::Integer&&valid->integer==1
           &&pieces&&pieces->type==Node::Type::Bytes&&pieces->bytes.size()==static_cast<std::size_t>(metadata.num_pieces())
           &&!pieces->bytes.empty()&&std::ranges::all_of(pieces->bytes,[](char value){return value==1;});
-      result.push_back({key,identity->full,std::move(*hashed),noSeeds,observation?observation->admission:0,std::move(responseKey),first,std::move(trackers),privateV1,completeResume,publishedStopped});
+      result.push_back({key,identity->full,std::move(*hashed),noSeeds,observation?observation->admission:0,std::move(responseKey),first,std::move(trackers),dormantPrivateSeed,completeResume,publishedStopped});
     }
     if(cache){if(sourceStamp()!=currentSourceStamp){return error(Code::Conflict,"Saved tracker sources changed during background scan");}}
     else{auto current=storage::ConfigFile::load(lease,"downloads.config");

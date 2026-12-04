@@ -112,6 +112,29 @@ void edit(test::OwnedEngineFixture& fixture,const core::TorrentHash& hash,
   replacement+='e';test::require(document.replaceValue("downloads",replacement).has_value(),"Cannot replace generated rows");
   test::write(fixture.profile+QStringLiteral("/downloads.config"),QByteArray::fromStdString(document.serialize()));
 }
+void usePrivateV2(test::OwnedEngineFixture& fixture) {
+  test::require(fixture.files.size()==1,"Private v2 fixture requires one generated file");
+  engine::CreateOptions options;
+  options.source=fixture.root.filePath("seed/"+fixture.files.front().relative).toStdString();
+  options.output=fixture.root.filePath("private-v2.torrent").toStdString();
+  options.format=engine::CreateFormat::V2;
+  options.privateTorrent=true;
+  options.pieceSize=16384;
+  options.trackerTiers={{"http://127.0.0.1:1/announce"}};
+  const auto created=engine::createTorrent(options);
+  test::require(created&&created->fullInfoHashV2&&!created->fullInfoHashV1,"Create a verified pure v2 private torrent");
+  auto document=parsed(test::read(QString::fromStdString(options.output.string())));
+  const auto original=parsed(test::read(fixture.stateFile));
+  const auto* attributes=original.find("attributes");
+  test::require(attributes&&document.replaceValue("attributes",encoded(*attributes))
+      &&document.eraseValue("announce")&&document.eraseValue("announce-list"),"Keep the fixture attributes and wait for its owned tracker");
+  const auto path=fixture.profile+QStringLiteral("/active/")+QString::fromStdString(created->selectedHash.hex())+QStringLiteral(".dat");
+  test::write(path,QByteArray::fromStdString(document.serialize()));
+  edit(fixture,*fixture.hash,{{"torrent_hash",bytes(hashBytes(created->selectedHash))},{"torrent",bytes(path)}});
+  test::require(QFile::remove(fixture.stateFile),"Remove the displaced generated v1 state");
+  fixture.stateFile=path;
+  fixture.hash=created->selectedHash;
+}
 // Reuse both fixture-generated hashes and exact metadata; only the second
 // linear layout is rebound into the first generated held profile.
 void merge(test::OwnedEngineFixture& first,const test::OwnedEngineFixture& second) {
@@ -398,8 +421,15 @@ private slots:
     overflow.join();QVERIFY(!observations.facts(3000).lastTrackerScrape);
     engine::detail::ManagedQueueObservations next(1);next.trackerOrder(std::vector<std::array<unsigned char,32>>{key});next.installed();QVERIFY(!next.facts(4000).lastTrackerScrape);
   }
+  void savedCheckedPrivateSeedCanBeWatchedBeforeItsFirstAdmission_data(){
+    QTest::addColumn<bool>("v2");
+    QTest::newRow("v1")<<false;
+    QTest::newRow("v2")<<true;
+  }
   void savedCheckedPrivateSeedCanBeWatchedBeforeItsFirstAdmission(){
+    QFETCH(bool,v2);
     test::OwnedEngineFixture seed(false,false,{},0,true);
+    if(v2){usePrivateV2(seed);}
     RawScrapeTracker tracker(hashBytes(*seed.hash));
     auto metadata=parsed(test::read(seed.stateFile));
     QVERIFY(metadata.replaceValue("announce",test::encoded(libtorrent::entry(tracker.url()))));
@@ -414,13 +444,34 @@ private slots:
       return engine::readCurrentMainlineScrapeTargets(lease,{},true,nullptr,engine::SavedTrackerPurpose::RegularHttp,&*seed.hash);
     };
     const auto checked=targets('\1');
-    QVERIFY(checked&&checked->size()==1&&checked->front().privateV1&&checked->front().completePrivateV1Resume);
+    QVERIFY(checked&&checked->size()==1&&checked->front().dormantPrivateSeed&&checked->front().completePrivateSeedResume);
     const auto unverified=targets('\2');
-    QVERIFY(unverified&&unverified->size()==1&&unverified->front().privateV1&&!unverified->front().completePrivateV1Resume);
+    QVERIFY(unverified&&unverified->size()==1&&unverified->front().dormantPrivateSeed&&!unverified->front().completePrivateSeedResume);
+    if(v2){
+      const auto& hashes=checked->front().full;
+      QVERIFY(hashes.v2&&!hashes.v1);
+      QVERIFY(std::ranges::equal(seed.hash->bytes(),std::span(*hashes.v2).first(20)));
+      const auto udp=libtorrent::entry("udp://127.0.0.1:1/announce");
+      QVERIFY(metadata.replaceValue("announce",test::encoded(udp)));
+      test::write(seed.stateFile,QByteArray::fromStdString(metadata.serialize()));
+      const auto udpOnly=engine::readCurrentMainlineScrapeTargets(lease,{},true,nullptr,
+          engine::SavedTrackerPurpose::RegularUdp,&*seed.hash);
+      QVERIFY(udpOnly&&std::ranges::none_of(*udpOnly,&engine::SavedMainlineScrapeTarget::dormantPrivateSeed));
+      QVERIFY(metadata.eraseValue("announce"));
+      const auto withoutTracker=targets('\1');
+      QVERIFY(withoutTracker&&std::ranges::none_of(*withoutTracker,&engine::SavedMainlineScrapeTarget::dormantPrivateSeed));
+    }
     QCOMPARE(tracker.scrapes,0);
   }
+  void dormantPrivateSeedUsesFreshTrackerReplyForReservedAdmission_data(){
+    QTest::addColumn<bool>("v2");
+    QTest::newRow("v1")<<false;
+    QTest::newRow("v2")<<true;
+  }
   void dormantPrivateSeedUsesFreshTrackerReplyForReservedAdmission(){
+    QFETCH(bool,v2);
     test::OwnedEngineFixture seed(false,false,{},0,true),incumbent(true);
+    if(v2){usePrivateV2(seed);}
     merge(seed,incumbent);
     for(const auto& file:seed.files){test::write(seed.payload+'/'+file.relative,file.expected);}
     edit(seed,*seed.hash,{{"completedbytes","i"+std::to_string(test::OwnedEngineFixture::PayloadBytes)+"e"}});

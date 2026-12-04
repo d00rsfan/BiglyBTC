@@ -21,8 +21,17 @@ void refreshDormantListener() {
 }
 using DormantRequest=detail::DormantSeedDemand::Request;
 using DormantTransport=detail::DormantSeedDemand::Transport;
+std::optional<std::string> configuredTrackerScope(const std::string& targetScope,const std::string& configuration){
+  const auto digest=detail::originalTrackerUrlDigest(targetScope+configuration);
+  if(!digest){return std::nullopt;}
+  constexpr char hex[]="0123456789abcdef";
+  std::string scope;
+  scope.reserve(64);
+  for(const auto byte:*digest){scope+=hex[byte>>4];scope+=hex[byte&15];}
+  return scope;
+}
 bool dormantTrackerActivation(const SavedMainlineScrapeTarget& target,bool regularAuthority) const {
-  return dormantSeedDemand&&regularAuthority&&target.privateV1&&dormantSeedDemand->awaitingTracker(discoveryHash(target.hash));
+  return dormantSeedDemand&&regularAuthority&&target.dormantPrivateSeed&&dormantSeedDemand->awaitingTracker(discoveryHash(target.hash));
 }
 void finishDormantTracker(const core::TorrentHash& hash,DormantRequest request,std::string_view key={},std::int64_t stamp=0){
   if(dormantSeedDemand&&hash.bytes().size()==20){dormantSeedDemand->finishTracker(discoveryHash(hash),request,key,stamp);}
@@ -61,7 +70,7 @@ const DormantTrackerReceipt* confirmedDormantTracker(const core::TorrentHash& ha
       ||!network||network->proxy.kind!=NetworkProxyKind::None||mainlineScrapes.revoked(hash)||!libraryUdpUnadmitted(hash)){return nullptr;}
   const auto receipt=dormantTrackerReceipts.find(hash.hex());
   return receipt!=dormantTrackerReceipts.end()
-      &&dormantSeedDemand->confirmed(discoveryHash(hash),receipt->second.key,receipt->second.stamp)?&receipt->second:nullptr;
+      &&dormantSeedDemand->confirmed(discoveryHash(hash),receipt->second.key,receipt->second.stamp,receipt->second.scope)?&receipt->second:nullptr;
 }
 bool usableSavedTrackerSwarm(const LibraryTrackerResponse& row) const {
   return !row.admission && row.response.type==core::QueueOriginalScrapeType::Success
@@ -262,6 +271,8 @@ bool prepareLibraryHttp(SavedMainlineScrapeTarget& target,std::int64_t now,bool&
   const auto route=detail::libraryHttpRoute(networkBinding->effective,target.configuredTracker);if(!route){return false;}
   const auto config=detail::libraryHttpConfiguration(*mainlineLease,route&&route->scrape.scheme()=="https",nullptr,&networkBinding->effective);if(!config){return false;}
   const auto configuration=detail::libraryHttpRouteScope(*route,config->scope);
+  auto scope=configuredTrackerScope(target.scope,configuration);
+  if(!scope){return false;}
   auto found=trackerResponses.find(target.trackerResponseKey);
   if(found==trackerResponses.end()){
     if(trackerResponses.size()>=MaximumSavedTrackerResponses){return false;}
@@ -274,13 +285,12 @@ bool prepareLibraryHttp(SavedMainlineScrapeTarget& target,std::int64_t now,bool&
         ++libraryHttpNonce,regularAuthority,target.publishedStopped};
     const auto wall=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const DormantRequest dormantRequest{DormantTransport::Http,request.nonce};
-    if(dormantSeedDemand&&regularAuthority&&target.privateV1){
-      dormantSeedDemand->beginTracker(discoveryHash(target.hash),dormantRequest);
+    if(dormantSeedDemand&&regularAuthority&&target.dormantPrivateSeed){
+      dormantSeedDemand->beginTracker(discoveryHash(target.hash),dormantRequest,*scope);
     }
     auto started=libraryHttp.start(std::move(request),*route,now,wall,config->singleOnly,config->trustAnchors);
     if(!started){finishDormantTracker(target.hash,dormantRequest);mainlineScrapeFailure=started.error();return false;}found->second->requested();
   }
   if(const auto* request=libraryHttp.active();request&&request->hash==target.hash&&request->responseKey==target.trackerResponseKey&&request->scope==target.scope&&request->configuration==configuration){pendingEligibility=found->second->eligibleDuringOwnedRequest();}
-  const auto scope=detail::originalTrackerUrlDigest(target.scope+configuration);if(!scope){return false;}
-  constexpr char hex[]="0123456789abcdef";target.scope.clear();target.scope.reserve(64);for(const auto c:*scope){target.scope+=hex[c>>4];target.scope+=hex[c&15];}return true;
+  target.scope=std::move(*scope);return true;
 }

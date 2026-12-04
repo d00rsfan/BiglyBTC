@@ -56,6 +56,8 @@ bool prepareLibraryUdp(SavedMainlineScrapeTarget& target,std::int64_t now,std::s
   if(!mainlineLease||!networkBinding||!network||!network->udpTrackers||!networkBindingCurrent(*networkBinding)||(regularAuthority?!libraryHttpAdmissionCurrent(target):!libraryUdpUnadmitted(target.hash))){return false;}
   auto route=detail::libraryUdpRoute(networkBinding->effective,target.configuredTracker,regularAuthority);if(!route){return false;}
   const auto configuration=detail::libraryUdpRouteScope(*route,config);
+  auto scope=configuredTrackerScope(target.scope,configuration);
+  if(!scope){return false;}
   auto found=trackerResponses.find(target.trackerResponseKey);
   if(found==trackerResponses.end()){
     if(trackerResponses.size()>=MaximumSavedTrackerResponses){return false;}
@@ -69,8 +71,8 @@ bool prepareLibraryUdp(SavedMainlineScrapeTarget& target,std::int64_t now,std::s
     const auto wall=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     if(!libraryUdpAuthorise(request)){return false;} // Fresh authority before socket/bind/first CONNECT.
     const DormantRequest dormantRequest{DormantTransport::Udp,request.nonce};
-    if(dormantSeedDemand&&regularAuthority&&target.privateV1){
-      dormantSeedDemand->beginTracker(discoveryHash(target.hash),dormantRequest);
+    if(dormantSeedDemand&&regularAuthority&&target.dormantPrivateSeed){
+      dormantSeedDemand->beginTracker(discoveryHash(target.hash),dormantRequest,*scope);
     }
     auto sent=libraryUdp.start(std::move(request),*route,now,wall);
     if(!sent){finishDormantTracker(target.hash,dormantRequest);mainlineScrapeFailure=sent.error();return false;}found->second->requested();
@@ -79,7 +81,6 @@ bool prepareLibraryUdp(SavedMainlineScrapeTarget& target,std::int64_t now,std::s
     pendingEligibility=found->second->eligibleDuringOwnedRequest();
   }
   // Configuration/route changes withdraw a previously dispatched DHT result.
-  const auto scope=detail::originalTrackerUrlDigest(target.scope+configuration);if(!scope){return false;}
-  constexpr char hex[]="0123456789abcdef";target.scope.clear();target.scope.reserve(64);for(const auto c:*scope){target.scope+=hex[c>>4];target.scope+=hex[c&15];}
+  target.scope=std::move(*scope);
   return true;
 }

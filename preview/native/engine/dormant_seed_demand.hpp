@@ -17,7 +17,7 @@
 namespace biglybtc::engine::detail {
 
 // The SDK owns this extension on its network thread. The profile worker
-// supplies the source-authorized v1 hashes and takes coalesced observations.
+// supplies the source-authorized 20-byte wire keys and takes coalesced observations.
 // The handshake never supplies add_torrent_params or opens payload storage.
 class DormantSeedDemand final : public libtorrent::plugin {
 public:
@@ -72,13 +72,13 @@ public:
     return found != candidates_.end() && found->second.awaiting && !found->second.request && now < found->second.next;
   }
 
-  void beginTracker(const libtorrent::sha1_hash& hash, Request request) {
+  void beginTracker(const libtorrent::sha1_hash& hash,Request request,std::string_view scope) {
     const auto now = Clock::now();
     std::scoped_lock lock(mutex_);
     const auto candidate = candidates_.find(hash);
-    if (candidate != candidates_.end() && candidate->second.awaiting && !candidate->second.request
+    if (!scope.empty()&&candidate != candidates_.end() && candidate->second.awaiting && !candidate->second.request
         && now < candidate->second.next) {
-      candidate->second.request = request;
+      candidate->second.request.emplace(request,std::string(scope));
     }
   }
 
@@ -87,22 +87,23 @@ public:
     const auto now = Clock::now();
     std::scoped_lock lock(mutex_);
     const auto found = candidates_.find(hash);
-    if (found == candidates_.end() || found->second.request != request) { return; }
-    auto& candidate = found->second;
+    if(found==candidates_.end()||!found->second.request||found->second.request->id!=request){return;}
+    auto& candidate=found->second;
+    auto scope=std::move(candidate.request->scope);
     candidate.request.reset();
     candidate.awaiting = false;
     if (observedNanos > 0 && now < candidate.next) {
-      candidate.confirmation.emplace(std::string(responseKey), observedNanos, now + std::chrono::seconds(30));
+      candidate.confirmation.emplace(std::string(responseKey),std::move(scope),observedNanos,now+std::chrono::seconds(30));
     }
   }
 
-  bool confirmed(const libtorrent::sha1_hash& hash, std::string_view responseKey, std::int64_t observedNanos) {
+  bool confirmed(const libtorrent::sha1_hash& hash,std::string_view responseKey,std::int64_t observedNanos,std::string_view scope) {
     const auto now = Clock::now();
     std::scoped_lock lock(mutex_);
     const auto found = candidates_.find(hash);
     if (found == candidates_.end() || !found->second.confirmation) { return false; }
     const auto& receipt = *found->second.confirmation;
-    return now < receipt.expires && receipt.responseKey == responseKey && receipt.observedNanos == observedNanos;
+    return now < receipt.expires && receipt.responseKey == responseKey && receipt.observedNanos == observedNanos && receipt.scope==scope;
   }
 
   void invalidate(const libtorrent::sha1_hash& hash) {
@@ -128,15 +129,16 @@ public:
 
 private:
   using Clock = std::chrono::steady_clock;
+  struct OwnedRequest { Request id; std::string scope; };
   struct Confirmation {
-    std::string responseKey;
+    std::string responseKey,scope;
     std::int64_t observedNanos;
     Clock::time_point expires;
   };
   struct Candidate {
     Clock::time_point next = Clock::time_point::min();
     bool awaiting = false;
-    std::optional<Request> request;
+    std::optional<OwnedRequest> request;
     std::optional<Confirmation> confirmation;
   };
   std::mutex mutex_;

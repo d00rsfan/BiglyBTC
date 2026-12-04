@@ -1029,7 +1029,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
           if(const auto fresh=recent.find(key);fresh!=recent.end()
               &&(seed==dormantSeeds.end()||fresh->second.observedWallMillis>seed->second.retiredWallMillis)){
             facts.swarm=fresh->second.swarm;
-            eligiblePrivate|=fresh->second.completePrivateV1Resume;
+            eligiblePrivate|=fresh->second.completePrivateSeedResume;
             facts.lightSeedRequested=eligiblePrivate&&fresh->second.dormantDemandConfirmed;
           }
           const auto* rows=inventory.document().find("downloads");

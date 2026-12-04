@@ -570,10 +570,10 @@ void advanceRegularTrackers(Clock::time_point now)noexcept {
           continue;
         }
         const auto stamp=libraryHttpObservedNanos.find(target.trackerResponseKey);
-        const bool confirmed=stamp!=libraryHttpObservedNanos.end()&&dormantSeedDemand&&!target.admission
+        const bool confirmed=target.dormantPrivateSeed&&stamp!=libraryHttpObservedNanos.end()&&dormantSeedDemand&&!target.admission
             &&target.hash.bytes().size()==20&&content.type==core::QueueOriginalScrapeType::Success
-            &&content.content->peers>0&&dormantSeedDemand->confirmed(discoveryHash(target.hash),target.trackerResponseKey,stamp->second);
-        next.push_back({target.hash,content,observed->second,target.admission,target.completePrivateV1Resume});
+            &&content.content->peers>0&&dormantSeedDemand->confirmed(discoveryHash(target.hash),target.trackerResponseKey,stamp->second,target.scope);
+        next.push_back({target.hash,content,observed->second,target.admission,target.completePrivateSeedResume});
         if(confirmed){dormantTrackerReceipts.insert_or_assign(target.hash.hex(),DormantTrackerReceipt{target.trackerResponseKey,target.scope,stamp->second,observed->second});}
       }
     }
@@ -581,15 +581,28 @@ void advanceRegularTrackers(Clock::time_point now)noexcept {
   }catch(...){cancelLibraryUdp();cancelLibraryHttp();regularTrackerViews.clear();stoppedPublishViews.clear();dormantTrackerReceipts.clear();for(auto& [key,value]:managed){(void)key;value->activeUdpTrackerScope.reset();}}
 }
 
-bool currentDormantTracker(const core::TorrentHash& hash,const DormantTrackerReceipt& expected){
+bool currentDormantTracker(const core::TorrentHash& hash,const DormantTrackerReceipt& expected,
+    const storage::OriginalTorrentIdentity& identity,const libtorrent::add_torrent_params& params){
   const auto* receipt=confirmedDormantTracker(hash);
   if(!receipt||*receipt!=expected||!mainlineLease||!networkBindingCurrent(*networkBinding)){return false;}
   auto targets=regularTrackerTargets(nullptr,&hash);
   if(!targets){return false;}
   const auto row=std::ranges::find(*targets,hash,&SavedMainlineScrapeTarget::hash);
-  if(row==targets->end()||row->admission){return false;}
+  if(row==targets->end()||row->admission||identity.originalKey!=hash||identity.full!=row->full){return false;}
+  if(identity.selected==storage::OriginalSelectedHash::V2){
+    if(identity.full.v1||!identity.full.v2||!params.ti||!params.ti->priv()){return false;}
+    const auto& trackers=params.ti->trackers();
+    if(row->configuredTrackers.empty()){
+      if(trackers.size()!=1||trackers.front().url!=row->configuredTracker){return false;}
+    }else if(!std::ranges::equal(trackers,row->configuredTrackers,[](const auto& actual,const auto& saved){
+      return actual.url==saved.url&&static_cast<unsigned>(actual.tier)==saved.tier;
+    })){return false;}
+    if(!params.trackers.empty()&&!std::ranges::equal(params.trackers,trackers,std::ranges::equal_to{},std::identity{},&libtorrent::announce_entry::url)){
+      return false;
+    }
+  }
   auto target=selectConfiguredMainlineTracker(*row,expected.key);
-  if(!target||!target->privateV1){return false;}
+  if(!target||!target->dormantPrivateSeed){return false;}
   bool pending=false;
   if(target->configuredTracker.starts_with("udp://")){
     const auto config=detail::libraryUdpConfiguration(*mainlineLease,&networkBinding->effective);
