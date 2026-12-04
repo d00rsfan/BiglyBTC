@@ -100,6 +100,7 @@ inline bool validTorrentIntakeFileDestinations(const TorrentIntakeFileDestinatio
 }
 // DownloadManagerState.AT_FLAGS / PIF Download.FLAG_*.
 inline constexpr std::int64_t OriginalLowNoiseDownloadFlag=0x00000010;
+inline constexpr std::int64_t OriginalDisableIpFilterDownloadFlag=0x00000100;
 inline constexpr std::int64_t OriginalMetadataDownloadFlag=0x00000200;
 inline constexpr std::int64_t OriginalSequentialDownloadFlag=0x00002000;
 // Absent flags have Java's zero default. Every signed long bit is retained;

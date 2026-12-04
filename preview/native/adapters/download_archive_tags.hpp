@@ -24,13 +24,14 @@ struct ArchiveTagOptions {
   std::map<std::string, std::string> textAttributes;
   std::optional<std::vector<std::string>> networks;
   std::optional<ArchivePeerSources> peerSources;
+  std::optional<bool> ipFilterEnabled;
   std::optional<std::int64_t> lastCompleted;
   std::optional<std::vector<compat::FilePolicy>> filePolicies;
   std::optional<std::string> category; // An empty value selects Uncategorized.
   std::map<std::string,bool> pluginAnnounces;
   bool empty() const {
     return !uploadRate && !downloadRate && parameters.empty() && textAttributes.empty() &&
-        !networks && !peerSources && !lastCompleted && !filePolicies && !category && pluginAnnounces.empty();
+        !networks && !peerSources && !ipFilterEnabled && !lastCompleted && !filePolicies && !category && pluginAnnounces.empty();
   }
 };
 

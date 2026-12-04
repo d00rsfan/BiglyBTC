@@ -535,6 +535,8 @@ void applyScriptAttributes(const ProfileLease& lease, std::string_view archivedS
     const auto& value = changes.values[index];
     if (name == "displayname" || name == "usercomment") {
       options.textAttributes.insert_or_assign(name == "displayname" ? "displayname" : "comment", value);
+    } else if (name == "ipfilterenable") {
+      options.ipFilterEnabled=scriptBoolean(value);
     } else if (name == "uploadspeedlimit") {
       options.uploadRate = scriptInteger<std::int32_t>(value);
     } else if (name == "downloadspeedlimit") {

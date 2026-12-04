@@ -7,6 +7,7 @@
 #include "state_directory_listing.hpp"
 #include "../platform/utf8_path.hpp"
 #include "biglybtc/state_cache.hpp"
+#include "biglybtc/torrent_intake_options.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -62,13 +63,23 @@ std::optional<std::string> applyArchiveTagOptions(DownloadArchiveRestoreSource& 
         ErrorCode::InvalidFormat, "Cannot apply archived file priorities");
   }
   if (options.parameters.empty() && options.textAttributes.empty() && !options.networks &&
-      !options.peerSources && !options.lastCompleted && !options.category && options.pluginAnnounces.empty()) {
+      !options.peerSources && !options.ipFilterEnabled && !options.lastCompleted && !options.category && options.pluginAnnounces.empty()) {
     return std::nullopt;
   }
 
   auto state = EncodedDocument::parse(*source.state.bytes, compatibleConfigLimits());
   require(state.has_value(), ErrorCode::InvalidFormat, "Cannot read archived state for tag options");
   auto attributes = archiveOptionsDictionary(state->document(), "attributes");
+  if(options.ipFilterEnabled){
+    const auto previous=core::originalDownloadFlags(&attributes.root());
+    require(previous.has_value(),ErrorCode::InvalidFormat,"Invalid original download flags for the archived IP filter setting");
+    const auto flag=core::OriginalDisableIpFilterDownloadFlag;
+    const auto flags=*options.ipFilterEnabled?*previous&~flag:*previous|flag;
+    if(flags!=*previous){
+      require(attributes.replaceValue("flags",integer(flags)).has_value(),ErrorCode::InvalidFormat,
+          "Cannot save the archived IP filter setting");
+    }
+  }
   if (!options.parameters.empty()) {
     auto parameters = archiveOptionsDictionary(attributes, "parameters");
     for (const auto& [key, value] : options.parameters) {

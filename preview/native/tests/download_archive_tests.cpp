@@ -32,6 +32,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -888,6 +889,98 @@ void verifyArchiveFileSelection(ArchiveFileSelectionTest test) {
   const auto active = core::Document::parse(read(profile / "active" / (hash.hex() + ".dat")));
   const auto* attributes = active ? active->find("attributes") : nullptr;
   require(attributes && !attributes->find("comment"), "A failing script stops at its first bad file selection");
+}
+
+void verifyArchiveIpFilterScript() {
+  constexpr auto disable = core::OriginalDisableIpFilterDownloadFlag;
+  constexpr auto other = std::numeric_limits<std::int64_t>::min() | core::OriginalSequentialDownloadFlag;
+  const auto flags = [](std::int64_t value) { return "d5:flagsi" + std::to_string(value) + "ee"; };
+  struct Scenario {
+    const char* label;
+    std::optional<std::string> attributes;
+    std::string_view inputs;
+    std::optional<std::int64_t> expected;
+    bool warn = false;
+    bool interrupt = false;
+  };
+  const Scenario scenarios[] = {
+    {"Insert omitted flag", "de", "n", disable},
+    {"Insert omitted attributes and flag", std::nullopt, "n", disable},
+    {"Enable with omitted attributes", std::nullopt, "y", 0},
+    {"Clear the only flag", flags(disable), "y", 0},
+    {"Preserve the signed unrelated flags", flags(other | disable), "n y", other},
+    {"Replay a disable after an enable", flags(other | disable), "y n", other | disable, false, true},
+    {"Replay a newly inserted flag", "de", "n", disable, false, true},
+    {"Preserve previous command and warn on invalid boolean", flags(other), "n invalid y", other | disable, true},
+    {"Reject corrupt archived flags", "d5:flags3:bade", "n", std::nullopt},
+  };
+  for (const auto& scenario : scenarios) try {
+    QTemporaryDir area;
+    require(area.isValid(), "Create an isolated archive IP filter profile");
+    const std::filesystem::path root(area.path().toStdU16String());
+    std::filesystem::create_directory(root / "active");
+    std::filesystem::create_directory(root / "dlarchive");
+    const auto state = "d" + (scenario.attributes ? "10:attributes" + *scenario.attributes : std::string{})
+        + "4:infod6:lengthi7e4:name11:fixture.bin12:piece lengthi16384e6:pieces20:" + std::string(20, 'p') + "ee";
+    const auto document = core::Document::parse(state);
+    require(document.has_value(), "Parse the archive IP filter fixture");
+    const auto hash = storage::digestOriginalTorrentIdentity(*document).value().originalKey;
+    const auto key = hash.bytes();
+    const auto identifier = encode({reinterpret_cast<const char*>(key.data()), key.size()});
+    const auto source = root / "dlarchive" / (hash.hex() + ".dat");
+    const auto destination = root / "active" / (hash.hex() + ".dat");
+    const auto inventory = root / "downloads.config";
+    const std::string emptyInventory = "d9:downloadslee";
+    const auto row = "d8:save_dir" + encode(platform::pathToUtf8(root))
+        + "9:save_file11:fixture.bin5:statei70e7:torrent" + encode(platform::pathToUtf8(root / "fixture.torrent"))
+        + "12:torrent_hash" + identifier + 'e';
+    const auto catalog = "d5:stubsld2:gm" + row + "4:hash" + identifier + "1:tl6:Scripteeee";
+    write(source, state);
+    write(inventory, emptyInventory);
+    write(root / "dlarchive.config", catalog);
+    std::string command = "plugin(simpleapi,";
+    auto arguments = scenario.inputs;
+    while (!arguments.empty()) {
+      const auto end = arguments.find(' ');
+      command += "method=setdownloadattribute&name=ipfilterenable&value=";
+      command += arguments.substr(0, end);
+      arguments.remove_prefix(end == std::string_view::npos ? arguments.size() : end + 1);
+      if (!arguments.empty()) { command += ';'; }
+    }
+    command += ')';
+    write(root / "tag.config", "d1:3d1:1d1:cd7:eos.scr" + encode(command) + "5:pp.32i1ee1:n6:Script1:oleeee");
+    {
+      auto lease = storage::ProfileLease::acquire(root);
+      require(lease.has_value(), "Open the isolated IP filter profile");
+      const auto mode = storage::TagManagerStartupMode::capture(*lease);
+      require(mode.has_value(), "Capture the IP filter script startup mode");
+      interruptAfter = storage::DownloadArchiveRestoreStage::StatePublished;
+      std::vector<storage::Error> warnings;
+      const auto result = storage::restoreArchivedDownload(*lease, hash, {}, scenario.interrupt ? interruptRestore : nullptr,
+          &*mode, false, nullptr, &warnings);
+      if (!scenario.expected) {
+        require(!result && result.error().code == storage::ErrorCode::InvalidFormat && !std::filesystem::exists(destination)
+            && !storage::hasPendingArchiveRestore(*lease) && read(inventory) == emptyInventory && read(source) == state
+            && read(root / "dlarchive.config") == catalog, "Corrupt flags must leave the archive and inventory intact");
+        continue;
+      }
+      if (!result && !scenario.interrupt) { throw std::runtime_error(result.error().message); }
+      require(result.has_value() != scenario.interrupt && storage::hasPendingArchiveRestore(*lease) == scenario.interrupt,
+          "Restore the archive or leave a replayable state publication");
+      require(scenario.warn ? warnings.size() == 1 && warnings.front().code == storage::ErrorCode::InvalidFormat : warnings.empty(),
+          "An invalid script argument warns and stops later commands");
+    }
+    if (scenario.interrupt) {
+      auto lease = storage::ProfileLease::acquire(root);
+      require(lease.has_value() && storage::recoverArchiveRestore(*lease) == true, "Replay the published archived flags");
+    }
+    const auto restored = core::Document::parse(read(destination));
+    require(restored && core::originalDownloadFlags(restored->find("attributes")) == scenario.expected,
+        "Restore the original signed download flags and inverse IP filter bit");
+    require(!std::filesystem::exists(source), "Retire the original archive after publication");
+  } catch (const std::exception& error) {
+    throw std::runtime_error(std::string(scenario.label) + ": " + error.what());
+  }
 }
 
 enum class ArchiveCategoryTest { Create, Existing, Clear, Recover, Foreign };
@@ -2150,6 +2243,7 @@ int main(int argc, char** argv) try {
     verifyArchiveSaveName(test);
   }
   std::cout << "Archive restore scripts and file path fixtures passed" << std::endl;
+  verifyArchiveIpFilterScript();
   for (const auto test : {ArchiveCategoryTest::Create, ArchiveCategoryTest::Existing, ArchiveCategoryTest::Clear,
       ArchiveCategoryTest::Recover, ArchiveCategoryTest::Foreign}) { verifyArchiveCategoryScript(test); }
   for (const auto test : {ArchiveTrackerTest::HostFirst, ArchiveTrackerTest::PublishFirst, ArchiveTrackerTest::Cascade,
