@@ -1,0 +1,411 @@
+--- /dev/null
++++ b/include/libtorrent/aux_/biglybtc_payload_activity.hpp
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#ifndef TORRENT_BIGLYBTC_PAYLOAD_ACTIVITY_HPP
++#define TORRENT_BIGLYBTC_PAYLOAD_ACTIVITY_HPP
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++
++namespace libtorrent {
++
++struct biglybtc_payload_clock
++{
++	std::int64_t sampled_ms = 0;
++	std::int64_t started_ms = 0;
++	std::int64_t stopped_ms = 0; // Last completed stop, including after a restart.
++	std::int64_t elapsed_seconds = 0;
++	std::int32_t received_idle_seconds = -1;
++	std::int32_t sent_idle_seconds = -1;
++	bool received_known = false;
++	bool sent_known = false;
++	bool settled = false;
++	bool paused = false;
++};
++
++namespace aux {
++
++// This clock belongs to the torrent executor. Keep the completed pause
++// independently of status polling and of the raw transfer-counter reset.
++class biglybtc_payload_activity
++{
++public:
++	void restore(std::int32_t received, std::int32_t sent)
++	{
++		if (m_started > 0) return;
++		m_received.carried_age = received;
++		m_sent.carried_age = sent;
++	}
++
++	void start(std::int64_t now)
++	{
++		if (m_started > 0)
++		{
++			// A fast resume can cancel an undrained pause. Preserve the
++			// observed tail without publishing an uncompleted stop.
++			auto const snapshot = read(now);
++			m_received = {{}, snapshot.received_known
++				? std::optional<std::int32_t>(snapshot.received_idle_seconds) : std::nullopt};
++			m_sent = {{}, snapshot.sent_known
++				? std::optional<std::int32_t>(snapshot.sent_idle_seconds) : std::nullopt};
++			m_elapsed_seconds = snapshot.elapsed_seconds;
++		}
++		m_started = now;
++		m_stopping = false;
++		m_stopped = 0;
++	}
++
++	void stop(std::int64_t now, bool draining)
++	{
++		if (m_started <= 0 || m_stopping) return;
++		m_stopping = true;
++		if (!draining) drained(now);
++	}
++
++	void drained(std::int64_t now)
++	{
++		if (m_stopping && m_stopped == 0)
++		{
++			m_stopped = now;
++			m_last_completed_stop = now;
++		}
++	}
++
++	void received(std::int64_t now) { record(m_received, now); }
++	void sent(std::int64_t now) { record(m_sent, now); }
++
++	biglybtc_payload_clock read(std::int64_t now)
++	{
++		if (m_started <= 0) return {};
++		auto const end = m_stopped > 0 ? m_stopped : now;
++		auto const elapsed = std::max<std::int64_t>(0, end - m_started) / 1000;
++		auto const received_idle = idle(m_received, end, elapsed);
++		auto const sent_idle = idle(m_sent, end, elapsed);
++		return {now, m_started, m_last_completed_stop, m_elapsed_seconds + elapsed,
++			received_idle.value_or(-1), sent_idle.value_or(-1),
++			received_idle.has_value(), sent_idle.has_value(), m_stopped > 0};
++	}
++
++private:
++	struct direction
++	{
++		std::optional<std::int32_t> last_payload;
++		std::optional<std::int32_t> carried_age;
++	};
++
++	static std::int32_t wrapped(std::uint32_t bits)
++	{
++		std::int32_t result;
++		std::memcpy(&result, &bits, sizeof(result));
++		return result;
++	}
++
++	static std::optional<std::int32_t> idle(direction& state, std::int64_t end, std::int64_t elapsed)
++	{
++		if (state.last_payload)
++		{
++			auto const seconds = wrapped(static_cast<std::uint32_t>(end / 1000));
++			if (seconds < *state.last_payload) state.last_payload = seconds;
++			auto const age = wrapped(static_cast<std::uint32_t>(seconds)
++				- static_cast<std::uint32_t>(*state.last_payload));
++			if (age >= 0) return age;
++		}
++		if (!state.carried_age || *state.carried_age < 0) return state.carried_age;
++		return wrapped(static_cast<std::uint32_t>(*state.carried_age) + static_cast<std::uint32_t>(elapsed));
++	}
++
++	void record(direction& state, std::int64_t now)
++	{
++		if (m_started > 0 && m_stopped == 0)
++			state.last_payload = wrapped(static_cast<std::uint32_t>(now / 1000));
++	}
++
++	direction m_received, m_sent;
++	std::int64_t m_started = 0;
++	std::int64_t m_stopped = 0;
++	std::int64_t m_last_completed_stop = 0;
++	std::int64_t m_elapsed_seconds = 0;
++	bool m_stopping = false;
++};
++
++} // namespace aux
++} // namespace libtorrent
++#endif
+--- a/include/libtorrent/peer_connection.hpp
++++ b/include/libtorrent/peer_connection.hpp
+@@ -833,6 +833,7 @@
+ 		// be 0, in case the connection is incoming
+ 		// and hasn't been added to a torrent yet.
+ 		torrent_peer* m_peer_info;
++		std::uint16_t m_biglybtc_rpc_i2p_port = 0;
+ 
+ 		// stats counters
+ 		counters& m_counters;
+--- a/include/libtorrent/torrent.hpp
++++ b/include/libtorrent/torrent.hpp
+@@ -60,6 +60,7 @@
+ #include "libtorrent/fwd.hpp"
+ #include "libtorrent/optional.hpp"
+ #include "libtorrent/torrent_handle.hpp"
++#include "libtorrent/aux_/biglybtc_payload_activity.hpp"
+ #include "libtorrent/entry.hpp"
+ #include "libtorrent/torrent_info.hpp"
+ #include "libtorrent/socket.hpp"
+@@ -672,6 +673,7 @@
+ 
+ 		void post_status(status_flags_t flags);
+ 		void status(torrent_status* st, status_flags_t flags);
++		void status_with_payload_clock(torrent_status*, status_flags_t, biglybtc_payload_clock*, std::int32_t, std::int32_t);
+ 
+ 		// this torrent changed state, if the user is subscribing to
+ 		// it, add it to the m_state_updates list in session_impl
+@@ -977,7 +979,8 @@
+ 		void completed();
+ 
+ #if TORRENT_USE_I2P
+-		void on_i2p_resolve(error_code const& ec,char const* dest,std::uint64_t generation,std::uint64_t admission);
++		void on_i2p_resolve(error_code const& ec, char const* dest,
++			std::uint64_t generation, std::uint64_t admission, std::uint16_t display_port);
+ 		bool is_i2p() const { return m_i2p; }
+ #endif
+ 
+@@ -1786,6 +1789,7 @@
+ 		// the timestamp of the last piece passed for this torrent specified in
+ 		// seconds since epoch.
+ 		time_point32 m_last_download{seconds32(0)};
++		aux::biglybtc_payload_activity m_biglybtc_payload_activity;
+ 
+ 		// the number of peer connections to seeds. This should be the same as
+ 		// counting the peer connections that say true for is_seed()
+--- a/include/libtorrent/torrent_handle.hpp
++++ b/include/libtorrent/torrent_handle.hpp
+@@ -76,6 +76,8 @@
+ #include "libtorrent/address.hpp" // for address_v4 and address_v6
+ 
+ namespace libtorrent {
++
++	struct biglybtc_payload_clock;
+ namespace aux {
+ 	struct session_impl;
+ }
+@@ -242,6 +244,10 @@
+ 		int visited = 0;
+ 		bool valid = false;
+ 	};
++
++	extern "C" TORRENT_EXPORT void biglybtc_status_with_payload_clock_v3(torrent_handle const* handle,
++		std::uint32_t flags, torrent_status* status, biglybtc_payload_clock* clock,
++		std::int32_t received_idle, std::int32_t sent_idle);
+ 
+ 	// You will usually have to store your torrent handles somewhere, since it's
+ 	// the object through which you retrieve information about the torrent and
+@@ -271,6 +277,9 @@
+ 	//
+ 	struct TORRENT_EXPORT torrent_handle
+ 	{
++		friend void biglybtc_status_with_payload_clock_v3(torrent_handle const*,
++			std::uint32_t, torrent_status*, biglybtc_payload_clock*, std::int32_t, std::int32_t);
++
+ 		friend struct aux::session_impl;
+ 		friend struct session_handle;
+ 		friend struct torrent;
+--- a/include/libtorrent/torrent_peer.hpp
++++ b/include/libtorrent/torrent_peer.hpp
+@@ -119,6 +119,10 @@
+ 
+ 		// the port this torrent_peer is or was connected on
+ 		std::uint16_t port;
++#if TORRENT_USE_I2P
++		// Notional tracker port for peer displays. I2P routing uses the destination.
++		std::uint16_t biglybtc_i2p_display_port = 0;
++#endif
+ 
+ 		// the number of times this torrent_peer has been
+ 		// part of a piece that failed the hash check
+--- a/src/peer_connection.cpp
++++ b/src/peer_connection.cpp
+@@ -171,6 +171,22 @@
+ 		, m_exceeded_limit(false)
+ 		, m_slow_start(true)
+ 	{
++#if TORRENT_USE_I2P
++		if (aux::is_i2p(m_socket))
++		{
++			// The I2P helper uses 6881 for incoming and DHT peers. Capture
++			// the logical endpoint independently of later tracker updates.
++			if (!m_outgoing)
++				m_biglybtc_rpc_i2p_port = 6881;
++			else if (m_peer_info && m_peer_info->is_i2p_addr)
++			{
++				m_biglybtc_rpc_i2p_port = m_peer_info->biglybtc_i2p_display_port;
++				if (m_biglybtc_rpc_i2p_port == 0
++					&& (m_peer_info->peer_source() & (peer_info::dht | peer_info::incoming)))
++					m_biglybtc_rpc_i2p_port = 6881;
++			}
++		}
++#endif
+ 		m_counters.inc_stats_counter(counters::num_tcp_peers
+ 			+ static_cast<std::uint8_t>(socket_type_idx(m_socket)));
+ 		std::shared_ptr<torrent> t = m_torrent.lock();
+@@ -4658,7 +4674,7 @@
+ 			p.flags |= peer_info::i2p_socket;
+ 			if (m_peer_info && m_peer_info->is_i2p_addr)
+ 			{
+-				p.ip.port(m_peer_info->port);
++				p.ip.port(m_biglybtc_rpc_i2p_port);
+ 				auto const destination = m_peer_info->dest();
+ 				if (destination.size() == 60 && destination.substr(52) == ".b32.i2p"
+ 					&& std::all_of(destination.begin(), destination.begin() + 52,
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -3899,16 +3899,20 @@
+ 				{
+ 					ADD_OUTSTANDING_ASYNC("torrent::on_i2p_resolve");
+ 					r.i2pconn->async_name_lookup(i.hostname.c_str()
+-						, [self=shared_from_this(),generation=m_biglybtc_i2p_generation,admission=m_biglybtc_i2p_admission] (error_code const& ec,char const* dest)
+-						{ self->torrent::on_i2p_resolve(ec,dest,generation,admission); },aux::i2p_owner_purpose::Peer,r.i2pconn->owned_bridge()?r.i2pconn->owned_bridge()->policy.peer_port:0,r.i2pconn->owned_bridge()?r.i2pconn->owned_bridge()->policy.local_peer_port:0,m_biglybtc_i2p_admission);
++						, [self=shared_from_this(), generation=m_biglybtc_i2p_generation,
++							admission=m_biglybtc_i2p_admission, port=i.port] (error_code const& ec, char const* dest)
++						{ self->on_i2p_resolve(ec, dest, generation, admission, port); },aux::i2p_owner_purpose::Peer,r.i2pconn->owned_bridge()?r.i2pconn->owned_bridge()->policy.peer_port:0,r.i2pconn->owned_bridge()?r.i2pconn->owned_bridge()->policy.local_peer_port:0,m_biglybtc_i2p_admission);
+ 				}
+ 				else
+ 				{
+ 					if(r.i2pconn->owned_bridge()){continue;} // Private first subset requires correlated hash lookup.
+ 					torrent_state st = get_peer_list_state();
+ 					need_peer_list();
+-					if (m_peer_list->add_i2p_peer(i.hostname, peer_info::tracker, {}, &st))
++					if (auto* peer = m_peer_list->add_i2p_peer(i.hostname, peer_info::tracker, {}, &st))
++					{
++						if (i.port != 0) peer->biglybtc_i2p_display_port = i.port;
+ 						state_updated();
++					}
+ 					peers_erased(st.erased);
+ 				}
+ 			}
+@@ -3934,7 +3938,7 @@
+ 				ADD_OUTSTANDING_ASYNC("torrent::on_i2p_resolve");
+ 				r.i2pconn->async_name_lookup(destination.c_str()
+ 					, [self=shared_from_this(),generation=m_biglybtc_i2p_generation,admission=m_biglybtc_i2p_admission] (error_code const& ec,char const* dest)
+-					{ self->torrent::on_i2p_resolve(ec,dest,generation,admission); },aux::i2p_owner_purpose::Peer,r.i2pconn->owned_bridge()?r.i2pconn->owned_bridge()->policy.peer_port:0,r.i2pconn->owned_bridge()?r.i2pconn->owned_bridge()->policy.local_peer_port:0,m_biglybtc_i2p_admission);
++					{ self->on_i2p_resolve(ec, dest, generation, admission, 6881); },aux::i2p_owner_purpose::Peer,r.i2pconn->owned_bridge()?r.i2pconn->owned_bridge()->policy.peer_port:0,r.i2pconn->owned_bridge()?r.i2pconn->owned_bridge()->policy.local_peer_port:0,m_biglybtc_i2p_admission);
+ 			}
+ 		}
+ #endif
+@@ -4214,7 +4218,8 @@
+       peers_erased(st.erased);update_want_peers();
+     }
+     catch(...){handle_exception();}
+-	void torrent::on_i2p_resolve(error_code const& ec,char const* dest,std::uint64_t generation,std::uint64_t admission) try
++	void torrent::on_i2p_resolve(error_code const& ec, char const* dest,
++		std::uint64_t generation, std::uint64_t admission, std::uint16_t const display_port) try
+ 	{
+ 		TORRENT_ASSERT(is_single_thread());
+ 
+@@ -4225,12 +4230,15 @@
+ 		if (ec && should_log())
+ 			debug_log("i2p_resolve error: %s", ec.message().c_str());
+ #endif
+-		if (ec || m_abort || m_ses.is_aborted() || !biglybtc_i2p_route_current(generation,admission)) return;
++		if (ec || !dest || m_abort || m_ses.is_aborted() || !biglybtc_i2p_route_current(generation, admission)) return;
+ 
+ 		need_peer_list();
+ 		torrent_state st = get_peer_list_state();
+-		if (m_peer_list->add_i2p_peer(dest, peer_info::tracker, {}, &st))
++		if (auto* peer = m_peer_list->add_i2p_peer(dest, peer_info::tracker, {}, &st))
++		{
++			if (display_port != 0) peer->biglybtc_i2p_display_port = display_port;
+ 			state_updated();
++		}
+ 		peers_erased(st.erased);
+ 
+ 		update_want_peers();
+@@ -9999,6 +10007,14 @@
+ 		set_paused(true, flags);
+ 	}
+ 
++	namespace {
++		std::int64_t biglybtc_payload_wall_millis()
++		{
++			return std::chrono::duration_cast<std::chrono::milliseconds>(
++				std::chrono::system_clock::now().time_since_epoch()).count();
++		}
++	}
++
+ 	void torrent::do_pause(bool const was_paused)
+ 	{
+ 		TORRENT_ASSERT(is_single_thread());
+@@ -10126,6 +10142,7 @@
+ 		}
+ 
+ 		stop_announcing();
++		if (!m_graceful_pause_mode) m_biglybtc_payload_activity.drained(biglybtc_payload_wall_millis());
+ 	}
+ 
+ #ifndef TORRENT_DISABLE_LOGGING
+@@ -10551,6 +10568,7 @@
+ 		m_total_failed_bytes = 0;
+ 		m_total_redundant_bytes = 0;
+ 		m_stat.clear();
++		m_biglybtc_payload_activity.start(biglybtc_payload_wall_millis());
+ 
+ 		update_want_tick();
+ 
+@@ -10568,6 +10586,7 @@
+ 		m_tracker_timer.cancel();
+ 
+ 		m_announcing = false;
++		m_biglybtc_payload_activity.stop(biglybtc_payload_wall_millis(), m_graceful_pause_mode);
+ 		biglybtc_queue_event(BiglybtcQueueEventKindV1::Stopped);
+ 
+ 		time_point32 const now = aux::time_now32();
+@@ -10990,12 +11009,14 @@
+ 	void torrent::sent_bytes(int const bytes_payload, int const bytes_protocol)
+ 	{
+ 		m_stat.sent_bytes(bytes_payload, bytes_protocol);
++		if (bytes_payload > 0) m_biglybtc_payload_activity.sent(biglybtc_payload_wall_millis());
+ 		m_ses.sent_bytes(bytes_payload, bytes_protocol);
+ 	}
+ 
+ 	void torrent::received_bytes(int const bytes_payload, int const bytes_protocol)
+ 	{
+ 		m_stat.received_bytes(bytes_payload, bytes_protocol);
++		if (bytes_payload > 0) m_biglybtc_payload_activity.received(biglybtc_payload_wall_millis());
+ 		m_ses.received_bytes(bytes_payload, bytes_protocol);
+ 	}
+ 
+@@ -12248,6 +12269,15 @@
+ 		m_ses.alerts().emplace_alert<state_update_alert>(std::move(s));
+ 	}
+ 
++	void torrent::status_with_payload_clock(torrent_status* st, status_flags_t flags, biglybtc_payload_clock* clock,
++		std::int32_t received_idle, std::int32_t sent_idle)
++	{
++		m_biglybtc_payload_activity.restore(received_idle, sent_idle);
++		status(st, flags);
++		*clock = m_biglybtc_payload_activity.read(biglybtc_payload_wall_millis());
++		clock->paused = is_paused();
++	}
++
+ 	void torrent::status(torrent_status* st, status_flags_t const flags)
+ 	{
+ 		INVARIANT_CHECK;
+--- a/src/torrent_handle.cpp
++++ b/src/torrent_handle.cpp
+@@ -505,6 +505,14 @@
+ 		torrent_status st;
+ 		sync_call(&torrent::status, &st, flags);
+ 		return st;
++	}
++
++	extern "C" void biglybtc_status_with_payload_clock_v3(torrent_handle const* handle,
++		std::uint32_t flags, torrent_status* st, biglybtc_payload_clock* clock,
++		std::int32_t received_idle, std::int32_t sent_idle)
++	{
++		if (handle == nullptr || st == nullptr || clock == nullptr) return;
++		handle->sync_call(&torrent::status_with_payload_clock, st, status_flags_t{flags}, clock, received_idle, sent_idle);
+ 	}
+ 
+ 	void torrent_handle::post_status(status_flags_t const flags) const

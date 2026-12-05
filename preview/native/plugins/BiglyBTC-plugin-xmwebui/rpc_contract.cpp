@@ -2,6 +2,7 @@
 // Original XMWebUIPlugin contract at c9ab8f7cd62b2874f7385772992c0288a224e85d.
 // Copyright2009 Vuze, Inc.; native host owns dispatch, errors and trust metadata.
 #include "rpc_contract.hpp"
+#include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonValue>
 #include <QStringList>
@@ -62,7 +63,7 @@ QString causeMessages(const std::vector<ExceptionInfo>& causes) {
 }
 }
 std::expected<QJsonObject, OuterError> process(const std::optional<QJsonObject>& request,
-    const Dispatcher& dispatcher) {
+    const Dispatcher& dispatcher, std::optional<qsizetype> replyByteBudget, ReplyCommit* replyCommit) {
   QJsonObject response;
   if (!request) { response.insert(QStringLiteral("result"), QStringLiteral("error: Bad or missing JSON string")); return response; }
   if (!bounded(*request)) { return std::unexpected(OuterError::Limit); }
@@ -78,15 +79,28 @@ std::expected<QJsonObject, OuterError> process(const std::optional<QJsonObject>&
     response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
     const auto id = request->value(QStringLiteral("id"));
     if (!id.isNull() && !id.isUndefined()) { response.insert(QStringLiteral("id"), id); }
+  } else {
+    const auto tag = request->value(QStringLiteral("tag"));
+    if (!tag.isNull() && !tag.isUndefined()) { response.insert(QStringLiteral("tag"), tag); }
   }
   if (!dispatcher) { return std::unexpected(OuterError::MissingDispatcher); }
   auto name = method.toString();
   if (rpc2) { name.replace('_', '-'); }
-  const auto result = dispatcher(Call{std::move(name), args.toObject(), rpc2});
+  std::optional<qsizetype> resultByteBudget;
+  if (replyByteBudget) {
+    auto frame = response;
+    frame.insert(rpc2 ? QStringLiteral("result") : QStringLiteral("arguments"), QJsonObject{});
+    if (!rpc2) { frame.insert(QStringLiteral("result"), QStringLiteral("success")); }
+    // The compact empty object occupies two bytes in the completed frame.
+    resultByteBudget = *replyByteBudget - QJsonDocument(frame).toJson(QJsonDocument::Compact).size() + 2;
+  }
+  ReplyCommit commit;
+  const auto result = dispatcher(Call{std::move(name), args.toObject(), rpc2, resultByteBudget, replyCommit ? &commit : nullptr});
   if (result) {
     const auto object = *result ? **result : QJsonObject{};
     if (rpc2) { response.insert(QStringLiteral("result"), object); }
     else { response.insert(QStringLiteral("arguments"), object); response.insert(QStringLiteral("result"), QStringLiteral("success")); }
+    if (replyCommit) { *replyCommit = std::move(commit); }
   } else {
     const auto& failure = result.error();
     if (failure.kind == Failure::Kind::Permission) { return std::unexpected(OuterError::Permission); }
@@ -104,10 +118,6 @@ std::expected<QJsonObject, OuterError> process(const std::optional<QJsonObject>&
       if (rpc2) { response.insert(QStringLiteral("error"), QJsonObject{{QStringLiteral("message"), text}}); }
       else { response.insert(QStringLiteral("result"), QStringLiteral("error: ") + text); }
     }
-  }
-  if (!rpc2) {
-    const auto tag = request->value(QStringLiteral("tag"));
-    if (!tag.isNull() && !tag.isUndefined()) { response.insert(QStringLiteral("tag"), tag); }
   }
   return response;
 }

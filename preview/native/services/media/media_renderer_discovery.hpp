@@ -22,6 +22,9 @@ struct MediaRendererDevice {
   QString name;
   QUrl avTransport;
   QUrl connectionManager;
+  unsigned avTransportVersion = 1;
+  unsigned connectionManagerVersion = 1;
+  QString rendererClass{};
 };
 
 // Explicit local or selected-interface renderer discovery. Every response

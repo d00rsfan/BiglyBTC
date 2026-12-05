@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "managed_download.hpp"
 #include <libtorrent/socket.hpp>
 #include <map>
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 namespace biglybtc::engine::detail {
 // Presentation of actual announce alerts, scoped by URL, listener and hash
 // protocol. A failed IPv6 attempt cannot revoke a working IPv4 announce, or a
@@ -14,16 +18,86 @@ public:
   enum class Outcome { Announcing, Reply, Error, Skipped };
   struct Snapshot { int state=0; std::string detail;int peers=-1; };
   void observe(std::string url,libtorrent::tcp::endpoint local,unsigned protocol,
-      Outcome outcome,std::string detail={},int peers=-1) {
+      Outcome outcome,std::string detail={},int peers=-1,
+      std::optional<RpcTrackerError> rpcError={},std::int64_t rpcStamp=-1) {
     const Key key{std::move(url),std::move(local),protocol};
     auto found=entries_.find(key);
     if(found==entries_.end()) {
       if(entries_.size()>=256){overflow_=true;return;}
       found=entries_.emplace(key,Entry{}).first;
     }
+    auto& entry = found->second;
+    if (rpcStamp >= rpcEpoch_ && std::ranges::find(rpcUrls_, std::get<0>(key)) != rpcUrls_.end()) {
+      if (outcome == Outcome::Announcing) { entry.rpcDispatch = rpcStamp; }
+      if (outcome == Outcome::Reply || outcome == Outcome::Error) {
+        entry.rpcTerminal = rpcStamp;
+        entry.rpcTerminalDispatch = std::exchange(entry.rpcDispatch, -1);
+        entry.rpcError = std::move(rpcError);
+      }
+    }
     // A refresh has not yet invalidated the preceding successful announce.
-    if(outcome==Outcome::Announcing&&found->second.outcome==Outcome::Reply){return;}
-    found->second={outcome,std::move(detail),++sequence_,std::max(-1,peers)};
+    if(outcome==Outcome::Announcing&&entry.outcome==Outcome::Reply){return;}
+    entry.outcome = outcome;
+    entry.detail = std::move(detail);
+    entry.sequence = ++sequence_;
+    entry.peers = std::max(-1,peers);
+  }
+  void setRpcTrackerUrls(const std::vector<std::string>& urls, std::int64_t epoch) {
+    // replace_trackers can retain in-flight requests for URLs in both lists.
+    // Their terminal alert carries the completion time but no request epoch.
+    rpcGap_ = std::ranges::any_of(urls, [&](const auto& url) {
+      return std::ranges::find(rpcUrls_, url) != rpcUrls_.end();
+    });
+    rpcUrls_ = urls;
+    clearRpcOutcomes(epoch);
+  }
+  void restartRpcAnnouncer(std::int64_t epoch) {
+    if (std::ranges::any_of(entries_, [](const auto& row) { return row.second.rpcDispatch >= 0; })) {
+      loseRpcOutcome();
+    }
+    clearRpcOutcomes(epoch);
+  }
+  void loseRpcOutcome() noexcept { rpcGap_ = !rpcUrls_.empty(); }
+private:
+  void clearRpcOutcomes(std::int64_t epoch) {
+    rpcEpoch_ = epoch;
+    for (auto& [key, entry] : entries_) {
+      (void)key;
+      entry.rpcDispatch = entry.rpcTerminalDispatch = entry.rpcTerminal = -1;
+      entry.rpcError.reset();
+    }
+  }
+public:
+  std::optional<RpcTrackerError> rpcError() const {
+    if (rpcUrls_.empty()) { return RpcTrackerError{}; }
+    if (rpcGap_ || overflow_) { return std::nullopt; }
+    std::optional<RpcTrackerError> result;
+    for (const auto& [key, entry] : entries_) {
+      (void)key;
+      if (entry.rpcTerminal < 0) { continue; }
+      // A set of SDK route results cannot prove Java's helper selection.
+      if (rpcUrls_.size() != 1 || entry.rpcTerminalDispatch < 0 || entry.rpcTerminalDispatch > entry.rpcTerminal) {
+        return std::nullopt;
+      }
+      const auto& current = entry.rpcError;
+      if (!current || (result && result->code != current->code)) { return std::nullopt; }
+      if (!result) { result = current; }
+      else if (result->message != current->message) { result->message.reset(); }
+    }
+    return result.value_or(RpcTrackerError{});
+  }
+  std::optional<std::map<std::string, std::int64_t, std::less<>>> rpcTrackerTerminals() const {
+    std::map<std::string, std::int64_t, std::less<>> result;
+    if (rpcUrls_.empty()) { return result; }
+    if (rpcGap_ || overflow_) { return {}; }
+    for (const auto& url : rpcUrls_) { result.emplace(url, 0); }
+    for (const auto& [key, entry] : entries_) {
+      if (entry.rpcTerminal < 0) { continue; }
+      if (entry.rpcTerminalDispatch < 0) { return {}; }
+      auto& latest = result[std::get<0>(key)];
+      latest = std::max(latest, entry.rpcTerminal);
+    }
+    return result;
   }
   Snapshot routeSnapshot(const std::string& url,const libtorrent::tcp::endpoint& local,unsigned protocol)const {
     const auto found=entries_.find(Key{url,local,protocol});if(found==entries_.end()){return {};}
@@ -49,7 +123,14 @@ public:
   }
 private:
   using Key=std::tuple<std::string,libtorrent::tcp::endpoint,unsigned>;
-  struct Entry { Outcome outcome=Outcome::Announcing; std::string detail; unsigned long long sequence=0;int peers=-1; };
+  struct Entry {
+    Outcome outcome=Outcome::Announcing; std::string detail; unsigned long long sequence=0; int peers=-1;
+    std::int64_t rpcDispatch=-1, rpcTerminalDispatch=-1, rpcTerminal=-1;
+    std::optional<RpcTrackerError> rpcError{};
+  };
   std::map<Key,Entry> entries_;unsigned long long sequence_=0;bool overflow_=false;
+  std::vector<std::string> rpcUrls_;
+  std::int64_t rpcEpoch_=0;
+  bool rpcGap_=false;
 };
 }

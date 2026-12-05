@@ -1,5 +1,6 @@
 #pragma once
 #include "biglybtc/tracker_statistics.hpp"
+#include "biglybtc/download_action.hpp"
 
 #include "local_session.hpp"
 #include "chat_transport_factory.hpp"
@@ -247,6 +248,8 @@ public:
   // My Tracker consumes the current per-torrent result. A stopped recording
   // needs its current saved Publish and route authority even when cached.
   std::optional<LibraryTrackerResponse> publishedTrackerResponse(const core::TorrentHash&) const;
+  std::expected<std::optional<LibraryTrackerResponse>, storage::Error> stoppedPublishedTrackerResponse(
+      const core::TorrentHash&) const;
   void revokeMainlineScrape(const core::TorrentHash&) noexcept;
   // Call only after a successful explicit saved-intent/controller transaction.
   std::expected<void,storage::Error> rearmMainlineScrape(const core::TorrentHash&);
@@ -284,6 +287,7 @@ public:
   void cancelPublicSubscriptionDownload();
   std::vector<core::TorrentHash> selectRestoredDownloads(std::vector<ExternalQueueRow>);
   std::expected<void, storage::Error> configureQueuePolicy(const core::QueuePolicy&, int configuredSmoothingSeconds=30);
+  void setLocalRpcEtaSampling(bool enabled) noexcept;
   std::optional<core::QueuePolicy> queuePolicy() const;
   std::expected<void,storage::Error> configureFileMerge(const core::FileMergeSettings&);
   void setFileMergeWake(std::function<void()>);
@@ -319,6 +323,12 @@ public:
       const VerifiedFileReadTicket&,const core::TorrentHash&,std::uint64_t admission);
   bool cancelVerifiedFileRead(const VerifiedFileReadTicket&,const core::TorrentHash&,std::uint64_t admission);
   bool verifiedFileSourceCurrent(const AccountingIdentity&, const core::TorrentHash&, std::uint64_t admission) const;
+
+  // Prioritize the piece containing a blocked media read. The returned ID
+  // belongs to that response and may be supplied again while it is waiting.
+  std::expected<std::uint64_t, storage::Error> prioritizeVerifiedFileRead(
+      const VerifiedFileSelection&, std::uint64_t offset, std::uint64_t response = 0);
+  void releaseVerifiedFileReadPriority(const VerifiedFileSelection&, std::uint64_t response) noexcept;
 
   struct FileChannelSeek {
     AccountingIdentity engine;
@@ -369,7 +379,7 @@ public:
       const core::TorrentHash&, std::string_view announce);
   std::expected<void, storage::Error> pauseManaged(const core::TorrentHash&, bool paused);
   std::expected<void, storage::Error> queueManaged(const core::TorrentHash&, bool forceStart, bool queued);
-  std::expected<void, storage::Error> stopManaged(const core::TorrentHash&);
+  std::expected<void, storage::Error> stopManaged(const core::TorrentHash&, bool acknowledgeRetiredFailure = false);
   // Internal FS-only refresh after a real category commit. Selects this exact
   // retained admission; false means no active storage. No SDK/Qt dispatch.
   std::expected<bool,storage::Error> rebaseCategory(const storage::ProfileLease&,const core::TorrentHash&);
@@ -461,6 +471,8 @@ public:
   std::expected<void, storage::Error> cancelMagnet(const core::TorrentHash&);
   std::vector<PendingMagnetStatus> pendingMagnets() const;
   std::expected<void, storage::Error> reorderManaged(std::span<const core::TorrentHash>);
+  std::expected<bool, storage::Error> moveManagedQueue(const storage::ProfileLease&,
+      std::span<const core::TorrentHash>,core::DownloadAction);
 
   // Stable owner-level observation sink/mailbox is connected outside the ctor.
   // UI callback failure/coalescing must not disable counter retention or sealing.
@@ -470,6 +482,13 @@ public:
   // Call on demand: SDK peer_info includes piece bitfields, so hidden views must
   // not request it. Rows and availability bins are bounded and own all storage.
   std::expected<PeerSnapshot,storage::Error> inspectPeers(std::size_t maximum=20000,std::string_view selectedHash={}) const;
+  std::expected<RpcPayloadActivity, storage::Error> inspectRpcPayloadActivity(
+      const core::TorrentHash&, std::uint64_t admission) const;
+  std::expected<std::vector<LivePeer>, storage::Error> inspectRpcPeers(
+      const core::TorrentHash&, std::uint64_t admission, std::size_t maximum,
+      std::size_t& remainingVisits) const;
+  std::expected<PeerTransferActivity, storage::Error> inspectPeerTransferActivity(
+      const core::TorrentHash&, std::uint64_t admission, std::size_t& remainingConnections) const;
   // Demand-only,one selected Public admission; <=512 peers/2MiB estimated SDK
   // piece data. Refuse the whole result on quota/identity/lifetime loss.
   std::expected<PeerSetEndpoints,storage::Error> inspectPeerSetEndpoints(
@@ -515,6 +534,8 @@ public:
   // Deadline bounds flush effort only. The final SDK/actor join may outlive it.
   CloseWithoutCheckpointReceipt closeWithoutCheckpoint(std::chrono::steady_clock::time_point deadline)noexcept;
 private:
+  std::expected<FileChannelWindowStatus,storage::Error> seekFileChannelWindow(
+      const FileChannelSeek&, std::uint64_t response);
   std::expected<void, storage::Error> releaseManagedDescriptors(const core::TorrentHash&,
       bool removePeerHints, std::optional<std::uint64_t> revokedShare);
   friend class detail::PersistentCall;

@@ -1,5 +1,8 @@
 #include "checkpoint_batch.hpp"
 #include "biglybtc/console_history.hpp"
+#include "biglybtc/saved_tracker_url.hpp"
+#include "biglybtc/torrent_intake_trackers.hpp"
+#include "../platform/ip_socket.hpp"
 
 #include <atomic>
 #include <thread>
@@ -18,6 +21,15 @@
 #include <utility>
 
 namespace biglybtc::storage {
+bool validSavedTrackerIpv6(std::string_view host) {
+  if (const auto scope = host.find('%'); scope != host.npos) {
+    if (scope == host.size() - 1) { return false; }
+    host = host.substr(0, scope);
+  }
+  in6_addr address{};
+  return ::inet_pton(AF_INET6, std::string(host).c_str(), &address) == 1;
+}
+
 namespace {
 using detail::StateDescriptor;
 using detail::StateHandle;
@@ -518,6 +530,89 @@ std::expected<void, Error> TorrentStateStore::removeCachedEntry(const ProfileLea
   auto encoded = cache->serialize();
   if (!encoded) { return error(ErrorCode::InvalidFormat, "Cannot encode original state cache"); }
   return replace(lease, active_.get(), "cache.dat", *raw, *encoded, **raw, nullptr);
+}
+
+std::expected<core::Document, Error> TorrentStateStore::readCachedView(
+    const ProfileLease& lease, const TorrentStateFile& state, CachedTrackerFields* trackerFields) const {
+  if (trackerFields) { *trackerFields = {}; }
+  const auto valid = validate(lease);
+  if (!valid) { return std::unexpected(valid.error()); }
+  auto view = state.document();
+  const auto raw = readStateFile(active_.get(),"cache.dat",compatibleConfigLimits().inputBytes);
+  if (!raw) { return std::unexpected(raw.error()); }
+  if (!*raw) { return view; }
+  const auto cache = lease.decodeMetadataSnapshot("active/cache.dat",**raw,compatibleConfigLimits());
+  if (!cache || !cache->compressed()) { return error(ErrorCode::InvalidFormat,"Invalid authoritative original state cache"); }
+  const auto* entries = cache->document().find("state");
+  if (!entries) { return view; }
+  if (entries->type != core::Node::Type::List) { return error(ErrorCode::InvalidFormat,"Invalid authoritative state-cache list"); }
+  const auto wanted = state.hash().bytes();
+  const std::string_view hash(reinterpret_cast<const char*>(wanted.data()),wanted.size());
+  const core::Node* selected = nullptr;
+  for (const auto& entry : entries->children) {
+    const auto* value = entry.find("hash");
+    if (value && value->type == core::Node::Type::Bytes && value->bytes == hash) { selected = &entry; }
+  }
+  if (!selected) { return view; }
+  const auto& bytes = cache->document().originalBytes();
+  for (auto [from,to] : {std::pair{"attributes","attributes"},{"azp","azureus_properties"},{"azpp","azureus_private_properties"}}) {
+    if (const auto* value = selected->find(from)) {
+      if (value->type != core::Node::Type::Dictionary ||
+          !view.replaceValue(to,bytes.substr(value->begin,value->end-value->begin))) {
+        return error(ErrorCode::InvalidFormat,"Invalid authoritative cached section");
+      }
+    }
+  }
+  if (trackerFields) {
+    const auto unavailable = [&] {
+      trackerFields->unavailable = true;
+      return std::move(view);
+    };
+    const auto* groups = selected->find("ag");
+    const auto cacheUrl = [](const core::Node& value) {
+      return value.type == core::Node::Type::Bytes && core::savedTrackerUrl(value.bytes, false, validSavedTrackerIpv6).has_value();
+    };
+    if (groups && groups->type == core::Node::Type::List) {
+      std::size_t count = 0, size = 0;
+      if (groups->children.size() > core::MaximumIntakeTrackerTiers) {
+        return unavailable();
+      }
+      for (const auto& tier : groups->children) {
+        if (tier.type != core::Node::Type::List) { continue; }
+        if (tier.children.size() > core::MaximumIntakeTrackers - count) {
+          return unavailable();
+        }
+        count += tier.children.size();
+        for (const auto& value : tier.children) {
+          if (value.type != core::Node::Type::Bytes) { continue; }
+          if (value.bytes.size() > core::MaximumIntakeTrackerUrlBytes ||
+              value.bytes.size() > core::MaximumIntakeTrackerBytes - size) {
+            return unavailable();
+          }
+          size += value.bytes.size();
+        }
+      }
+    }
+    if (groups && groups->type == core::Node::Type::List && std::ranges::all_of(groups->children, [&](const auto& row) {
+        return row.type == core::Node::Type::List && std::ranges::all_of(row.children, cacheUrl);
+      })) {
+      const auto* primary = selected->find("au");
+      if (primary && primary->type == core::Node::Type::Bytes && primary->bytes.size() > core::MaximumIntakeTrackerUrlBytes) {
+        return unavailable();
+      }
+      if (!view.replaceValue("announce-list", bytes.substr(groups->begin, groups->end - groups->begin))) {
+        return unavailable();
+      }
+      if (primary && cacheUrl(*primary)) {
+        if (!view.replaceValue("announce", bytes.substr(primary->begin, primary->end - primary->begin))) {
+          return unavailable();
+        }
+        trackerFields->primary = true;
+      }
+      trackerFields->groupList = true;
+    }
+  }
+  return view;
 }
 
 // Attribute-only edits share the existing resilient state/cache publication

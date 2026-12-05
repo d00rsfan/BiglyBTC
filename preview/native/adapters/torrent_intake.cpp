@@ -22,6 +22,7 @@
 #include "torrent_state.hpp"
 #include "biglybtc/original_file_links.hpp"
 #include "biglybtc/saved_categories.hpp"
+#include "biglybtc/saved_tracker_url.hpp"
 
 #include "biglybtc/state_cache.hpp"
 #include "biglybtc/torrent_layout.hpp"
@@ -398,29 +399,66 @@ IntakeFileOptions fileOptions(const ProfileLease& lease,const MetadataSubject& s
   validateFileOptions(source,result);checkCompactAbsence(source.layout,result,destination,conversions);return result;
 }
 #include "hybrid_alias_intake.inc"
+} // namespace
 
-// Editor projection only. Existing metadata outside its display bounds remains
+// Display projection only. Existing metadata outside its display bounds remains
 // importable verbatim; never turn an unavailable projection into an empty list.
-std::optional<core::TorrentIntakeTrackerFields> trackerFields(const core::Document& document) {
+std::optional<core::TorrentIntakeTrackerFields> projectTorrentTrackers(const core::Document& document,
+    bool acceptLegacyGroups, bool cachedGroups, bool cachedPrimary) {
   core::TorrentIntakeTrackerFields result;
+  const auto clean = [acceptLegacyGroups](std::string_view bytes, bool cached) {
+    return acceptLegacyGroups ? core::savedTrackerUrl(bytes, !cached, validSavedTrackerIpv6).value_or(std::string{}) : std::string(bytes);
+  };
   if(const auto* value=document.find("announce")){
     if(value->type!=Node::Type::Bytes||value->bytes.size()>core::MaximumIntakeTrackerUrlBytes){return {};}
-    result.announce=value->bytes;
+    result.announce=clean(value->bytes,cachedPrimary);
   }
   if(const auto* list=document.find("announce-list")){
+    if (acceptLegacyGroups && list->type != Node::Type::List) { return result; }
     if(list->type!=Node::Type::List||list->children.size()>core::MaximumIntakeTrackerTiers){return {};}
     std::size_t count=0,bytes=0;
     for(const auto& tier:list->children){
-      if(tier.type!=Node::Type::List){return {};}result.tiers.emplace_back();
-      for(const auto& url:tier.children){
-        if(url.type!=Node::Type::Bytes||++count>core::MaximumIntakeTrackers||url.bytes.size()>core::MaximumIntakeTrackerUrlBytes
-            ||url.bytes.size()>core::MaximumIntakeTrackerBytes-bytes){return {};}
-        bytes+=url.bytes.size();result.tiers.back().emplace_back(url.bytes);
+      std::span<const core::Node> urls;
+      if (tier.type == Node::Type::List) { urls = tier.children; }
+      else if (acceptLegacyGroups && tier.type == Node::Type::Bytes) { urls = {&tier, 1}; }
+      else if (acceptLegacyGroups) { continue; }
+      else { return {}; }
+      result.tiers.emplace_back();
+      std::vector<const core::Node*> nested;
+      const auto append = [&](const core::Node& url) {
+        if (++count > core::MaximumIntakeTrackers) { return false; }
+        if (url.type == Node::Type::List && acceptLegacyGroups) {
+          // The Java reader defers the first nested item until after its siblings.
+          if (!url.children.empty()) { nested.push_back(&url.children.front()); }
+          return true;
+        }
+        if (url.type != Node::Type::Bytes) { return acceptLegacyGroups; }
+        if (url.bytes.size() > core::MaximumIntakeTrackerUrlBytes ||
+            url.bytes.size() > core::MaximumIntakeTrackerBytes - bytes) { return false; }
+        bytes += url.bytes.size();
+        auto value = clean(url.bytes, cachedGroups);
+        if (!acceptLegacyGroups || !value.empty()) {
+          result.tiers.back().push_back(std::move(value));
+        }
+        return true;
+      };
+      if (!std::ranges::all_of(urls, append)) { return {}; }
+      for (std::size_t index = 0; index < nested.size(); ++index) {
+        if (!append(*nested[index])) { return {}; }
+      }
+    }
+    if (acceptLegacyGroups && !cachedGroups && std::ranges::any_of(result.tiers, [](const auto& tier) { return !tier.empty(); })) {
+      if (const auto* announce = document.find("announce"); announce && announce->type == Node::Type::Bytes) {
+        auto original = std::string(announce->bytes);
+        std::erase(original, ' ');
+        if (!core::savedTrackerUrl(original, false, validSavedTrackerIpv6)) { result.announce.clear(); }
       }
     }
   }
-  if(!core::boundedTorrentIntakeTrackers(result)){return {};}return result;
+  if (!acceptLegacyGroups && !core::boundedTorrentIntakeTrackers(result)) { return {}; }
+  return result;
 }
+namespace {
 void literalTracker(std::string_view url) {
   const bool udp=url.starts_with("udp://");const auto prefix=url.find("://")+3;
   auto authority=url.substr(prefix);authority=authority.substr(0,authority.find_first_of("/?#"));
@@ -1283,7 +1321,7 @@ std::expected<TorrentIntakeMetadata,Error> inspectTorrentIntake(const fs::path& 
     auto initial=initialFileDestinations(subject);
     require(!stop.stop_requested(),ErrorCode::Cancelled,"Torrent preview cancelled");
     return TorrentIntakeMetadata(std::make_shared<const TorrentIntakeMetadata::Data>(
-        TorrentIntakeMetadata::Data{path,std::move(*input),std::move(subject.layout),subject.identity,trackerFields(subject.torrent),std::move(conversions),std::move(initial),decoderShowAll}));
+        TorrentIntakeMetadata::Data{path,std::move(*input),std::move(subject.layout),subject.identity,projectTorrentTrackers(subject.torrent),std::move(conversions),std::move(initial),decoderShowAll}));
   } catch(const Failure& failure){return std::unexpected(failure.error);}
   catch(...){return std::unexpected(Error{ErrorCode::Io,"Cannot inspect torrent metadata"});}
 }

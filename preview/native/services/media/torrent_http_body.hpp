@@ -19,6 +19,7 @@ class TorrentTranscode;
 class TorrentHttpBody final {
 public:
   using OpenError = std::variant<storage::Error, MediaRangeError>;
+  static constexpr std::uint32_t maximumChunkBytes = 512 * 1024;
 
   static std::expected<std::unique_ptr<TorrentHttpBody>, OpenError> open(
       std::weak_ptr<engine::PersistentSession>, engine::PersistentSession::VerifiedFileSelection,
@@ -50,6 +51,9 @@ private:
   std::expected<std::optional<std::vector<char>>, storage::Error> readTranscoded(std::uint32_t count);
   std::expected<std::optional<std::vector<char>>, storage::Error> readProgressive(std::uint32_t maximum);
   void releaseRead();
+  void releasePriority();
+  void waitForPiece(engine::PersistentSession&);
+  void retryMissingRead(engine::PersistentSession&, std::uint32_t attempted);
 
   std::weak_ptr<engine::PersistentSession> session_;
   std::optional<std::weak_ptr<const engine::PersistentSession::VerifiedFileSelection>> publication_;
@@ -62,8 +66,10 @@ private:
   std::uint64_t lastProgressiveSize_ = 0;
   bool progressive_ = false;
   std::uint64_t delivered_ = 0;
+  std::uint64_t priorityResponse_ = 0;
   std::optional<engine::PersistentSession::VerifiedFileReadTicket> pending_;
   std::uint32_t pendingBytes_ = 0;
+  bool retrySinglePiece_ = false;
   std::chrono::steady_clock::time_point nextRead_{};
   std::optional<storage::Error> terminalError_;
 };

@@ -51,10 +51,13 @@
 #include "media_content_server.hpp"
 #include "local_media_identity.hpp"
 #include "local_rpc_service.hpp"
+#include "queue_positions.hpp"
 #include "local_rss_publisher.hpp"
 #include "rpc_identity_store.hpp"
 #include "rpc_listener_settings.hpp"
 #include "media_renderer_session.hpp"
+#include "torrent_media_info.hpp"
+#include <QCryptographicHash>
 #include <QNetworkInterface>
 #include "sdk_tag_rate_group.hpp"
 #include "profile_tag_rates.hpp"
@@ -291,6 +294,40 @@ std::optional<core::QueueTorrentState> publicActivity(const engine::ManagedDownl
   }
   return std::nullopt;
 }
+std::optional<ui::RestoredTorrentBadPayload> restoredTorrentBadPayload(const core::SavedDownload& saved,
+    std::optional<qint64> pieceLength) {
+  if (!saved.badPayloadCountersKnown) { return {}; }
+  ui::RestoredTorrentBadPayload totals;
+  totals.discarded = saved.discarded.value_or(0);
+  if (saved.hashFailed) { totals.hashFailed = *saved.hashFailed; }
+  else if (const auto count = saved.hashFailedCount.value_or(0); count > 0) {
+    if (!pieceLength || *pieceLength > std::numeric_limits<qint64>::max() / count) { return {}; }
+    totals.hashFailed = count * *pieceLength;
+  }
+  return totals;
+}
+std::optional<ui::RestoredTorrentTransfer> restoredTorrentTransfer(const core::SavedDownload& saved,
+    std::optional<bool> complete, std::optional<qint64> bytes, std::optional<qint64> seedCopies,
+    const std::optional<ui::RestoredTorrentBadPayload>& badPayload) {
+  if (!badPayload || !saved.transferTotalsKnown) { return {}; }
+  ui::RestoredTorrentTransfer totals;
+  // GlobalManagerImpl restores the saved upload and download as a pair.
+  if (saved.downloaded && saved.uploaded) {
+    totals.received = *saved.downloaded;
+    totals.sent = *saved.uploaded;
+    if (totals.received < 0 || totals.sent < 0) { return {}; }
+    if (totals.received == 0 && seedCopies != 0 && complete != false) {
+      if (!bytes || *bytes < 0 || !seedCopies || *seedCopies < 0 ||
+          *bytes > std::numeric_limits<qint64>::max() / *seedCopies) { return {}; }
+      const auto credit = *bytes * *seedCopies;
+      if (complete == true) { totals.received = credit; }
+      else if (credit) { totals.pendingSeedCredit = credit; }
+    }
+  }
+  totals.discarded = badPayload->discarded;
+  totals.hashFailed = badPayload->hashFailed;
+  return totals;
+}
 std::optional<std::array<int, 2>> swarmConnections(const engine::ManagedDownloadStatus& value) {
   if (!value.retained || value.failure || value.manuallyPaused ||
       (value.phase != engine::ManagedPhase::Downloading && value.phase != engine::ManagedPhase::Seeding)) { return {}; }
@@ -450,7 +487,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
   enum class Route { Public, I2p, Mixed, Unsupported };
   using PrimaryStamp=std::array<std::uint64_t,7>;
   struct SavedRank {
-    std::optional<std::int32_t> minRatio,maxRatio;
+    std::optional<std::int32_t> minRatio,maxRatio,shareRatio;
     std::optional<std::int64_t> idle;
     core::QueueSwarm swarm;
   };
@@ -473,6 +510,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     SavedRank rank;
     std::optional<PrimaryStamp> stamp{};
     std::optional<qint64> bytes{};
+    std::optional<qint64> pieceLength{};
     core::SavedDndFacts dnd{};
     std::optional<QString> displayName{};
     QString trackerName{};
@@ -485,6 +523,13 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     std::optional<core::Document> links{};
   };
   std::map<std::string,PrimaryPresentation> primaryPresentations; // Read-only UI facts, never Start authority.
+  struct SavedCompletion {
+    PrimaryStamp stamp;
+    std::optional<bool> complete;
+  };
+  std::optional<core::Document> completionInventory, completionSettings;
+  std::shared_ptr<const storage::EncodedDocument> completionCache;
+  std::map<std::string,SavedCompletion> savedCompletions;
 
   bool coexistence()const noexcept{return i2pOptions&&i2pOptions->publicCoexistence;}
   bool privateOnly()const noexcept{return i2pOptions&&!i2pOptions->publicCoexistence;}
@@ -502,16 +547,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     if(n->type!=core::Node::Type::List){return Route::Unsupported;}
     // Existing rows already grant Public. Keep saved overlay selections while
     // the explicitly selected Public-only application mode leaves them inactive.
-    if(normalNetwork&&!i2pOptions){
-      bool publicSelected=false;std::set<std::string> names;
-      for(const auto& item:n->children){
-        if(item.type!=core::Node::Type::Bytes
-            ||(item.bytes!="Public"&&item.bytes!="I2P"&&item.bytes!="Tor")
-            ||!names.insert(std::string(item.bytes)).second){return Route::Unsupported;}
-        publicSelected|=item.bytes=="Public";
-      }
-      if(publicSelected){return Route::Public;}
-    }
+    if(normalNetwork&&!i2pOptions&&storage::savedNetworkAllowsPublic(n)){return Route::Public;}
     if(n->children.size()==2&&n->children[0].type==core::Node::Type::Bytes&&n->children[1].type==core::Node::Type::Bytes
         &&((n->children[0].bytes=="Public"&&n->children[1].bytes=="I2P")||(n->children[0].bytes=="I2P"&&n->children[1].bytes=="Public"))){return Route::Mixed;}
     if(n->children.size()!=1||n->children[0].type!=core::Node::Type::Bytes){return Route::Unsupported;}
@@ -1037,7 +1073,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
               value->legacyKey?inventory.document().find(*value->legacyKey):nullptr;
           const auto counter=[row](const char* name){const auto* v=row?row->find(name):nullptr;return v&&v->type==core::Node::Type::Integer?v->integer:std::int64_t{0};};
           facts.secondsDownloading=counter("secondsDownloading");facts.secondsSeeding=counter("secondsOnlySeeding");
-          if(!counter("BiglyBTC.badPayloadCountersLost")){facts.shareRatio=core::sourceQueueShareRatio(value->downloaded.value_or(0),value->uploaded.value_or(0),value->discarded.value_or(0),value->hashFailed.value_or(0));}
+          facts.shareRatio = rank.shareRatio;
           if(eligiblePrivate&&(facts.lightSeedRequested||core::queueLightSeedWatchEligible(*policy,facts))){
             lightCandidates.push_back(hash);
           }
@@ -1157,15 +1193,28 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
   std::shared_ptr<engine::PersistentSession> engine{};
   std::unique_ptr<media::MediaContentServer> mediaServer;
   std::unique_ptr<MediaRendererSession> mediaRenderers;
+  struct EmbeddedSource {
+    std::unique_ptr<media::MediaContentServer> server;
+    std::stop_token stop;
+  };
+  std::vector<EmbeddedSource> embeddedMedia;
+  std::unique_ptr<media::TorrentMediaInfo> mediaInfo;
   std::unique_ptr<LocalRpcService> localRpc;
   std::unique_ptr<LocalRssPublisher> localRss;
   QString rssPublisherIssue;
   quint16 rssFailedPort=0;
   std::chrono::steady_clock::time_point rssBindRetryAt{};
 
+  void closeLocalRpc() noexcept {
+    localRpc.reset();
+    if (engine) { engine->setLocalRpcEtaSampling(false); }
+  }
+
   void closeLocalServices() {
     localRss.reset();
-    localRpc.reset();
+    closeLocalRpc();
+    mediaInfo.reset();
+    embeddedMedia.clear();
     closeMedia();
   }
 
@@ -1849,8 +1898,15 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     QStringList preferredTrackerHosts;
     ui::TransferDisplaySettings displayUnits;ui::ClassicStatusSettings statusBarSettings;ui::TagStripSettings stripSettings;
     bool inlineDetails=false,detailsOnDoubleClick=true,confirmExit=false,ratingPersonalSort=false,ratingPluginEnabled=true;
+    std::optional<qint64> seedCopies;
     const auto settings=storage::ConfigFile::load(lease,"biglybt.config");
     if(settings){
+      const auto& seedCopySetting = *core::applicationSetting(core::SettingId::OriginalQueueOption6);
+      const auto* seedCopyValue = settings->document().find(seedCopySetting.key);
+      if (!seedCopyValue) { seedCopies = std::get<std::int64_t>(*seedCopySetting.defaultValue); }
+      else if (seedCopyValue->type == core::Node::Type::Integer) {
+        seedCopies = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(seedCopyValue->integer));
+      }
       const auto boolean=[&](std::string_view key,bool fallback){const auto* value=settings->document().find(key);return value&&value->type==core::Node::Type::Integer?static_cast<std::uint32_t>(value->integer)!=0:fallback;};
       if(const auto* sort=settings->document().find("ratingplugin.col.sort");sort&&sort->type==core::Node::Type::Integer){ratingPersonalSort=static_cast<std::uint32_t>(sort->integer)!=0;}
       ratingPluginEnabled=boolean("PluginInfo.azrating.enabled",true);
@@ -1880,8 +1936,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     bool primaryOpenFailed=false;
     std::optional<storage::TorrentStateFile> primaryRow;
     std::string primaryRowKey;
-    const auto primaryDocument=[&](const core::TorrentHash& hash)->const core::Document*{
-      const auto key=hash.hex();if(primaryRow&&primaryRowKey==key){return &primaryRow->document();}
+    const auto primaryDocument=[&](const core::TorrentHash& hash,bool fresh=false)->const core::Document*{
+      const auto key=hash.hex();if(!fresh&&primaryRow&&primaryRowKey==key){return &primaryRow->document();}
       primaryRow.reset();primaryRowKey=key;
       if(!primaryStates&&!primaryOpenFailed){auto store=storage::TorrentStateStore::open(lease);if(store){primaryStates.emplace(std::move(*store));}else{primaryOpenFailed=true;}}
       if(!primaryStates){return nullptr;}auto state=primaryStates->load(lease,hash);if(!state){return nullptr;}
@@ -1924,6 +1980,58 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
           static_cast<std::uint64_t>(value.modified.tv_sec), static_cast<std::uint64_t>(value.modified.tv_nsec),
           static_cast<std::uint64_t>(value.changed.tv_sec), static_cast<std::uint64_t>(value.changed.tv_nsec)};
     };
+    const auto sameDocument = [](const core::Document* prior,const core::Document* current) {
+      return (!prior && !current) || (prior && current && &prior->root() == &current->root());
+    };
+    const auto inventoryDocument = librarySource.inventoryDocument ? &*librarySource.inventoryDocument : nullptr;
+    const auto settingsDocument = settings ? &settings->document() : nullptr;
+    const auto currentCache = librarySource.cacheDocument ? &librarySource.cacheDocument->document() : nullptr;
+    if (!sameDocument(completionInventory ? &*completionInventory : nullptr,inventoryDocument) ||
+        !sameDocument(completionSettings ? &*completionSettings : nullptr,settingsDocument) ||
+        !sameDocument(completionCache ? &completionCache->document() : nullptr,currentCache)) {
+      savedCompletions.clear();
+      completionInventory = librarySource.inventoryDocument;
+      completionSettings = settings ? std::optional{settings->document()} : std::nullopt;
+      completionCache = librarySource.cacheDocument;
+    }
+    const auto resolveSavedCompletion = [&](const core::SavedDownload& saved) -> std::optional<bool> {
+      if (!inventoryDocument || source.cacheWarning || !saved.hash) { return {}; }
+      const auto stamp = primaryStamp(*saved.hash);
+      const auto key = saved.hash->hex();
+      const auto remembered = savedCompletions.find(key);
+      if (stamp && remembered != savedCompletions.end() && remembered->second.stamp == *stamp) {
+        return remembered->second.complete;
+      }
+      bool readPrimary = false;
+      const auto result = [&]() -> std::optional<bool> {
+        const auto* entries = inventoryDocument->find("downloads");
+        const auto* savedRow = entries && saved.sourceIndex < entries->children.size()
+            ? &entries->children[saved.sourceIndex] : saved.legacyKey ? inventoryDocument->find(*saved.legacyKey) : nullptr;
+        // The first stat belongs to this read, even if presentation code
+        // already loaded this hash before the primary was replaced.
+        const auto* primary = primaryDocument(*saved.hash,true);
+        if (!savedRow || !primary) { return {}; }
+        readPrimary = primaryRow && !primaryRow->recoveredBackup();
+        const auto geometry = storage::readOriginalLayout(lease,*primary);
+        if (!geometry) { return {}; }
+        const auto cached = cachedAttributes.find(key);
+        const auto* attributes = cached == cachedAttributes.end() ? nullptr : cached->second->find("attributes");
+        if (!attributes) { attributes = primary->find("attributes"); }
+        const core::Node empty(core::Node::Type::Dictionary);
+        if (!attributes) { attributes = &empty; }
+        const auto kinds = storage::readRequestedOriginalStorageTypes(lease,*geometry,*attributes);
+        if (!kinds) { return {}; }
+        const auto policy = storage::readOriginalFilePolicies(*savedRow,kinds->requested);
+        return policy ? storage::restoredOriginalCompletion(*geometry,policy->restored,*attributes,
+            saved.completedBytes) : std::nullopt;
+      }();
+      if (readPrimary && stamp && stamp == primaryStamp(*saved.hash)) {
+        savedCompletions.insert_or_assign(key,SavedCompletion{*stamp,result});
+      } else {
+        savedCompletions.erase(key);
+      }
+      return result;
+    };
     const auto primaryPresentation=[&](const core::TorrentHash& hash)->const PrimaryPresentation*{
       const auto key=hash.hex();const auto stamp=primaryStamp(hash);const bool publicOnly=normalNetwork&&!i2pOptions;
       if(const auto found=primaryPresentations.find(key);stamp&&found!=primaryPresentations.end()&&found->second.stamp==stamp&&found->second.trackerPreferences==preferredTrackerHosts&&found->second.publicOnly==publicOnly){return &found->second;}
@@ -1932,6 +2040,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       value.lowNoise=core::readLowNoiseRemovalDownloaded(attributes).has_value();
       value.originalValues=originalColumns(attributes);const auto rating=ratingCellFromAttributes(attributes);value.rating=rating.facts;value.ratingAdded=rating.added;
       if(const auto* info=doc->find("info")){value.simple=info->find("length")!=nullptr&&info->find("files")==nullptr;
+        if (const auto* piece = info->find("piece length"); piece && piece->type == core::Node::Type::Integer &&
+            piece->integer > 0) { value.pieceLength = piece->integer; }
         if(value.simple){value.originalValues[13]=qint64{1};}else if(const auto* files=info->find("files");files&&files->type==core::Node::Type::List){value.originalValues[13]=QVariant::fromValue(static_cast<qint64>(files->children.size()));}}
       if(attributes){if(const auto* links=attributes->find("filelinks2")){if(const auto encoded=core::encodeValue(*links,storage::compatibleConfigLimits())){if(auto parsed=core::Document::parse(*encoded,storage::compatibleConfigLimits())){value.links=std::move(*parsed);}}}}
       if(attributes){if(const auto* name=attributes->find("displayname");name&&name->type==core::Node::Type::Bytes&&!name->bytes.empty()&&name->bytes.size()<=65536){value.displayName=text(std::string(name->bytes));}}
@@ -1998,6 +2108,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     std::set<std::string> currentRemovalSubjects;
     pendingTargets.clear();
     result->items.reserve(source.items.size() + pendingIntents.size() + magnets.size());
+    const auto etaQueuePolicy = engine ? engine->queuePolicy() : std::nullopt;
+    const bool showQueueEta = etaQueuePolicy && etaQueuePolicy->downloadOrder == core::QueueDownloadOrder::Eta;
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
     std::vector<plugins::rating::publication::ReadHint> ratingHints;
     std::map<std::string,std::shared_ptr<const SharedRatingSnapshot>> ratingViews;
@@ -2012,6 +2124,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       QString name = text(saved.saveFile.value_or(platform::pathToUtf8(platform::pathFromUtf8(saved.saveDirectory).filename())));
       std::optional<qint64> size;
       std::optional<bool> assumedComplete;
+      std::optional<bool> savedComplete;
       const auto active=live.find(hash);
       const bool checking=active!=live.end()&&active->second.phase==engine::ManagedPhase::Checking;
       const auto previous=known.find(hash);
@@ -2028,6 +2141,10 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
         else if (name.isEmpty() && cached.name) { name = text(*cached.name); }
         size = cached.bytes;
         assumedComplete=selected.controllerNoDiskCompleteExcludingDnd;
+        savedComplete = assumedComplete;
+        if (!savedComplete && selected.cachedHasDnd == false && size && saved.completedBytes && *saved.completedBytes >= 0) {
+          savedComplete = *saved.completedBytes == *size;
+        }
       } else if (const auto found = known.find(hash); found != known.end()) {
         name = found->second.name;
         size = found->second.bytes;
@@ -2037,6 +2154,10 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
         if(const auto* primary=primaryPresentation(*saved.hash)){
           size=primary->bytes;if(primary->displayName){name=*primary->displayName;}
           const auto selected=core::projectSavedDndProgress(size,saved.completedBytes,primary->dnd);assumedComplete=selected.controllerNoDiskCompleteExcludingDnd;
+          savedComplete = assumedComplete;
+          if (!savedComplete && selected.cachedHasDnd == false && size && saved.completedBytes && *saved.completedBytes >= 0) {
+            savedComplete = *saved.completedBytes == *size;
+          }
           auto selectedBytes=selected.selectedBytes;if(!selectedBytes&&selected.cachedHasDnd==std::optional<bool>{false}){selectedBytes=size;}
           savedSelected=ui::SavedSelectedValues{.bytes=selectedBytes,.remaining=selected.selectedRemaining,.percentThousandths=selected.percentThousandths,.defaults=selected.defaults,.diagnostics=selected.diagnostics};
         }
@@ -2049,7 +2170,16 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
           trackerName=primary->trackerName;
         }
       }
-      if(!assumedComplete&&size&&saved.completedBytes&&*size>=0&&*saved.completedBytes>=0){assumedComplete=*saved.completedBytes>=*size;}
+      const bool pendingQueueOwner = normalNetwork && !i2pOptions &&
+          (active == live.end() || !active->second.retained) &&
+          (saved.startup == core::StartupState::Queued || dormantSeeds.contains(hash));
+      if (pendingQueueOwner && !savedComplete) {
+        savedComplete = resolveSavedCompletion(saved);
+        assumedComplete = savedComplete;
+      } else if (!assumedComplete && size && saved.completedBytes && *size >= 0 && *saved.completedBytes >= 0) {
+        assumedComplete = *saved.completedBytes >= *size;
+      }
+      const auto savedTorrentBytes = size;
       if(checking&&previous!=known.end()&&previous->second.assumedComplete){assumedComplete=previous->second.assumedComplete;}
       if(active!=live.end()&&active->second.checked&&!checking&&!active->second.recheck){assumedComplete=active->second.selectedComplete;}
       known.insert_or_assign(hash,Known{name,size,assumedComplete,trackerName});
@@ -2116,10 +2246,14 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
           }
         }
       }
-      if (admissionFailures.contains(hash) || (active != live.end() && active->second.failure)) { state = SessionBridge::tr("Error"); }
+      const bool restoredError = !retained && !magnetRetained && saved.restoredError;
+      const bool managedError = active != live.end() && active->second.failure && !active->second.retiredFailureAcknowledged;
+      if (admissionFailures.contains(hash) || managedError || restoredError) {
+        state = SessionBridge::tr("Error");
+      }
       if (engine && engine->managedAvailable() && unique && saved.persistent && !retiring && (selectedRoute==Route::Public||(selectedRoute==Route::Mixed&&mixedCapable()))) {
         if (!retained || paused || (selectedRoute==Route::Mixed&&(!mixedStatus.contains(hash)||!mixedStatus.at(hash).active))) { actions |= actionBit(core::DownloadAction::Start); }
-        if (!stopped || retained || paused) { actions |= actionBit(core::DownloadAction::Stop); }
+        if (!stopped || retained || paused || restoredError || managedError) { actions |= actionBit(core::DownloadAction::Stop); }
         if (!paused && !stopped) { actions |= actionBit(core::DownloadAction::Pause); }
         if (paused) { actions |= actionBit(core::DownloadAction::Resume); }
         if (!saved.forceStart) { actions |= actionBit(core::DownloadAction::ForceStart); }
@@ -2132,6 +2266,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       }
       if(allocationPending.contains(hash)){
         actions=0;if(unique&&saved.persistent&&engine&&engine->managedAvailable()){if(active==live.end()||!active->second.failure){actions=actionBit(retained?core::DownloadAction::Stop:core::DownloadAction::Start);}}
+        if(unique&&saved.persistent&&engine&&engine->managedAvailable()&&managedError&&!retained){actions=actionBit(core::DownloadAction::Stop);}
         if(retained&&active->second.phase==engine::ManagedPhase::Allocating){state=tr("Allocating %1 / %2 bytes").arg(active->second.allocationBytes).arg(active->second.allocationTotalBytes);}
         else if(!retained&&!admissionFailures.contains(hash)&&(active==live.end()||!active->second.failure)){state=tr("Allocation pending — use Start to retry");}
       }
@@ -2152,7 +2287,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       auto completed = saved.completedBytes && *saved.completedBytes >= 0 ? saved.completedBytes : std::nullopt;
       if (retained) { completed = active->second.completed; size = active->second.bytes; }
       if(i2pRow&&i2p&&i2pPackets.contains(hash)){completed=i2pPackets.at(hash).verifiedBytes;}
-      auto received=saved.downloaded,sent=saved.uploaded;
+      auto received = saved.transferTotalsKnown ? saved.downloaded : std::nullopt;
+      auto sent = saved.transferTotalsKnown ? saved.uploaded : std::nullopt;
       if(retained){received=active->second.cumulativeReceived;sent=active->second.cumulativeSent;}
       if(i2pRow&&i2pFacts.contains(hash)){received=i2pFacts.at(hash).cumulativeReceived;sent=i2pFacts.at(hash).cumulativeSent;}
       const auto savedRoot=platform::pathToUtf8(saved.legacySavePath || !saved.saveFile ? platform::pathFromUtf8(saved.saveDirectory) : platform::pathFromUtf8(saved.saveDirectory) / platform::pathFromUtf8(*saved.saveFile));
@@ -2173,6 +2309,21 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       originalValues[2]=displayTags[hash].join(QStringLiteral(", "));
       if(saved.creationTime&&!originalValues[6].isValid()){originalValues[6]=QVariant::fromValue(static_cast<qint64>(*saved.creationTime));}
       if(saved.uploadLimit){originalValues[8]=QVariant::fromValue(static_cast<qint64>(*saved.uploadLimit));}
+      std::optional<qint64> savedPieceLength;
+      if (!saved.hashFailed && saved.hashFailedCount.value_or(0) > 0 && saved.hash) {
+        if (const auto* primary = primaryPresentation(*saved.hash)) { savedPieceLength = primary->pieceLength; }
+      }
+      const auto restoredBadPayload = restoredTorrentBadPayload(saved, savedPieceLength);
+      const auto restoredTransfer = restoredTorrentTransfer(saved, savedComplete, savedTorrentBytes,
+          seedCopies, restoredBadPayload);
+      if (const auto rank = savedRanks.find(hash); rank != savedRanks.end()) {
+        rank->second.shareRatio.reset();
+        if (restoredTransfer && !restoredTransfer->pendingSeedCredit) {
+          const auto& totals = *restoredTransfer;
+          rank->second.shareRatio = core::sourceQueueShareRatio(
+              totals.received,totals.sent,totals.discarded,totals.hashFailed);
+        }
+      }
       auto goodReceived=received;
       if(goodReceived&&*goodReceived>=0){
         for(const auto bad:{saved.discarded.value_or(0),saved.hashFailed.value_or(0)}){*goodReceived-=std::min<qint64>(*goodReceived,std::max<qint64>(0,bad));}
@@ -2188,7 +2339,9 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
         if(current.mergedBytes){originalValues[12]=QVariant::fromValue(static_cast<qint64>(*current.mergedBytes));}
         if(current.seedingRank){originalValues[15]=*current.seedingRank;}
         if(current.queueSourceFacts&&current.queueSourceFacts->swarm&&current.queueSourceFacts->swarm->success){originalValues[3]=current.queueSourceFacts->swarm->seeds;originalValues[4]=current.queueSourceFacts->swarm->peers;}
-        if(current.queueTargetStatistics&&current.queueTargetStatistics->etaSeconds){originalValues[9]=QVariant::fromValue(static_cast<qint64>(*current.queueTargetStatistics->etaSeconds));}
+        if (showQueueEta && current.queueTargetStatistics && current.queueTargetStatistics->etaSeconds) {
+          originalValues[9] = QVariant::fromValue(static_cast<qint64>(*current.queueTargetStatistics->etaSeconds));
+        }
         if(current.secondsSinceDownload){originalValues[10]=QVariant::fromValue(static_cast<qint64>(*current.secondsSinceDownload));}
         if(current.queueIdleUploadSeconds){originalValues[11]=*current.queueIdleUploadSeconds;}
         if(current.retained&&current.phase==engine::ManagedPhase::Checking&&current.checkingProgressPpm){++result->activeChecks;}
@@ -2202,11 +2355,27 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
           .assumedComplete=assumedComplete, .trackerName=trackerName,.originalValues=std::move(originalValues),.goodReceived=goodReceived,
           .canArchive=unique && saved.hash && saved.hash->bytes().size() == 20 && saved.persistent && !saved.forceStart
               && saved.startup == core::StartupState::Stopped && assumedComplete.value_or(false) && !retained && !paused
-              && !guardedFileReview && !i2p && !mixed});
+              && !guardedFileReview && !i2p && !mixed,
+          .restoredTransfer=restoredTransfer, .restoredBadPayload=restoredBadPayload});
+      if (unique) {
+        const auto observeLocalError = [&](const std::string& message) {
+          if (!message.empty()) {
+            result->items.back().localError = message.size() <= MaximumRpcLocalErrorBytes ?
+                QString::fromStdString(message) : QString{};
+          }
+        };
+        if (managedError) {
+          observeLocalError(active->second.failure->message);
+        } else if (const auto error = admissionFailures.find(hash); error != admissionFailures.end()) {
+          observeLocalError(error->second.message);
+        } else if (restoredError && saved.restoredErrorDetails) {
+          observeLocalError(*saved.restoredErrorDetails);
+        }
+      }
       if (unique && saved.persistent && selectedRoute == Route::Public && !magnetRetained) {
         using State = core::QueueTorrentState;
         auto& activity = result->items.back().publicActivity;
-        if (admissionFailures.contains(hash) || (active != live.end() && active->second.failure)) { activity = State::Failed; }
+        if (admissionFailures.contains(hash) || managedError || restoredError) { activity = State::Failed; }
         else if (retained) { activity = publicActivity(active->second); }
         else if (paused || stopped) { activity = State::Stopped; }
         else { activity = saved.startup == core::StartupState::Queued ? State::Queued : State::Waiting; }
@@ -2250,6 +2419,13 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       }
       else if(coexistence()&&!i2pRow){result->items.back().networkStatus=SessionBridge::tr("Network: Public");}
       if(admissionFailures.contains(hash)){result->items.back().networkStatus+='\n'+text(admissionFailures.at(hash).message);}
+      if (unique && !retained && !magnetRetained) {
+        const auto scrape = std::ranges::find_if(trackerResponses, [&](const auto& item) {
+          return item.admission == 0 && item.hash.hex() == hash;
+        });
+        result->items.back().rpcFailedScrape = scrape != trackerResponses.end() &&
+            scrape->response.type == core::QueueOriginalScrapeType::Error;
+      }
       if(unique&&!magnetRetained&&!paused&&!stopped&&!admissionFailures.contains(hash)){
         const auto tracker=std::ranges::find_if(trackerResponses,[&](const auto& item){return item.hash.hex()==hash
             &&item.admission==(retained?active->second.admission:std::uint64_t{0});});
@@ -2442,16 +2618,28 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
       static_cast<void>(localServiceTicket_->result().get());
       localServiceTicket_.reset();
     }
-    auto ticket = worker_.submit([this](std::stop_token stop) -> core::WorkResult {
+    auto ticket = worker_.submit([this, analysis = pollingMediaAnalysis_](std::stop_token stop) -> core::WorkResult {
       if (stop.stop_requested() || !host_ || host_->recoveryDrainStarted) { return {}; }
       if (host_->mediaServer) { host_->mediaServer->poll(); }
+      releaseStoppedEmbeddedMedia();
+      for (auto& media : host_->embeddedMedia) { media.server->poll(); }
+      if (host_->mediaInfo && host_->mediaInfo->poll()) { host_->mediaInfo.reset(); }
+      if (analysis && !host_->mediaInfo) {
+        QMetaObject::invokeMethod(this, [this, analysis] {
+          if (pollingMediaAnalysis_ == analysis) {
+            pollingMediaAnalysis_ = 0;
+            refreshLocalServiceMonitor();
+          }
+        }, Qt::QueuedConnection);
+      }
       if (host_->localRpc) { host_->localRpc->poll(); }
       if (host_->mediaRenderers) {
         if (auto catalogue = host_->mediaRenderers->takeCatalogue()) {
           postMediaRenderers(host_->columnLayoutSession, std::move(catalogue));
         }
         if (const auto state = host_->mediaRenderers->takeState()) {
-          postMediaPlayback(host_->columnLayoutSession, *state, false);
+          postMediaPlayback(host_->columnLayoutSession, *state, false,
+              *state == ui::MediaPlaybackState::Failed ? host_->mediaRenderers->failure() : QString{});
         }
       }
       return {};
@@ -3144,7 +3332,7 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
       const bool active=std::ranges::any_of(beforeControl,[&](const auto& item){return item.hash==hash&&item.retained;});
       std::expected<void,storage::Error> controlled;
       if(action==core::DownloadAction::Start&&!active){controlled=host_->startPublic({.hash=hash,.allocationMode=allocation->mode});}
-      else if(action==core::DownloadAction::Stop){controlled=host_->engine->stopManaged(hash);}
+      else if(action==core::DownloadAction::Stop){controlled=host_->engine->stopManaged(hash,true);}
       else{controlled=std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Allocation remains stopped; use Start to retry or Stop to cancel"});}
       if(!controlled){host_->admissionFailures.insert_or_assign(hash.hex(),controlled.error());failures.push_back(text(controlled.error().message));}else{host_->admissionFailures.erase(hash.hex());}
       continue;
@@ -4749,8 +4937,17 @@ bool SessionBridge::details(ui::Target target) {
     files->canEdit = host_->engine && host_->engine->managedAvailable() && !host_->fileRecoveryRequired && !storage::hasPendingOriginalCompaction(host_->lease);
     if (host_->engine) {
       for (const auto& active : host_->engine->managedDownloads()) {
-        if (active.hash == identity(target) && (active.failure || active.phase==engine::ManagedPhase::Stopping)) { files->canEdit = false; }
+        if (active.hash != identity(target)) { continue; }
+        if (active.failure || active.phase == engine::ManagedPhase::Stopping) { files->canEdit = false; }
+        break;
       }
+    }
+    if (files->canEdit) {
+      const auto playable = std::ranges::find_if(value.entries, [](const auto& file) {
+        return file.index >= 0 && file.bytes > 0 && !file.skipped && !file.padding;
+      });
+      files->canPlay = playable != value.entries.end() && host_->engine->selectVerifiedFile(
+          identity(target), static_cast<std::size_t>(playable->index)).has_value();
     }
     files->canCompact = host_->compactionReady();
     std::vector<bool> compactable(value.entries.size(), false);
@@ -4854,7 +5051,7 @@ void SessionBridge::finishLocalMedia(quint64 session, quint16 httpPort, quint16 
 }
 
 void SessionBridge::refreshLocalServiceMonitor() {
-  if (mediaListening_ || rpcListening_) { localServiceMonitor_->start(); }
+  if (mediaListening_ || rpcListening_ || embeddedMediaListening_ || pollingMediaAnalysis_) { localServiceMonitor_->start(); }
   else { localServiceMonitor_->stop(); }
 }
 
@@ -4897,6 +5094,23 @@ bool SessionBridge::startSavedLocalRpc(std::string pluginDirectory) {
   }, false);
 }
 
+namespace {
+core::PeerNumericEndpoint numericPeerEndpoint(const QHostAddress& address) {
+  core::PeerNumericEndpoint endpoint;
+  bool ipv4 = false;
+  const auto v4 = address.toIPv4Address(&ipv4);
+  if (ipv4) {
+    endpoint.family = core::PeerAddressFamily::V4;
+    for (std::size_t i = 0; i < 4; ++i) { endpoint.address[i] = static_cast<std::uint8_t>(v4 >> (24 - i * 8)); }
+  } else if (address.protocol() == QAbstractSocket::IPv6Protocol) {
+    endpoint.family = core::PeerAddressFamily::V6;
+    const auto v6 = address.toIPv6Address();
+    std::copy(std::begin(v6.c), std::end(v6.c), endpoint.address.begin());
+  }
+  return endpoint;
+}
+}
+
 void SessionBridge::openLocalRpc(quint16 port, plugins::rpc::HttpCredentials credentials,
     std::string originalPluginDirectory, std::function<bool(const storage::ConfigFile&)> authorizeWrite) {
   using Code = storage::ErrorCode;
@@ -4933,21 +5147,84 @@ void SessionBridge::openLocalRpc(quint16 port, plugins::rpc::HttpCredentials cre
         auto current = engine::queryCurrentTorrent(*owner->engine, owner->lease, hash, query);
         if (!current) { return std::nullopt; }
         return std::move(*current);
-      }, [owner = host_.get()] {
+      }, [owner = host_.get()](bool sampleEta) {
         if (!owner->engine || owner->fileRecoveryRequired || owner->recoveryDrainStarted) {
           return std::vector<engine::ManagedDownloadStatus>{};
         }
+        if (sampleEta) { owner->engine->setLocalRpcEtaSampling(true); }
         return owner->engine->managedDownloads();
+      }, [owner = host_.get()](const core::TorrentHash& hash, std::uint64_t admission,
+          std::size_t& remainingConnections) -> std::optional<engine::PeerTransferActivity> {
+        if (!owner->engine || owner->fileRecoveryRequired || owner->recoveryDrainStarted) { return std::nullopt; }
+        const auto activity = owner->engine->inspectPeerTransferActivity(hash, admission, remainingConnections);
+        if (!activity) { return std::nullopt; }
+        return *activity;
       }, [this](ui::DownloadTargets targets, core::DownloadAction action) {
         return controlLocalRpcDownloads(std::move(targets), action);
       },
       [this](ui::DownloadTargets targets) { return recheckLocalRpcDownloads(std::move(targets)); },
       [this](ui::DownloadTargets targets) { return removeLocalRpcDownload(std::move(targets)); },
+      [this](ui::DownloadTargets targets) { return reannounceLocalRpcDownloads(std::move(targets)); },
       [this](ui::DownloadTargets targets, const LocalRpcService::RateChanges& rates) {
         return setLocalRpcTorrentRates(std::move(targets), rates);
       },
       [this](const ui::Target& target, const std::string& directory, storage::RpcIdentityMember member) {
         return allocateLocalRpcIdentity(target, directory, member);
+      }, [owner = host_.get()](const core::TorrentHash& hash) -> std::optional<bool> {
+        if (!owner->engine || owner->fileRecoveryRequired || owner->recoveryDrainStarted) { return {}; }
+        const auto response = owner->engine->stoppedPublishedTrackerResponse(hash);
+        if (!response) { return {}; }
+        return *response && (*response)->response.type == core::QueueOriginalScrapeType::Error;
+      }, [this, owner = host_.get()](const core::TorrentHash& hash, std::uint64_t admission, std::size_t maximum,
+          std::size_t& remainingVisits, bool includeCountry)
+          -> std::optional<std::vector<LocalRpcService::PeerConnection>> {
+        if (!owner->engine || owner->fileRecoveryRequired || owner->recoveryDrainStarted) { return {}; }
+        auto snapshot = owner->engine->inspectRpcPeers(hash, admission, maximum, remainingVisits);
+        if (!snapshot) { return {}; }
+        storage::CountryProvider* country = nullptr;
+        if (includeCountry && !snapshot->empty()) {
+          if (!owner->countryProviderAttempted && countryProviderFactory_) {
+            owner->countryProviderAttempted = true;
+            try { owner->countryProvider = countryProviderFactory_(owner->lease); } catch (...) {}
+          }
+          if (owner->countryProvider && owner->countryProvider->available()) {
+            country = owner->countryProvider.get();
+          } else if (!owner->signedCountryVersion.isEmpty() || !owner->signedCountryFailure.isEmpty()) {
+            if (!owner->peerLocationProviderAttempted && countryProviderFactory_) {
+              owner->peerLocationProviderAttempted = true;
+              try { owner->peerLocationProvider = countryProviderFactory_(owner->lease); } catch (...) {}
+            }
+            if (owner->peerLocationProvider && owner->peerLocationProvider->available()) {
+              country = owner->peerLocationProvider.get();
+            }
+          }
+        }
+        std::vector<LocalRpcService::PeerConnection> peers;
+        peers.reserve(snapshot->size());
+        QHash<QString, QString> countries;
+        for (auto& peer : *snapshot) {
+          QString code;
+          if (country && peer.numericAddress) {
+            const auto address = QString::fromStdString(peer.address);
+            const auto existing = countries.constFind(address);
+            if (existing != countries.cend()) { code = *existing; }
+            else {
+              const auto endpoint = numericPeerEndpoint(QHostAddress(address));
+              if (engine::detail::classifyPeerPayloadEndpoint(endpoint) == core::PeerNetworkClass::NonLocal) {
+                const auto result = country->lookup(endpoint);
+                if (result.kind == core::CountryLookupKind::Country) { code = QString::fromLatin1(result.code.data(), 2); }
+              }
+              countries.insert(address, code);
+            }
+          }
+          peers.push_back({std::move(peer), std::move(code)});
+        }
+        return peers;
+      }, [owner = host_.get()](const core::TorrentHash& hash, std::uint64_t admission)
+          -> std::optional<engine::RpcPayloadActivity> {
+        if (!owner->engine || owner->fileRecoveryRequired || owner->recoveryDrainStarted) { return {}; }
+        const auto sample = owner->engine->inspectRpcPayloadActivity(hash, admission);
+        return sample ? std::optional{*sample} : std::nullopt;
       });
   if (!rpc->start(port, std::move(credentials))) {
     throw Failure{{Code::Io, "Cannot start the local RPC server"}};
@@ -4991,8 +5268,57 @@ std::expected<qint64, storage::Error> SessionBridge::allocateLocalRpcIdentity(
   }
 }
 
+std::expected<void, storage::Error> SessionBridge::moveLocalRpcQueue(
+    const ui::DownloadTargets& targets, core::DownloadAction action) {
+  using Code = storage::ErrorCode;
+  if (!host_ || !host_->normalNetwork || !host_->engine || !host_->engine->managedAvailable() ||
+      !host_->lastSnapshot || host_->i2pOptions || host_->fileRecoveryRequired || host_->recoveryDrainStarted) {
+    return std::unexpected(storage::Error{Code::Conflict, "A current ordinary Public download queue is required"});
+  }
+  try {
+    auto priority = take(host_->lease.prioritizeControls());
+    if (storage::hasPendingFileOperation(host_->lease) || storage::hasPendingCategoryDeletion(host_->lease) ||
+        storage::hasPendingOriginalCompaction(host_->lease) || storage::hasPendingTorrentIntake(host_->lease)) {
+      return std::unexpected(storage::Error{Code::Conflict, "Resolve the pending profile operation before moving downloads"});
+    }
+    std::vector<core::TorrentHash> selected;
+    selected.reserve(targets.size());
+    for (const auto& target : targets) {
+      host_->accepts(target);
+      const auto hash = identity(target);
+      const auto row = std::ranges::find(host_->lastSnapshot->items, target.hash, &ui::LibraryItem::hash);
+      if (row == host_->lastSnapshot->items.end() || host_->route(hash) != Host::Route::Public ||
+          host_->pendingTargets.contains(hash.hex())) {
+        return std::unexpected(storage::Error{Code::Unsupported, "Select current ordinary Public downloads"});
+      }
+      selected.push_back(hash);
+    }
+    if (!take(host_->engine->moveManagedQueue(host_->lease, selected, action))) { return {}; }
+  } catch (const Failure& error) {
+    return std::unexpected(error.error);
+  }
+  try {
+    const auto session = host_->columnLayoutSession;
+    const auto snapshot = host_->query({});
+    QMetaObject::invokeMethod(this, [this, session, snapshot] {
+      if (!profileClosed_ && session == publishedColumnLayoutSession_) { emit snapshotReady(snapshot); }
+    }, Qt::QueuedConnection);
+  } catch (...) {
+    qWarning("Could not refresh the library after a committed RPC queue move");
+  }
+  return {};
+}
+
 std::expected<void, storage::Error> SessionBridge::controlLocalRpcDownloads(
     ui::DownloadTargets targets, core::DownloadAction action) {
+  using Action = core::DownloadAction;
+  switch (action) {
+    case Action::MoveTop:
+    case Action::MoveBottom:
+    case Action::MoveUp:
+    case Action::MoveDown: return moveLocalRpcQueue(targets, action);
+    default: break;
+  }
   using Code = storage::ErrorCode;
   const bool starting = action == core::DownloadAction::Start;
   const bool forcing = action == core::DownloadAction::ForceStart;
@@ -5064,7 +5390,7 @@ bool SessionBridge::stopLocalRpc() {
     if (!host_ || !host_->localRpc) {
       throw Failure{{storage::ErrorCode::Missing, "The local RPC server is unavailable"}};
     }
-    host_->localRpc.reset();
+    host_->closeLocalRpc();
     finishLocalRpc(host_->columnLayoutSession, 0);
   }, false);
 }
@@ -5165,9 +5491,12 @@ void SessionBridge::postMediaRenderers(quint64 session, std::optional<ui::MediaR
   }, Qt::QueuedConnection);
 }
 
-void SessionBridge::postMediaPlayback(quint64 session, ui::MediaPlaybackState state, bool command) {
-  QMetaObject::invokeMethod(this, [this, session, state, command] {
-    if (acceptLocalServiceResult(session, command)) { emit mediaPlaybackReady(session, state); }
+void SessionBridge::postMediaPlayback(quint64 session, ui::MediaPlaybackState state, bool command, QString failure) {
+  QMetaObject::invokeMethod(this, [this, session, state, command, failure = std::move(failure)] {
+    if (!acceptLocalServiceResult(session, command)) { return; }
+    QPointer<SessionBridge> guard(this);
+    emit mediaPlaybackReady(session, state);
+    if (guard && !failure.isEmpty() && session == publishedColumnLayoutSession_) { emit messageReady(failure); }
   }, Qt::QueuedConnection);
 }
 
@@ -5182,9 +5511,10 @@ bool SessionBridge::findLocalMediaRenderers() {
 }
 
 bool SessionBridge::playLocalMediaOnRenderer(ui::Target target, std::size_t file, QUuid renderer,
-    std::shared_ptr<const media::FfmpegJob> conversion) {
+    std::shared_ptr<const media::FfmpegJob> conversion, std::optional<LocalMediaProgram> analyzer) {
   if (profileClosed_) { return false; }
-  return dispatch([this, target = std::move(target), file, renderer, conversion = std::move(conversion)](std::stop_token) {
+  return dispatch([this, target = std::move(target), file, renderer, conversion = std::move(conversion),
+      analyzer = std::move(analyzer)](std::stop_token) {
     using Code = storage::ErrorCode;
     if (!host_ || !host_->engine || !host_->mediaRenderers || host_->fileRecoveryRequired) {
       throw Failure{{Code::Conflict, "A running LAN media server is required for renderer playback"}};
@@ -5194,14 +5524,33 @@ bool SessionBridge::playLocalMediaOnRenderer(ui::Target target, std::size_t file
       throw Failure{{Code::Unsupported, "Renderer playback requires a current Public torrent owner"}};
     }
     const auto selected = take(host_->engine->selectVerifiedFile(identity(target), file));
-    if (conversion && conversion->input == media::FfmpegContainer::Matroska) {
+    std::optional<media::FfmpegJob> configured;
+    std::optional<media::MediaProgram> probe;
+    if (conversion) {
+      configured = *conversion;
       const auto info = take(host_->engine->verifiedFileInfo(selected));
-      if (!QString::fromStdString(info.name).endsWith(u".mkv", Qt::CaseInsensitive)) {
+      const auto name = QString::fromStdString(info.name);
+      if (configured->h264Profile || configured->mpeg4Profile || configured->mpeg2) {
+        if (analyzer) { probe.emplace(media::MediaProgram{analyzer->executable, analyzer->sha256}); }
+        if (name.endsWith(u".ts", Qt::CaseInsensitive) || name.endsWith(u".m2ts", Qt::CaseInsensitive)) {
+          configured->input = media::FfmpegContainer::MpegTs;
+        } else if (name.endsWith(u".mp4", Qt::CaseInsensitive)) {
+          configured->input = media::FfmpegContainer::Mp4;
+        } else if (name.endsWith(u".vob", Qt::CaseInsensitive) || name.endsWith(u".mpg", Qt::CaseInsensitive) ||
+            name.endsWith(u".mpeg", Qt::CaseInsensitive)) {
+          configured->input = media::FfmpegContainer::MpegProgramStream;
+        } else if (!name.endsWith(u".mkv", Qt::CaseInsensitive) && !name.endsWith(u".webm", Qt::CaseInsensitive)) {
+          throw Failure{{Code::Unsupported, "The selected renderer profile cannot open this source"}};
+        }
+      } else if (configured->input == media::FfmpegContainer::Matroska &&
+          !name.endsWith(u".mkv", Qt::CaseInsensitive)) {
         throw Failure{{Code::Unsupported, "The selected conversion expects a Matroska source"}};
       }
     }
-    if (!host_->mediaRenderers->play(renderer, selected, conversion.get())) {
-      throw Failure{{Code::Conflict, "The selected renderer, playback or file is unavailable"}};
+    const auto started = host_->mediaRenderers->play(renderer, selected, configured ? &*configured : nullptr,
+        probe ? &*probe : nullptr);
+    if (!started) {
+      throw Failure{{Code::Conflict, started.error().toStdString()}};
     }
     postMediaPlayback(host_->columnLayoutSession,
         conversion ? ui::MediaPlaybackState::Preparing : ui::MediaPlaybackState::Starting, true);
@@ -5216,6 +5565,167 @@ bool SessionBridge::stopLocalMediaPlayback() {
     }
     postMediaPlayback(host_->columnLayoutSession, ui::MediaPlaybackState::Stopping, true);
   }, false);
+}
+
+bool SessionBridge::playEmbeddedMedia(ui::Target target, std::size_t file) {
+  if (busy_ || closingSession_ || profileClosed_ || nextEmbeddedMedia_ == std::numeric_limits<quint64>::max()) {
+    return false;
+  }
+  if (pendingEmbeddedMedia_) { stopEmbeddedMediaRequest(pendingEmbeddedMedia_->id); }
+  const auto id = ++nextEmbeddedMedia_;
+  pendingEmbeddedMedia_.emplace(MediaRequest{id, std::stop_source()});
+  const auto playback = pendingEmbeddedMedia_->cancellation.get_token();
+  QPointer<SessionBridge> guard(this);
+  const bool accepted = dispatch([this, target = std::move(target), file, id, playback](std::stop_token stop) {
+    using Code = storage::ErrorCode;
+    if (!host_ || !host_->engine || host_->fileRecoveryRequired || guardedLibraryRecovery(host_->lease)) {
+      throw Failure{{Code::Conflict, "Open a torrent with an available file owner before starting playback"}};
+    }
+    checkpoint(playback);
+    host_->accepts(target);
+    const auto selection = take(host_->engine->selectVerifiedFile(identity(target), file));
+    const auto info = take(host_->engine->verifiedFileInfo(selection));
+    const QByteArray user = "player";
+    const auto password = QUuid::createUuid().toByteArray(QUuid::Id128);
+    auto server = std::make_unique<media::MediaContentServer>(host_->engine,
+        media::MediaBasicCredentials{user, QCryptographicHash::hash(password, QCryptographicHash::Sha1)});
+    media::MediaContentServer::Limits limits;
+    limits.sourceTimeout = std::chrono::seconds{120};
+    limits.chunkBytes = media::TorrentHttpBody::maximumChunkBytes;
+    if (!server->publish(selection) || !server->start(0, limits)) {
+      throw Failure{{Code::Io, "Cannot start the embedded player's local media source"}};
+    }
+    const auto url = server->publishedUrl(selection);
+    if (url.isEmpty()) {
+      throw Failure{{Code::Conflict, "The selected playback file is no longer current"}};
+    }
+    auto source = QUrl::fromEncoded(url);
+    source.setUserName(QString::fromLatin1(user));
+    source.setPassword(QString::fromLatin1(password));
+    checkpoint(stop);
+    checkpoint(playback);
+    releaseStoppedEmbeddedMedia();
+    host_->embeddedMedia.push_back({std::move(server), playback});
+    QMetaObject::invokeMethod(this, [this, session = host_->columnLayoutSession, id, playback,
+        source = std::move(source), title = QString::fromStdString(info.name)] {
+      if (profileClosed_ || session != publishedColumnLayoutSession_) { return; }
+      embeddedMediaListening_ = true;
+      refreshLocalServiceMonitor();
+      if (acceptLocalServiceResult(session, true) && !playback.stop_requested()) {
+        emit embeddedMediaReady(source, title, id);
+      }
+    }, Qt::QueuedConnection);
+  }, false);
+  if (guard && !accepted) { stopEmbeddedMediaRequest(id); }
+  return accepted;
+}
+
+bool SessionBridge::activateEmbeddedMedia(quint64 request) {
+  if (!pendingEmbeddedMedia_ || pendingEmbeddedMedia_->id != request || closingSession_ || profileClosed_) { return false; }
+  if (activeEmbeddedMedia_) { stopEmbeddedMediaRequest(activeEmbeddedMedia_->id); }
+  activeEmbeddedMedia_ = std::exchange(pendingEmbeddedMedia_, {});
+  return true;
+}
+
+quint64 SessionBridge::analyzeMediaFile(ui::Target target, std::size_t file, LocalMediaProgram program) {
+  if (closingSession_ || profileClosed_ || !publishedColumnLayoutSession_ || mediaAnalysis_ ||
+      nextMediaAnalysis_ == std::numeric_limits<quint64>::max()) {
+    return 0;
+  }
+  const auto request = ++nextMediaAnalysis_;
+  const auto session = publishedColumnLayoutSession_;
+  mediaAnalysis_.emplace(MediaRequest{request, std::stop_source()});
+  const auto cancellation = mediaAnalysis_->cancellation.get_token();
+  auto complete = [this, session, request](QString title, media::TorrentMediaInfo::Result result) {
+    QMetaObject::invokeMethod(this, [this, session, request, title = std::move(title), result = std::move(result)] {
+      if (session == publishedColumnLayoutSession_ && mediaAnalysis_ && mediaAnalysis_->id == request) {
+        mediaAnalysis_.reset();
+        emit mediaAnalysisReady(request, title, result ? result->tracks : QJsonArray{},
+            result && result->sampled, result ? QString{} : result.error());
+      }
+    }, Qt::QueuedConnection);
+  };
+  const auto submitted = worker_.submit([this, target = std::move(target), file, program = std::move(program),
+      cancellation, session, complete = std::move(complete)](std::stop_token stop) -> core::WorkResult {
+    if (cancellation.stop_requested()) { return {}; }
+    try {
+      checkpoint(stop);
+      if (!host_ || host_->columnLayoutSession != session || !host_->engine || host_->recoveryDrainStarted ||
+          host_->fileRecoveryRequired || guardedLibraryRecovery(host_->lease)) {
+        throw Failure{{storage::ErrorCode::Conflict, "The selected media file is no longer available"}};
+      }
+      host_->accepts(target);
+      const auto selected = take(host_->engine->selectVerifiedFile(identity(target), file));
+      const auto info = take(host_->engine->verifiedFileInfo(selected));
+      const auto title = QString::fromStdString(info.name);
+      host_->mediaInfo.reset();
+      auto job = std::make_unique<media::TorrentMediaInfo>(host_->engine, selected, cancellation,
+          [complete, title](media::TorrentMediaInfo::Result result) { complete(title, std::move(result)); });
+      if (auto started = job->start({program.executable, program.sha256}); !started) {
+        complete(title, std::unexpected(started.error()));
+      } else {
+        host_->mediaInfo = std::move(job);
+      }
+    } catch (const Failure& failure) {
+      complete({}, std::unexpected(text(failure.error.message)));
+    } catch (const std::exception& failure) {
+      complete({}, std::unexpected(text(failure.what())));
+    }
+    return {};
+  });
+  if (!submitted) {
+    mediaAnalysis_.reset();
+    return 0;
+  }
+  pollingMediaAnalysis_ = request;
+  refreshLocalServiceMonitor();
+  return request;
+}
+
+void SessionBridge::cancelMediaAnalysis(quint64 request) {
+  if (!mediaAnalysis_ || mediaAnalysis_->id != request) { return; }
+  mediaAnalysis_->cancellation.request_stop();
+  mediaAnalysis_.reset();
+  QMetaObject::invokeMethod(this, [this, request] { emit mediaAnalysisCancelled(request); }, Qt::QueuedConnection);
+}
+
+void SessionBridge::stopEmbeddedMediaRequest(quint64 request) {
+  for (auto* playback : {&activeEmbeddedMedia_, &pendingEmbeddedMedia_}) {
+    if (!*playback || (*playback)->id != request) { continue; }
+    (*playback)->cancellation.request_stop();
+    playback->reset();
+    scheduleEmbeddedMediaCleanup();
+    emit embeddedMediaStopped(request);
+    return;
+  }
+}
+
+void SessionBridge::stopEmbeddedMedia() {
+  if (pendingEmbeddedMedia_) { stopEmbeddedMediaRequest(pendingEmbeddedMedia_->id); }
+  if (activeEmbeddedMedia_) { stopEmbeddedMediaRequest(activeEmbeddedMedia_->id); }
+}
+
+void SessionBridge::scheduleEmbeddedMediaCleanup() {
+  // Closing the decoder can wait for I/O. Release its listener without
+  // waiting for the GUI's next service poll.
+  (void)worker_.submit([this](std::stop_token) -> core::WorkResult {
+    releaseStoppedEmbeddedMedia();
+    return {};
+  });
+}
+
+void SessionBridge::releaseStoppedEmbeddedMedia() {
+  if (!host_) { return; }
+  const auto removed = std::erase_if(host_->embeddedMedia, [](const auto& source) {
+    return source.stop.stop_requested();
+  });
+  if (removed && host_->embeddedMedia.empty()) {
+    QMetaObject::invokeMethod(this, [this, session = host_->columnLayoutSession] {
+      if (session != publishedColumnLayoutSession_) { return; }
+      embeddedMediaListening_ = false;
+      refreshLocalServiceMonitor();
+    }, Qt::QueuedConnection);
+  }
 }
 
 bool SessionBridge::continueDownload(ui::Target target) {
@@ -5787,6 +6297,8 @@ bool SessionBridge::closeSessionWithoutCheckpoint(quint64 session){
 bool SessionBridge::closeSessionImpl(bool withoutCheckpoint,quint64 expectedSession) {
   stopRssReceiver();stopSubscriptionReceiver();stopMetasearchReceiver();stopPublicationReceiver();stopRecheckReceiver();
   if (busy_ || closingSession_) { return false; }
+  stopEmbeddedMedia();
+  if (mediaAnalysis_) { cancelMediaAnalysis(mediaAnalysis_->id); }
   closingSession_ = true;closeStarted_=std::chrono::steady_clock::now();closeStopped_=closeTotal_=0;
   closeMonitor_->start();
   idleMonitor_->stop();
@@ -5915,6 +6427,8 @@ bool SessionBridge::closeSessionImpl(bool withoutCheckpoint,quint64 expectedSess
       if (!historyCompletionWarning.isEmpty()) { emit messageReady(historyCompletionWarning); if (!guard) { return; } }
       if (!backupSynchronizationWarning.isEmpty()) { emit messageReady(backupSynchronizationWarning); if (!guard) { return; } }
       localServiceMonitor_->stop();
+      embeddedMediaListening_ = false;
+      pollingMediaAnalysis_ = 0;
       if(withoutCheckpoint){emit sessionClosedWithoutCheckpoint(session,joined,released);}
       else{emit sessionClosed(session, joined, released);} // Final access: receiver may reopen/delete Bridge.
     }, Qt::QueuedConnection);

@@ -17,7 +17,7 @@
     const auto live=std::ranges::find_if(states,[&](const auto& value){return value.hash==hash;});
     const bool active=live!=states.end()&&live->retained;
     switch(action){
-    case core::DownloadAction::Stop:controlled=engine->stopManaged(hash);break;
+    case core::DownloadAction::Stop:controlled=engine->stopManaged(hash,true);break;
     case core::DownloadAction::CancelForceStart:if(active){controlled=engine->clearManagedForceStart(hash);}break;
     case core::DownloadAction::Pause:if(active){controlled=engine->pauseManaged(hash,true);}break;
     case core::DownloadAction::Start:case core::DownloadAction::Resume:

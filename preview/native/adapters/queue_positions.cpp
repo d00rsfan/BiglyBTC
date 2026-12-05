@@ -1,5 +1,6 @@
 #include "queue_positions.hpp"
 #include "application_settings.hpp"
+#include "original_filename_policy.hpp"
 #include "torrent_state.hpp"
 #include "biglybtc/queue_positions.hpp"
 #include <openssl/evp.h>
@@ -49,27 +50,47 @@ std::expected<std::string,Error> originalQueueMappingScope(const core::Document&
     scope+='e';return scope;
   }catch(const std::bad_alloc&){return fail(ErrorCode::Io,"Insufficient memory binding original queue mapping");}
 }
-std::expected<LibraryPositionNormalization,Error> normalizeLibraryPositions(const ProfileLease& lease,
-    std::span<const LibraryPositionObservation> observations,std::span<const LibraryGroupTransition> transitions,bool newSeedsTop,bool* saveAttempted){
-  if(saveAttempted){*saveAttempted=false;}
-  try{
-    auto allowed=requireNoPendingSubscriptionAcquisition(lease);if(!allowed){return std::unexpected(allowed.error());}
-    auto file=ConfigFile::load(lease,"downloads.config");if(!file){return std::unexpected(file.error());}
-    if(file->recoverySource()==RecoverySource::Saving){return fail(ErrorCode::Conflict,"Resolve inventory recovery before queue normalization");}
-    const auto saved=core::readLibrary(file->document());if(!saved){return fail(ErrorCode::InvalidFormat,"Invalid queue normalization inventory");}
-    for(const auto& issue:saved->issues){
-      if(issue.pauseEntry||!saved->legacyMap){return fail(ErrorCode::InvalidFormat,"Malformed queue normalization row");}
-      const auto& key=file->document().root().children.at(issue.sourceIndex*2);
-      const auto& row=file->document().root().children.at(issue.sourceIndex*2+1);
-      if(key.bytes!="pause_data"&&(row.find("torrent")||row.find("torrent_hash")||row.find("save_dir")||row.find("path"))){return fail(ErrorCode::InvalidFormat,"Malformed legacy queue row");}
+bool savedNetworkAllowsPublic(const core::Node* networks) noexcept {
+  if (!networks) { return true; }
+  if (networks->type!=core::Node::Type::List) { return false; }
+  unsigned seen=0;
+  for (const auto& item:networks->children) {
+    if (item.type!=core::Node::Type::Bytes) { return false; }
+    unsigned bit=0;
+    if (item.bytes=="Public") { bit=1; }
+    else if (item.bytes=="I2P") { bit=2; }
+    else if (item.bytes=="Tor") { bit=4; }
+    if (!bit||(seen&bit)) { return false; }
+    seen|=bit;
+  }
+  return (seen&1)!=0;
+}
+namespace {
+struct VerifiedPositionSources {
+  std::vector<core::QueuePositionInput> inputs;
+  std::map<std::string,std::uint64_t> tokens;
+  std::shared_ptr<const core::Document> settings;
+};
+std::expected<VerifiedPositionSources,Error> verifyPositionSources(const ProfileLease& lease,
+    const core::Document& document,const core::LibrarySnapshot& saved,
+    std::span<const LibraryPositionObservation> observations,
+    std::span<const compat::OriginalLayout* const> publicLayouts={}) {
+  try {
+    std::optional<OriginalFilenameContext> filename;
+    if (!publicLayouts.empty()) {
+      auto context=readOriginalFilenameContext(lease);
+      if (!context) { return std::unexpected(context.error()); }
+      filename=std::move(*context);
     }
-    if(saved->downloads.size()!=observations.size()||observations.size()>100000){return fail(ErrorCode::Unsupported,"Every original queue group needs a current owner observation");}
+    if(saved.downloads.size()!=observations.size()||observations.size()>100000){return fail(ErrorCode::Unsupported,"Every original queue group needs a current owner observation");}
     std::map<std::string,const LibraryPositionObservation*> byHash;
     for(const auto& observation:observations){if(!byHash.emplace(observation.hash.hex(),&observation).second){return fail(ErrorCode::Conflict,"Duplicate queue completion observation");}}
     auto states=TorrentStateStore::open(lease);if(!states){return std::unexpected(states.error());}
-    std::vector<core::QueuePositionInput> inputs;inputs.reserve(observations.size());
-    std::map<std::string,std::uint64_t> tokens;
-    for(const auto& row:saved->downloads){
+    VerifiedPositionSources result;
+    auto& inputs=result.inputs;
+    auto& tokens=result.tokens;
+    inputs.reserve(observations.size());
+    for(const auto& row:saved.downloads){
       if(!row.hash||!row.persistent||!byHash.contains(row.hash->hex())||!tokens.emplace(row.hash->hex(),inputs.size()+1).second){return fail(ErrorCode::Unsupported,"Unproven or nonpersistent original completion group");}
       const auto& observation=*byHash.at(row.hash->hex());
       const auto& admitted=observation.admitted;
@@ -77,7 +98,7 @@ std::expected<LibraryPositionNormalization,Error> normalizeLibraryPositions(cons
           ||admitted.saveFile!=row.saveFile||admitted.legacySavePath!=row.legacySavePath||!admitted.persistent){
         return fail(ErrorCode::Conflict,"Current saved mapping differs from its checked admission");
       }
-      const auto& node=saved->legacyMap?file->document().root().children.at(row.sourceIndex*2+1):file->document().find("downloads")->children.at(row.sourceIndex);
+      const auto& node=saved.legacyMap?document.root().children.at(row.sourceIndex*2+1):document.find("downloads")->children.at(row.sourceIndex);
       const auto policy=compat::originalFilePolicy(node,observation.policy.size());
       if(observation.policy.empty()||!policy||*policy!=observation.policy){return fail(ErrorCode::Conflict,"Current selected-file policy differs from its checked admission");}
       if(auto key=validateOriginalTorrentKey(observation.identity,*row.hash,true);!key){return std::unexpected(key.error());}
@@ -88,6 +109,19 @@ std::expected<LibraryPositionNormalization,Error> normalizeLibraryPositions(cons
       const auto relation=compareOriginalTorrentIdentities(*actual,observation.identity);
       if(!relation){return std::unexpected(relation.error());}
       if(*relation!=OriginalIdentityRelation::SameSelected){return fail(ErrorCode::Conflict,"Current original queue raw identity changed");}
+      if (filename) {
+        const auto* attributes=state->document().find("attributes");
+        if (state->recoveredBackup()||!savedNetworkAllowsPublic(attributes?attributes->find("networks"):nullptr)) {
+          return fail(ErrorCode::Conflict,"Current saved queue no longer has a verified Public route");
+        }
+        const auto& captured=*publicLayouts[&observation-observations.data()];
+        const auto layout=compat::originalLayout(state->document(),captured.files.size(),
+            filename->conversions,filename->decoderShowAll);
+        if (!layout || layout->name!=captured.name || layout->multifile!=captured.multifile ||
+            !std::ranges::equal(layout->files,captured.files,{},&compat::OriginalFile::path,&compat::OriginalFile::path)) {
+          return fail(ErrorCode::Conflict,"Current decoded file paths differ from their checked admission");
+        }
+      }
       inputs.push_back({static_cast<std::uint64_t>(inputs.size()+1),row.position,observation.complete,row.persistent});
     }
     const auto config=readApplicationSettings(lease);if(!config){return std::unexpected(config.error());}
@@ -103,10 +137,47 @@ std::expected<LibraryPositionNormalization,Error> normalizeLibraryPositions(cons
     if(static_cast<std::uint32_t>(*autoReposition)!=0&&static_cast<std::uint32_t>(*rankMode)!=0){
       return fail(ErrorCode::Unsupported,"Automatic ranked seed positions require complete original rank/provider authority");
     }
+    result.settings=config->source;
+    return result;
+  } catch(const std::bad_alloc&) {
+    return fail(ErrorCode::Io,"Insufficient memory checking original queue positions");
+  }
+}
+}
+std::expected<void,Error> verifyPublicLibraryPositionSources(const ProfileLease& lease,
+    const core::Document& document,const core::LibrarySnapshot& saved,
+    std::span<const LibraryPositionObservation> observations,
+    std::span<const compat::OriginalLayout* const> layouts) {
+  if (layouts.empty()||layouts.size()!=observations.size()||
+      std::ranges::any_of(layouts,[](const auto* layout){return !layout;})) {
+    return fail(ErrorCode::Conflict,"Public queue layouts are unavailable");
+  }
+  auto verified=verifyPositionSources(lease,document,saved,observations,layouts);
+  if(!verified){return std::unexpected(verified.error());}
+  return {};
+}
+std::expected<LibraryPositionNormalization,Error> normalizeLibraryPositions(const ProfileLease& lease,
+    std::span<const LibraryPositionObservation> observations,std::span<const LibraryGroupTransition> transitions,bool newSeedsTop,bool* saveAttempted){
+  if(saveAttempted){*saveAttempted=false;}
+  try{
+    auto allowed=requireNoPendingSubscriptionAcquisition(lease);if(!allowed){return std::unexpected(allowed.error());}
+    auto file=ConfigFile::load(lease,"downloads.config");if(!file){return std::unexpected(file.error());}
+    if(file->recoverySource()==RecoverySource::Saving){return fail(ErrorCode::Conflict,"Resolve inventory recovery before queue normalization");}
+    const auto saved=core::readLibrary(file->document());if(!saved){return fail(ErrorCode::InvalidFormat,"Invalid queue normalization inventory");}
+    for(const auto& issue:saved->issues){
+      if(issue.pauseEntry||!saved->legacyMap){return fail(ErrorCode::InvalidFormat,"Malformed queue normalization row");}
+      const auto& key=file->document().root().children.at(issue.sourceIndex*2);
+      const auto& row=file->document().root().children.at(issue.sourceIndex*2+1);
+      if(key.bytes!="pause_data"&&(row.find("torrent")||row.find("torrent_hash")||row.find("save_dir")||row.find("path"))){return fail(ErrorCode::InvalidFormat,"Malformed legacy queue row");}
+    }
+    const auto verified=verifyPositionSources(lease,file->document(),*saved,observations);
+    if(!verified){return std::unexpected(verified.error());}
+    const auto& inputs=verified->inputs;
+    const auto& tokens=verified->tokens;
     std::vector<core::QueuePositionTransition> events;events.reserve(transitions.size());
     bool newDownloadsTop=false;
     if(std::ranges::any_of(transitions,[](const auto& event){return !event.complete;})){
-      if(const auto* value=config->source?config->source->find("Add Torrent Queue Position"):nullptr){
+      if(const auto* value=verified->settings?verified->settings->find("Add Torrent Queue Position"):nullptr){
         if(value->type!=Node::Type::Integer){return fail(ErrorCode::InvalidFormat,"Invalid Add Torrent Queue Position");}
         newDownloadsTop=static_cast<std::uint32_t>(value->integer)==0;
       }

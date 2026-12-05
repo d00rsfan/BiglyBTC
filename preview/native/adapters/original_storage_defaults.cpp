@@ -1,5 +1,7 @@
 #include "../platform/utf8_path.hpp"
 #include "original_storage_defaults.hpp"
+#include "biglybtc/saved_dnd.hpp"
+#include <limits>
 #include "biglybtc/file_policy_restoration.hpp"
 #include "original_filename_policy.hpp"
 #include "state_file_io.hpp"
@@ -154,8 +156,8 @@ std::expected<core::SavedDownload,Error> restoreOriginalSaveRoot(const core::Sav
   });
 }
 
-std::expected<ResolvedOriginalStorageTypes,Error> resolveOriginalStorageTypes(const ProfileLease& lease,
-    const core::TorrentHash& hash,const compat::OriginalLayout& layout,const Node& attributes) {
+std::expected<ResolvedOriginalStorageTypes,Error> readRequestedOriginalStorageTypes(const ProfileLease& lease,
+    const compat::OriginalLayout& layout,const Node& attributes) {
   return guarded([&]() -> std::expected<ResolvedOriginalStorageTypes,Error> {
     require(lease.valid()&&attributes.type==Node::Type::Dictionary&&layout.files.size()<=100000,
         ErrorCode::InvalidFormat,"Invalid original storage-default input");
@@ -197,6 +199,14 @@ std::expected<ResolvedOriginalStorageTypes,Error> resolveOriginalStorageTypes(co
       }
     }
     out.actual=out.requested;
+    return out;
+  });
+}
+
+std::expected<ResolvedOriginalStorageTypes,Error> resolveOriginalStorageTypes(const ProfileLease& lease,
+    const core::TorrentHash& hash,const compat::OriginalLayout& layout,const Node& attributes) {
+  return guarded([&]() -> std::expected<ResolvedOriginalStorageTypes,Error> {
+    auto out = take(readRequestedOriginalStorageTypes(lease,layout,attributes));
     auto active=childDirectory(lease.directoryHandle(),"active");
     if (active.get()==detail::InvalidStateHandle) { return out; }
     const auto name=hash.hex(); auto controls=childDirectory(active.get(),name);
@@ -229,6 +239,34 @@ std::expected<ResolvedOriginalStorageTypes,Error> resolveOriginalStorageTypes(co
     return out;
   });
 }
+std::optional<bool> restoredOriginalCompletion(const compat::OriginalLayout& layout,
+    std::span<const compat::FilePolicy> policies, const core::Node& attributes,
+    std::optional<std::int64_t> savedCompleted) noexcept {
+  if (policies.size() != layout.files.size()) { return {}; }
+  const auto cached = core::projectSavedDndProgress(layout.bytes,savedCompleted,core::readSavedDndFacts(&attributes));
+  if (cached.controllerNoDiskCompleteExcludingDnd) { return cached.controllerNoDiskCompleteExcludingDnd; }
+  const bool hasDnd = cached.cachedHasDnd.value_or(std::ranges::any_of(policies,&compat::FilePolicy::skipped));
+  if (!hasDnd && savedCompleted && *savedCompleted >= 0) { return *savedCompleted == layout.bytes; }
+  const auto* downloaded = attributes.find("filedownloaded");
+  const auto* counts = downloaded ? downloaded->find("downloaded") : nullptr;
+  bool readCounts = counts && counts->type == Node::Type::List;
+  std::int64_t completeBytes = 0;
+  for (std::size_t i = 0; i < policies.size(); ++i) {
+    std::int64_t bytes = 0;
+    if (readCounts && i < counts->children.size()) {
+      const auto& value = counts->children[i];
+      if (value.type == Node::Type::Integer) { bytes = value.integer; }
+      else { readCounts = false; }
+    }
+    if (hasDnd && policies[i].skipped) { continue; }
+    const auto length = layout.files[i].bytes;
+    if (hasDnd && bytes != length) { return false; }
+    if (bytes < 0 || bytes > length || bytes > std::numeric_limits<std::int64_t>::max() - completeBytes) { return {}; }
+    completeBytes += bytes;
+  }
+  return hasDnd || completeBytes == layout.bytes;
+}
+
 std::expected<OriginalFilePolicies,Error> readOriginalFilePolicies(
     const Node& saved,std::span<const OriginalStorageKind> requested) {
   return guarded([&]() -> std::expected<OriginalFilePolicies,Error> {

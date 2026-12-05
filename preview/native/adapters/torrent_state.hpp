@@ -7,6 +7,14 @@
 
 namespace biglybtc::storage {
 
+bool validSavedTrackerIpv6(std::string_view host);
+
+struct CachedTrackerFields {
+  bool groupList = false;
+  bool primary = false;
+  bool unavailable = false;
+};
+
 enum class StateSaveStage { TemporarySynced, BackupSynced, PrimaryRenamed };
 
 class TorrentStateFile final {
@@ -52,6 +60,9 @@ public:
   // Read-only authoritative cached-attribute projection. Saving this snapshot
   // changes only attributes, retaining primary resume/info bytes. No payload IO.
   std::expected<TorrentStateFile, Error> loadAttributes(const ProfileLease&, const core::TorrentHash&) const;
+  // Read-only Java cache precedence. The last entry owns each cached section.
+  std::expected<core::Document, Error> readCachedView(const ProfileLease&, const TorrentStateFile&,
+      CachedTrackerFields* trackerFields = nullptr) const;
   std::expected<void, Error> saveAttributes(const ProfileLease&, TorrentStateFile&, std::string encodedAttributes) const;
   // Internal prepared-owner refresh after a durable category-only edit. Reads
   // actual disk/cache, advances CAS bytes, keeps buffered native sections.

@@ -19,7 +19,8 @@ public:
   TorrentTranscode(std::weak_ptr<engine::PersistentSession> session, Input input);
   ~TorrentTranscode() override;
 
-  std::expected<void, QString> start(const FfmpegJob&);
+  std::expected<void, QString> start(const FfmpegJob&, const FfmpegRangeSource* = nullptr);
+  void rangeActivity(bool sentPayload, bool failed);
   bool cancel();
   FfmpegJobState state() const;
   QString diagnostics() const;
@@ -37,6 +38,8 @@ public:
 private:
   void pump();
   void releaseRead();
+  void releasePriority();
+  void waitForInput(engine::PersistentSession&, storage::ErrorCode);
   void fail(QString reason);
   bool sourceCurrent(const engine::PersistentSession&) const;
   bool matches(const Input&) const;
@@ -50,9 +53,11 @@ private:
   std::vector<char> pending_;
   std::size_t consumed_ = 0;
   std::uint64_t offset_ = 0;
+  std::uint64_t priority_ = 0;
   std::chrono::steady_clock::time_point nextRead_{};
   QString sourceError_;
   bool eof_ = false;
+  bool rangeInput_ = false;
 };
 
 } // namespace biglybtc::media

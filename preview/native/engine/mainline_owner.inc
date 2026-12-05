@@ -514,17 +514,22 @@ void advanceMainlineScrapes(Clock::time_point now) noexcept {
 std::map<std::uint64_t,std::uint64_t> regularTrackerSequences;
 void advanceRegularTrackers(Clock::time_point now)noexcept {
   if(!libraryRegularTrackerMode()){
+    regularTrackerRefreshKnown=true;
+    stoppedPublishUnavailable.clear();
     if (const auto* request=libraryHttp.active();request&&request->publishedStopped) { cancelLibraryHttp(); }
     if (const auto* request=libraryUdp.active();request&&request->publishedStopped) { cancelLibraryUdp(); }
     regularTrackerViews.clear();stoppedPublishViews.clear();dormantTrackerReceipts.clear();for(auto& [key,value]:managed){(void)key;value->activeUdpTrackerScope.reset();}return;
   }
   try{
     advanceLibraryUdp(now);advanceLibraryHttp(now);if(now<regularTrackerRefresh){return;}bool pending=false;const auto refreshDone=qScopeGuard([&]{regularTrackerRefresh=Clock::now()+(pending?100ms:10s);});
+    regularTrackerRefreshKnown=false;
+    stoppedPublishUnavailable.clear();
     stoppedPublishViews.clear();
     if(!mainlineLease||!networkBinding||!networkBindingCurrent(*networkBinding)){cancelLibraryUdp();cancelLibraryHttp();regularTrackerViews.clear();dormantTrackerReceipts.clear();for(auto& [key,value]:managed){(void)key;value->activeUdpTrackerScope.reset();}return;}
     refreshActiveUdpTrackerCounts();
     std::vector<std::string> inventory;
-    auto targets=regularTrackerTargets(&inventory);
+    bool stoppedPublicationKnown=true;
+    auto targets=regularTrackerTargets(&inventory,nullptr,&stoppedPublicationKnown);
     if(!targets){if(targets.error().code==storage::ErrorCode::Busy){pending=true;return;}cancelLibraryUdp();cancelLibraryHttp();regularTrackerViews.clear();dormantTrackerReceipts.clear();return;}
     if(dormantSeedDemand&&!libraryHttp.active()&&!libraryUdp.active()){
       const auto demands=dormantSeedDemand->awaitingTracker();
@@ -561,12 +566,21 @@ void advanceRegularTrackers(Clock::time_point now)noexcept {
         if(!prepareLibraryTrackerTiers(target,std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),pending,true)){continue;}
       }else if(target.configuredTracker.starts_with("udp://")){
         auto configuration=detail::libraryUdpConfiguration(*mainlineLease,&networkBinding->effective);
-        if(!configuration||!prepareLibraryUdp(target,std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),*configuration,pending,true,true,true)){continue;}
+        if(!configuration){if(target.publishedStopped){stoppedPublishUnavailable.insert(target.hash.hex());}continue;}
+        if(!prepareLibraryUdp(target,std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),*configuration,pending,true,true,true)){continue;}
       }else{
-        if(!prepareLibraryHttp(target,std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),pending,true,true,true)){continue;}
+        bool configurationFailed=false;
+        if(!prepareLibraryHttp(target,std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),pending,true,true,true,&configurationFailed)){
+          if(configurationFailed&&target.publishedStopped){stoppedPublishUnavailable.insert(target.hash.hex());}
+          continue;
+        }
       }
       const auto response=trackerResponses.find(target.trackerResponseKey);const auto observed=libraryHttpObservedWall.find(target.trackerResponseKey);
-      if(response==trackerResponses.end()||observed==libraryHttpObservedWall.end()||observed->second<0){continue;}
+      if(response==trackerResponses.end()){continue;}
+      if(target.publishedStopped&&response->second->selectionStatus()==core::QueueTrackerSelectionStatus::Unknown){
+        stoppedPublishUnavailable.insert(target.hash.hex());continue;
+      }
+      if(observed==libraryHttpObservedWall.end()||observed->second<0){continue;}
       const auto content=response->second->response();
       if(content.type!=core::QueueOriginalScrapeType::Unknown&&content.content){
         if (target.publishedStopped) {
@@ -582,7 +596,8 @@ void advanceRegularTrackers(Clock::time_point now)noexcept {
       }
     }
     regularTrackerViews=std::move(next);
-  }catch(...){cancelLibraryUdp();cancelLibraryHttp();regularTrackerViews.clear();stoppedPublishViews.clear();dormantTrackerReceipts.clear();for(auto& [key,value]:managed){(void)key;value->activeUdpTrackerScope.reset();}}
+    regularTrackerRefreshKnown=stoppedPublicationKnown;
+  }catch(...){regularTrackerRefreshKnown=false;cancelLibraryUdp();cancelLibraryHttp();regularTrackerViews.clear();stoppedPublishViews.clear();dormantTrackerReceipts.clear();for(auto& [key,value]:managed){(void)key;value->activeUdpTrackerScope.reset();}}
 }
 
 bool currentDormantTracker(const core::TorrentHash& hash,const DormantTrackerReceipt& expected,

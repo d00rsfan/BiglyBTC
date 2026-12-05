@@ -120,10 +120,11 @@ struct PublishedScrapes {
   std::map<std::string, std::int64_t> stoppedRows;
 };
 
-PublishedScrapes publishedScrapes(const storage::ProfileLease& lease) {
+std::optional<PublishedScrapes> publishedScrapes(const storage::ProfileLease& lease) {
   const auto saving = storage::detail::stateStampAt(lease.directoryHandle(), "tracker.config.saving");
   if (!saving || *saving || storage::hasPendingArchiveRestore(lease)) { return {}; }
   const auto tracker = storage::ConfigFile::load(lease, "tracker.config");
+  if (!tracker && tracker.error().code == Code::Missing) { return PublishedScrapes{}; }
   if (!tracker || tracker->recoverySource() != storage::RecoverySource::Primary) { return {}; }
   const auto rows = core::readSavedHosting(tracker->document());
   if (!rows) { return {}; }
@@ -136,7 +137,11 @@ PublishedScrapes publishedScrapes(const storage::ProfileLease& lease) {
     const auto* node = settings ? settings->document().find(name) : nullptr;
     return !node || (node->type == Node::Type::Integer && node->integer == 1);
   };
-  if (!flag("Tracker Client Scrape Stopped Enable")) { return {}; }
+  for (const auto* name : {"Tracker Client Scrape Stopped Enable", "Tracker Client Scrape Never Started Disable"}) {
+    const auto* node = settings ? settings->document().find(name) : nullptr;
+    if (node && node->type != Node::Type::Integer) { return {}; }
+  }
+  if (!flag("Tracker Client Scrape Stopped Enable")) { return PublishedScrapes{}; }
   PublishedScrapes result{flag("Tracker Client Scrape Never Started Disable"), {}};
   for (const auto& row : rows->records) {
     if (row.status != 3 || row.persistent != true || row.passive != false || row.duplicateIdentity || !row.hash) { continue; }
@@ -189,7 +194,8 @@ readSavedMainlineScrapeTargets(const storage::ProfileLease& lease){
 std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error>
 readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
     std::span<const ManagedMainlineScrapeObservation> observations,bool configuredCandidates,
-    std::vector<std::string>* authenticatedInventoryHashes,SavedTrackerPurpose purpose,const core::TorrentHash* onlyHash,SavedTrackerMetadataCache* cache){
+    std::vector<std::string>* authenticatedInventoryHashes,SavedTrackerPurpose purpose,const core::TorrentHash* onlyHash,
+    SavedTrackerMetadataCache* cache,bool* stoppedPublicationKnown){
   try{
     if(purpose!=SavedTrackerPurpose::MainlineBackup&&purpose!=SavedTrackerPurpose::RegularHttp&&purpose!=SavedTrackerPurpose::RegularUdp&&purpose!=SavedTrackerPurpose::RegularSavedTiers&&purpose!=SavedTrackerPurpose::ActiveSingleUdpTier){return error(Code::InvalidFormat,"Invalid saved tracker purpose");}
     if(onlyHash){cache=nullptr;} // Actual dispatch/completion always re-authenticates from files.
@@ -263,9 +269,11 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
     }
     const auto* library=&librarySource->view;
     const bool monitorStopped = purpose == SavedTrackerPurpose::RegularHttp || purpose == SavedTrackerPurpose::RegularUdp;
-    const auto published = monitorStopped && std::ranges::any_of(library->items, [&](const auto& item) {
+    const auto publication = monitorStopped && std::ranges::any_of(library->items, [&](const auto& item) {
       return item.saved.originalState == 70 && (!onlyHash || item.saved.hash == *onlyHash);
     }) ? publishedScrapes(lease) : PublishedScrapes{};
+    if (stoppedPublicationKnown && !publication) { *stoppedPublicationKnown = false; }
+    const auto published = publication.value_or(PublishedScrapes{});
     std::map<std::string_view,const Node*,std::less<>> cachedAttributes;
     if(librarySource->cacheDocument){
       if(const auto* entries=librarySource->cacheDocument->document().find("state");entries&&entries->type==Node::Type::List){

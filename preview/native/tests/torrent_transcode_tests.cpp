@@ -4,6 +4,7 @@
 #include "media_renderer_transport.hpp"
 #include "media_renderer_discovery.hpp"
 #include "media_http_transfer.hpp"
+#include "media_netbios_fixture.hpp"
 #include "torrent_http_body.hpp"
 #include "torrent_transcode.hpp"
 #include "owned_engine_fixture.hpp"
@@ -19,6 +20,7 @@
 #include <set>
 #include <QXmlStreamReader>
 #include <array>
+#include <initializer_list>
 #include <iostream>
 
 using namespace biglybtc;
@@ -69,7 +71,8 @@ struct Fixture {
   std::shared_ptr<engine::PersistentSession> session;
   std::optional<media::TorrentTranscode::Input> input;
 
-  explicit Fixture(const QByteArray& content, bool leaveLastPieceMissing = false) {
+  explicit Fixture(const QByteArray& content, bool leaveLastPieceMissing = false,
+      std::initializer_list<qsizetype> missing = {}) {
     require(root.isValid() && !content.isEmpty(), "Own generated torrent data");
     constexpr qsizetype pieceSize = 16384;
     libtorrent::entry info(libtorrent::entry::dictionary_type{});
@@ -113,6 +116,7 @@ struct Fixture {
     if (leaveLastPieceMissing) {
       physical[physical.size() - 1] ^= 1;
     }
+    for (const auto offset : missing) { physical[offset] ^= 1; }
     test::write(payload, physical);
 
     auto held = storage::ProfileLease::acquire(profile.toStdString());
@@ -177,6 +181,29 @@ void fixtureCases() {
     fixture.close();
   }
   {
+    Fixture fixture(content, false, {0});
+    media::TorrentTranscode transfer(fixture.session, *fixture.input);
+    require(bool(transfer.start(job)), "Start conversion with a missing first torrent piece");
+    QElapsedTimer waiting;
+    waiting.start();
+    waitFor([&] { return transfer.state() == State::Running && waiting.elapsed() >= 300; });
+    const auto& source = *fixture.input;
+    const auto blocked = fixture.session->closeFileChannel(source.engine, source.hash, source.admission);
+    require(!blocked && blocked.error().code == storage::ErrorCode::Busy,
+        "A transcoder waiting for its first verified bytes owns a temporary piece priority");
+    QFile file(fixture.payload);
+    require(file.open(QIODevice::ReadWrite) && file.write(content.first(1)) == 1 && file.flush(),
+        "Supply the generated first piece after starting conversion");
+    file.close();
+    waitFor([&] { return terminal(transfer.state()); });
+    require(transfer.state() == State::Produced &&
+        test::read(transfer.resultFile()) == QCryptographicHash::hash(content, QCryptographicHash::Sha256),
+        "Conversion resumes when the missing first piece authenticates");
+    require(bool(fixture.session->closeFileChannel(source.engine, source.hash, source.admission)),
+        "A joined transcode releases its temporary input priority");
+    fixture.close();
+  }
+  {
     Fixture fixture(content, true);
     media::TorrentTranscode stalled(fixture.session, *fixture.input);
     auto timeout = job;
@@ -226,7 +253,7 @@ void rangeCases() {
 
     auto range = TorrentHttpBody::open(fixture.session, *fixture.input, MediaHttpMethod::Get, "bytes=16381-49164");
     require(range && (*range)->response().contentRange() == "bytes 16381-49164/65549", "Select a cross-piece HTTP span");
-    const auto invalid = (*range)->read(65537);
+    const auto invalid = (*range)->read(TorrentHttpBody::maximumChunkBytes + 1);
     require(!invalid && invalid.error().code == Code::InvalidFormat, "Reject excess transport capacity");
     QByteArray delivered;
     waitFor([&] {
@@ -243,6 +270,16 @@ void rangeCases() {
       return false;
     });
     require(delivered == content.mid(16381, 49164 - 16381 + 1), "Read exactly the selected verified byte span");
+    auto bulk = TorrentHttpBody::open(fixture.session, *fixture.input, MediaHttpMethod::Get, std::nullopt);
+    require(bool(bulk), "Open a verified bulk read");
+    waitFor([&] {
+      const auto result = (*bulk)->read(65537);
+      require(bool(result), "Accept a bulk read above the legacy chunk limit");
+      if (!*result) { return false; }
+      require((*result)->size() == 65537 && std::equal((*result)->begin(), (*result)->end(), content.constData()),
+          "A bulk read authenticates every returned piece");
+      return true;
+    });
     require(bool(fixture.session->stopManaged(fixture.input->hash)), "Retire the media source");
     const auto retired = (*range)->read(8192);
     require(!retired && retired.error().code == Code::Conflict, "Retired media cannot supply bytes");
@@ -259,16 +296,67 @@ void rangeCases() {
       require(blocked && !*blocked, "An unverified response tail must remain pending");
       return observation.elapsed() >= 500;
     });
+    const auto& source = *fixture.input;
+    const auto offset = static_cast<std::uint64_t>(content.size() - 13);
+    const engine::PersistentSession::FileChannelSeek seek{source.engine, source.hash, source.admission,
+        source.file, offset, 0, 1, 1, 0};
+    const auto competing = fixture.session->seekFileChannel(seek);
+    require(!competing && competing.error().code == Code::Busy,
+        "A blocked HTTP range owns the missing piece's temporary priority");
+    const auto foreignClose = fixture.session->closeFileChannel(source.engine, source.hash, source.admission);
+    require(!foreignClose && foreignClose.error().code == Code::Busy,
+        "An unrelated reader cannot clear the response's priorities");
+    std::optional<engine::PersistentSession::VerifiedFileReadTicket> sibling;
+    waitFor([&] {
+      const auto waiting = (*tail)->read(64);
+      require(waiting && !*waiting, "The missing tail still supplies no data");
+      const auto ticket = fixture.session->requestVerifiedFileRead(source.hash, source.admission, source.file, 0, 2);
+      if (!ticket && ticket.error().code == Code::Busy) { return false; }
+      require(bool(ticket), "Request a verified chunk for another reader");
+      sibling = *ticket;
+      return true;
+    });
     (*tail)->cancel();
     const auto cancelled = (*tail)->read(64);
     require(!cancelled && cancelled.error().code == Code::Cancelled, "A disconnect retires a pending media response");
-    auto head = TorrentHttpBody::open(fixture.session, *fixture.input, MediaHttpMethod::Get, "bytes=0-1");
-    require(bool(head), "Admit another response on the current owner");
     waitFor([&] {
-      const auto first = (*head)->read(64);
+      const auto first = fixture.session->takeVerifiedFileRead(*sibling, source.hash, source.admission);
       require(bool(first), first ? "" : first.error().message.c_str());
       return *first && (*first)->size() == 2 && std::equal((*first)->begin(), (*first)->end(), content.constData());
     });
+    const auto reopened = fixture.session->seekFileChannel(seek);
+    require(reopened && reopened->scheduledPieces == 1 && reopened->firstPiece == 4,
+        "Cancel releases the priority window so another reader can schedule the missing piece");
+    require(bool(fixture.session->closeFileChannel(source.engine, source.hash, source.admission)),
+        "Release the explicit seek window before retiring the torrent");
+    fixture.close();
+  }
+  {
+    Fixture fixture(content, true, {32768});
+    const auto& source = *fixture.input;
+    auto body = TorrentHttpBody::open(fixture.session, source, MediaHttpMethod::Get, std::nullopt);
+    require(bool(body), "Open a bulk response containing verified and corrupt pieces");
+    waitFor([&] {
+      const auto prefix = (*body)->read(TorrentHttpBody::maximumChunkBytes);
+      require(bool(prefix), "Read only the authenticated prefix of a bulk response");
+      if (!*prefix) { return false; }
+      require((*prefix)->size() == 32768 && std::equal((*prefix)->begin(), (*prefix)->end(), content.constData()),
+          "Bulk response must stop at the first unverified piece");
+      return true;
+    });
+    const auto first = fixture.session->prioritizeVerifiedFileRead(source, 32768, 0);
+    const auto second = fixture.session->prioritizeVerifiedFileRead(source, 65536, 0);
+    const auto samePiece = fixture.session->prioritizeVerifiedFileRead(source, 32769, 0);
+    require(first && second && samePiece && *first != *second && *first != *samePiece,
+        "Concurrent media responses own separate priorities for shared and different pieces");
+    fixture.session->releaseVerifiedFileReadPriority(source, *first);
+    fixture.session->releaseVerifiedFileReadPriority(source, *second);
+    const auto stillOwned = fixture.session->closeFileChannel(source.engine, source.hash, source.admission);
+    require(!stillOwned && stillOwned.error().code == storage::ErrorCode::Busy,
+        "Releasing completed responses leaves the overlapping response active");
+    fixture.session->releaseVerifiedFileReadPriority(source, *samePiece);
+    require(bool(fixture.session->closeFileChannel(source.engine, source.hash, source.admission)),
+        "The last media response releases the shared deadline");
     fixture.close();
   }
   std::cout << "PASS authoritative HTTP ranges, exact verified body, disconnect and retirement\n";
@@ -336,6 +424,13 @@ void wireCases() {
     waitFor([&] { return connection.client.state() == QAbstractSocket::UnconnectedState; });
     require(transfer.state() == State::TimedOut && connection.client.bytesAvailable() == 0,
         "An unavailable first piece times out before the server emits headers or data");
+    const auto& source = *fixture.input;
+    const auto reopened = fixture.session->seekFileChannel({source.engine, source.hash, source.admission,
+        source.file, static_cast<std::uint64_t>(content.size() - 13), 0, 1, 1, 0});
+    require(reopened && reopened->scheduledPieces == 1,
+        "An HTTP timeout releases its piece priority for another reader");
+    require(bool(fixture.session->closeFileChannel(source.engine, source.hash, source.admission)),
+        "Close the replacement window before the next stream");
   }
   {
     SocketPair connection;
@@ -356,7 +451,59 @@ void wireCases() {
   }
   require(response(MediaHttpMethod::Get, "bytes=0-1").endsWith(content.first(2)),
       "Another response can acquire the released read slot");
+  {
+    SocketPair connection;
+    MediaHttpTransfer transfer;
+    auto body = TorrentHttpBody::open(fixture.session, *fixture.input, MediaHttpMethod::Get, "bytes=-13");
+    require(body && transfer.start(*connection.sender, std::move(*body), 150ms, 3s),
+        "Start a seek with an independent media source timeout");
+    QElapsedTimer buffering;
+    buffering.start();
+    waitFor([&] {
+      require(transfer.state() == State::Sending && connection.client.bytesAvailable() == 0,
+          "A seek waits for verified data without serving the corrupt piece");
+      return buffering.elapsed() >= 250;
+    });
+    // Supply the piece through the existing file so the reader must verify
+    // the newly available bytes before completing the same HTTP response.
+    const auto tail = content.right(13);
+    QFile file(fixture.payload);
+    require(file.open(QIODevice::ReadWrite) && file.seek(content.size() - tail.size()) &&
+        file.write(tail) == tail.size() && file.flush(), "Supply the generated fixture's missing bytes");
+    file.close();
+    waitFor([&] { return connection.client.state() == QAbstractSocket::UnconnectedState; });
+    const auto wire = connection.client.readAll();
+    require(transfer.state() == State::Sent && wire.startsWith("HTTP/1.1 206 ") &&
+        wire.endsWith("\r\n\r\n" + tail), "Complete the pending seek with exactly the verified range");
+    const auto& source = *fixture.input;
+    const auto reopened = fixture.session->seekFileChannel({source.engine, source.hash, source.admission,
+        source.file, static_cast<std::uint64_t>(content.size() - tail.size()), 0, 1, 1, 0});
+    require(reopened.has_value(), "Completing the HTTP response releases its priority window");
+    require(bool(fixture.session->closeFileChannel(source.engine, source.hash, source.admission)),
+        "Close the follow-up seek before retiring the torrent");
+  }
   fixture.close();
+  {
+    const QByteArray content(4 * 1024 * 1024, 'v');
+    Fixture complete(content);
+    SocketPair connection;
+    MediaHttpTransfer transfer;
+    auto body = TorrentHttpBody::open(complete.session, *complete.input, MediaHttpMethod::Get, std::nullopt);
+    require(body && transfer.start(*connection.sender, std::move(*body), 2s, {}, TorrentHttpBody::maximumChunkBytes),
+        "Start a bulk transfer of verified pieces");
+    QByteArray received;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    waitFor([&] {
+      received += connection.client.readAll();
+      return connection.client.state() == QAbstractSocket::UnconnectedState;
+    });
+    const auto split = received.indexOf("\r\n\r\n");
+    require(transfer.state() == State::Sent && split > 0 && received.sliced(split + 4) == content,
+        "Bulk delivery emits exactly the verified file");
+    std::cout << "Verified bulk media transfer of " << content.size() << " bytes in " << elapsed.elapsed() << " ms\n";
+    complete.close();
+  }
   {
     Fixture large(QByteArray(512 * 1024, 'm'));
     SocketPair connection;
@@ -929,26 +1076,38 @@ void connectionManagerCases() {
 }
 void deviceDescriptionCases() {
   Fixture fixture(QByteArray(16397, 't'));
-  media::MediaContentServer server(fixture.session);
+  media::MediaContentServer server(fixture.session, media::MediaBasicCredentials{
+      "viewer", QCryptographicHash::hash("generated", QCryptographicHash::Sha1)});
   const media::MediaDeviceIdentity identity{
       QUuid(u"ddfb9663-ad52-4ab1-a935-ff94f6c6c642"), QStringLiteral("Library & Media <local>")};
   require(!server.configureDevice({QUuid{}, QStringLiteral("Missing UUID")}) &&
       !server.configureDevice({identity.id, QStringLiteral("Unusable\nname")}) &&
       server.configureDevice(identity) && server.start(0, {1s, 2s, 2}) && !server.configureDevice(identity),
       "Bind an explicit immutable device identity to its HTTP endpoint");
-  const auto query = [&](const QByteArray& path, const QByteArray& method = "GET") {
-    const QByteArray request = method + ' ' + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+  const QByteArray authorization = "Authorization: Basic " + QByteArray("viewer:generated").toBase64() + "\r\n";
+  const auto exchange = [&](const QByteArray& request) {
     QTcpSocket client;
     client.setProxy(QNetworkProxy::NoProxy);
     client.connectToHost(QHostAddress::LocalHost, server.port());
     waitFor([&] { return client.state() == QAbstractSocket::ConnectedState; });
-    require(client.write(request) == request.size(), "Send a device-description request");
+    require(client.write(request) == request.size(), "Send the owned media request");
     QByteArray response;
     waitFor([&] {
       response += client.readAll();
       return client.state() == QAbstractSocket::UnconnectedState;
     });
     return response;
+  };
+  const auto query = [&](const QByteArray& path, const QByteArray& method = "GET", const QByteArray& agent = {},
+      bool authorized = true, const QByteArray& deviceHeader = {}) {
+    auto request = method + ' ' + path + " HTTP/1.1\r\nHost: 127.0.0.1";
+    if (server.lanEndpoint()) { request += ':' + QByteArray::number(server.port()); }
+    request += "\r\n";
+    if (!agent.isEmpty()) { request += "User-Agent: " + agent + "\r\n"; }
+    if (authorized) { request += authorization; }
+    request += deviceHeader;
+    request += "\r\n";
+    return exchange(request);
   };
   const auto root = query("/RootDevice.xml");
   const auto split = root.indexOf("\r\n\r\n");
@@ -971,8 +1130,66 @@ void deviceDescriptionCases() {
       connections.contains("<name>GetCurrentConnectionInfo</name>"), "Describe the actual ConnectionManager actions");
   require(query("/Other.xml").startsWith("HTTP/1.1 404 "), "The owner provides only the named device documents");
   server.stop();
+
+  const QHostAddress local(QHostAddress::LocalHost);
+  std::optional<media::MediaLanEndpoint> endpoint;
+  for (const auto& interface : QNetworkInterface::allInterfaces()) {
+    endpoint = media::MediaLanEndpoint::fromInterface(interface.index(), local);
+    if (endpoint) { break; }
+  }
+  QUdpSocket responder;
+  responder.setProxy(QNetworkProxy::NoProxy);
+  require(endpoint && responder.bind(local, 0, QUdpSocket::DontShareAddress), "Own the local NetBIOS responder");
+  media::MediaContentServer::Limits limits;
+  limits.clientNamePort = responder.localPort();
+  require(!server.start(0, limits) && server.configureLan(*endpoint) && server.start(0, limits),
+      "Use the fixture's NBSTAT port only with explicit loopback LAN selection");
+  const QByteArray dlna = "Linux/2.6 UPnP/1.0 DLNADOC/1.50";
+  const QByteArray lg = "FriendlyName.dlna.org: LG DLNA DMP DEVICE\r\n";
+  require(query("/ConnectionManager.xml", "GET", dlna).startsWith("HTTP/1.1 200 ") &&
+      query("/RootDevice.xml", "HEAD", dlna).startsWith("HTTP/1.1 200 ") &&
+      query("/RootDevice.xml", "GET", "Mozilla/5.0").startsWith("HTTP/1.1 200 ") &&
+      query("/RootDevice.xml", "GET", dlna, false).startsWith("HTTP/1.1 401 ") &&
+      !responder.hasPendingDatagrams(), "Look up only a UPnP or DLNA root-description client");
+  require(query("/RootDevice.xml", "GET", dlna, true, lg).startsWith("HTTP/1.1 200 ") &&
+      server.clientRendererClass(local) == QStringLiteral("lg.dmp"),
+      "Record the LG profile while its independent NetBIOS lookup is pending");
+  waitFor([&] { return responder.hasPendingDatagrams(); });
+  const auto lookup = responder.receiveDatagram();
+  require(lookup.senderAddress() == local && lookup.data().size() == 50, "Query the exact selected peer");
+  const auto response = test::netbiosNameReply(lookup.data(), "FIXTURE-PLAYER");
+  require(responder.writeDatagram(response, lookup.senderAddress(), lookup.senderPort()) == response.size(),
+      "Return the owned NetBIOS name response");
+  waitFor([&] { return server.clientNetworkName(local) == QStringLiteral("FIXTURE-PLAYER"); });
+  const QByteArray sony = "X-AV-Client-Info: Sony Internet TV Box\r\n";
+  require(query("/RootDevice.xml", "GET", dlna, false, sony).startsWith("HTTP/1.1 401 ") &&
+      server.clientRendererClass(local) == QStringLiteral("lg.dmp"), "Authenticate before storing a renderer profile hint");
+  server.stop();
+  require(!server.clientNetworkName(local) && server.clientRendererClass(local).isEmpty(),
+      "Clear detected names and renderer types with their LAN listener");
+
+  require(server.start(0, limits) && query("/RootDevice.xml", "GET", "Mozilla/5.0").startsWith("HTTP/1.1 200 ") &&
+      server.clientRendererClass(local).isEmpty(), "Start the next renderer with a generic discovery request");
+  const QByteArray service = "urn:schemas-upnp-org:service:ContentDirectory:1";
+  const auto browse = [&](bool valid, bool authorized) {
+    auto body = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:Browse xmlns:u=\"" +
+        service + "\"><ObjectID>3</ObjectID>";
+    if (!valid) { body += "<ObjectID>3</ObjectID>"; }
+    body += "<BrowseFlag>BrowseDirectChildren</BrowseFlag><Filter>*</Filter><StartingIndex>0</StartingIndex>"
+        "<RequestedCount>1</RequestedCount><SortCriteria></SortCriteria></u:Browse></s:Body></s:Envelope>";
+    auto headers = "POST /ContentDirectory/Control HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(server.port()) +
+        "\r\nContent-Type: text/xml\r\nSOAPAction: \"" + service + "#Browse\"\r\n" + sony;
+    if (authorized) { headers += authorization; }
+    return exchange(headers + "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+  };
+  require(browse(true, false).startsWith("HTTP/1.1 401 ") && browse(false, true).startsWith("HTTP/1.1 500 ") &&
+      server.clientRendererClass(local).isEmpty(), "Reject renderer hints from unauthenticated or invalid Browse requests");
+  require(browse(true, true).startsWith("HTTP/1.1 200 ") && server.clientRendererClass(local) == QStringLiteral("sony.intv") &&
+      server.clientRendererClass(QHostAddress("127.0.0.2")).isEmpty(),
+      "Associate the Sony profile from a successful Browse with the exact peer");
+  server.stop();
   fixture.close();
-  std::cout << "PASS named device descriptions, service metadata, valid XML and representation HEAD\n";
+  std::cout << "PASS device descriptions, LAN client names and authenticated renderer profile hints\n";
 }
 void eventCases() {
   Fixture fixture(QByteArray(32784, 'r'));
@@ -1270,6 +1487,40 @@ void rendererDiscoveryCases() {
   require(discovery.devices().size() == 1 && discovery.devices().front().id == id && discovery.devices().front().name == u"Kitchen & TV" &&
       discovery.devices().front().avTransport.toEncoded() == url + "/device/control" &&
       discovery.devices().front().connectionManager.toEncoded() == url + "/connect", "Own the original renderer identity and service paths");
+  auto modern = findDevice({}, udn);
+  modern.replace("MediaRenderer:1", "MediaRenderer:2");
+  modern.replace("AVTransport:1", "AVTransport:2");
+  modern.replace("ConnectionManager:1", "ConnectionManager:2");
+  serve(modern);
+  require(discovery.devices().size() == 1 && discovery.devices().front().avTransportVersion == 2 &&
+      discovery.devices().front().connectionManagerVersion == 2,
+      "Retain the advertised service versions of a renderer responding to a version 1 discovery");
+  const QByteArray oldServices =
+      "<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
+      "<controlURL>/control-v1</controlURL></service><service>"
+      "<serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>"
+      "<controlURL>/connect-v1</controlURL></service>";
+  for (const auto& tag : {QByteArray("<serviceList>"), QByteArray("</serviceList>")}) {
+    auto dual = modern;
+    const auto index = dual.indexOf(tag) + (tag.startsWith("</") ? 0 : tag.size());
+    dual.insert(index, oldServices);
+    serve(dual);
+    require(discovery.devices().size() == 1 && discovery.devices().front().avTransportVersion == 2 &&
+        discovery.devices().front().connectionManagerVersion == 2,
+        "Prefer the supported newer service when a renderer advertises both versions");
+    auto shared = dual;
+    shared.replace("<controlURL>/connect</controlURL>", "<controlURL>control</controlURL>");
+    serve(shared);
+    require(discovery.devices().size() == 1 && discovery.devices().front().avTransportVersion == 2 &&
+        discovery.devices().front().connectionManagerVersion == 1 &&
+        discovery.devices().front().connectionManager.toEncoded() == url + "/connect-v1",
+        "Use the highest compatible pair of distinct control endpoints");
+    dual.replace("<controlURL>control</controlURL>", "<controlURL>http://127.0.0.1:1/control</controlURL>");
+    serve(dual);
+    require(discovery.devices().size() == 1 && discovery.devices().front().avTransportVersion == 1 &&
+        discovery.devices().front().avTransport.toEncoded() == url + "/control-v1",
+        "Use the valid older service when the newer URL points to a different authority");
+  }
   serve(findDevice("<URLBase>http://127.0.0.1:12345/</URLBase>", udn));
   require(discovery.devices().empty(), "Reject an XML URLBase on a different origin");
   serve(findDevice({}, "uuid:11111111-2222-3333-4444-555555555555"));
@@ -1310,9 +1561,9 @@ void rendererLanCases() {
   const QByteArray second("uuid:9c6ac250-8a18-4c1a-86fe-22ea02abc171");
   const QByteArray silent("uuid:ac8fce08-24fc-4766-9cbd-626a555dc466");
   const auto url = "http://127.0.0.1:" + QByteArray::number(descriptions.serverPort());
-  const auto payload = [&](const QByteArray& id, const QByteArray& label) {
+  const auto payload = [&](const QByteArray& id, const QByteArray& label, const QByteArray& manufacturer) {
     return "<root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><deviceType>" + rendererType +
-        "</deviceType><UDN>" + id + "</UDN><friendlyName>" + label + "</friendlyName><serviceList>"
+        "</deviceType><UDN>" + id + "</UDN><friendlyName>" + label + "</friendlyName>" + manufacturer + "<serviceList>"
         "<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/av</controlURL></service>"
         "<service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/cm</controlURL></service>"
         "</serviceList></device></root>";
@@ -1328,7 +1579,8 @@ void rendererLanCases() {
         const auto path = input->split(' ').at(1);
         requested.push_back(path);
         if (path == "/silent.xml") { return; }
-        const auto body = path == "/first.xml" ? payload(first, "First TV") : payload(second, "Second TV");
+        const auto body = path == "/first.xml" ? payload(first, " BrAvIa One ", "<manufacturer> sOnY Corporation </manufacturer>")
+            : payload(second, "Bravia Two", "<manufacturer>Sony</manufacturer><manufacturer>Other</manufacturer>");
         socket->write("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: " + QByteArray::number(body.size()) +
             "\r\nConnection: close\r\n\r\n" + body);
         socket->disconnectFromHost();
@@ -1352,10 +1604,11 @@ void rendererLanCases() {
   respond(peer, first, "/duplicate.xml");
   respond(peer, second, "/second.xml");
   waitFor([&] { return !discovery.active(); });
-  require(discovery.devices().size() == 2 && discovery.devices()[0].name == u"First TV" &&
-      discovery.devices()[1].name == u"Second TV" &&
+  require(discovery.devices().size() == 2 && discovery.devices()[0].name == u"BrAvIa One" &&
+      discovery.devices()[0].rendererClass == u"sony.bravia" &&
+      discovery.devices()[1].name == u"Bravia Two" && discovery.devices()[1].rendererClass.isEmpty() &&
       requested == std::vector<QByteArray>{"/silent.xml", "/first.xml", "/second.xml"},
-      "Bound a silent description, deduplicate identities and retain both real response endpoints");
+      "Bound a silent description, deduplicate identities and classify only the unambiguous Sony renderer");
   discovery.cancel();
   require(discovery.devices().empty(), "Retire discovery results with the worker");
   std::cout << "PASS owned selected-interface renderer multicast, two descriptions and silent-peer skip\n";

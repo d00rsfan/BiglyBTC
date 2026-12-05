@@ -8,7 +8,6 @@ namespace biglybtc::media {
 namespace {
 using namespace std::chrono_literals;
 constexpr auto interval = 20ms;
-constexpr std::uint32_t maxChunk = 64 * 1024;
 
 QByteArray responseHead(const TorrentHttpBody& body) {
   const auto& range = body.response();
@@ -55,16 +54,22 @@ MediaHttpTransfer::~MediaHttpTransfer() {
 }
 
 bool MediaHttpTransfer::start(QTcpSocket& socket, std::unique_ptr<TorrentHttpBody> body,
-    std::chrono::milliseconds idleTimeout) {
+    std::chrono::milliseconds writeTimeout, std::chrono::milliseconds sourceTimeout, std::uint32_t chunkBytes,
+    Activity activity) {
+  if (sourceTimeout == 0ms) { sourceTimeout = writeTimeout; }
   if (QThread::currentThread() != thread() || socket.thread() != thread() ||
       !QAbstractEventDispatcher::instance() || state_ != State::Idle || !body ||
       socket.state() != QAbstractSocket::ConnectedState || socket.bytesToWrite() != 0 ||
-      idleTimeout < interval || idleTimeout > 5min) {
+      writeTimeout < interval || writeTimeout > 5min || sourceTimeout < interval || sourceTimeout > 5min ||
+      chunkBytes == 0 || chunkBytes > TorrentHttpBody::maximumChunkBytes) {
     return false;
   }
   body_ = std::move(body);
   socket_ = &socket;
-  idleTimeout_ = idleTimeout;
+  writeTimeout_ = writeTimeout;
+  sourceTimeout_ = sourceTimeout;
+  chunkBytes_ = chunkBytes;
+  activity_ = std::move(activity);
   state_ = State::Sending;
   connect(&socket, &QTcpSocket::disconnected, this, [this] { terminate(State::Disconnected); });
   connect(&socket, &QObject::destroyed, this, [this] { terminate(State::Disconnected); });
@@ -92,6 +97,7 @@ void MediaHttpTransfer::terminate(State state) {
       socket_->abort();
     }
   }
+  if (activity_) { activity_(state); }
 }
 
 void MediaHttpTransfer::pump() {
@@ -99,23 +105,23 @@ void MediaHttpTransfer::pump() {
     terminate(State::Disconnected);
     return;
   }
-  if (lastWrite_.elapsed() >= idleTimeout_.count()) {
-    terminate(State::TimedOut);
-    return;
-  }
   if (socket_->bytesToWrite() > 0) {
+    if (lastWrite_.elapsed() >= writeTimeout_.count()) { terminate(State::TimedOut); }
     return;
   }
   if (bodyExhausted_) {
     terminate(State::Sent);
     return;
   }
-  auto result = body_->read(maxChunk);
+  auto result = body_->read(chunkBytes_);
   if (!result) {
     terminate(State::Failed);
     return;
   }
   if (!*result) {
+    // Progressive output follows the conversion watchdog while the encoder
+    // has no fragment to send. Queued socket writes retain their own timeout.
+    if (!body_->chunked() && lastWrite_.elapsed() >= sourceTimeout_.count()) { terminate(State::TimedOut); }
     return;
   }
   auto& bytes = **result;
@@ -132,8 +138,10 @@ void MediaHttpTransfer::pump() {
   } else if (body_->chunked() && body_->response().sendBody) {
     wire += "0\r\n\r\n";
   }
-  if (!wire.isEmpty() && socket_->write(wire) != wire.size()) {
-    terminate(State::Failed);
+  if (!wire.isEmpty()) {
+    lastWrite_.restart();
+    if (socket_->write(wire) != wire.size()) { terminate(State::Failed); }
+    else if (!bytes.empty() && activity_) { activity_(State::Sending); }
   }
 }
 

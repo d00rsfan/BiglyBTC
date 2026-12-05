@@ -132,12 +132,52 @@ unset(BIGLYBTC_HAS_TRACKER_PEER_SOURCE_SDK CACHE)
 check_cxx_source_compiles("#include <libtorrent/torrent_flags.hpp>
 int main() { return bool(libtorrent::torrent_flags::biglybtc_disable_tracker_peers) ? 0 : 1; }
 " BIGLYBTC_HAS_TRACKER_PEER_SOURCE_SDK)
+unset(BIGLYBTC_HAS_PEER_TRANSFER_ACTIVITY_SDK CACHE)
+check_cxx_source_compiles("#include <libtorrent/torrent_handle.hpp>
+int main() { return libtorrent::torrent_handle{}.get_biglybtc_peer_transfer_activity(0).connections; }
+" BIGLYBTC_HAS_PEER_TRANSFER_ACTIVITY_SDK)
+unset(BIGLYBTC_HAS_TRACKER_FAILURE_REASON_SDK CACHE)
+check_cxx_source_compiles("#include <libtorrent/alert_types.hpp>
+auto volatile reasonSize = &libtorrent::tracker_error_alert::biglybtc_failure_reason_size;
+int main() { return reasonSize == nullptr; }
+" BIGLYBTC_HAS_TRACKER_FAILURE_REASON_SDK)
+unset(BIGLYBTC_HAS_TRACKER_OBSERVATION_SDK CACHE)
+check_cxx_source_compiles("#include <libtorrent/alert_types.hpp>
+auto volatile observation = &libtorrent::tracker_alert::biglybtc_observation;
+int main() { return observation == nullptr; }
+" BIGLYBTC_HAS_TRACKER_OBSERVATION_SDK)
+unset(BIGLYBTC_HAS_BOUNDED_PEER_INFO_SDK CACHE)
+check_cxx_source_compiles("#include <libtorrent/torrent_handle.hpp>
+int main() { return libtorrent::torrent_handle{}.get_biglybtc_bounded_peer_info(0, 0).valid ? 0 : 1; }
+" BIGLYBTC_HAS_BOUNDED_PEER_INFO_SDK)
+unset(BIGLYBTC_HAS_RPC_PAYLOAD_CLOCK_SDK CACHE)
+check_cxx_source_compiles("#include <libtorrent/torrent_handle.hpp>
+auto volatile activity = &libtorrent::biglybtc_status_with_payload_clock_v3;
+int main() { return activity == nullptr; }
+" BIGLYBTC_HAS_RPC_PAYLOAD_CLOCK_SDK)
 unset(CMAKE_REQUIRED_LIBRARIES)
 if(BIGLYBTC_HAS_I2P_DISCOVERY_SDK)
   target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_I2P_DISCOVERY_ABI_V1=1)
 endif()
 if(BIGLYBTC_HAS_TRACKER_PEER_SOURCE_SDK)
   target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_TRACKER_PEER_SOURCE_SDK=1)
+endif()
+if(BIGLYBTC_HAS_PEER_TRANSFER_ACTIVITY_SDK)
+  target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_PEER_TRANSFER_ACTIVITY_SDK=1)
+endif()
+if(BIGLYBTC_HAS_TRACKER_FAILURE_REASON_SDK)
+  target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_TRACKER_FAILURE_REASON_SDK=1)
+endif()
+if(BIGLYBTC_HAS_TRACKER_OBSERVATION_SDK)
+  target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_TRACKER_OBSERVATION_SDK=1)
+endif()
+
+if(BIGLYBTC_HAS_BOUNDED_PEER_INFO_SDK)
+  target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_BOUNDED_PEER_INFO_SDK=1)
+endif()
+
+if(BIGLYBTC_HAS_RPC_PAYLOAD_CLOCK_SDK)
+  target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK=1)
 endif()
 
 # Shared owning HTTP values only. Socket/route/source authority stays in its owner.

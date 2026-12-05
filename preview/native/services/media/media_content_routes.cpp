@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "media_content_routes.hpp"
+#include "generic_renderer_profiles.hpp"
 #include "torrent_transcode.hpp"
 #include <QUuid>
 #include "media_directory_control.hpp"
@@ -69,6 +70,8 @@ struct Request {
   std::optional<std::string_view> soapAction;
   std::optional<std::string_view> contentType;
   std::optional<std::string_view> userAgent;
+  std::optional<std::string_view> avClientInfo;
+  std::optional<std::string_view> dlnaFriendlyName;
   std::optional<qsizetype> contentLength;
   std::optional<std::string_view> sid;
   std::optional<std::string_view> callback;
@@ -76,6 +79,11 @@ struct Request {
   std::optional<std::string_view> timeout;
   bool http11;
 };
+
+QString rendererClass(const Request& request) {
+  return rendererClientClassification(request.avClientInfo.value_or(std::string_view{}),
+      request.dlnaFriendlyName.value_or(std::string_view{}), request.userAgent.value_or(std::string_view{}));
+}
 
 std::expected<Request, Error> parseRequest(std::string_view request, std::string_view lanAuthority) {
   if (request.size() < 4 || request.size() > maximumMediaHttpHeader ||
@@ -164,6 +172,9 @@ std::expected<Request, Error> parseRequest(std::string_view request, std::string
         return std::unexpected(Error::BadRequest);
       }
       result.userAgent = value;
+    } else if (equalsAscii(key, "x-av-client-info") || equalsAscii(key, "friendlyname.dlna.org")) {
+      auto& deviceHeader = equalsAscii(key, "x-av-client-info") ? result.avClientInfo : result.dlnaFriendlyName;
+      deviceHeader = deviceHeader ? std::string_view{} : value;
     } else if (equalsAscii(key, "sid") || equalsAscii(key, "callback") ||
         equalsAscii(key, "nt") || equalsAscii(key, "timeout")) {
       auto& field = equalsAscii(key, "sid") ? result.sid : equalsAscii(key, "callback") ? result.callback :
@@ -432,6 +443,7 @@ std::optional<MediaRendererResource> MediaContentRoutes::publishTranscode(
     case FfmpegContainer::Matroska: extension = QStringLiteral(".mkv"); break;
     case FfmpegContainer::Mp4: extension = QStringLiteral(".mp4"); break;
     case FfmpegContainer::MpegTs: extension = QStringLiteral(".ts"); break;
+    case FfmpegContainer::MpegProgramStream: extension = QStringLiteral(".vob"); break;
   }
   auto name = QString::fromStdString(info->name);
   const auto oldExtension = name.lastIndexOf(u'.');
@@ -542,7 +554,14 @@ std::expected<std::optional<MediaDescriptionRequest>, Error> MediaContentRoutes:
   if (!request->method) {
     return std::unexpected(Error::Unsupported);
   }
-  return MediaDescriptionRequest{*document, *request->method == MediaHttpMethod::Get};
+  const bool sendBody = *request->method == MediaHttpMethod::Get;
+  MediaDescriptionRequest description{*document, sendBody, {}, {}};
+  if (*document == MediaDeviceDocument::Root && sendBody) {
+    const auto agent = request->userAgent.value_or(std::string_view{});
+    description.userAgent = QByteArray(agent.data(), static_cast<qsizetype>(agent.size()));
+    description.rendererClass = rendererClass(*request);
+  }
+  return description;
 }
 
 std::expected<MediaControlRequest, Error> MediaContentRoutes::controlRequest(
@@ -574,7 +593,8 @@ std::expected<MediaControlRequest, Error> MediaContentRoutes::controlRequest(
   const auto agent = request->userAgent.value_or(std::string_view{});
   const auto action = *request->soapAction;
   return MediaControlRequest{service, *request->contentLength, QByteArray(action.data(), static_cast<qsizetype>(action.size())),
-      equalsAscii(agent.substr(0, 4), "xbox")};
+      equalsAscii(agent.substr(0, 4), "xbox"), service == MediaControlService::ContentDirectory
+          ? rendererClass(*request) : QString{}};
 }
 
 std::expected<MediaEventRequest, Error> MediaContentRoutes::eventRequest(

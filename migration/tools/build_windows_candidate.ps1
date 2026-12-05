@@ -162,11 +162,19 @@ $targets = @(
     'biglybtc-download-archive-tests', 'biglybtc-torrent-intake-dialog-tests', 'biglybtc-profile-backup-tests',
     'biglybtc-profile-backup-relocation-tests', 'biglybtc-profile-backup-schedule-tests',
     'biglybtc-subscription-seed-values-tests', 'biglybtc-subscription-seed-owner-tests',
-    'biglybtc-subscription-platform-fetch-tests'
+    'biglybtc-subscription-platform-fetch-tests', 'biglybtc-ndt7-tests'
 )
 $env:Path = "$qt/bin;$work/sdk/bin;$vendor/bin;$env:Path"
 cmake --build "$work/desktop" --config Release --parallel 2 --target @targets
-ctest --test-dir "$work/desktop" -C Release --output-on-failure --no-tests=error
+try {
+    cmake -E env "QT_QPA_PLATFORM_PLUGIN_PATH=$qt/plugins/platforms" 'QT_FORCE_STDERR_LOGGING=1' `
+        ctest --test-dir "$work/desktop" -C Release --output-on-failure --no-tests=error
+} finally {
+    $measurementLog = "$work/desktop/app/local-ndt7-measurement.log"
+    if (Test-Path -LiteralPath $measurementLog) {
+        Get-Content -LiteralPath $measurementLog
+    }
+}
 cmake --build "$work/desktop" --config Release --parallel 2 --target biglybtc-windows-zip
 $packages = @(Get-ChildItem "$work/desktop" -File -Filter "BiglyBTC-*-windows-$Architecture.zip")
 if ($packages.Count -ne 1) { throw "Expected one Windows $Architecture ZIP" }

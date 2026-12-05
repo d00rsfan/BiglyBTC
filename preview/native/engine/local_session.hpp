@@ -1,4 +1,5 @@
 #pragma once
+#include "biglybtc/torrent_intake_trackers.hpp"
 
 #include "biglybtc/library.hpp"
 #include "biglybtc/engine_statistics.hpp"
@@ -7,6 +8,7 @@
 
 #include <chrono>
 #include <functional>
+#include <map>
 #include <stop_token>
 
 namespace biglybtc::engine {
@@ -73,11 +75,27 @@ struct TorrentDetails {
   bool originalMultifile=false;
   std::optional<std::vector<TorrentFileStatistics>> fileStatistics{};
   std::optional<TorrentRateLimits> rateLimits{};
+  std::optional<bool> restoredCompletion{};
+  std::optional<core::TorrentIntakeTrackerFields> storedTrackers{};
+  bool storedTrackerSetsComplete=false;
+  bool trackerHelperActive=false;
+  std::optional<std::map<std::string, std::int64_t, std::less<>>> trackerTerminals{std::in_place};
+  std::optional<std::vector<std::string>> rpcFileNames{};
+  std::optional<std::vector<bool>> rpcFileWanted{};
+  bool metadataDownload = false;
+  std::int64_t metadataSize = -1, metadataDownloaded = 0;
 };
 
 struct TorrentDetailQuery {
   bool fileStatistics = false;
   bool rateLimits = false;
+  bool restoredCompletion = false;
+  bool storedTrackers = false;
+  bool fileNames = false;
+  std::optional<std::size_t> fileRowsLimit{};
+  bool fileMetadata = false;
+  bool fileWanted = false;
+  bool metadataFileProgress = false;
 };
 
 // Experimental linear continuation. No discovery, tracker, web-seed,

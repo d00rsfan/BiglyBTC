@@ -7,6 +7,20 @@ namespace biglybtc::core {
 std::int64_t sourceQueueSum(std::int64_t a,std::int64_t b) noexcept {
   return std::bit_cast<std::int64_t>(static_cast<std::uint64_t>(a)+static_cast<std::uint64_t>(b));
 }
+std::optional<OriginalTransferCredit> sourceOriginalReadyCredit(std::int64_t verified,
+    std::int64_t total, std::int32_t seedCopies, bool matchDownloadingShareRatio) noexcept {
+  if (total <= 0 || verified < 0 || verified > total) { return {}; }
+  constexpr auto max = std::numeric_limits<std::int64_t>::max();
+  if (verified == total) {
+    if (seedCopies <= 0) { return OriginalTransferCredit{0,0,true}; }
+    if (total > max / seedCopies) { return {}; }
+    return OriginalTransferCredit{total * seedCopies,0,true};
+  }
+  if (total > max / 1000) { return {}; }
+  const auto completed = 1000 * verified / total;
+  const auto received = completed * total / 1000;
+  return OriginalTransferCredit{received,matchDownloadingShareRatio ? received : 0,false};
+}
 std::int32_t sourceQueueShareRatio(std::int64_t downloaded,std::int64_t uploaded,
     std::int64_t discarded,std::int64_t failed) noexcept {
   auto good=std::bit_cast<std::int64_t>(static_cast<std::uint64_t>(downloaded)

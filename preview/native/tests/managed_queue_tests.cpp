@@ -359,6 +359,70 @@ private slots:
     QVERIFY(!engine::cumulativePayload(-1,0));QVERIFY(!engine::cumulativePayload(0,-1));
     QVERIFY(!engine::cumulativePayload(std::numeric_limits<std::int64_t>::max(),1));QCOMPARE(*engine::cumulativePayload({},7),std::int64_t{7});
   }
+  void externalActivityDoesNotFollowAnAdmissionAcrossTransferPhases() {
+    const auto bytes = test::OwnedEngineFixture::PayloadBytes;
+    QByteArray payload(bytes, '\0');
+    for (qsizetype offset = 0; offset < payload.size(); ++offset) {
+      payload[offset] = static_cast<char>((offset * 31 + 17) % 251);
+    }
+    test::OwnedEngineFixture fixture(false, false, payload, 0, false, bytes / 16384 - 1);
+    QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(), 30000);
+    auto lease = held(fixture);
+    auto service = owner();
+    QVERIFY(service->configureQueuePolicy(policy(1, 1)));
+    QVERIFY(service->configureExternalQueue(true));
+    QVERIFY(service->startManaged(lease, {.hash = *fixture.hash, .ownedLoopbackPeerPort = fixture.port(), .queued = true}));
+    const auto cleanup = qScopeGuard([&] { (void)service->close(std::chrono::steady_clock::now() + 5s); });
+    QTRY_VERIFY_WITH_TIMEOUT(([&] {
+      if (!service->poll()) { return false; }
+      const auto value = status(*service, *fixture.hash);
+      return value && value->checked && value->phase == Phase::Queued;
+    })(), 10000);
+    const auto queued = service->externalQueueSnapshot();
+    QVERIFY(queued && queued->rows.size() == 1);
+    const auto binding = queued->rows.front().binding;
+    std::array<engine::ExternalQueueDecision, 1> decisions{{{binding, {}}}};
+    auto& decision = decisions.front().decision;
+    decision.token = binding.admission;
+    decision.action = core::QueueAction::Run;
+    QTRY_VERIFY_WITH_TIMEOUT(([&] {
+      if (!service->poll()) { return false; }
+      const auto applied = service->applyExternalQueue(queued->sequence, decisions, 0, core::QueueAction::Run);
+      return applied && *applied;
+    })(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(([&] {
+      if (!service->poll()) { return false; }
+      const auto value = status(*service, *fixture.hash);
+      return value && value->phase == Phase::Downloading && value->received > 0;
+    })(), 15000);
+    const auto downloading = service->externalQueueSnapshot();
+    QVERIFY(downloading && downloading->rows.size() == 1);
+    QCOMPARE(downloading->rows.front().facts.state, core::QueueTorrentState::Downloading);
+    decision.action = core::QueueAction::Preserve;
+    decision.activity.downloading = true;
+    QVERIFY(service->applyExternalQueue(downloading->sequence, decisions, 0, core::QueueAction::Preserve));
+    auto value = status(*service, *fixture.hash);
+    QVERIFY(value);
+    QCOMPARE(value->stalled, std::optional{false});
+    fixture.releaseDelayedPiece();
+    QTRY_VERIFY_WITH_TIMEOUT(([&] {
+      if (!service->poll()) { return false; }
+      const auto value = status(*service, *fixture.hash);
+      return value && value->phase == Phase::Seeding;
+    })(), 15000);
+    QVERIFY(service->applyExternalQueue(downloading->sequence, decisions, 0, core::QueueAction::Preserve));
+    value = status(*service, *fixture.hash);
+    QVERIFY(value && !value->stalled);
+    const auto seeding = service->externalQueueSnapshot();
+    QVERIFY(seeding && seeding->rows.size() == 1);
+    QCOMPARE(seeding->rows.front().facts.state, core::QueueTorrentState::Seeding);
+    decision.activity.downloading = false;
+    decision.activity.seeding = true;
+    QVERIFY(service->applyExternalQueue(seeding->sequence, decisions, 0, core::QueueAction::Preserve));
+    value = status(*service, *fixture.hash);
+    QVERIFY(value);
+    QCOMPARE(value->stalled, std::optional{false});
+  }
   void externalClaimsAndHybridAliasRefuseBeforeOriginalStorageWrites_data(){
     QTest::addColumn<bool>("alias");QTest::newRow("actual-retained-payload")<<false;QTest::newRow("actual-hybrid-alternate-key")<<true;
   }
@@ -396,7 +460,13 @@ private slots:
     QVERIFY(uploaded->diskReadLatencyMillis&&uploaded->diskWriteLatencyMillis);
     QVERIFY(uploaded->queueIdleUploadSeconds&&*uploaded->queueIdleUploadSeconds>=0);
     QVERIFY(*uploaded->diskReadLatencyMillis>=0&&*uploaded->diskWriteLatencyMillis>=0);
-    QVERIFY(service->stopManaged(*fixture.hash));const auto stopping=status(*service,*fixture.hash);QVERIFY(stopping&&!stopping->diskReadLatencyMillis&&!stopping->diskWriteLatencyMillis&&!stopping->queueIdleUploadSeconds);
+    QVERIFY(uploaded->rpcStartWallMillis && *uploaded->rpcStartWallMillis > 0);
+    QVERIFY(service->stopManaged(*fixture.hash));
+    const auto stopping = status(*service,*fixture.hash);
+    QVERIFY(stopping && !stopping->diskReadLatencyMillis && !stopping->diskWriteLatencyMillis &&
+        !stopping->queueIdleUploadSeconds);
+    QVERIFY(stopping->rpcStartWallMillis);
+    QVERIFY(*stopping->rpcStartWallMillis == *uploaded->rpcStartWallMillis || *stopping->rpcStartWallMillis == 0);
     QTRY_VERIFY_WITH_TIMEOUT(([&]{const auto poll=service->poll();const auto current=status(*service,*fixture.hash);return poll&&current&&!current->failure&&!current->retained;})(),10000);
     const auto retired=status(*service,*fixture.hash);QVERIFY(retired&&!retired->diskReadLatencyMillis&&!retired->diskWriteLatencyMillis);
     const auto checkpointed=parsed(test::read(fixture.stateFile));const auto* attributes=checkpointed.find("attributes");QVERIFY(attributes);
@@ -839,6 +909,15 @@ private slots:
     const auto actual=storage::readVerifiedSeedIntent(*lease,fixture.hash);QVERIFY(actual&&*actual);QCOMPARE((*actual)->state,storage::VerifiedSeedState::Released);
     const auto published=test::read(fixture.profile+"/downloads.config");
     for(int n=0;n<3;++n){QVERIFY(service->poll());QCOMPARE(test::read(fixture.profile+"/downloads.config"),published);QCOMPARE(test::verifiedStatus(*service,fixture.hash)->verifiedSeeding,engine::VerifiedSeedingPhase::Failed);}
+    const auto retired = [&] {
+      if (!service->poll()) { return false; }
+      const auto status = test::verifiedStatus(*service, fixture.hash);
+      return status && !status->retained && status->failure && !status->retiredFailureAcknowledged;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(retired(), 20000);
+    QVERIFY(service->stopManaged(fixture.hash, true));
+    const auto acknowledged = test::verifiedStatus(*service, fixture.hash);
+    QVERIFY(acknowledged && acknowledged->failure && acknowledged->retiredFailureAcknowledged);
     const auto closed=service->close(std::chrono::steady_clock::now()+5s);QVERIFY(closed.sessionJoined);QVERIFY(test::verifiedSeedBytesIntact(fixture));
     QCOMPARE(test::read(fixture.profile+"/downloads.config"),published);
   }
@@ -916,6 +995,88 @@ private slots:
     QCOMPARE(encoded(*entry(saved,*single.hash).find("opaque.queue")),std::string("li7e4:keepe"));
     QCOMPARE(encoded(*entry(saved,*multi.hash).find("opaque.queue")),std::string("li9e4:keepe"));
     QVERIFY(single.intact(false));
+  }
+  void checkpointAccumulatesLegacyHashFailuresAndPairedBytes_data() {
+    QTest::addColumn<bool>("changedPresence");
+    QTest::newRow("accumulate-and-reopen") << false;
+    QTest::newRow("modern-zero-replaces-legacy") << true;
+  }
+  void checkpointAccumulatesLegacyHashFailuresAndPairedBytes() {
+    QFETCH(bool, changedPresence);
+    test::OwnedEngineFixture fixture(false);
+    const auto path = fixture.profile + QStringLiteral("/downloads.config");
+    auto saved = parsed(test::read(path));
+    auto row = core::Document::parse(encoded(entry(saved,*fixture.hash)));
+    QVERIFY(row && row->replaceValue("downloaded","i321e") && row->eraseValue("uploaded") &&
+        row->replaceValue("hashfails","i1e") && saved.replaceValue("downloads","l"+row->serialize()+"e"));
+    test::write(path,QByteArray::fromStdString(saved.serialize()));
+    auto lease = held(fixture);
+    {
+      auto prepared = engine::detail::ManagedStorage::prepare(lease,*fixture.hash,engine::NetworkPolicy{});
+      QVERIFY(prepared);
+      QCOMPARE(prepared->queueMetadata().downloaded,std::int64_t{0});
+      QCOMPARE(prepared->queueMetadata().hashFailed,std::int64_t{16384});
+      const std::vector<std::uint8_t> checked(prepared->parameters().ti->num_pieces(),0);
+      if (changedPresence) { edit(fixture,*fixture.hash,{{"hashfailbytes","i0e"}}); }
+      const auto written = test::read(path);
+      const auto checkpoint = prepared->checkpoint(lease,checked,false,16384,0,0,0,{},
+          engine::detail::ManagedBadPayloadBytes{0,16384});
+      if (changedPresence) {
+        QVERIFY(!checkpoint && checkpoint.error().code == storage::ErrorCode::Conflict);
+        QCOMPARE(test::read(path),written);
+        return;
+      }
+      QVERIFY2(checkpoint,checkpoint ? "" : checkpoint.error().message.c_str());
+    }
+    const auto current = parsed(test::read(path));
+    const auto& reopened = entry(current,*fixture.hash);
+    QCOMPARE(integer(reopened,"downloaded"),std::int64_t{16384});
+    QCOMPARE(integer(reopened,"uploaded"),std::int64_t{0});
+    QCOMPARE(integer(reopened,"hashfails"),std::int64_t{1});
+    QCOMPARE(integer(reopened,"hashfailbytes"),std::int64_t{32768});
+    auto prepared = engine::detail::ManagedStorage::prepare(lease,*fixture.hash,engine::NetworkPolicy{});
+    QVERIFY(prepared);
+    QCOMPARE(prepared->queueMetadata().hashFailed,std::int64_t{32768});
+  }
+  void checkpointRetainsUnknownTransferTotals() {
+    test::OwnedEngineFixture fixture(false);
+    const auto path = fixture.profile + QStringLiteral("/downloads.config");
+    auto settings = core::Document::parse("de");
+    QVERIFY(settings && settings->replaceValue("StartStopManager_iAddForSeedingDLCopyCount","7:invalid"));
+    test::write(fixture.profile + "/biglybt.config",QByteArray::fromStdString(settings->serialize()));
+    // The verified files reach READY before the original inventory has
+    // recorded completion, so seed credit is first needed at READY.
+    edit(fixture,*fixture.hash,{{"downloaded","i0e"},{"uploaded","i0e"},{"completedbytes","i0e"}});
+    test::write(fixture.payload + '/' + fixture.files.front().relative,fixture.files.front().expected);
+    auto metadata = core::Document::parse(test::read(fixture.stateFile).toStdString());
+    libtorrent::entry resume;
+    resume["data"]["valid"] = 1;
+    resume["data"]["blocks"] = libtorrent::entry::dictionary_type{};
+    resume["data"]["resume data"] = std::string(fixture.files.front().expected.size()/16384,'\1');
+    QVERIFY(metadata && metadata->replaceValue("resume",test::encoded(resume)));
+    test::write(fixture.stateFile,QByteArray::fromStdString(metadata->serialize()));
+    auto lease = held(fixture);
+    auto route = engine::NetworkPolicy{};
+    route.mode = engine::NetworkMode::Normal;
+    route.context = engine::NetworkPolicyContext::ExistingLibraryPublic;
+    {
+      auto prepared = engine::detail::ManagedStorage::prepare(lease,*fixture.hash,route);
+      QVERIFY(prepared && prepared->originalTransferPrefixKnown());
+      const std::vector<std::uint8_t> checked(prepared->parameters().ti->num_pieces(),1);
+      const auto completed = prepared->verifiedOriginalBytes(checked);
+      QVERIFY(completed);
+      prepared->observeOriginalTransferReady(*completed,0,0);
+      QVERIFY(!prepared->originalTransferPrefixKnown());
+      const auto checkpoint = prepared->checkpoint(lease,checked,false,16384,0,0,0,{},
+          engine::detail::ManagedBadPayloadBytes{});
+      QVERIFY2(checkpoint,checkpoint ? "" : checkpoint.error().message.c_str());
+    }
+    const auto current = parsed(test::read(path));
+    const auto& saved = entry(current,*fixture.hash);
+    QCOMPARE(integer(saved,"downloaded"),std::int64_t{16384});
+    QCOMPARE(integer(saved,"BiglyBTC.transferTotalsLost"),std::int64_t{1});
+    auto reopened = engine::detail::ManagedStorage::prepare(lease,*fixture.hash,route);
+    QVERIFY(reopened && !reopened->originalTransferPrefixKnown());
   }
   void completionRatioQueuesAndClearsOnlyForceBeforeActualCheckpoint() {
     test::OwnedEngineFixture fixture(false);QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(),30000);
@@ -1083,6 +1244,7 @@ private slots:
           &&observed->queueTargetStatistics->smoothedPayloadReceiveBytesPerSecond;
     })(),30000);
     const auto before=status(*service,*fixture.hash);QVERIFY(before&&before->queueTargetStatistics);
+    QCOMPARE(before->stalled, std::optional{false});
     const auto& actual=*before->queueTargetStatistics;QCOMPARE(actual.admission,before->admission);QVERIFY(actual.sequence>1);
     QCOMPARE(actual.smoothing.windowSeconds,119);QCOMPARE(actual.smoothing.intervalSeconds,1);
     QVERIFY(*actual.smoothedPayloadReceiveBytesPerSecond>=0);QVERIFY(*actual.etaSeconds>0);
@@ -1091,6 +1253,7 @@ private slots:
       return poll&&value&&value->phase==Phase::Paused&&!value->queueTargetStatistics;
     })(),15000);
     const auto paused=status(*service,*fixture.hash);QVERIFY(paused);QCOMPARE(paused->admission,before->admission);
+    QVERIFY(!paused->stalled);
     QVERIFY(service->queueManaged(*fixture.hash,false,false));
     QTRY_VERIFY_WITH_TIMEOUT(([&]{const auto poll=service->poll();const auto value=status(*service,*fixture.hash);
       return poll&&value&&value->phase==Phase::Downloading&&value->queueTargetStatistics
@@ -1100,14 +1263,34 @@ private slots:
     QVERIFY(service->configureQueuePolicy(position,119));
     const auto unselected=status(*service,*fixture.hash);
     QVERIFY(unselected&&!unselected->queueTargetStatistics); // No poll to hide stale public facts.
+    const auto observedForRpc = [&] {
+      const auto poll = service->poll();
+      const auto value = status(*service, *fixture.hash);
+      return poll && value && value->queueTargetStatistics && value->queueTargetStatistics->etaSeconds &&
+          value->queueTargetStatistics->admission == before->admission &&
+          value->queueTargetStatistics->observedMillis > actual.observedMillis;
+    };
+    service->setLocalRpcEtaSampling(true);
+    QTRY_VERIFY_WITH_TIMEOUT(observedForRpc(), 15000);
+    service->setLocalRpcEtaSampling(false);
+    const auto rpcDisabled = status(*service, *fixture.hash);
+    QVERIFY(rpcDisabled && !rpcDisabled->queueTargetStatistics);
+    service->setLocalRpcEtaSampling(true);
+    QTRY_VERIFY_WITH_TIMEOUT(observedForRpc(), 15000);
     QVERIFY(service->configureQueuePolicy(settings,119));
+    const auto backToEtaSorting = status(*service, *fixture.hash);
+    QVERIFY(backToEtaSorting && !backToEtaSorting->queueTargetStatistics);
     QTRY_VERIFY_WITH_TIMEOUT(([&]{const auto poll=service->poll();const auto value=status(*service,*fixture.hash);
       return poll&&value&&value->phase==Phase::Downloading&&value->queueTargetStatistics
           &&value->queueTargetStatistics->observedMillis>actual.observedMillis;
     })(),15000);
+    service->setLocalRpcEtaSampling(false);
+    const auto queueOnlyEta = status(*service, *fixture.hash);
+    QVERIFY(queueOnlyEta && queueOnlyEta->queueTargetStatistics);
     QVERIFY(service->stopManaged(*fixture.hash));
     const auto stopping=status(*service,*fixture.hash);
     QVERIFY(stopping&&stopping->phase==Phase::Stopping&&!stopping->queueTargetStatistics);
+    QVERIFY(!stopping->stalled);
     const auto closed=service->close(std::chrono::steady_clock::now()+5s);
     const auto stopped=status(*service,*fixture.hash);
     QVERIFY(stopped&&!stopped->retained&&!stopped->queueTargetStatistics);

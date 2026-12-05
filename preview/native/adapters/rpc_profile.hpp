@@ -14,6 +14,9 @@ struct PersistedRpcIdentity {
   RpcIdOrigin origin = RpcIdOrigin::Unavailable;
   std::optional<core::ArchivedDownloadMetadata> archive;
   std::optional<std::int64_t> addedMillis{};
+  std::optional<std::int64_t> inactiveActivityMillis{};
+  std::optional<bool> lowNoise{};
+  bool metadataDownload = false;
 };
 struct RpcProfileIssue {
   enum class Scope { Counter, Active, Archive } scope;
@@ -30,6 +33,7 @@ struct RpcProfileSnapshot {
   std::size_t primaryStateLoads = 0;
   bool legacyInventory = false;
   bool hideArchived = false;
+  bool hideLowNoise = true;
 };
 // Borrow the host's existing lease. Read-only persisted values, not a running
 // plugin registry: actual runtime registration/magnet membership/order must be

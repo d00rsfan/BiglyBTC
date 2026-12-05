@@ -63,7 +63,8 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease&,
     std::span<const ManagedMainlineScrapeObservation>,bool configuredCandidates=false,
     std::vector<std::string>* authenticatedInventoryHashes=nullptr,
     SavedTrackerPurpose purpose=SavedTrackerPurpose::MainlineBackup,
-    const core::TorrentHash* onlyHash=nullptr,SavedTrackerMetadataCache* cache=nullptr);
+    const core::TorrentHash* onlyHash=nullptr,SavedTrackerMetadataCache* cache=nullptr,
+    bool* stoppedPublicationKnown=nullptr);
 // Request-time validation may restrict metadata reads to one hash; the full
 // inventory is still checked for duplicate identities and concurrent changes.
 // The optional inventory output is assigned only after successful full saved
@@ -79,7 +80,7 @@ class SavedTrackerMetadataCache final {
  std::string sourceStamp_;
  std::shared_ptr<const storage::ConfigFile> inventory_;
  std::shared_ptr<const storage::LibrarySourceSnapshot> source_;
- friend std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> readCurrentMainlineScrapeTargets(const storage::ProfileLease&,std::span<const ManagedMainlineScrapeObservation>,bool,std::vector<std::string>*,SavedTrackerPurpose,const core::TorrentHash*,SavedTrackerMetadataCache*);
+ friend std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> readCurrentMainlineScrapeTargets(const storage::ProfileLease&,std::span<const ManagedMainlineScrapeObservation>,bool,std::vector<std::string>*,SavedTrackerPurpose,const core::TorrentHash*,SavedTrackerMetadataCache*,bool*);
 public:
  explicit SavedTrackerMetadataCache(std::size_t reads=256,std::chrono::milliseconds budget=std::chrono::milliseconds{25}):maxColdReads_(std::max<std::size_t>(1,reads)),budget_(std::max(std::chrono::milliseconds{1},budget)){}
  std::size_t hits()const noexcept{return hits_;}std::size_t misses()const noexcept{return misses_;}

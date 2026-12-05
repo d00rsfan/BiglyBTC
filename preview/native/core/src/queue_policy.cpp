@@ -260,8 +260,13 @@ Activity active(const QueuePolicy& p,const QueueTorrentFacts& f,const QueueConte
   auto& change=seed?m.seedChangeMillis:m.downloadChangeMillis;
   auto& high=seed?m.seedHighLatencyMillis:m.downloadHighLatencyMillis;
   if(f.state!=state){previous=false;change.reset();return {};}
-  if(seed&&p.autoStartZeroPeers&&s.observed&&s.peers==0){previous=false;change.reset();return {};}
-  if(seed&&p.rankMode==QueueRankMode::Timed&&!fp.value){previous=true;change.reset();return {true,fp.known};}
+  const bool zeroPeerSeed = seed && p.autoStartZeroPeers && s.observed && s.peers == 0;
+  if (seed && p.rankMode == QueueRankMode::Timed && !fp.value && !(zeroPeerSeed && s.valid)) {
+    previous = true;
+    change.reset();
+    return {true, fp.known};
+  }
+  if (zeroPeerSeed) { previous = false; change.reset(); return {}; }
   if(f.runningMillis&&*f.runningMillis<=30000){previous=true;change.reset();return {true,true};}
   const auto rate=seed?f.uploadBytesPerSecond:f.downloadBytesPerSecond;
   if(!rate){return {previous,false};}

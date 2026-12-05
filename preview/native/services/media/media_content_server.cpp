@@ -8,12 +8,16 @@
 #include <QCoreApplication>
 #include <QNetworkProxy>
 #include <QThread>
+#include <algorithm>
+#include <utility>
 
 namespace biglybtc::media {
 namespace {
 using namespace std::chrono_literals;
 constexpr auto maxHeader = static_cast<qsizetype>(maximumMediaHttpHeader);
 constexpr qsizetype maxControlReply = 1024 * 1024;
+constexpr std::size_t maximumRendererClients = 128;
+constexpr auto rendererClientLifetime = 5min;
 
 QByteArray rejection(MediaRequestError reason) {
   QByteArray response;
@@ -109,7 +113,12 @@ public:
     input_.clear();
     if (!body) {
       reject(body.error());
-    } else if (!transfer_.start(*socket_, std::move(*body), owner_.limits_.writeTimeout)) {
+    } else if (!transfer_.start(*socket_, std::move(*body), owner_.limits_.writeTimeout,
+        owner_.limits_.sourceTimeout, owner_.limits_.chunkBytes, [this](MediaHttpTransfer::State state) {
+          using State = MediaHttpTransfer::State;
+          if (state == State::Sending) { owner_.transferActivity_.sentPayload = true; }
+          if (state == State::Failed || state == State::TimedOut) { owner_.transferActivity_.failed = true; }
+        })) {
       close();
     }
   }
@@ -161,6 +170,10 @@ private:
       close();
       return;
     }
+    if (owner_.clientNames_ && request.document == MediaDeviceDocument::Root && request.sendBody) {
+      owner_.clientNames_->observeMediaClient(socket_->peerAddress(), request.userAgent, owner_.limits_.clientNamePort);
+      owner_.rememberRendererClient(socket_->peerAddress(), request.rendererClass);
+    }
     replyXml(200, xml, request.sendBody);
   }
 
@@ -177,6 +190,9 @@ private:
       return;
     }
     const auto result = controlMediaDevice(owner_, control_->service, control_->action, input_, control_->xbox);
+    if (result.browsed && result.xml.size() <= maxControlReply) {
+      owner_.rememberRendererClient(socket_->peerAddress(), control_->rendererClass);
+    }
     replyXml(result.status, result.xml, true);
   }
 
@@ -255,6 +271,35 @@ bool MediaContentServer::configureLan(MediaLanEndpoint endpoint) {
   return true;
 }
 
+std::optional<QString> MediaContentServer::clientNetworkName(const QHostAddress& peer) const {
+  return clientNames_ ? clientNames_->name(peer, limits_.clientNamePort) : std::nullopt;
+}
+
+std::uint64_t MediaContentServer::clientNetworkNameRevision() {
+  return clientNames_ ? clientNames_->revision() : 0;
+}
+
+QString MediaContentServer::clientRendererClass(const QHostAddress& peer) const {
+  if (!lan_ || !lan_->accepts(peer)) { return {}; }
+  const auto client = rendererClients_.find(peer.toIPv4Address());
+  if (client == rendererClients_.end() || client->second.expires <= std::chrono::steady_clock::now() ||
+      !lan_->available()) { return {}; }
+  return client->second.classification;
+}
+
+void MediaContentServer::rememberRendererClient(const QHostAddress& peer, const QString& classification) {
+  if (!clientNames_ || classification.isEmpty()) { return; }
+  const auto key = peer.toIPv4Address();
+  if (!rendererClients_.contains(key) && rendererClients_.size() >= maximumRendererClients) {
+    const auto oldest = std::ranges::min_element(rendererClients_, {}, [](const auto& client) {
+      return client.second.expires;
+    });
+    rendererClients_.erase(oldest);
+  }
+  rendererClients_.insert_or_assign(key, RendererClient{classification,
+      std::chrono::steady_clock::now() + rendererClientLifetime});
+}
+
 bool MediaContentServer::allowEventCallback(const QUrl& url) {
   return QThread::currentThread() == thread() && events_.allowCallback(url);
 }
@@ -263,15 +308,23 @@ bool MediaContentServer::start(std::uint16_t port, Limits limits) {
   if (QThread::currentThread() != thread() || !QAbstractEventDispatcher::instance() ||
       server_.isListening() || limits.connections == 0 || limits.connections > 32 ||
       limits.requestTimeout < 100ms || limits.requestTimeout > 30s ||
-      limits.writeTimeout < 100ms || limits.writeTimeout > 5min) {
+      limits.writeTimeout < 100ms || limits.writeTimeout > 5min || limits.chunkBytes == 0 ||
+      limits.chunkBytes > TorrentHttpBody::maximumChunkBytes ||
+      limits.clientNamePort == 0 || (limits.clientNamePort != MediaNetbiosName::nameServicePort &&
+          (!lan_ || !lan_->address().isLoopback())) ||
+      (limits.sourceTimeout != 0ms && (limits.sourceTimeout < 100ms || limits.sourceTimeout > 5min))) {
     return false;
   }
   limits_ = limits;
+  transferActivity_ = {};
   server_.setMaxPendingConnections(static_cast<int>(limits_.connections));
   if ((lan_ && !lan_->available()) || !server_.listen(lan_ ? lan_->address() : QHostAddress(QHostAddress::LocalHost), port)) {
     return false;
   }
-  if (lan_) { routes_.configureLan(*lan_, server_.serverPort()); }
+  if (lan_) {
+    routes_.configureLan(*lan_, server_.serverPort());
+    if (identity_) { clientNames_.emplace(*lan_); }
+  }
   if (identity_) {
     eventTimer_.start(100ms);
   }
@@ -285,6 +338,10 @@ void MediaContentServer::poll() {
   }
 }
 
+MediaContentServer::TransferActivity MediaContentServer::takeTransferActivity() {
+  return std::exchange(transferActivity_, {});
+}
+
 bool MediaContentServer::startDiscovery(std::uint16_t port) {
   if (QThread::currentThread() != thread() || !identity_ || !server_.isListening()) {
     return false;
@@ -294,6 +351,8 @@ bool MediaContentServer::startDiscovery(std::uint16_t port) {
 }
 
 void MediaContentServer::stop() {
+  clientNames_.reset();
+  rendererClients_.clear();
   routes_.clearTranscodes();
   discovery_.stop();
   eventTimer_.stop();

@@ -249,6 +249,8 @@ public:
     localMediaLan_ = enabled;
     localMediaConversion_ = enabled && conversion;
   }
+  void setEmbeddedMediaAvailable(bool available) { embeddedMediaAvailable_ = available; }
+  void setMediaAnalysisAvailable(bool available) { mediaAnalysisAvailable_ = available; }
   void setLocalMedia(quint64 session, quint16 httpPort, quint16 udpPort, const QByteArray& publishedUrl);
   void setMessage(const QString&);
   void setOfflinePreview(bool);
@@ -378,6 +380,8 @@ signals:
       biglybtc::ui::MediaRendererEncoding);
   void stopMediaPlaybackRequested();
   void localMediaFileRequested(biglybtc::ui::Target, int originalIndex);
+  void embeddedMediaRequested(biglybtc::ui::Target, int originalIndex);
+  void mediaAnalysisRequested(biglybtc::ui::Target, int originalIndex);
   void filePolicyRequested(biglybtc::ui::Target, biglybtc::ui::FileIndices, int priority, bool skipped);
   void fileCompactionRequested(biglybtc::ui::Target, int originalIndex);
   void detailsRequested(biglybtc::ui::Target);
@@ -640,6 +644,8 @@ private:
   bool localMediaLan_ = false;
   bool localMediaConversion_ = false;
   bool mediaScanning_ = false;
+  bool embeddedMediaAvailable_ = false;
+  bool mediaAnalysisAvailable_ = false;
   MediaRenderers mediaRenderers_;
   MediaPlaybackState mediaPlayback_ = MediaPlaybackState::Idle;
   quint64 columnRequest_ = 0;

@@ -409,6 +409,7 @@ private slots:
     QTest::newRow("stopped-after-verified-progress") << 6;
     QTest::newRow("I2P-only") << 7;
     QTest::newRow("legacy-progress-without-skip-counts") << 8;
+    QTest::newRow("published-stopped-scrape-failure") << 9;
   }
   void stoppedPublishUsesOnlyItsSavedPrimaryTracker() {
     QFETCH(int, scenario);
@@ -422,7 +423,8 @@ private slots:
     prepareDirectHttp(fixture, url, false, false, true);
     const QByteArray key(reinterpret_cast<const char*>(fixture.hash->bytes().data()), 20);
     primary.expectedHash = key;
-    primary.body = counts(*fixture.hash);
+    primary.body = scenario == 9 ? krpc::dictionary({{"failure reason", krpc::string("Owned stopped failure")}})
+                                 : counts(*fixture.hash);
     udp.expectedHash = key;
     const auto trackerFile = fixture.profile + "/tracker.config";
     test::write(trackerFile, "d8:torrentsld9:dateaddedi100e4:hash20:" + key + "7:passivei0e10:persistenti1e6:statusi3eeee");
@@ -479,19 +481,57 @@ private slots:
       QVERIFY((*owner)->poll());
       QVERIFY(!(*owner)->publishedTrackerResponse(*fixture.hash));
     } else {
-      QTRY_VERIFY_WITH_TIMEOUT((*owner)->poll() && (*owner)->publishedTrackerResponse(*fixture.hash), 22000);
-      const auto view = (*owner)->publishedTrackerResponse(*fixture.hash);
+      const auto stoppedView = [&] {
+        if (!(*owner)->poll()) { return false; }
+        const auto result = (*owner)->stoppedPublishedTrackerResponse(*fixture.hash);
+        return result && result->has_value();
+      };
+      QTRY_VERIFY_WITH_TIMEOUT(stoppedView(), 22000);
+      const auto view = (*owner)->stoppedPublishedTrackerResponse(*fixture.hash).value();
       QVERIFY(view->response.content);
-      QCOMPARE(view->response.content->seeds, scenario == 1 ? 7 : 5);
-      QCOMPARE(view->response.content->peers, scenario == 1 ? 8 : 6);
+      if (scenario == 9) {
+        QCOMPARE(view->response.type, core::QueueOriginalScrapeType::Error);
+        QVERIFY(inventoryBefore.unchanged());
+        const auto savedInventory = inventoryBefore.bytes;
+        test::write(inventoryFile, "Incomplete owned inventory");
+        QVERIFY(!(*owner)->stoppedPublishedTrackerResponse(*fixture.hash));
+        const auto failedRefresh = [&] {
+          if (!(*owner)->poll()) { return false; }
+          const auto observation = (*owner)->stoppedPublishedTrackerResponse(*fixture.hash);
+          return !observation && observation.error().message == "Stopped tracker observations could not be refreshed";
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(failedRefresh(), 22000);
+        test::write(inventoryFile, savedInventory);
+        QTRY_VERIFY_WITH_TIMEOUT(stoppedView(), 22000);
+        const auto trackerSettings = fixture.profile + QStringLiteral("/alltrackers.config");
+        QVERIFY(!QFile::exists(trackerSettings));
+        test::write(trackerSettings, "Incomplete owned tracker settings");
+        QTRY_VERIFY_WITH_TIMEOUT(failedRefresh(), 22000);
+        QVERIFY(QFile::remove(trackerSettings));
+        QTRY_VERIFY_WITH_TIMEOUT(stoppedView(), 22000);
+        const auto savedPublication = test::read(trackerFile);
+        test::write(trackerFile, "Incomplete owned publishing configuration");
+        QVERIFY(!(*owner)->stoppedPublishedTrackerResponse(*fixture.hash));
+        QTRY_VERIFY_WITH_TIMEOUT(failedRefresh(), 22000);
+        test::write(trackerFile, savedPublication);
+        QTRY_VERIFY_WITH_TIMEOUT(stoppedView(), 22000);
+      }
+      else {
+        QCOMPARE(view->response.content->seeds, scenario == 1 ? 7 : 5);
+        QCOMPARE(view->response.content->peers, scenario == 1 ? 8 : 6);
+      }
       test::write(trackerFile, "d8:torrentslee");
-      QVERIFY(!(*owner)->publishedTrackerResponse(*fixture.hash));
+      const auto removed = (*owner)->stoppedPublishedTrackerResponse(*fixture.hash);
+      QVERIFY(removed && !*removed);
     }
     QCOMPARE(alternate.connections, 0);
     QVERIFY(primary.failure.isEmpty() && udp.failure.isEmpty());
     QVERIFY((*owner)->managedDownloads().empty() && (*owner)->pendingMagnets().empty());
     QVERIFY((*owner)->libraryTrackerResponses().empty() && (*owner)->savedTrackerSwarms().empty());
-    QVERIFY(watch.untouched() && stateBefore.unchanged() && inventoryBefore.unchanged());
+    QVERIFY(watch.untouched());
+    QVERIFY(stateBefore.unchanged());
+    if (scenario == 9) { QCOMPARE(test::read(inventoryFile), inventoryBefore.bytes); }
+    else { QVERIFY(inventoryBefore.unchanged()); }
     const auto closed = (*owner)->close(std::chrono::steady_clock::now() + 10s);
     QVERIFY(closed.sessionJoined && closed.retirement.storageReleased && !closed.checkpointFailure);
   }

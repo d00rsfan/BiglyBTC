@@ -23,13 +23,14 @@ TorrentTranscode::TorrentTranscode(std::weak_ptr<engine::PersistentSession> sess
 
 TorrentTranscode::~TorrentTranscode() {
   releaseRead();
+  releasePriority();
 }
 
 bool TorrentTranscode::sourceCurrent(const engine::PersistentSession& session) const {
   return session.verifiedFileSourceCurrent(input_.engine, input_.hash, input_.admission);
 }
 
-std::expected<void, QString> TorrentTranscode::start(const FfmpegJob& job) {
+std::expected<void, QString> TorrentTranscode::start(const FfmpegJob& job, const FfmpegRangeSource* range) {
   if (QThread::currentThread() != thread() || !QAbstractEventDispatcher::instance() ||
       process_.state() != FfmpegJobState::Idle || ticket_) {
     return std::unexpected(QStringLiteral("The torrent transcode worker is unavailable"));
@@ -38,19 +39,21 @@ std::expected<void, QString> TorrentTranscode::start(const FfmpegJob& job) {
   if (!session || !sourceCurrent(*session)) {
     return std::unexpected(retiredSource());
   }
-  auto first = session->requestVerifiedFileRead(input_.hash, input_.admission, input_.file, 0, chunkSize);
-  if (!first) {
-    return std::unexpected(QString::fromStdString(first.error().message));
-  }
-  ticket_ = *first;
-  auto started = process_.start(job);
-  if (!started) {
-    releaseRead();
-    return started;
-  }
+  const auto size = session->verifiedFileSize(input_);
+  if (!size) { return std::unexpected(QString::fromStdString(size.error().message)); }
+  if (!*size) { return std::unexpected(QStringLiteral("The selected media file is empty")); }
+  auto started = process_.start(job, range);
+  if (!started) { return started; }
   output_ = job.output;
+  rangeInput_ = range != nullptr;
   timer_.start(pumpInterval);
   return {};
+}
+
+void TorrentTranscode::rangeActivity(bool sentPayload, bool failed) {
+  if (!rangeInput_ || QThread::currentThread() != thread()) { return; }
+  if (failed) { fail(tr("Could not serve a verified media range to FFmpeg.")); }
+  else if (sentPayload) { process_.rangeProgress(); }
 }
 
 bool TorrentTranscode::cancel() {
@@ -58,6 +61,7 @@ bool TorrentTranscode::cancel() {
     return false;
   }
   releaseRead();
+  releasePriority();
   pending_.clear();
   timer_.stop();
   return true;
@@ -73,10 +77,26 @@ void TorrentTranscode::releaseRead() {
   ticket_.reset();
 }
 
+void TorrentTranscode::releasePriority() {
+  if (!priority_) { return; }
+  if (const auto session = session_.lock()) { session->releaseVerifiedFileReadPriority(input_, priority_); }
+  priority_ = 0;
+}
+
+void TorrentTranscode::waitForInput(engine::PersistentSession& session, storage::ErrorCode reason) {
+  if (reason == storage::ErrorCode::Missing) {
+    if (const auto priority = session.prioritizeVerifiedFileRead(input_, offset_, priority_)) {
+      priority_ = *priority;
+    }
+  }
+  nextRead_ = std::chrono::steady_clock::now() + retryInterval;
+}
+
 void TorrentTranscode::fail(QString reason) {
   sourceError_ = std::move(reason);
   process_.cancel();
   releaseRead();
+  releasePriority();
   pending_.clear();
   timer_.stop();
 }
@@ -85,6 +105,7 @@ void TorrentTranscode::pump() {
   const auto processState = process_.state();
   if (processState != FfmpegJobState::Starting && processState != FfmpegJobState::Running) {
     releaseRead();
+    releasePriority();
     pending_.clear();
     timer_.stop();
     return;
@@ -94,7 +115,7 @@ void TorrentTranscode::pump() {
     fail(retiredSource());
     return;
   }
-  if (processState == FfmpegJobState::Starting || eof_) {
+  if (processState == FfmpegJobState::Starting || eof_ || rangeInput_) {
     return;
   }
 
@@ -106,7 +127,7 @@ void TorrentTranscode::pump() {
     const auto next = session->requestVerifiedFileRead(input_.hash, input_.admission, input_.file, offset_, chunkSize);
     if (!next) {
       if (next.error().code == storage::ErrorCode::Busy || next.error().code == storage::ErrorCode::Missing) {
-        nextRead_ = now + retryInterval;
+        waitForInput(*session, next.error().code);
       } else {
         fail(QString::fromStdString(next.error().message));
       }
@@ -120,7 +141,7 @@ void TorrentTranscode::pump() {
     if (!completed) {
       releaseRead();
       if (completed.error().code == storage::ErrorCode::Missing) {
-        nextRead_ = now + retryInterval;
+        waitForInput(*session, completed.error().code);
       } else {
         fail(QString::fromStdString(completed.error().message));
       }
@@ -130,6 +151,7 @@ void TorrentTranscode::pump() {
       return;
     }
     ticket_.reset();
+    releasePriority();
     pending_ = std::move(**completed);
     consumed_ = 0;
     if (pending_.empty()) {
@@ -160,7 +182,7 @@ void TorrentTranscode::pump() {
 
 FfmpegJobState TorrentTranscode::state() const {
   const auto current = process_.state();
-  if (!sourceError_.isEmpty() && current == FfmpegJobState::Cancelled) {
+  if (!sourceError_.isEmpty() && (current == FfmpegJobState::Cancelled || current == FfmpegJobState::Produced)) {
     return FfmpegJobState::Failed;
   }
   if (current == FfmpegJobState::Produced) {

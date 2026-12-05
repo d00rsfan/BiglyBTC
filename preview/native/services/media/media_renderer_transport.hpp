@@ -15,6 +15,8 @@
 
 namespace biglybtc::media {
 
+struct MediaRendererDevice;
+
 // A selected local AVTransport endpoint. The caller keeps the published media
 // resource current and supplies its already serialized DIDL document.
 class MediaRendererTransport final : public QObject {
@@ -24,6 +26,7 @@ public:
   explicit MediaRendererTransport(QUrl control, QObject* parent = nullptr);
   MediaRendererTransport(QUrl control, QUrl connections, QObject* parent = nullptr);
   MediaRendererTransport(QUrl control, QUrl connections, MediaLanEndpoint);
+  MediaRendererTransport(const MediaRendererDevice&, MediaLanEndpoint);
   ~MediaRendererTransport() override;
   bool play(const QUrl& resource, QByteArray didl, std::uint32_t instance,
       std::function<bool()> current, std::chrono::milliseconds timeout);
@@ -39,6 +42,7 @@ private:
 
   static QLatin1StringView actionName(Action);
   static bool connectionAction(Action);
+  QLatin1StringView serviceNamespace(Action) const;
   bool endpointAllowed(const QUrl&, bool resource) const;
   bool begin(const QUrl&, QByteArray, std::function<bool()>, std::chrono::milliseconds);
   void setUri();
@@ -52,6 +56,8 @@ private:
 
   QUrl endpoint_;
   QUrl connections_;
+  QLatin1StringView transportService_;
+  QLatin1StringView connectionService_;
   std::optional<MediaLanEndpoint> lan_;
   QNetworkAccessManager network_;
   QTimer deadline_;

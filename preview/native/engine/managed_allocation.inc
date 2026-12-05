@@ -3,7 +3,7 @@ namespace {
 template<class Owner> void allocationStateCurrent(Owner& owner,const storage::ProfileLease& lease){
   const auto profile=stateStamp(lease.directoryHandle());
   require(lease.valid()&&profile&&profile->device==owner.profileDevice&&profile->inode==owner.profileInode,"Allocation lost its held profile",ErrorCode::Conflict);
-  const auto fresh=take(owner.store.load(lease,owner.hash));const auto source=authoritative(lease,fresh);
+  const auto fresh=take(owner.store.load(lease,owner.hash));const auto source=take(owner.store.readCachedView(lease,fresh));
   require(source.serialize()==owner.state.document().serialize(),"Original allocation state or authoritative cached attributes changed",ErrorCode::Conflict);
   const auto identity=take(storage::originalTorrentIdentityFromLibtorrent(source,*owner.params.ti));
   require(take(storage::compareOriginalTorrentIdentities(owner.selectedIdentity,identity))==storage::OriginalIdentityRelation::SameSelected

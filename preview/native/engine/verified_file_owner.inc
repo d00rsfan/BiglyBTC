@@ -13,7 +13,8 @@ struct FileChannelPriorityWindow {
   std::uint64_t offset=0;
   std::map<int,lt::download_priority_t> originalPriorities;
 };
-std::map<std::string,FileChannelPriorityWindow> fileChannelWindows;
+std::map<std::pair<std::string,std::uint64_t>,FileChannelPriorityWindow> fileChannelWindows;
+std::uint64_t nextFileChannelResponse=0;
 
 Managed* verifiedReader(const detail::MergeIoOwner& owner) {
   if(!onWorker()||closed||poisoned||call||closingAdmission||storageError||transferError||
@@ -66,24 +67,54 @@ static void restoreFileChannelPriority(const Managed& value,int piece,lt::downlo
   value.handle.piece_priority(index,prior);
 }
 
+bool hasMediaPriority(const std::string& hash) const {
+  const auto first=fileChannelWindows.upper_bound({hash,0});
+  return first!=fileChannelWindows.end()&&first->first.first==hash;
+}
+
+std::optional<lt::download_priority_t> originalFileChannelPriority(const std::string& hash,int piece) const {
+  for(auto it=fileChannelWindows.lower_bound({hash,0});it!=fileChannelWindows.end()&&it->first.first==hash;++it){
+    if(const auto prior=it->second.originalPriorities.find(piece);prior!=it->second.originalPriorities.end()){
+      return prior->second;
+    }
+  }
+  return std::nullopt;
+}
+
+bool clearFileChannelResponse(const Managed& value,const std::string& hash,std::uint64_t response) noexcept {
+  bool restored=true;
+  try{
+    const auto found=fileChannelWindows.find({hash,response});
+    if(found==fileChannelWindows.end()||found->second.admission!=value.status.admission){return true;}
+    const auto removed=fileChannelWindows.extract(found);
+    if(value.handle.is_valid()){
+      for(const auto& [piece,prior]:removed.mapped().originalPriorities){
+        try{
+          if(!originalFileChannelPriority(hash,piece)){restoreFileChannelPriority(value,piece,prior);}
+        }catch(...){restored=false;}
+      }
+    }
+  }catch(...){restored=false;}
+  return restored;
+}
+
 bool clearFileChannelWindow(const Managed& value) noexcept {
   bool restored=true;
   try{
-    const auto found=fileChannelWindows.find(value.status.hash.hex());
-    if(found==fileChannelWindows.end()||found->second.admission!=value.status.admission){return true;}
-    if(value.handle.is_valid()){
-      for(const auto& [piece,prior]:found->second.originalPriorities){
-        try{restoreFileChannelPriority(value,piece,prior);}catch(...){restored=false;}
+    const auto hash=value.status.hash.hex();
+    for(auto it=fileChannelWindows.lower_bound({hash,0});it!=fileChannelWindows.end()&&it->first.first==hash;){
+      const auto current=it++;
+      if(current->second.admission==value.status.admission){
+        restored=clearFileChannelResponse(value,hash,current->first.second)&&restored;
       }
     }
-    fileChannelWindows.erase(found);
   }catch(...){restored=false;}
   return restored;
 }
 
 void stopPayloadReaders() noexcept {
-  for(const auto& [hash,window]:fileChannelWindows){
-    const auto found=managed.find(hash);
+  for(const auto& [key,window]:fileChannelWindows){
+    const auto found=managed.find(key.first);
     if(found==managed.end()||found->second->status.admission!=window.admission||
         !found->second->handle.is_valid()){continue;}
     for(const auto& [piece,prior]:window.originalPriorities){

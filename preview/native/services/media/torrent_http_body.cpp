@@ -2,6 +2,7 @@
 #include "torrent_http_body.hpp"
 #include "torrent_transcode.hpp"
 
+#include <QLoggingCategory>
 #include <algorithm>
 #include "state_file_io.hpp"
 #ifdef _WIN32
@@ -11,8 +12,10 @@
 
 namespace biglybtc::media {
 namespace {
+Q_STATIC_LOGGING_CATEGORY(mediaRangeLog, "biglybtc.media.range", QtWarningMsg)
+
 using Code = storage::ErrorCode;
-constexpr std::uint32_t chunkLimit = 64 * 1024;
+constexpr std::uint32_t singlePieceReadLimit = 64 * 1024;
 constexpr auto retryDelay = std::chrono::milliseconds(200);
 
 std::ptrdiff_t readMediaAt(QFile& file, char* bytes, std::size_t size, std::uint64_t offset) {
@@ -89,6 +92,7 @@ TorrentHttpBody::TorrentHttpBody(std::weak_ptr<engine::PersistentSession> sessio
 
 TorrentHttpBody::~TorrentHttpBody() {
   releaseRead();
+  releasePriority();
 }
 
 void TorrentHttpBody::releaseRead() {
@@ -102,7 +106,34 @@ void TorrentHttpBody::releaseRead() {
 
 void TorrentHttpBody::cancel() {
   releaseRead();
+  releasePriority();
   terminalError_ = storage::Error{Code::Cancelled, "The HTTP media client disconnected"};
+}
+
+void TorrentHttpBody::releasePriority() {
+  if (!priorityResponse_) { return; }
+  if (const auto current = session_.lock()) {
+    current->releaseVerifiedFileReadPriority(source_, priorityResponse_);
+  }
+  priorityResponse_ = 0;
+}
+
+void TorrentHttpBody::waitForPiece(engine::PersistentSession& current) {
+  const auto offset = response_.offset + delivered_;
+  const auto priority = current.prioritizeVerifiedFileRead(source_, offset, priorityResponse_);
+  if (priority) {
+    if (!priorityResponse_) { qCDebug(mediaRangeLog) << "Waiting for verified media at offset" << offset; }
+    priorityResponse_ = *priority;
+  }
+  nextRead_ = std::chrono::steady_clock::now() + retryDelay;
+}
+
+void TorrentHttpBody::retryMissingRead(engine::PersistentSession& current, std::uint32_t attempted) {
+  if (attempted > singlePieceReadLimit) {
+    retrySinglePiece_ = true;
+  } else {
+    waitForPiece(current);
+  }
 }
 
 std::expected<std::optional<std::vector<char>>, storage::Error> TorrentHttpBody::readTranscoded(std::uint32_t count) {
@@ -144,13 +175,14 @@ std::expected<std::optional<std::vector<char>>, storage::Error> TorrentHttpBody:
   }
   if (publication_ && publication_->expired()) {
     releaseRead();
+    releasePriority();
     terminalError_ = storage::Error{Code::Conflict, "The HTTP media publication has been withdrawn"};
     return std::unexpected(*terminalError_);
   }
   const auto current = session_.lock();
   const auto size = current ? current->verifiedFileSize(source_) : std::unexpected(retired());
   if (progressive_ && size) {
-    if (maximum == 0 || maximum > chunkLimit) {
+    if (maximum == 0 || maximum > maximumChunkBytes) {
       return std::unexpected(storage::Error{Code::InvalidFormat, "The HTTP media read exceeds its chunk capacity"});
     }
     return readProgressive(maximum);
@@ -158,16 +190,18 @@ std::expected<std::optional<std::vector<char>>, storage::Error> TorrentHttpBody:
   const auto bodySize = transcoded_ ? static_cast<std::uint64_t>(transcoded_->size()) : size.value_or(0);
   if (!size || bodySize != response_.fileSize) {
     releaseRead();
+    releasePriority();
     terminalError_ = size ? retired() : size.error();
     return std::unexpected(*terminalError_);
   }
   if (!response_.sendBody || delivered_ == response_.length) {
     return std::vector<char>{};
   }
-  if (maximum == 0 || maximum > chunkLimit || (pending_ && maximum < pendingBytes_)) {
+  if (maximum == 0 || maximum > maximumChunkBytes || (pending_ && maximum < pendingBytes_)) {
     return std::unexpected(storage::Error{Code::InvalidFormat, "The HTTP media read exceeds its chunk capacity"});
   }
-  const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(maximum, response_.length - delivered_));
+  const auto capacity = retrySinglePiece_ ? std::min(maximum, singlePieceReadLimit) : maximum;
+  const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(capacity, response_.length - delivered_));
   if (transcoded_) { return readTranscoded(count); }
   if (!pending_) {
     if (std::chrono::steady_clock::now() < nextRead_) {
@@ -176,10 +210,15 @@ std::expected<std::optional<std::vector<char>>, storage::Error> TorrentHttpBody:
     auto read = current->requestVerifiedFileRead(source_.hash, source_.admission, source_.file,
         response_.offset + delivered_, count);
     if (!read) {
-      if (read.error().code == Code::Busy || read.error().code == Code::Missing) {
+      if (read.error().code == Code::Missing) {
+        retryMissingRead(*current, count);
+        return std::nullopt;
+      }
+      if (read.error().code == Code::Busy) {
         nextRead_ = std::chrono::steady_clock::now() + retryDelay;
         return std::nullopt;
       }
+      releasePriority();
       terminalError_ = read.error();
       return std::unexpected(*terminalError_);
     }
@@ -190,14 +229,17 @@ std::expected<std::optional<std::vector<char>>, storage::Error> TorrentHttpBody:
   if (!result) {
     releaseRead();
     if (result.error().code == Code::Missing) {
-      nextRead_ = std::chrono::steady_clock::now() + retryDelay;
+      retryMissingRead(*current, pendingBytes_);
       return std::nullopt;
     }
+    releasePriority();
     terminalError_ = result.error();
     return std::unexpected(*terminalError_);
   }
   if (*result) {
     pending_.reset();
+    releasePriority();
+    retrySinglePiece_ = false;
     const auto count = (*result)->size();
     if (count == 0 || count > pendingBytes_) {
       terminalError_ = storage::Error{Code::Conflict, "The HTTP media read did not match the planned range"};

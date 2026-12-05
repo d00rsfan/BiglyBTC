@@ -9,6 +9,14 @@ struct CurrentTorrentFileQuery {
   bool fileStatistics = false;
   bool verifiedWantedPieces = false;
   bool rateLimits = false;
+  bool restoredCompletion = false;
+  bool storedTrackers = false;
+  bool fileNames = false;
+  std::optional<std::size_t> fileRowsLimit{};
+  bool fileMetadata = false;
+  bool fileWanted = false;
+  bool metadataFileProgress = false;
+  bool desiredAvailable = false;
 };
 struct SelectedTorrentProgress {
   std::int64_t size;
@@ -19,6 +27,7 @@ struct CurrentTorrentDetails {
   std::uint64_t admission=0;
   std::optional<SelectedTorrentProgress> progress{};
   std::optional<std::int64_t> verifiedWantedBytes{};
+  std::optional<std::int64_t> desiredAvailableBytes{};
 };
 // Current retained policy and layout take precedence. A progress request also
 // samples verified pieces from a settled admission. Stopped members use the

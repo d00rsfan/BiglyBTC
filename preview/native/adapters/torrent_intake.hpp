@@ -44,6 +44,10 @@ std::expected<core::TorrentHash, Error> importTorrent(ProfileLease&,
     bool stopped, void (*observer)(TorrentIntakeStage) = nullptr, bool forceStart = false,
     TorrentIntakeNetwork network = TorrentIntakeNetwork::Public, IntakeHistoryOutcome* history = nullptr);
 
+// Bounded display projection of the saved announce and announce-list fields.
+std::optional<core::TorrentIntakeTrackerFields> projectTorrentTrackers(const core::Document&,
+    bool acceptLegacyGroups = false, bool cachedGroups = false, bool cachedPrimary = false);
+
 // Read-only worker preview of the same validated raw metadata. The sealed value
 // retains exact source bytes/inode/stat; no payload/profile changes or engine.
 class TorrentIntakeMetadata final {

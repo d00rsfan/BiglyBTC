@@ -74,10 +74,30 @@ std::expected<SavedDownload, LibraryError> download(const Node& entry) {
     if (!value) { return std::unexpected(value.error()); }
     *target = *value;
   }
-  for(auto [key,target]:{std::pair{"discarded",&result.discarded},{"hashfailbytes",&result.hashFailed},{"creationTime",&result.creationTime},{"maxul",&result.uploadLimit}}){
+  for(auto [key,target]:{std::pair{"discarded",&result.discarded},{"hashfailbytes",&result.hashFailed},
+      {"hashfails",&result.hashFailedCount},{"creationTime",&result.creationTime},{"maxul",&result.uploadLimit}}){
     const auto* field=entry.find(key);if(field&&field->type==core::Node::Type::Integer){*target=field->integer;}
   }
+  const auto validBadCounter = [&](std::string_view name) {
+    const auto* field = entry.find(name);
+    return !field || (field->type == Node::Type::Integer && field->integer >= 0);
+  };
+  const auto* lostTotals = entry.find("BiglyBTC.transferTotalsLost");
+  result.transferTotalsKnown = !lostTotals || (lostTotals->type == Node::Type::Integer && lostTotals->integer == 0);
+  const auto* lost = entry.find("BiglyBTC.badPayloadCountersLost");
+  result.badPayloadCountersKnown = (!lost || (lost->type == Node::Type::Integer && lost->integer == 0)) &&
+      validBadCounter("discarded") && validBadCounter("hashfailbytes") &&
+      (result.hashFailed || validBadCounter("hashfails"));
   result.hasFilePriorities = entry.find("file_priorities_c") || entry.find("file_priorities");
+  // Java restores error details when errorType is present, except for
+  // DiskManager.ET_STOP_DURING_INIT, which restores a plain stop.
+  const auto* errorType = entry.find("errorType");
+  const auto* errorDetails = entry.find("errorDetails");
+  result.restoredError = errorType && errorType->type == Node::Type::Integer &&
+      static_cast<std::uint32_t>(errorType->integer) != 3;
+  if (result.restoredError && errorDetails && errorDetails->type == Node::Type::Bytes && !errorDetails->bytes.empty()) {
+    result.restoredErrorDetails = std::string(errorDetails->bytes);
+  }
   return result;
 }
 

@@ -50,12 +50,18 @@ struct ManagedMainlinePolicy {
   bool operator==(const ManagedMainlinePolicy&) const = default;
 };
 struct ManagedBadPayloadBytes { std::int64_t discarded=0,hashFailed=0; };
+struct SavedPayloadActivity {
+  std::optional<std::int32_t> receivedIdleSeconds;
+  std::optional<std::int32_t> sentIdleSeconds;
+  std::int64_t stoppedWallMillis = 0;
+};
 
 struct ManagedQueueMetadata {
   std::int64_t position = 1, downloaded = 0, uploaded = 0, discarded = 0, hashFailed = 0;
   std::int64_t secondsDownloading = 0, secondsSeeding = 0;
   std::optional<std::int32_t> minimumShareRatio, maximumShareRatio;
   std::int32_t secondsSinceUpload=-1;
+  std::int32_t secondsSinceDownload=-1;
   std::optional<std::string> aggregateScrapeCache;
   std::optional<std::int64_t> legacyScrapeCache;
   std::optional<std::vector<std::array<unsigned char,32>>> trackerOrder;
@@ -65,6 +71,8 @@ struct ManagedQueueMetadata {
   bool savedSelectedComplete=false;
   bool badPayloadCountersLost=false;
   std::optional<std::string> badCounterLossSource{};
+  std::optional<std::string> legacyHashFailsSource{};
+  std::optional<std::string> transferTotalsLossSource{};
 };
 
 // Storage prerequisite only: the future owner must independently hold checking
@@ -124,9 +132,9 @@ public:
   std::expected<MergeRead,storage::Error> prepareMergeRead(const storage::ProfileLease&,std::uint64_t offset,std::uint32_t bytes) const;
   std::expected<MergeVerifier,storage::Error> prepareMergeVerifier(int piece);
   using VerifiedFileRead=std::function<std::expected<std::vector<char>,storage::Error>(std::stop_token)>;
-  // The read returns at most one authenticated piece's intersection with the
-  // original file and requested range. Callers keep the admission current.
-  static constexpr std::uint32_t MaximumVerifiedFileChunk=64*1024;
+  // Small reads stop at a single piece. Bulk reads return the authenticated
+  // prefix of the requested range. Callers keep the admission current.
+  static constexpr std::uint32_t MaximumVerifiedFileChunk=512*1024;
   std::expected<VerifiedFileRead,storage::Error> prepareVerifiedFileRead(
       const storage::ProfileLease&,std::size_t file,std::uint64_t offset,std::uint32_t maximum);
   std::optional<std::int64_t> mergedBytes() const noexcept;
@@ -156,6 +164,8 @@ public:
       const storage::ProfileLease&,const compat::OriginalLayout&,
       const std::filesystem::path& destination) const;
   const ManagedQueueMetadata& queueMetadata() const;
+  void observeOriginalTransferReady(std::int64_t verified, std::int64_t received, std::int64_t sent) noexcept;
+  bool originalTransferPrefixKnown() const noexcept;
   // Captured original mapping for passive same-admission group authority.
   const core::SavedDownload& capturedDownload() const;
   // A backup owner supplies the verified map captured before its SDK cache
@@ -193,7 +203,8 @@ public:
       std::optional<ManagedBadPayloadBytes> badPayloadBytes = {},
       bool badPayloadComplete = true,std::optional<ManagedHistoryCompletionEvent> historyEvent = {},
       bool mapClassified = false,bool retainUnclassifiedOriginal = false,
-      ManagedCheckpointInventory* batch = nullptr, std::optional<std::int64_t> lastActiveTagMillis = {});
+      ManagedCheckpointInventory* batch = nullptr, std::optional<std::int64_t> lastActiveTagMillis = {},
+      std::optional<SavedPayloadActivity> payloadActivity = {});
 private:
   static std::expected<ManagedStorage,storage::Error> prepareImpl(
       const storage::ProfileLease&,const core::TorrentHash&,const NetworkPolicy&,

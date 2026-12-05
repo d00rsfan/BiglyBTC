@@ -51,6 +51,7 @@ struct FileDetails {
   bool canEdit = false;
   // True only while this profile has no retained or uncertain torrent handles.
   bool canCompact = false;
+  bool canPlay = false;
 };
 using FilePresentation = std::shared_ptr<const FileDetails>;
 struct SavedSelectedValues {
@@ -62,6 +63,14 @@ struct SavedSelectedValues {
 };
 struct TrackerScrapeValues {qint32 seeds=-1,peers=-1;qint64 observedWallMillis=0;bool failed=false;};
 struct MainlineEstimateValues {qint32 seeds=0,peers=0;qint64 startedWallMillis=0;};
+struct RestoredTorrentTransfer {
+  qint64 received = 0, sent = 0, discarded = 0, hashFailed = 0;
+  std::optional<qint64> pendingSeedCredit{};
+};
+struct RestoredTorrentBadPayload {
+  qint64 discarded = 0;
+  qint64 hashFailed = 0;
+};
 struct LibraryItem {
   QString key;
   QString hash;
@@ -95,6 +104,10 @@ struct LibraryItem {
   std::optional<core::QueueTorrentState> publicActivity{};
   bool canArchive = false;
   bool canFindSubscriptions = false;
+  std::optional<RestoredTorrentTransfer> restoredTransfer{};
+  std::optional<RestoredTorrentBadPayload> restoredBadPayload{};
+  std::optional<QString> localError{};
+  bool rpcFailedScrape=false;
 };
 struct LibraryPresentation {
   quint64 revision = 0;

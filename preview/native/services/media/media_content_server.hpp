@@ -3,6 +3,7 @@
 
 #include "media_content_routes.hpp"
 #include "media_device_discovery.hpp"
+#include "media_netbios_name.hpp"
 
 #include <QEventLoop>
 #include <QTcpServer>
@@ -19,6 +20,13 @@ public:
     std::chrono::milliseconds requestTimeout{3000};
     std::chrono::milliseconds writeTimeout{15000};
     std::size_t connections = 8;
+    std::chrono::milliseconds sourceTimeout{0};
+    std::uint32_t chunkBytes = 64 * 1024;
+    std::uint16_t clientNamePort = MediaNetbiosName::nameServicePort;
+  };
+  struct TransferActivity {
+    bool sentPayload = false;
+    bool failed = false;
   };
 
   explicit MediaContentServer(std::weak_ptr<engine::PersistentSession>,
@@ -27,12 +35,16 @@ public:
   bool configureDevice(MediaDeviceIdentity);
   bool configureLan(MediaLanEndpoint);
   const std::optional<MediaLanEndpoint>& lanEndpoint() const { return lan_; }
+  std::optional<QString> clientNetworkName(const QHostAddress&) const;
+  std::uint64_t clientNetworkNameRevision();
+  QString clientRendererClass(const QHostAddress&) const;
   std::optional<MediaRendererResource> rendererResource(const MediaContentRoutes::Selection& file) const {
     return routes_.rendererResource(file, port());
   }
   bool allowEventCallback(const QUrl&);
   bool start(std::uint16_t port, Limits limits);
   void poll();
+  TransferActivity takeTransferActivity();
   void stop();
   std::uint16_t port() const { return server_.serverPort(); }
   bool startDiscovery(std::uint16_t port = 0);
@@ -57,17 +69,26 @@ public:
 private:
   class Connection;
   void accept();
+  void rememberRendererClient(const QHostAddress&, const QString& classification);
+
+  struct RendererClient {
+    QString classification;
+    std::chrono::steady_clock::time_point expires;
+  };
 
   QEventLoop loop_;
   MediaContentRoutes routes_;
   QTcpServer server_;
   std::set<Connection*> connections_;
   Limits limits_;
+  TransferActivity transferActivity_;
   std::optional<MediaDeviceIdentity> identity_;
   MediaEventSubscriptions events_;
   QTimer eventTimer_;
   MediaDeviceDiscovery discovery_;
   std::optional<MediaLanEndpoint> lan_;
+  std::optional<MediaNetbiosName> clientNames_;
+  std::map<quint32, RendererClient> rendererClients_;
 };
 
 } // namespace biglybtc::media

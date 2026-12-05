@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <utility>
 #include <vector>
 
 namespace biglybtc::test {
@@ -84,21 +85,29 @@ public:
   static constexpr int PayloadBytes = 131072;
 
   explicit OwnedEngineFixture(bool multifile, bool partialSeed = false, QByteArray media = {},
-      qsizetype sharedPieceBytes = 0, bool privateTorrent = false) : partialSeed_(partialSeed) {
+      qsizetype sharedPieceBytes = 0, bool privateTorrent = false, std::optional<int> delayedPiece = {},
+      std::optional<int> secondDelayedPiece = {}, QString mediaName = QStringLiteral("sample.mkv"))
+      : partialSeed_(partialSeed), delayedPiece_(delayedPiece), secondDelayedPiece_(secondDelayedPiece) {
     const bool customMedia = !media.isEmpty();
-    require(!customMedia || (!multifile && !partialSeed), "Generated media selects the ordinary single-file fixture");
-    const auto singleName = customMedia ? QStringLiteral("sample.mkv") : QStringLiteral("sample.bin");
+    require(!customMedia || !partialSeed, "Generated media selects specific delayed pieces");
+    const auto singleName = customMedia ? std::move(mediaName) : QStringLiteral("sample.bin");
     require(root.isValid(), "Cannot create generated owned fixture");
     profile = root.path() + QStringLiteral("/profile"); payload = root.path() + QStringLiteral("/payload");
     const auto seedPath = root.path() + QStringLiteral("/seed");
     require(QDir().mkpath(profile + QStringLiteral("/active")), "Cannot create generated active directory");
     QByteArray all = customMedia ? std::move(media) : QByteArray(PayloadBytes, '\0');
+    seedPieces_ = static_cast<int>((all.size() + pieceBytes - 1) / pieceBytes);
+    require(!delayedPiece_ || (customMedia && !multifile && *delayedPiece_ >= 0 && *delayedPiece_ < seedPieces_),
+        "Delay one valid piece of the generated media fixture");
+    require(!secondDelayedPiece_ || (delayedPiece_ && *secondDelayedPiece_ >= 0 &&
+        *secondDelayedPiece_ < seedPieces_ && *secondDelayedPiece_ != *delayedPiece_),
+        "Delay a second distinct piece of the generated media fixture");
     if (!customMedia) {
       for (qsizetype i = 0; i < all.size(); ++i) { all[i] = static_cast<char>((i * 31 + 17) % 251); }
     }
     if (multifile) {
       require(sharedPieceBytes >= 0 && sharedPieceBytes < 16384, "Expected bounded shared piece bytes");
-      const auto split = PayloadBytes / 2 - sharedPieceBytes;
+      const auto split = all.size() / 2 - sharedPieceBytes;
       files.push_back({QStringLiteral("bundle/first.bin"), all.first(split)});
       files.push_back({QStringLiteral("bundle/Sub/second.bin"), all.sliced(split)});
     } else { files.push_back({singleName, all}); }
@@ -107,6 +116,8 @@ public:
       // The cancellation/teardown peer lacks the final piece, so those
       // transfers cannot complete before their intended cancellation.
       if (partialSeed && &file == &files.back()) { std::fill(seedBytes.end() - 16384, seedBytes.end(), '\0'); }
+      if (delayedPiece_) { seedBytes[static_cast<qsizetype>(*delayedPiece_) * pieceBytes] ^= 1; }
+      if (secondDelayedPiece_) { seedBytes[static_cast<qsizetype>(*secondDelayedPiece_) * pieceBytes] ^= 1; }
       write(seedPath + '/' + file.relative, seedBytes);
       const auto path = payload + '/' + file.relative;
       write(path, QByteArray(file.expected.size(), '\0'));
@@ -168,12 +179,35 @@ public:
   }
   bool ready() const {
     const auto status = handle_.status();
-    return seed_->listen_port() != 0 && (partialSeed_
+    const int missing = int(partialSeed_) + int(delayedPiece_.has_value()) + int(secondDelayedPiece_.has_value());
+    return seed_->listen_port() != 0 && (missing
         ? status.state != lt::torrent_status::checking_files && status.state != lt::torrent_status::checking_resume_data
-            && status.num_pieces == PayloadBytes / 16384 - 1 && !status.is_seeding
+            && status.num_pieces == seedPieces_ - missing && !status.is_seeding
         : status.is_seeding);
   }
+  void releaseDelayedPiece() {
+    require(delayedPiece_.has_value(), "The media fixture must own a delayed piece");
+    const auto piece = *delayedPiece_;
+    const auto offset = static_cast<qsizetype>(piece) * pieceBytes;
+    const auto bytes = files.front().expected.mid(offset, pieceBytes);
+    handle_.add_piece(lt::piece_index_t{piece}, std::vector<char>(bytes.begin(), bytes.end()));
+    delayedPiece_ = std::exchange(secondDelayedPiece_, {});
+  }
+#ifdef BIGLYBTC_BOUNDED_PEER_INFO_SDK
+  std::optional<lt::peer_flags_t> boundedPeerFlags() const {
+    const auto snapshot = handle_.get_biglybtc_bounded_peer_info(1, 1);
+    if (!snapshot.valid || snapshot.peers.size() != 1) { return std::nullopt; }
+    return snapshot.peers.front().flags;
+  }
+  std::optional<std::size_t> boundedPeerCount(int rows, int visits) const {
+    const auto snapshot = handle_.get_biglybtc_bounded_peer_info(rows, visits);
+    return snapshot.valid ? std::optional{snapshot.peers.size()} : std::nullopt;
+  }
+#endif
   unsigned short port() const { return seed_->listen_port(); }
+  void connectSeedTo(unsigned short receiver) const {
+    handle_.connect_peer(lt::tcp::endpoint(lt::address_v4::loopback(), receiver));
+  }
   std::filesystem::path native() const { return profile.toStdString(); }
   void requestSavedRecheck() const {
     auto state=core::Document::parse(read(stateFile).toStdString());
@@ -246,8 +280,12 @@ public:
     return !backupInfo.isSymLink() && (!backupInfo.exists() || (regular(backup) && valid(read(backup))));
   }
 private:
+  static constexpr qsizetype pieceBytes = 16384;
   std::unique_ptr<lt::session> seed_;
   lt::torrent_handle handle_;
   bool partialSeed_;
+  std::optional<int> delayedPiece_;
+  std::optional<int> secondDelayedPiece_;
+  int seedPieces_ = 0;
 };
 } // namespace biglybtc::test

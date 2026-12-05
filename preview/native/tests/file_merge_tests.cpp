@@ -19,9 +19,17 @@ core::Document parse(const QByteArray& raw){auto doc=core::Document::parse(raw.t
 std::string b(std::string_view v){return std::to_string(v.size())+":"+std::string(v);}
 struct Fixture {
  QTemporaryDir root;QString profile;std::vector<core::TorrentHash> hashes;std::vector<QString> states,paths;QByteArray content;std::vector<int> counts;std::optional<storage::ProfileLease> lease;bool v2Hybrid=false;
- Fixture(engine::CreateFormat format,bool mismatch=false,bool completeSource=false,bool skew=false,bool selectedV2=false):profile(root.path()+"/profile"),content(8*32768+37,'\0'){
+ Fixture(engine::CreateFormat format,bool mismatch=false,bool completeSource=false,bool skew=false,bool selectedV2=false,
+     bool fragmentedBoundary=false):profile(root.path()+"/profile"),content(8*32768+37,'\0'){
   v2Hybrid=selectedV2;test::require(root.isValid()&&QDir().mkpath(profile+"/active"),"Own merge profile");for(qsizetype n=0;n<content.size();++n){content[n]=char((n*31+n/32768*17+7)%251);}std::string rows;
   for(int owner=0;owner<2;++owner){const auto save=root.path()+QStringLiteral("/payload%1").arg(owner),path=save+(skew?"/bundle/b-shared.bin":"/sample.bin"),metadata=root.path()+QStringLiteral("/source%1.torrent").arg(owner);auto all=content;if(mismatch&&owner==0){for(auto& ch:all){ch^=0x55;}}test::write(path,all);const int prefixBytes=owner?33003:17001;if(skew){test::write(save+"/bundle/a-prefix.bin",QByteArray(prefixBytes,owner?'Q':'P'));}
+   if(fragmentedBoundary){
+     for(int fragment=0;fragment<70;++fragment){
+       const auto suffix=QString::number(fragment)+QStringLiteral(".bin");
+       test::write(save+"/bundle/a-tiny-"+suffix,"p");
+       test::write(save+"/bundle/c-tiny-"+suffix,"q");
+     }
+   }
    engine::CreateOptions options;options.source=(skew?save+"/bundle":path).toStdString();options.output=metadata.toStdString();options.format=format;options.sourceTag=owner?"merge-target":"merge-source";options.pieceSize=32768;options.privateTorrent=true;
    const auto created=engine::createTorrent(options);test::require(bool(created),created?"":created.error().message.c_str());auto doc=parse(test::read(metadata));if(selectedV2){test::require(bool(doc.replaceValue("azureus_private_properties","d14:hybrid_hash_v2i1ee")),"Original hybrid-v2 selector");}libtorrent::error_code ec;libtorrent::torrent_info ti(metadata.toStdString(),ec);test::require(!ec,"Generated metadata parses");auto identity=storage::originalTorrentIdentityFromLibtorrent(doc,ti);test::require(bool(identity),"Original merge identity");hashes.push_back(identity->originalKey);counts.push_back(ti.num_pieces());
    auto layout=compat::originalLayout(doc);test::require(bool(layout),"Merge fixture geometry");std::string stores="l";for(const auto& file:layout->files){(void)file;stores+="1:L";}stores+='e';
@@ -51,6 +59,28 @@ private slots:
  void disabledAndPause(){Fixture f{engine::CreateFormat::V1};auto service=owner(f,false);const auto checked=[&]{if(!service->poll()){return false;}auto rows=service->managedDownloads();return rows.size()==2&&std::ranges::all_of(rows,[](const auto& r){return r.checked;});};QTRY_VERIFY_WITH_TIMEOUT(checked(),10000);QCOMPARE(service->fileMergeStatus().submittedBytes,std::int64_t{0});QVERIFY(service->pauseManaged(f.hashes[1],true));core::FileMergeSettings settings;settings.minPieces=1;QVERIFY(service->configureFileMerge(settings));for(int n=0;n<5;++n){QVERIFY(service->poll());QTest::qWait(30);}QCOMPARE(service->fileMergeStatus().submittedBytes,std::int64_t{0});QVERIFY(service->pauseManaged(f.hashes[1],false));QTRY_VERIFY2_WITH_TIMEOUT(complete(*service),diagnostic(*service).c_str(),15000);QVERIFY(service->close(std::chrono::steady_clock::now()+10s).sessionJoined);}
  void stopRetiresPendingReuse(){Fixture f{engine::CreateFormat::V1};auto service=owner(f);const auto pending=[&]{if(!service->poll()){return false;}return service->fileMergeStatus().pending>0;};QTRY_VERIFY_WITH_TIMEOUT(pending(),10000);QVERIFY(service->stopManaged(f.hashes[1]));core::FileMergeSettings settings;settings.enabled=false;QVERIFY(service->configureFileMerge(settings));const auto retired=[&]{if(!service->poll()){return false;}for(const auto& r:service->managedDownloads()){if(r.hash==f.hashes[1]){return !r.retained&&r.phase==engine::ManagedPhase::Stopped&&!r.failure;}}return false;};QTRY_VERIFY_WITH_TIMEOUT(retired(),10000);QVERIFY(service->forgetManaged(f.hashes[1]));const auto payload=test::read(f.paths[1]);for(int n=0;n<5;++n){QVERIFY(service->poll());QTest::qWait(20);}QCOMPARE(test::read(f.paths[1]),payload);QVERIFY(service->startManagedRecheck(*f.lease,f.hashes[1]));const auto checked=[&]{if(!service->poll()){return false;}for(const auto& r:service->managedDownloads()){if(r.hash==f.hashes[1]){return r.recheck&&r.recheck->phase==engine::ManagedRecheckPhase::Finished;}}return false;};QTRY_VERIFY_WITH_TIMEOUT(checked(),10000);QCOMPARE(test::read(f.paths[1]),payload);QVERIFY(service->close(std::chrono::steady_clock::now()+10s).sessionJoined);}
  void readScopesAndVerifier(){Fixture f{engine::CreateFormat::V1};auto storage=engine::detail::ManagedStorage::prepare(*f.lease,f.hashes[0],{});QVERIFY2(storage,storage?"":storage.error().message.c_str());auto read=storage->prepareMergeRead(*f.lease,0,32768);QVERIFY2(read,read?"":read.error().message.c_str());auto verify=storage->prepareMergeVerifier(0);QVERIFY(verify);auto data=(*read)({});QVERIFY(data);QVERIFY((*verify)(*data));(*data)[0]^=1;QVERIFY(!(*verify)(*data));std::stop_source cancelled;cancelled.request_stop();QVERIFY(!(*read)(cancelled.get_token()));QVERIFY(QFile::rename(f.paths[0],f.paths[0]+".replaced"));test::write(f.paths[0],f.content);QVERIFY(!(*read)({}));}
+ void verifiedFileWithFragmentedBoundaries(){
+  Fixture f{engine::CreateFormat::V1,false,true,true,false,true};
+  auto source=engine::detail::ManagedStorage::prepare(*f.lease,f.hashes[0],{});
+  QVERIFY2(source,source?"":source.error().message.c_str());
+  const auto& files=source->capturedFileLayout().files;
+  const auto found=std::ranges::find(files,std::string("b-shared.bin"),&compat::OriginalFile::path);
+  QVERIFY(found!=files.end());
+  const auto index=static_cast<std::size_t>(found-files.begin());
+  const auto chunk=engine::detail::ManagedStorage::MaximumVerifiedFileChunk;
+  QByteArray delivered;
+  while(delivered.size()<f.content.size()){
+    auto read=source->prepareVerifiedFileRead(*f.lease,index,static_cast<std::uint64_t>(delivered.size()),chunk);
+    QVERIFY2(read,read?"":read.error().message.c_str());
+    auto bytes=(*read)({});
+    QVERIFY(bytes&&!bytes->empty());
+    if(delivered.isEmpty()){
+      QCOMPARE(bytes->size(),static_cast<std::size_t>(32768-found->offset%32768));
+    }
+    delivered.append(bytes->data(),static_cast<qsizetype>(bytes->size()));
+  }
+  QCOMPARE(delivered,f.content);
+ }
  void verifiedFileChunk_data(){actualLocalReuse_data();}
  void verifiedFileChunk(){
   QFETCH(int,format);QFETCH(bool,selectedV2);
@@ -80,7 +110,10 @@ private slots:
   auto tailBytes=(*tail)({});QVERIFY(tailBytes&&matches(*tailBytes,total-7,7));
   auto end=read(total,64);QVERIFY(end);
   auto eof=(*end)({});QVERIFY(eof&&eof->empty());
-  QVERIFY(!read(total+1,64));QVERIFY(!read(0,0));QVERIFY(!read(0,65537));
+  QVERIFY(!read(total+1,64));QVERIFY(!read(0,0));
+  QVERIFY(!read(0,engine::detail::ManagedStorage::MaximumVerifiedFileChunk+1));
+  auto bulk=read(0,65537);QVERIFY(bulk);
+  auto bulkBytes=(*bulk)({});QVERIFY(bulkBytes&&matches(*bulkBytes,0,65537));
   QVERIFY(!source->prepareVerifiedFileRead(*f.lease,files.size(),0,64));
   std::stop_source stopped;stopped.request_stop();
   auto cancelled=(*next)(stopped.get_token());

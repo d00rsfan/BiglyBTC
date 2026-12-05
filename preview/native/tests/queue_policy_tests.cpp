@@ -468,6 +468,20 @@ int main(){try{
     const auto f=source.facts(2000);CHECK(f.swarm&&f.swarm->seeds==4&&f.swarm->peers==7);
     e.protocol=1;e.sequence=4;e.request=3;e.seeds=999;e.observedNanos=1300000000;CHECK(source.observe(e));CHECK(source.facts(2000).swarm->seeds==4);
   });
+  run("timed zero-peer seeding requires rank scrape success before marking it inactive", [] {
+    auto policy = read();
+    policy.rankMode = QueueRankMode::Timed;
+    policy.autoStartZeroPeers = true;
+    auto facts = seed();
+    facts.state = QueueTorrentState::Seeding;
+    facts.externallyNotFirstPriority = true;
+    facts.swarm = QueueSwarm{0, 0, false, true};
+    CHECK(decide(policy, facts, context(1000)).activity.seeding);
+    facts.swarm->seeds = 3;
+    CHECK(decide(policy, facts, context(1000)).activity.seeding);
+    facts.swarm->valid = true;
+    CHECK(!decide(policy, facts, context(1000)).activity.seeding);
+  });
   run("original aggregate cache and startup-success remain distinct from actual network success",[]{
     QueueOwnerObservations source(1);CHECK(source.trackerOrder({}));CHECK(source.restoreAggregate("1,2,3"));
     QueueObservation e;e.sequence=1;e.observedNanos=1000000000;e.observedWallMillis=200000;e.kind=QueueObservationKind::StartedSeed;CHECK(source.observe(e));

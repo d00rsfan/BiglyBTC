@@ -3,9 +3,12 @@
 
 #include <QAbstractEventDispatcher>
 #include <QCryptographicHash>
+#include <QDeadlineTimer>
+#include <QFile>
 #include <QJsonDocument>
 #include <QNetworkProxy>
 #include <QPointer>
+#include <QResource>
 #include <QTcpSocket>
 #include <QThread>
 #include <QTimer>
@@ -14,6 +17,13 @@
 #include <boost/beast/http.hpp>
 #include <algorithm>
 #include <sstream>
+
+static void initialiseXmwebuiAssets() {
+  [[maybe_unused]] static const bool initialised = [] {
+    Q_INIT_RESOURCE(xmwebui_assets);
+    return true;
+  }();
+}
 
 namespace biglybtc::plugins::rpc {
 namespace {
@@ -57,6 +67,20 @@ bool exactLocalAuthority(const Request& request, quint16 port) {
   return asText == "127.0.0.1" || asText == "localhost" || asText == "127.0.0.1" + suffix || asText == "localhost" + suffix;
 }
 
+bool localRpcRequestOrigin(const Request& request, quint16 port) {
+  if (request.count(http::field::origin) > 1 || request.count("Sec-Fetch-Site") > 1) { return false; }
+  if (request.count("Sec-Fetch-Site")) {
+    const auto site = request["Sec-Fetch-Site"];
+    if (site != "same-origin" && site != "none") { return false; }
+  }
+  if (!request.count(http::field::origin)) { return true; }
+  const auto host = request[http::field::host];
+  const auto hostname = host.substr(0, host.find(':'));
+  auto origin = std::string("http://") + std::string(hostname.data(), hostname.size());
+  if (port != 80) { origin += ':' + std::to_string(port); }
+  return boost::beast::iequals(request[http::field::origin], origin);
+}
+
 Headers sessionHeaders(const Request& request) {
   Headers headers;
   if (request.count(sessionHeader)) {
@@ -70,9 +94,65 @@ Headers sessionHeaders(const Request& request) {
 struct Reply {
   http::status code;
   QByteArray data{};
-  bool json = false;
+  const char* contentType = "text/plain; charset=UTF-8";
   bool session = false;
+  const char* allow = nullptr;
+  const char* location = nullptr;
+  std::optional<quint64> headLength{};
+  bool webAsset = false;
+  bool attachment = false;
+  ReplyCommit commit{};
 };
+
+Reply routeWeb(const Request& request, std::string_view path) {
+  using Result = http::status;
+  constexpr std::string_view root = "/transmission/web/";
+  const bool redirect = path == "/" || path == "/transmission" || path == "/transmission/" ||
+      path == "/transmission/web";
+  if (!redirect && !path.starts_with(root)) { return {Result::not_found}; }
+  const bool head = request.method() == http::verb::head;
+  if (!head && request.method() != http::verb::get) {
+    return {.code = Result::method_not_allowed, .allow = "GET, HEAD"};
+  }
+  if (!request.body().empty() || request.chunked() || request.count(http::field::expect) != 0) {
+    return {Result::bad_request};
+  }
+  if (redirect) { return {.code = Result::found, .location = "/transmission/web/"}; }
+  auto name = path.substr(root.size());
+  if (name.empty()) { name = "index.html"; }
+  if (name.size() > 256 || !std::ranges::all_of(name, [](char c) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+          c == '/' || c == '-' || c == '_' || c == '.';
+    })) { return {Result::not_found}; }
+  const auto asset = QString::fromLatin1(name.data(), static_cast<qsizetype>(name.size()));
+  const auto segments = asset.split(u'/');
+  if (std::ranges::any_of(segments, [](const auto& segment) {
+      return segment.isEmpty() || segment == u"." || segment == u"..";
+    })) { return {Result::not_found}; }
+  const char* type = nullptr;
+  const bool attachment = name == "javascript/easyxdm-2.4.18.4.swf";
+  if (name.ends_with(".html")) { type = "text/html; charset=UTF-8"; }
+  else if (name.ends_with(".css")) { type = "text/css; charset=UTF-8"; }
+  else if (name.ends_with(".js")) { type = "text/javascript; charset=UTF-8"; }
+  else if (name.ends_with(".png")) { type = "image/png"; }
+  else if (name.ends_with(".ico")) { type = "image/x-icon"; }
+  else if (name.ends_with(".gif")) { type = "image/gif"; }
+  else if (name == "WEB_SOURCE_PROVENANCE.json") { type = "application/json; charset=UTF-8"; }
+  else if (name == "LICENSE" || name == "BiglyBT.README") { type = "text/plain; charset=UTF-8"; }
+  else if (attachment) { type = "application/octet-stream"; }
+  if (!type) { return {Result::not_found}; }
+  QFile resource(QStringLiteral(":/biglybtc/xmwebui/") + asset);
+  if (!resource.open(QIODevice::ReadOnly)) { return {Result::not_found}; }
+  const auto size = resource.size();
+  if (size < 0 || size >= maxReply) { return {Result::internal_server_error}; }
+  if (head) {
+    return {.code = Result::ok, .contentType = type, .headLength = static_cast<quint64>(size), .webAsset = true,
+        .attachment = attachment};
+  }
+  auto data = resource.read(size);
+  if (data.size() != size) { return {Result::internal_server_error}; }
+  return {.code = Result::ok, .data = std::move(data), .contentType = type, .webAsset = true, .attachment = attachment};
+}
 
 Reply routeRpc(const Request& request, quint16 port, QByteArrayView session, const HttpCredentials& credentials,
     const Dispatcher& dispatcher) {
@@ -83,8 +163,13 @@ Reply routeRpc(const Request& request, quint16 port, QByteArrayView session, con
   }
   if (!authorized(request, credentials)) { return {Result::unauthorized}; }
   const auto target = request.target();
-  if (target != "/transmission/rpc" && target != "/rpc") { return {Result::not_found}; }
+  // The original remote.js uses ./transmission/rpc relative to the web page.
+  if (target != "/transmission/rpc" && target != "/transmission/web/transmission/rpc" && target != "/rpc") {
+    const auto path = std::string_view(target.data(), target.size());
+    return routeWeb(request, path.substr(0, path.find('?')));
+  }
   if (request.method() != http::verb::post) { return {Result::method_not_allowed}; }
+  if (!localRpcRequestOrigin(request, port)) { return {Result::forbidden}; }
   if (request.chunked() || request.count(http::field::content_encoding) != 0 || request.count(http::field::expect) != 0) {
     return {Result::unsupported_media_type};
   }
@@ -94,24 +179,26 @@ Reply routeRpc(const Request& request, quint16 port, QByteArrayView session, con
   const auto valid = sessionValid(path, headers, true, expected);
   if (!valid) { return {Result::bad_request}; }
   if (!*valid) {
-    return {Result::conflict, "You_didn_t_set_the_X-Transmission-Session-Id", false, true};
+    return {.code = Result::conflict, .data = "You_didn_t_set_the_X-Transmission-Session-Id", .session = true};
   }
   if (request.body().empty()) {
     const auto validHeader = sessionValid(path, headers, false, expected);
-    if (!validHeader || !*validHeader) { return {Result::conflict, {}, false, true}; }
+    if (!validHeader || !*validHeader) { return {.code = Result::conflict, .session = true}; }
   }
   const auto decoded = QJsonDocument::fromJson(QByteArrayView(request.body()).toByteArray());
   try {
-    const auto result = process(decoded.isObject() ? std::optional{decoded.object()} : std::nullopt, dispatcher);
+    ReplyCommit commit;
+    const auto result = process(decoded.isObject() ? std::optional{decoded.object()} : std::nullopt, dispatcher, maxReply - 1, &commit);
     if (!result) {
       const auto status = result.error() == OuterError::Permission ? Result::forbidden :
           result.error() == OuterError::MissingDispatcher ? Result::service_unavailable : Result::bad_request;
-      return {status, {}, false, true};
+      return {.code = status, .session = true};
     }
     auto json = QJsonDocument(*result).toJson(QJsonDocument::Compact);
     if (json.size() >= maxReply) { return {Result::internal_server_error}; }
     json += '\n';
-    return {Result::ok, std::move(json), true, true};
+    return {.code = Result::ok, .data = std::move(json), .contentType = "application/json; charset=UTF-8", .session = true,
+        .commit = std::move(commit)};
   } catch (...) {
     return {Result::internal_server_error};
   }
@@ -166,14 +253,17 @@ public:
     parser_.body_limit(maxBody);
     parser_.eager(true);
     deadline_.setSingleShot(true);
-    connect(&deadline_, &QTimer::timeout, this, [this] { socket_->abort(); deleteLater(); });
+    connect(&deadline_, &QTimer::timeout, this, [this] { replyCommit_ = {}; socket_->abort(); deleteLater(); });
     connect(socket_, &QTcpSocket::disconnected, this, &QObject::deleteLater);
+    connect(socket_, &QTcpSocket::errorOccurred, this, [this] { replyCommit_ = {}; });
+    connect(socket_, &QTcpSocket::bytesWritten, this, [this] { finishWrittenReply(); }, Qt::QueuedConnection);
     connect(socket_, &QTcpSocket::readyRead, this, [this] { receive(); });
     deadline_.start(3s);
   }
 
   void receive() {
     if (responded_) { return; }
+    if (dispatchPending_) { answer({http::status::bad_request}); return; }
     buffer_ += socket_->readAll();
     if (received_ + static_cast<std::size_t>(buffer_.size()) > maxHeader + maxBody) {
       answer({http::status::payload_too_large});
@@ -189,15 +279,29 @@ public:
     }
     if (parser_.is_done()) {
       if (!buffer_.isEmpty()) { answer({http::status::bad_request}); return; }
-      QPointer<Connection> guard(this);
-      const auto dispatch = server_.dispatch_;
-      const auto reply = routeRpc(parser_.get(), server_.port(), server_.session_, server_.credentials_, dispatch);
-      if (guard) { answer(reply); }
+      dispatchPending_ = true;
+      QMetaObject::invokeMethod(this, [this] {
+        if (responded_) { return; }
+        QPointer<Connection> guard(this);
+        const auto dispatch = server_.dispatch_;
+        auto reply = routeRpc(parser_.get(), server_.port(), server_.session_, server_.credentials_, dispatch);
+        if (guard && !responded_) { answer(std::move(reply)); }
+      }, Qt::QueuedConnection);
     }
   }
 
 private:
-  void answer(const Reply& outcome) {
+  void finishWrittenReply() {
+    if (!writeAccepted_ || socket_->state() != QAbstractSocket::ConnectedState || socket_->bytesToWrite() != 0) { return; }
+    writeAccepted_ = false;
+    if (expiry_.hasExpired()) { replyCommit_ = {}; socket_->abort(); return; }
+    deadline_.stop();
+    QPointer<Connection> guard(this);
+    if (auto commit = std::move(replyCommit_)) { commit(); }
+    if (guard) { socket_->disconnectFromHost(); }
+  }
+
+  void answer(Reply outcome) {
     responded_ = true;
     http::response<http::string_body> response(outcome.code, 11);
     response.keep_alive(false);
@@ -208,23 +312,42 @@ private:
           "; path=/; HttpOnly; SameSite=Strict");
     }
     if (outcome.code == http::status::unauthorized) { response.set(http::field::www_authenticate, "Basic realm=\"BiglyBTC\""); }
-    if (outcome.code == http::status::method_not_allowed) { response.set(http::field::allow, "POST"); }
-    response.set(http::field::content_type, outcome.json ? "application/json; charset=UTF-8" : "text/plain; charset=UTF-8");
+    if (outcome.code == http::status::method_not_allowed) {
+      response.set(http::field::allow, outcome.allow ? outcome.allow : "POST");
+    }
+    if (outcome.location) { response.set(http::field::location, outcome.location); }
+    if (outcome.attachment) { response.set(http::field::content_disposition, "attachment"); }
+    if (outcome.webAsset) {
+      response.set("X-Content-Type-Options", "nosniff");
+      // The hashes allow the stock search submit handler and the row button's no-op URL.
+      response.set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-hashes' "
+          "'sha256-8tk8qrWKT/YeSfo4RTZXBffm1oR0QJilOKr4FGQVQ9s=' "
+          "'sha256-97l24HYIWEdSIQ8PoMHzpxiGCZuyBDXtN19RPKFsOgk='; "
+          "img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
+    }
+    response.set(http::field::content_type, outcome.contentType);
     response.body() = outcome.data.toStdString();
     response.prepare_payload();
+    if (outcome.headLength) { response.content_length(*outcome.headLength); }
     std::ostringstream wire;
     wire << response;
     const auto data = std::move(wire).str();
     if (socket_->write(data.data(), static_cast<qint64>(data.size())) != static_cast<qint64>(data.size())) {
       socket_->abort();
     } else {
-      socket_->disconnectFromHost();
+      replyCommit_ = std::move(outcome.commit);
+      writeAccepted_ = true;
+      finishWrittenReply();
     }
   }
 
   LocalRpcHttpServer& server_;
   QTcpSocket* socket_;
   QTimer deadline_;
+  QDeadlineTimer expiry_{3000, Qt::PreciseTimer};
+  ReplyCommit replyCommit_;
+  bool writeAccepted_ = false;
+  bool dispatchPending_ = false;
   http::request_parser<http::string_body> parser_;
   QByteArray buffer_;
   std::size_t received_ = 0;
@@ -244,6 +367,7 @@ bool LocalRpcHttpServer::start(quint16 port, HttpCredentials credentials, Dispat
       !credentials.valid() || !dispatch || !listener_.listen(QHostAddress::LocalHost, port)) {
     return false;
   }
+  initialiseXmwebuiAssets();
   credentials_ = std::move(credentials);
   dispatch_ = std::move(dispatch);
   session_ = QUuid::createUuid().toString(QUuid::WithoutBraces).toLatin1();

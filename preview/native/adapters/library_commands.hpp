@@ -6,6 +6,7 @@
 #include "profile.hpp"
 
 #include <optional>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -41,6 +42,19 @@ struct LibraryCommandResult {
 std::expected<LibraryCommandResult, Error> applyLibraryCommand(const ProfileLease&,
     const core::TorrentHash&, core::DownloadAction,
     std::span<const LibraryCompletionPool> completionPools = {});
+
+struct LibraryQueueMove {
+  std::vector<LibraryPositionChange> order;
+  bool changed;
+};
+using QueuePositionSourceCheck = std::function<std::expected<void,Error>(
+    const core::Document&, const core::LibrarySnapshot&)>;
+// Apply one saved queue batch in caller order through the same resilient save.
+// The returned complete order groups incomplete then complete rows. A live
+// owner can certify its observations against this exact pre-edit inventory.
+std::expected<LibraryQueueMove, Error> moveLibraryQueue(const ProfileLease&,
+    std::span<const core::TorrentHash>, core::DownloadAction, std::span<const LibraryCompletionPool>,
+    bool* saveAttempted = nullptr, const QueuePositionSourceCheck& sourceCheck = {});
 
 // Automatic completion transition: clear only original force fields, retaining
 // saved startup, pause ownership, position and every unknown value.

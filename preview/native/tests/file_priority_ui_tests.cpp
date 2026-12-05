@@ -227,6 +227,37 @@ private slots:
     table.selectionModel()->select(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
     QTRY_VERIFY(doomed.isNull());
   }
+  void rendererMenuMayLoseItsWindowWhenAnActionIsDisabled() {
+    auto owner = std::make_unique<ui::LibraryWindow>();
+    const QPointer<ui::LibraryWindow> window(owner.get());
+    window->beginColumnLayoutSession(1);
+    prepare(*window);
+    QVERIFY(selectFiles(*window, {7}));
+    window->setLocalMedia(1, 43219, 1900, {});
+    const auto renderer = QUuid::createUuid();
+    window->setMediaRenderers(1, false, {{renderer, QStringLiteral("Owned renderer")}});
+    bool observed = false;
+    QTimer::singleShot(0, window, [&] {
+      const QPointer<QMenu> popup(window->findChild<QMenu*>(QStringLiteral("files-priority-context")));
+      if (!popup) { return; }
+      auto* submenu = popup->findChild<QMenu*>(QStringLiteral("files-media-renderers"));
+      if (submenu && submenu->actions().size() == 1) {
+        const QPointer<QAction> item(submenu->actions().front());
+        connect(item, &QAction::changed, window, [&, item] {
+          if (item && !item->isEnabled()) {
+            observed = true;
+            owner.reset();
+          }
+        });
+        window->setMediaRenderers(1, false, {});
+      }
+      if (popup) { popup->close(); }
+    });
+    auto& table = window->filesTable();
+    const auto point = table.visualRect(table.currentIndex()).center();
+    QVERIFY(QMetaObject::invokeMethod(&table, "customContextMenuRequested", Qt::DirectConnection, Q_ARG(QPoint, point)));
+    QVERIFY(observed && !window);
+  }
   void fileDispatchBlocksNestedCommandsAndAllowsDeletion() {
     auto owner = std::make_unique<ui::LibraryWindow>();
     QPointer<ui::LibraryWindow> window = owner.get();

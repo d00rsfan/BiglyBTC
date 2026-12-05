@@ -47,6 +47,7 @@ class PackagingContract(unittest.TestCase):
             'set(BIGLYBTC_QT_RUNTIME_VERSION "6.12.0" CACHE STRING "Nominal fixture version; no Qt linked")\n'
             'add_executable(BiglyBTC main.cpp)\n'
             'add_executable(BiglyBTC-headless main.cpp)\n'
+            'add_library(biglybtc_embedded_media_player INTERFACE)\n'
             'if(UNKNOWN_RUNTIME)\n'
             '  add_library(biglybtc-unowned SHARED unowned.cpp)\n'
             '  set_target_properties(biglybtc-unowned PROPERTIES SOVERSION 1)\n'
@@ -95,6 +96,8 @@ class PackagingContract(unittest.TestCase):
         self.assertIn("libc6", self.audit["control"]["Depends"])
         self.assertIn("libstdc++6", self.audit["control"]["Depends"])
         self.assertIn("6.12.0", self.audit["control"]["Depends"])
+        self.assertIn("libmpv2 (>= 0.41.0)", self.audit["control"]["Depends"])
+        self.assertNotIn("libmpv", run("dpkg-deb", "--contents", str(self.package)).stdout)
         self.assertNotRegex(self.audit["control"]["Depends"], r"(?:^|,\s*)python3\b")
         REPORT["package"] = self.audit
         REPORT["checks"].append("five payload files, one desktop entry, automatic libc/C++ dependencies, explicit Qt minimum")

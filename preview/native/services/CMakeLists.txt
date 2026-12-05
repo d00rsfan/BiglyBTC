@@ -86,13 +86,13 @@ target_sources(biglybtc_torrent_http_body PRIVATE
   media/media_content_routes.cpp media/media_content_server.cpp media/media_original_type.cpp
   media/media_content_directory.cpp media/media_directory_control.cpp media/media_device_description.cpp
   media/media_event_subscriptions.cpp media/media_device_discovery.cpp media/media_renderer_transport.cpp
-  media/media_lan_endpoint.cpp media/media_renderer_discovery.cpp)
+  media/media_renderer_discovery.cpp)
 target_link_libraries(biglybtc_torrent_http_body
   PUBLIC biglybtc_media_ranges biglybtc_local_engine LibtorrentRasterbar::torrent-rasterbar Qt6::Network
-  PRIVATE OpenSSL::Crypto)
+  PRIVATE biglybtc_media_netbios OpenSSL::Crypto)
 target_compile_options(biglybtc_torrent_http_body PRIVATE ${BIGLYBTC_WARNINGS})
 
-add_library(biglybtc_media_netbios STATIC media/media_netbios_name.cpp)
+add_library(biglybtc_media_netbios STATIC media/media_netbios_name.cpp media/media_lan_endpoint.cpp)
 target_include_directories(biglybtc_media_netbios PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/media")
 target_link_libraries(biglybtc_media_netbios PUBLIC Qt6::Network)
 target_compile_features(biglybtc_media_netbios PUBLIC cxx_std_23)
@@ -110,8 +110,24 @@ target_link_libraries(biglybtc_transcode_progress PUBLIC Qt6::Core)
 target_compile_features(biglybtc_transcode_progress PUBLIC cxx_std_23)
 target_compile_options(biglybtc_transcode_progress PRIVATE ${BIGLYBTC_WARNINGS})
 
-add_library(biglybtc_transcode_process STATIC media/ffmpeg_process.cpp)
-target_link_libraries(biglybtc_transcode_process PUBLIC biglybtc_transcode_progress biglybtc_transcode_profiles)
+add_library(biglybtc_media_program STATIC media/media_program.cpp)
+target_include_directories(biglybtc_media_program PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/media")
+target_link_libraries(biglybtc_media_program PUBLIC Qt6::Core)
+target_compile_options(biglybtc_media_program PRIVATE ${BIGLYBTC_WARNINGS})
+
+add_library(biglybtc_transcode_process STATIC media/ffmpeg_process.cpp media/generic_renderer_profiles.cpp)
+# Shipped vuzexcode profiles at 01274dedf9cdb479d05b302b85d26d994547e3db.
+qt_add_resources(biglybtc_transcode_process renderer_profiles
+  PREFIX "/biglybtc/transcode"
+  BASE "${CMAKE_CURRENT_SOURCE_DIR}/media/profiles"
+  FILES media/profiles/Generic_h264_480p.properties media/profiles/Generic_h264_720p.properties
+    media/profiles/Generic_h264_1080p.properties media/profiles/Boxee_h264_720p.properties
+    media/profiles/LG_DMP_h264_720p.properties media/profiles/Sony_InternetTV_h264_720p.properties
+    media/profiles/Generic_mpg_720p.properties media/profiles/Generic_mpg_1080p.properties
+    media/profiles/Sony_BluRay_Player.properties media/profiles/Sony_Bravia.properties
+    media/profiles/PS3_HD.properties media/profiles/XBox_HD.properties
+    media/profiles/PS3_SD.properties media/profiles/XBox_SD.properties)
+target_link_libraries(biglybtc_transcode_process PUBLIC biglybtc_transcode_progress biglybtc_transcode_profiles biglybtc_media_program)
 target_compile_options(biglybtc_transcode_process PRIVATE ${BIGLYBTC_WARNINGS})
 if(WIN32)
   target_link_libraries(biglybtc_transcode_process PRIVATE advapi32)
@@ -122,6 +138,10 @@ target_link_libraries(biglybtc_torrent_transcode
   PUBLIC biglybtc_transcode_process biglybtc_local_engine LibtorrentRasterbar::torrent-rasterbar)
 target_compile_options(biglybtc_torrent_transcode PRIVATE ${BIGLYBTC_WARNINGS})
 target_link_libraries(biglybtc_torrent_http_body PRIVATE biglybtc_torrent_transcode)
+
+add_library(biglybtc_torrent_media_info STATIC media/torrent_media_info.cpp)
+target_link_libraries(biglybtc_torrent_media_info PUBLIC biglybtc_media_program biglybtc_torrent_http_body)
+target_compile_options(biglybtc_torrent_media_info PRIVATE ${BIGLYBTC_WARNINGS})
 # One original Bloom implementation, with separate chat/search input quotas.
 add_library(biglybtc_original_bloom STATIC msgsync/bloom.cpp)
 target_include_directories(biglybtc_original_bloom PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/msgsync")

@@ -142,6 +142,10 @@ set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 # Ubuntu 26.04 provides the package dependency baseline.
 # Qt platform plugins are loaded dynamically and cannot be found by shlibdeps.
 set(CPACK_DEBIAN_PACKAGE_DEPENDS "libssl3t64 (>= 3.0.0), ca-certificates")
+if(TARGET biglybtc_embedded_media_player)
+  # The desktop loads libmpv only when playback starts, so shlibdeps cannot see it.
+  string(APPEND CPACK_DEBIAN_PACKAGE_DEPENDS ", libmpv2 (>= 0.41.0)")
+endif()
 if(NOT BIGLYBTC_BUNDLE_QT)
   string(APPEND CPACK_DEBIAN_PACKAGE_DEPENDS
     ", libqt6core6t64 (>= ${BIGLYBTC_QT_RUNTIME_VERSION}), libqt6gui6 (>= ${BIGLYBTC_QT_RUNTIME_VERSION}), libqt6widgets6 (>= ${BIGLYBTC_QT_RUNTIME_VERSION}), qt6-qpa-plugins (>= ${BIGLYBTC_QT_RUNTIME_VERSION})")

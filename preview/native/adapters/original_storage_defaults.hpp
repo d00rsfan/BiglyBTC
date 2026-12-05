@@ -45,6 +45,15 @@ struct OriginalFilePolicies {
 std::expected<OriginalFilePolicies,Error> readOriginalFilePolicies(
     const core::Node& saved,std::span<const OriginalStorageKind> requested);
 
+// Mirrors Java completion before it has a DiskManager. A missing DND summary
+// is reconstructed from restored skip flags and saved per-file counters.
+std::optional<bool> restoredOriginalCompletion(const compat::OriginalLayout&,
+    std::span<const compat::FilePolicy>,const core::Node& attributes,std::optional<std::int64_t> savedCompleted) noexcept;
+
+// Read the requested Java storage policy without inspecting payload controls.
+std::expected<ResolvedOriginalStorageTypes, Error> readRequestedOriginalStorageTypes(
+    const ProfileLease&, const compat::OriginalLayout&, const core::Node& attributes);
+
 // Explicit types bypass global defaults. Missing/empty types use the held
 // biglybt.config and source defaults. Fixed control leaves identify physical
 // C/R data independently of the desired policy; they are never treated as L.

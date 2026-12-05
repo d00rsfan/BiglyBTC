@@ -5434,14 +5434,23 @@ endif()
 if(TARGET biglybtc_desktop_host)
   add_executable(biglybtc-local-rpc-host-tests local_rpc_host_tests.cpp)
   set_target_properties(biglybtc-local-rpc-host-tests PROPERTIES AUTOMOC ON)
-  target_link_libraries(biglybtc-local-rpc-host-tests PRIVATE biglybtc_desktop_host LibtorrentRasterbar::torrent-rasterbar Qt6::Test Qt6::Network)
+  target_link_libraries(biglybtc-local-rpc-host-tests PRIVATE biglybtc_desktop_host biglybtc_rpc_http
+    LibtorrentRasterbar::torrent-rasterbar Qt6::Test Qt6::Network)
   target_compile_options(biglybtc-local-rpc-host-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME owned-xmwebui-rpc-desktop-host COMMAND biglybtc-local-rpc-host-tests)
-  set_tests_properties(owned-xmwebui-rpc-desktop-host PROPERTIES TIMEOUT 50 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+  # The owned loopback suite measures about 130 seconds with the withheld-piece and real transfer cases.
+ set_tests_properties(owned-xmwebui-rpc-desktop-host PROPERTIES TIMEOUT 160 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
 if(TARGET biglybtc_desktop_host)
+  add_executable(biglybtc-media-range-activity-fixture media_range_activity_fixture.cpp)
+  target_link_libraries(biglybtc-media-range-activity-fixture PRIVATE Qt6::Network)
+  target_compile_features(biglybtc-media-range-activity-fixture PRIVATE cxx_std_23)
+  target_compile_options(biglybtc-media-range-activity-fixture PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_executable(biglybtc-media-host-tests media_host_tests.cpp)
+  add_dependencies(biglybtc-media-host-tests biglybtc-media-range-activity-fixture)
+  target_compile_definitions(biglybtc-media-host-tests PRIVATE
+    BIGLYBTC_TEST_RANGE_ACTIVITY_FIXTURE="$<TARGET_FILE:biglybtc-media-range-activity-fixture>")
   set_target_properties(biglybtc-media-host-tests PROPERTIES AUTOMOC ON)
   target_link_libraries(biglybtc-media-host-tests PRIVATE biglybtc_desktop_host biglybtc_torrent_http_body
     LibtorrentRasterbar::torrent-rasterbar Qt6::Test Qt6::Network)

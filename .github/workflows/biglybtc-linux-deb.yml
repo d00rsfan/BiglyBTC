@@ -111,13 +111,14 @@ jobs:
       - name: Build application and run packaging regressions
         run: |
           set -o pipefail
-          targets=(BiglyBTC BiglyBTC-headless biglybtc-navigation-tests
+          targets=(BiglyBTC BiglyBTC-headless biglybtc-navigation-tests biglybtc-media-host-tests
+            biglybtc-transcode-process-tests biglybtc-local-rpc-host-tests
             biglybtc-plugin-release-catalogue-tests biglybtc-plugin-release-transport-tests
             biglybtc-managed-inventory-batch-tests biglybtc-runtime-binding-driver biglybtc-persistent-session-tests
             biglybtc-ordinary-daily-host-tests biglybtc-mainline-single-udp-tests
             biglybtc-shared-udp-tests biglybtc-general-chat-service-tests biglybtc-sdk-tag-rate-group-tests
             biglybtc-subscription-seed-values-tests biglybtc-subscription-seed-owner-tests)
-          tests='classic-view-navigation|managed-inventory-batch|native-plugin-signed-(release-catalogue|https-transport)|subscription-seed-(values|owner)'
+          tests='classic-view-navigation|managed-inventory-batch|native-plugin-signed-(release-catalogue|https-transport)|subscription-seed-(values|owner)|owned-upnp-media-desktop-host'
           # The signed module archive/trial channel accepts x86-64 ELF only.
           if [[ $BIGLYBTC_PACKAGE_ARCH == amd64 ]]; then
             targets+=(biglybtc-plugin-release-bundle-tests biglybtc-native-plugin-desktop-tests)
@@ -131,7 +132,8 @@ jobs:
           for test in persistent-runtime-source-bound persistent-runtime-reject-same-version-distro \
             persistent-native-peer-session ordinary-normal-daily-discovery mainline-single-udp \
             chat-shared-sdk-udp general-chat-relocated-sdk general-chat-profile-publication \
-            actual-sdk-shared-tag-rate-upload actual-sdk-shared-tag-rate-download; do
+            actual-sdk-shared-tag-rate-upload actual-sdk-shared-tag-rate-download \
+            owned-media-transcode-child owned-xmwebui-rpc-desktop-host; do
             ctest --test-dir "$BIGLYBTC_PACKAGE_BUILD" --no-tests=error --output-on-failure \
               -R "^$test$" 2>&1 | tee -a "$BIGLYBTC_PACKAGE_OUTPUT/release-runtime-tests.log" || status=1
           done
@@ -179,6 +181,7 @@ jobs:
               dpkg -i /tmp/legacy.deb
               apt-get "${apt_options[@]}" install -qy --no-install-recommends /tmp/package.deb
               dpkg -s biglybtc | grep -Fx "Status: install ok installed"
+              dpkg -s libmpv2 | grep -Fx "Status: install ok installed"
               if dpkg -s biglybtc-experimental 2>/dev/null | grep -Fxq "Status: install ok installed"; then
                 exit 1
               fi

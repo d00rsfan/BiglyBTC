@@ -1,5 +1,8 @@
 #include "profile_prepared_tag_attachment.hpp"
 #include <libtorrent/pex_flags.hpp>
+#ifdef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+#include <libtorrent/aux_/biglybtc_payload_activity.hpp>
+#endif
 #include <random>
 #include <deque>
 #include "biglybtc/azureus_endpoint.hpp"
@@ -213,6 +216,15 @@ struct PersistentSession::Impl {
     bool historyCheckpointed=false,historyTaken=false;Clock::time_point historyCheckpointEnd{};
 
     core::QueueActivityMemory activity;
+    std::uint64_t externalActivitySnapshot = 0;
+    void applyQueueActivity(const core::QueueDecision& decision, bool current = true) {
+      activity = decision.activity;
+      status.stalled.reset();
+      if (!current || !decision.activityKnown) { return; }
+      // xmwebui asks the rank calculator, before bandwidth-based scheduler overrides.
+      if (status.phase == ManagedPhase::Downloading) { status.stalled = !activity.downloading; }
+      if (status.phase == ManagedPhase::Seeding) { status.stalled = !activity.seeding; }
+    }
     std::optional<core::QueueFilePriorityStats> filePriority;
     std::optional<std::int64_t> queueObservedMillis;
     std::optional<core::QueueProbeScope> probeScope;
@@ -249,6 +261,11 @@ struct PersistentSession::Impl {
     std::optional<std::int64_t> idleUploadSeconds;
     core::QueueIdleUploadAge idleUpload;bool idleUploadKnown=false;std::uint64_t idleSequence=0;
     std::optional<std::pair<std::int32_t,std::int64_t>> idleCheckpoint;
+    std::optional<detail::SavedPayloadActivity> payloadActivityCheckpoint;
+#ifndef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+    std::optional<std::int64_t> rpcPauseSettledMillis;
+#endif
+    std::pair<std::int64_t, std::int64_t> payloadActivityTotals;
     std::optional<core::QueueSwarm> swarm;
     int connectedLeechers = 0;
     core::QueueObservedFacts queueSource;
@@ -273,7 +290,13 @@ struct PersistentSession::Impl {
     lt::add_torrent_params seedNetwork;
     Managed(std::uint64_t id, detail::ManagedStorage files, const core::TorrentHash& hash)
         : token(std::make_unique<OperationToken>(OperationToken{id})), storage(std::move(files)),
-          status{.hash = hash, .admission = id} {status.originalResumeDecision=storage.originalResumeDecision();detail::runtimeConsole("torrent.admitted")<<" admission="<<status.admission<<" saved_order="<<storage.queueMetadata().position<<" decision="<<detail::consoleText(status.originalResumeDecision)<<'\n'<<std::flush;idleUpload=core::QueueIdleUploadAge(storage.queueMetadata().secondsSinceUpload);}
+          status{.hash = hash, .admission = id} {
+      status.originalResumeDecision = storage.originalResumeDecision();
+      detail::runtimeConsole("torrent.admitted") << " admission=" << status.admission
+          << " saved_order=" << storage.queueMetadata().position
+          << " decision=" << detail::consoleText(status.originalResumeDecision) << '\n' << std::flush;
+      idleUpload = core::QueueIdleUploadAge(storage.queueMetadata().secondsSinceUpload);
+    }
     ~Managed(){if(mixedLifetime){mixedLifetime->attached=false;mixedLifetime->retained=false;}}
   };
   std::map<std::string, std::unique_ptr<Managed>> managed;
@@ -309,6 +332,20 @@ struct PersistentSession::Impl {
     return positionsPublication?positionsPublication(f):f();
   }
   int targetSmoothingSeconds=30;
+  bool localRpcEtaSampling=false;
+  bool sortsByEta() const noexcept {
+    return queuePolicy && queuePolicy->downloadOrder == core::QueueDownloadOrder::Eta;
+  }
+  bool observesTargetEta() const noexcept {
+    return localRpcEtaSampling || sortsByEta();
+  }
+  void clearTargetEta() noexcept {
+    for (auto& [key, value] : managed) {
+      static_cast<void>(key);
+      value->status.queueTargetStatistics.reset();
+      value->targetEta.reset();
+    }
+  }
   bool queuePositionsPending=true,queuePositionsUnavailable=true;
   // A failed save invocation may have published its CAS. Never replay its old
   // event in this owner. Refusals before save may retry on a new real trigger;
@@ -597,6 +634,12 @@ struct PersistentSession::Impl {
     }
     if(order!=Order::Older){recordTrackerRemovalOutcome(value,order==Order::Current?message:std::string_view{});}
   }
+  void loseRpcTrackerOutcomes() {
+    for (auto& [key, value] : managed) {
+      (void)key;
+      value->trackerHealth.loseRpcOutcome();
+    }
+  }
   std::vector<lt::alert*> pop() {
     detail::require(bindingHealthy(), "Explicit network binding was lost; owner joined without a final certificate", storage::ErrorCode::Io);
     std::vector<lt::alert*> pending;
@@ -607,6 +650,7 @@ struct PersistentSession::Impl {
     queueTransitions = QueueTransitionBatch;
     if (pending.size() > 4096) {
       markTrackerOutcomeGap();
+      loseRpcTrackerOutcomes();
       detail::runtimeConsole("engine.alerts") << " dispatch_overflow=" << pending.size() << '\n' << std::flush;
       for(auto& [key,value]:managed){(void)key;if(value->trackerResponse){value->trackerResponse->loseDispatch();}value->activeUdpTrackerScope.reset();}
       removalLost = true; transferError = true;
@@ -619,6 +663,7 @@ struct PersistentSession::Impl {
     for (auto* alert : pending) {
       if (!alert) {
         markTrackerOutcomeGap();
+        loseRpcTrackerOutcomes();
         for(auto& [key,value]:managed){(void)key;if(value->trackerResponse){value->trackerResponse->loseDispatch();}value->activeUdpTrackerScope.reset();}
         removalLost = true; transferError = true;
         counterError(AccountingError::CounterResponseLost); continue;
@@ -628,6 +673,9 @@ struct PersistentSession::Impl {
       }
       if (auto* dropped = lt::alert_cast<lt::alerts_dropped_alert>(alert)) {
         detail::runtimeConsole("engine.alerts") << " dropped_types=" << dropped->dropped_alerts.count() << '\n' << std::flush;
+        if (dropped->dropped_alerts.test(lt::tracker_announce_alert::alert_type) ||
+            dropped->dropped_alerts.test(lt::tracker_reply_alert::alert_type) ||
+            dropped->dropped_alerts.test(lt::tracker_error_alert::alert_type)) { loseRpcTrackerOutcomes(); }
         if(dropped->dropped_alerts.test(lt::tracker_reply_alert::alert_type)
             ||dropped->dropped_alerts.test(lt::tracker_error_alert::alert_type)
             ||dropped->dropped_alerts.test(lt::scrape_reply_alert::alert_type)){markTrackerOutcomeGap();}
@@ -713,9 +761,20 @@ struct PersistentSession::Impl {
         try { torrentConsole.append(torrentAlert->message(), value.status.hash.hex()); }
         catch (...) {} // Formatting an optional SDK diagnostic must not interrupt dispatch.
       }
-      const auto observeTracker=[&](const auto& report,auto outcome,std::string reason={},int peers=-1){
+      const auto observeTracker=[&](const auto& report,auto outcome,std::string reason={},int peers=-1,
+          std::optional<RpcTrackerError> rpcError={},bool rpcCurrent=true){
+        auto rpcStamp = std::int64_t{-1};
+        if (rpcCurrent && !value.manualPaused && !value.stop) {
+#ifdef BIGLYBTC_TRACKER_OBSERVATION_SDK
+          const auto observation = report.biglybtc_observation();
+          rpcStamp = observation.monotonic_nanoseconds;
+          if (observation.comparable_reply) { rpcError = RpcTrackerError{}; }
+#endif
+          if (rpcStamp <= 0) { value.trackerHealth.loseRpcOutcome(); }
+        }
         value.trackerHealth.observe(report.tracker_url(),report.local_endpoint,
-            report.version==lt::protocol_version::V1?1u:2u,outcome,std::move(reason),peers);
+            report.version==lt::protocol_version::V1?1u:2u,outcome,std::move(reason),peers,
+            std::move(rpcError),rpcStamp > 0 ? rpcStamp : -1);
         auto health=value.trackerHealth.snapshot();value.status.trackerState=health.state;
         value.status.trackerPeers=health.peers;value.status.trackerErrorDetail=std::move(health.detail);value.mainlineTrackerHealthy=health.state==2;
       };
@@ -724,7 +783,12 @@ struct PersistentSession::Impl {
         const lt::tcp::endpoint source=report.local_endpoint;
         detail::runtimeConsole("tracker.announce")<<" admission="<<value.status.admission<<" saved_order="<<value.storage.queueMetadata().position<<" state="<<state<<" source="<<source<<" protocol="<<(report.version==lt::protocol_version::V1?1:2)<<" url="<<detail::consoleText(report.tracker_url())<<" response="<<detail::consoleText(reason)<<'\n'<<std::flush;
       };
-      if(const auto* dispatched=lt::alert_cast<lt::tracker_announce_alert>(alert)){logTracker(*dispatched,"sent");observeTracker(*dispatched,TrackerOutcome::Announcing);}
+      if(const auto* dispatched=lt::alert_cast<lt::tracker_announce_alert>(alert)){
+        logTracker(*dispatched,"sent");
+        const bool retiringAnnouncer=dispatched->event==lt::event_t::stopped;
+        if(retiringAnnouncer&&!value.manualPaused&&!value.stop){value.trackerHealth.loseRpcOutcome();}
+        observeTracker(*dispatched,TrackerOutcome::Announcing,{},-1,{},!retiringAnnouncer);
+      }
       if(const auto* replied=lt::alert_cast<lt::tracker_reply_alert>(alert)){
         recordSdkTrackerRemovalOutcome(value,{},*replied,alertsCollectedSdkNanos);
         logTracker(*replied,"reply");observeTracker(*replied,TrackerOutcome::Reply,{},replied->num_peers);
@@ -742,10 +806,29 @@ struct PersistentSession::Impl {
         const std::string_view tracker=failed->tracker_url();
         const bool httpTracker=tracker.starts_with("http://")||tracker.starts_with("https://");
         const auto length=message?std::strlen(message):0;
-        const bool hasTrackerMessage=httpTracker&&failed->error==lt::errors::tracker_failure&&length>0&&length<=4096;
+#ifdef BIGLYBTC_TRACKER_FAILURE_REASON_SDK
+        const auto reasonBytes = failed->biglybtc_failure_reason_size();
+#else
+        const auto reasonBytes = length;
+#endif
+        const bool hasTrackerMessage=httpTracker&&failed->error==lt::errors::tracker_failure&&
+            length>0&&length<=4096&&length==reasonBytes;
         recordSdkTrackerRemovalOutcome(value,hasTrackerMessage?std::string_view(message,length):std::string_view{},
             *failed,alertsCollectedSdkNanos);
-        observeTracker(*failed,failed->error==lt::errors::announce_skipped?TrackerOutcome::Skipped:TrackerOutcome::Error,std::move(reason));
+        std::optional<RpcTrackerError> reportedFailure;
+        if (failed->error == lt::errors::tracker_failure && tracker.starts_with("udp://")) {
+          // Java's UDP path treats an error datagram as an offline announce.
+          reportedFailure = RpcTrackerError{};
+        } else if (failed->error == lt::errors::tracker_failure && httpTracker) {
+#ifdef BIGLYBTC_TRACKER_FAILURE_REASON_SDK
+          reportedFailure = RpcTrackerError{2, std::nullopt};
+          if (reasonBytes <= 4096) {
+            reportedFailure->message = reasonBytes ? "Failed (" + std::string(message, reasonBytes) + ")" : "Failed";
+          }
+#endif
+        }
+        observeTracker(*failed,failed->error==lt::errors::announce_skipped?TrackerOutcome::Skipped:TrackerOutcome::Error,
+            std::move(reason),-1,std::move(reportedFailure));
       }
       if(const auto* dispatched=lt::alert_cast<lt::tracker_announce_alert>(alert);dispatched&&value.trackerResponse&&!value.trackerResponse->sole()){
         auto& ring=*value.trackerResponse;
@@ -770,9 +853,20 @@ struct PersistentSession::Impl {
       if (const auto* paused = lt::alert_cast<lt::torrent_paused_alert>(alert)) {
         value.externalPauseSettled=true;value.externalPausePending=false;value.checkPauseDrained=true;
         value.advanceTimeline(paused->timestamp()); value.timelinePaused=true;
+#ifndef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+        // On providers whose alert timestamps use the wall clock, retain the
+        // completed stop itself, even when the owner drains the alert later.
+        if constexpr (std::is_same_v<lt::clock_type, std::chrono::system_clock>) {
+          value.rpcPauseSettledMillis = std::chrono::duration_cast<std::chrono::milliseconds>(
+              paused->timestamp().time_since_epoch()).count();
+        }
+#endif
       }
       if (const auto* resumed = lt::alert_cast<lt::torrent_resumed_alert>(alert)) {
         value.advanceTimeline(resumed->timestamp()); value.timelinePaused=false;
+#ifndef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+        value.rpcPauseSettledMillis.reset();
+#endif
       }
       if (const auto* removed = lt::alert_cast<lt::torrent_removed_alert>(alert);
           removed && removed->userdata.get<OperationToken>()==value.token.get()) {
@@ -1031,9 +1125,19 @@ struct PersistentSession::Impl {
     }
     return false;
   }
+#ifdef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+  static void samplePayloadClock(const Managed& value, lt::status_flags_t flags,
+      lt::torrent_status& status, lt::biglybtc_payload_clock& clock) {
+    const auto& saved = value.storage.queueMetadata();
+    lt::biglybtc_status_with_payload_clock_v3(&value.handle, static_cast<std::uint32_t>(flags),
+        &status, &clock, saved.secondsSinceDownload, saved.secondsSinceUpload);
+  }
+#endif
   void sampleManaged(Managed& value, bool pieces = false) {
     if(const auto mapped=value.storage.mappedFiles()){value.status.storageHashOperations=mapped->hashOperations();}
 
+    value.status.stalled.reset();
+    value.externalActivitySnapshot = 0;
     value.queueSource={};value.smoothedUpload.reset();value.status.queueSourceFacts.reset();value.status.queueSmoothedPayloadUploadRate.reset();value.status.queueIdleUploadSeconds.reset();value.idleUploadSeconds.reset();value.idleUploadKnown=false;
     value.status.diskReadLatencyMillis.reset();value.status.diskWriteLatencyMillis.reset();
     value.status.cumulativeReceived.reset();value.status.cumulativeSent.reset();
@@ -1048,11 +1152,19 @@ struct PersistentSession::Impl {
     value.status.combinedReceived.reset();value.status.combinedSent.reset();
     value.status.queueTargetStatistics.reset();
     lt::torrent_status sample;
+#ifdef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+    lt::biglybtc_payload_clock payloadClock;
+#endif
     detail::ManagedPayloadCounters::Sample actual;
     for (int attempt = 0; attempt < 4; ++attempt) {
       const auto epoch = value.payloadCounters->epoch();
       if (!epoch) { break; }
-      sample = value.handle.status(needPieces ? lt::torrent_handle::query_pieces : lt::status_flags_t{});
+      const auto flags = needPieces ? lt::torrent_handle::query_pieces : lt::status_flags_t{};
+#ifdef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+      samplePayloadClock(value, flags, sample, payloadClock);
+#else
+      sample = value.handle.status(flags);
+#endif
       std::optional<detail::ManagedPayloadCounters::Protocol> protocol;
       if(sample.total_payload_download>=0&&sample.total_payload_upload>=0
           &&sample.total_download>=sample.total_payload_download&&sample.total_upload>=sample.total_payload_upload){
@@ -1085,9 +1197,6 @@ struct PersistentSession::Impl {
     value.status.bytes = value.storage.originalBytes();
     value.status.received = actual.received;
     value.status.sent = actual.sent;
-    const auto& original=value.storage.capturedDownload();
-    value.status.cumulativeReceived=cumulativePayload(original.downloaded,actual.received);
-    value.status.cumulativeSent=cumulativePayload(original.uploaded,actual.sent);
     value.status.combinedReceived=actual.combinedReceived;value.status.combinedSent=actual.combinedSent;
     value.badPayloadBytes.reset();value.status.discardedBytes.reset();value.status.hashFailedBytes.reset();
     if(actual.badPrefix){value.badPayloadBytes=detail::ManagedBadPayloadBytes{actual.badPrefix->discarded,actual.badPrefix->hashFailed};}
@@ -1134,7 +1243,7 @@ struct PersistentSession::Impl {
     }
     // Reuse this SAME accepted payload status. Optional target statistics may
     // neither issue a status query nor fail transfer/accounting/retirement.
-    if(queuePolicy&&queuePolicy->downloadOrder==core::QueueDownloadOrder::Eta&&transferring
+    if(observesTargetEta()&&transferring
         &&!sample.is_finished&&sample.total_wanted>=0&&sample.total_wanted_done>=0
         &&sample.total_wanted_done<=sample.total_wanted
         &&value.targetStatisticsSequence!=std::numeric_limits<std::uint64_t>::max()){
@@ -1159,6 +1268,7 @@ struct PersistentSession::Impl {
     value.projectTimeline(wallNow);
     if(value.queueSource.durations){value.secondsDownloading=value.queueSource.durations->downloading;value.secondsSeeding=value.queueSource.durations->seeding;}
     value.idleUploadSeconds.reset();value.idleUploadKnown=false;value.idleCheckpoint.reset();
+    value.payloadActivityCheckpoint.reset();
     if(value.queueSource.idleEpoch&&value.idleSequence!=std::numeric_limits<std::uint64_t>::max()){
       core::QueueIdleUploadSample idle;idle.admission=value.status.admission;idle.sequence=++value.idleSequence;
       idle.epoch=*value.queueSource.idleEpoch;
@@ -1175,7 +1285,22 @@ struct PersistentSession::Impl {
         if(observed.seconds>=0){value.idleUploadSeconds=observed.seconds;}
         if(!value.stop&&!value.status.failure){value.status.queueIdleUploadSeconds=observed.seconds;}
       }
+#ifndef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+      if (idle.epoch.stoppedWallMillis && value.rpcPauseSettledMillis && value.timelinePaused) {
+        value.status.rpcLatestStopMillis = value.rpcPauseSettledMillis;
+        value.payloadActivityCheckpoint = detail::SavedPayloadActivity{{}, {}, *value.rpcPauseSettledMillis};
+        value.payloadActivityTotals = {actual.received, actual.sent};
+      }
+#endif
     }
+#ifdef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+    value.status.rpcLatestStopMillis = payloadClock.stopped_ms > 0 ? std::optional{payloadClock.stopped_ms} : std::nullopt;
+    if (payloadClock.settled && payloadClock.paused && payloadClock.received_known && payloadClock.sent_known) {
+      value.payloadActivityCheckpoint = detail::SavedPayloadActivity{
+          payloadClock.received_idle_seconds, payloadClock.sent_idle_seconds, payloadClock.stopped_ms};
+      value.payloadActivityTotals = {actual.received, actual.sent};
+    }
+#endif
     value.observedPeerCount = std::max(0, sample.num_peers);
     value.connectedLeechers = std::max(0, sample.num_peers - sample.num_seeds);
     value.status.connectedSeeds = std::max(0, sample.num_seeds);
@@ -1248,6 +1373,27 @@ struct PersistentSession::Impl {
       }
       value.status.completed=*projected;
     }
+    if (value.status.checked && value.checkedAlert && !value.stop && !value.status.failure &&
+        !value.status.recheck && !value.status.verificationHeld) {
+      value.storage.observeOriginalTransferReady(value.status.completed,actual.received,actual.sent);
+    }
+    const auto& restored = value.storage.queueMetadata();
+    value.status.cumulativeReceived.reset();
+    value.status.cumulativeSent.reset();
+    value.status.uploadShareRatio.reset();
+    if (value.storage.originalTransferPrefixKnown()) {
+      value.status.cumulativeReceived = cumulativePayload(restored.downloaded,actual.received);
+      value.status.cumulativeSent = cumulativePayload(restored.uploaded,actual.sent);
+    }
+    if (value.status.cumulativeReceived && value.status.cumulativeSent && !restored.badPayloadCountersLost &&
+        value.status.discardedBytes && value.status.hashFailedBytes) {
+      const auto discarded = cumulativePayload(restored.discarded,*value.status.discardedBytes);
+      const auto failed = cumulativePayload(restored.hashFailed,*value.status.hashFailedBytes);
+      if (discarded && failed) {
+        value.status.uploadShareRatio = core::sourceQueueShareRatio(
+            *value.status.cumulativeReceived,*value.status.cumulativeSent,*discarded,*failed);
+      }
+    }
     if (value.status.failure) { value.status.phase = ManagedPhase::Failed; }
     else if (value.stop) { value.status.phase = ManagedPhase::Stopping; }
     else if (value.manualPaused) { value.status.phase = ManagedPhase::Paused; }
@@ -1273,6 +1419,7 @@ struct PersistentSession::Impl {
   }
   void requestStop(Managed& value) {
     value.status.superSeeding.reset();
+    value.status.stalled.reset();
     cancelMerge(value);
     cancelVerifiedFileReads(value);
     clearFileChannelWindow(value);
@@ -1395,17 +1542,8 @@ struct PersistentSession::Impl {
       item.newlyCompleted = value.completedTransition && !value.completionHandled;
       item.minimumShareRatio = saved.minimumShareRatio;
       item.maximumShareRatio = saved.maximumShareRatio;
-      // Original share ratio uses good received data. Both saved and actual
-      // admission counters are checked before addition; never wrap a rank input.
-      if (value.badPayloadBytes&&value.status.discardedBytes&&value.status.hashFailedBytes&&!saved.badPayloadCountersLost
-          &&value.status.received <= std::numeric_limits<std::int64_t>::max() - saved.downloaded
-          &&value.status.sent <= std::numeric_limits<std::int64_t>::max() - saved.uploaded
-          &&value.badPayloadBytes->discarded<=std::numeric_limits<std::int64_t>::max()-saved.discarded
-          &&value.badPayloadBytes->hashFailed<=std::numeric_limits<std::int64_t>::max()-saved.hashFailed) {
-        item.shareRatio=core::sourceQueueShareRatio(saved.downloaded+value.status.received,
-            saved.uploaded+value.status.sent,saved.discarded+value.badPayloadBytes->discarded,
-            saved.hashFailed+value.badPayloadBytes->hashFailed);
-      }
+      // The same admitted counter sample supplies the desktop RPC.
+      item.shareRatio = value.status.uploadShareRatio;
       if(const auto durations=value.queueSource.durations){
         const auto downloaded=core::sourceQueueSum(saved.secondsDownloading,durations->downloading);
         const auto seeded=core::sourceQueueSum(saved.secondsSeeding,durations->seeding);
@@ -1462,7 +1600,7 @@ struct PersistentSession::Impl {
         // Independent configured payload smoothing; the old instant-rate ETA
         // is deliberately never used as a substitute. Native selected bytes
         // are an explicit counterpart to original peer/disk max-remaining.
-        if(value.status.queueTargetStatistics){
+        if (sortsByEta() && value.status.queueTargetStatistics) {
           const auto& observed=*value.status.queueTargetStatistics;
           if(observed.admission==fact.token&&value.queueObservedMillis
               &&observed.observedMillis==*value.queueObservedMillis
@@ -1523,7 +1661,8 @@ struct PersistentSession::Impl {
     auto plan = core::evaluateQueue(*queuePolicy, facts, snapshot.context);
     if (!plan) {
       for (auto& [key, value] : managed) {
-        static_cast<void>(key); value->selectedForQueue=false;value->status.unavailableQueueInputs |= 0x80000000U;
+        static_cast<void>(key); value->selectedForQueue=false;value->status.stalled.reset();
+        value->status.unavailableQueueInputs |= 0x80000000U;
       }
       return; // No partial effects from a rejected plan.
     }
@@ -1546,7 +1685,7 @@ struct PersistentSession::Impl {
         if (found == targets.end()) { continue; }
         auto& value = *found->second;
         if (!value.handle.is_valid() || value.stop || value.removing || value.status.failure || value.status.verificationHeld || value.status.recheck) { continue; }
-        value.activity = decision.activity;
+        value.applyQueueActivity(decision);
         value.reservedLightSeed=decision.reservedLightSeed;
         value.status.staleRankOffset=decision.staleRankOffset;
         value.selectedForQueue=action==core::QueueAction::Queue;
@@ -1627,6 +1766,9 @@ struct PersistentSession::Impl {
       if(n<value.seedNetwork.tracker_tiers.size()){entry.tier=value.seedNetwork.tracker_tiers[n];}
       trackers.push_back(std::move(entry));
     }
+    value.trackerHealth.setRpcTrackerUrls(value.seedNetwork.trackers,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    value.status.trackerConfigured = !trackers.empty();
     value.handle.replace_trackers(trackers);
     for(const auto& url:value.seedNetwork.url_seeds){value.handle.add_url_seed(url);}
     for(const auto& url:value.seedNetwork.http_seeds){value.handle.add_http_seed(url);}
@@ -1767,6 +1909,23 @@ struct PersistentSession::Impl {
             }
           }else{
           const auto started=Clock::now();
+          auto savedActivity = value.payloadActivityCheckpoint;
+#ifndef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+          // The paused alert can follow the saved-resume alert that initiates
+          // removal. The final owner drain may still establish the stop date.
+          if (value.rpcPauseSettledMillis && value.queueObservations) {
+            const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now().time_since_epoch()).count();
+            const auto facts = value.queueObservations->facts(millis);
+            if (facts.idleEpoch && facts.idleEpoch->stoppedWallMillis) {
+              savedActivity = detail::SavedPayloadActivity{{}, {}, *value.rpcPauseSettledMillis};
+            }
+          }
+#endif
+          if (savedActivity && value.payloadActivityTotals != std::pair{value.status.received, value.status.sent}) {
+            savedActivity->receivedIdleSeconds.reset();
+            savedActivity->sentIdleSeconds.reset();
+          }
           auto saved = publishTarget(value.status.hash,[&](){return value.storage.checkpoint(*managedLease, value.verified, value.status.complete,
               value.status.received, value.status.sent, value.secondsDownloading, value.secondsSeeding,
               value.idleCheckpoint&&value.idleCheckpoint->second==value.status.sent
@@ -1775,7 +1934,7 @@ struct PersistentSession::Impl {
               value.historyCompletionMillis?std::optional<detail::ManagedHistoryCompletionEvent>{detail::ManagedHistoryCompletionEvent{*value.historyCompletionMillis,value.historyEventComplete,value.historySawIncomplete}}:std::nullopt,value.checkedAlert&&value.status.checked&&value.storage.purpose()==detail::ManagedStoragePurpose::Download&&network&&network->mode==NetworkMode::Normal&&network->context==NetworkPolicyContext::ExistingLibraryPublic,
               !value.checkedAlert&&!value.resumeRejected&&!value.observedHashFailure&&!value.status.failure
                   &&network&&network->mode==NetworkMode::Normal&&network->context==NetworkPolicyContext::ExistingLibraryPublic,
-              batched?&inventoryBatch:nullptr, value.tagState.lastActiveMillis());});
+              batched?&inventoryBatch:nullptr, value.tagState.lastActiveMillis(), savedActivity);});
           if(closingAdmission){closePreparation+=Clock::now()-started;}
           if (!saved) { value.status.failure = saved.error(); }
           else if(batched){staged.push_back(&value);}
@@ -2361,12 +2520,12 @@ std::expected<void, storage::Error> PersistentSession::configureQueuePolicy(cons
   const auto validated = core::evaluateQueue(policy, {}, {});
   if (!validated) { return std::unexpected(storage::Error{storage::ErrorCode::InvalidFormat,
       "Invalid queue policy: " + validated.error().key}); }
+  const bool sortedByEta = impl_->sortsByEta();
   impl_->queuePolicy = policy;impl_->externalSnapshotValid=false;
   impl_->queuePositionsPending=true;impl_->queuePositionsUnavailable=true;
-  if (policy.downloadOrder != core::QueueDownloadOrder::Eta) {
-    for (auto& [key, value] : impl_->managed) {
-      static_cast<void>(key); value->status.queueTargetStatistics.reset(); value->targetEta.reset();
-    }
+  if (!impl_->observesTargetEta() || (!sortedByEta && impl_->sortsByEta())) {
+    // ETA sorting starts with new samples even when RPC was already observing.
+    impl_->clearTargetEta();
   }
   const auto smoothing=core::sourceSmoothingPolicy(configuredSmoothingSeconds).windowSeconds;
   if(impl_->targetSmoothingSeconds!=smoothing){
@@ -2386,6 +2545,13 @@ std::expected<void, storage::Error> PersistentSession::configureQueuePolicy(cons
     impl_->applyQueue();
   }
   return {};
+}
+void PersistentSession::setLocalRpcEtaSampling(bool enabled) noexcept {
+  if (!managedAvailable() || impl_->closingAdmission || impl_->call || impl_->localRpcEtaSampling == enabled) {
+    return;
+  }
+  impl_->localRpcEtaSampling = enabled;
+  if (!impl_->observesTargetEta()) { impl_->clearTargetEta(); }
 }
 std::expected<void,storage::Error> PersistentSession::configureFileMerge(const core::FileMergeSettings& settings){
  if(!impl_->onWorker()||impl_->closed||settings.minPieces<0||settings.tolerance<0){return std::unexpected(storage::Error{storage::ErrorCode::InvalidFormat,"Invalid file merge configuration"});}
@@ -2510,7 +2676,13 @@ std::expected<ExternalQueueSnapshot,storage::Error> PersistentSession::externalQ
       ||impl_->externalQueueSequence==std::numeric_limits<std::uint64_t>::max()){
     return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"External queue snapshot unavailable"});
   }
-  auto snapshot=impl_->collectQueue(true);snapshot.sequence=++impl_->externalQueueSequence;impl_->externalSnapshotValid=true;return snapshot;
+  auto snapshot = impl_->collectQueue(true);
+  snapshot.sequence = ++impl_->externalQueueSequence;
+  for (const auto& row : snapshot.rows) {
+    impl_->managed.at(row.binding.hash.hex())->externalActivitySnapshot = snapshot.sequence;
+  }
+  impl_->externalSnapshotValid = true;
+  return snapshot;
 }
 std::expected<bool,storage::Error> PersistentSession::applyExternalQueue(std::uint64_t sequence,
     std::span<const ExternalQueueDecision> decisions,std::uint32_t unavailable,core::QueueAction phase){
@@ -2533,7 +2705,8 @@ std::expected<bool,storage::Error> PersistentSession::applyExternalQueue(std::ui
   bool settled=true;
   for(std::size_t i=0;i<decisions.size();++i){const auto& decision=decisions[i].decision;auto& value=*targets[i];
     if(phase!=core::QueueAction::Queue&&decision.action!=phase){continue;}
-    value.activity=decision.activity;value.status.staleRankOffset=decision.staleRankOffset;
+    value.applyQueueActivity(decision, value.externalActivitySnapshot == sequence);
+    value.status.staleRankOffset=decision.staleRankOffset;
     value.status.queueReason=decision.reason;value.status.seedingRank=decision.seedingRank;
     value.status.firstPriority=decision.firstPriority;value.status.unavailableQueueInputs=unavailable;
     if(decision.clearForceStart&&value.forceStart&&impl_->managedLease){
@@ -2872,6 +3045,7 @@ std::expected<void, storage::Error> PersistentSession::startManagedImpl(
     const bool tagRateAutoManaged=bool(parameters.flags & lt::torrent_flags::auto_managed);
     parameters.flags&=~lt::torrent_flags::auto_managed; // SDK must not auto-resume before attachment.
     value->status.trackerConfigured=!parameters.trackers.empty();
+    value->trackerHealth.setRpcTrackerUrls(parameters.trackers, 0);
     value->forceStart = intent&&intent->state==storage::VerifiedSeedState::Released?intent->forceStart:options.forceStart;
     value->status.forceStart = value->forceStart;
     auto [slot, inserted] = impl_->managed.emplace(key, std::move(value));
@@ -2891,6 +3065,12 @@ std::expected<void, storage::Error> PersistentSession::startManagedImpl(
     // even with external queue ownership;this barrier precedes every payload Run.
     auto rateAttached=impl_->tagRates->attach(options.hash,slot->second->handle,*impl_->session);
     if(!rateAttached){impl_->tagRateProblem=rateAttached.error();impl_->session->pause();throw detail::Failure{rateAttached.error()};}
+#ifdef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+    // Seed both directional clocks before any peer manager can start.
+    lt::torrent_status initialPayloadStatus;
+    lt::biglybtc_payload_clock initialPayloadClock;
+    Impl::samplePayloadClock(*slot->second, {}, initialPayloadStatus, initialPayloadClock);
+#endif
     if(tagRateAutoManaged){slot->second->handle.set_flags(lt::torrent_flags::auto_managed);}
     if(impl_->externalQueue){slot->second->handle.resume();}
     if(slot->second->mixedLifetime){
@@ -2937,6 +3117,8 @@ std::expected<void, storage::Error> PersistentSession::pauseManaged(const core::
   auto& value = *found->second;
   if(value.status.recheck||value.status.verificationHeld){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Verification is held; cancel or wait for actual completion"});}
   if(paused){impl_->cancelMerge(value);impl_->clearFileChannelWindow(value);}
+  if(value.manualPaused!=paused){value.trackerHealth.restartRpcAnnouncer(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
   impl_->revokeAzureus(hash);value.manualPaused = paused;impl_->externalSnapshotValid=false;
   if(impl_->externalQueue){
     if(paused){impl_->forgetTrackerDhtAuthority(hash);if(value.mainlinePort){value.mainlinePort->advertised.store(0,std::memory_order_release);}}
@@ -2981,6 +3163,8 @@ std::expected<void, storage::Error> PersistentSession::queueManaged(const core::
   }
   auto& value = *found->second;
   if(value.status.recheck||value.status.verificationHeld){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Verification is held; queue commands cannot release it"});}
+  if(value.manualPaused){value.trackerHealth.restartRpcAnnouncer(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
   impl_->revokeAzureus(hash);value.manualPaused = false; value.forceStart = forceStart;impl_->externalSnapshotValid=false;
   value.status.forceStart = value.forceStart;
   if(forceStart||!queued){value.queueBeforeCheck=false;}
@@ -3053,6 +3237,8 @@ std::expected<void, storage::Error> PersistentSession::updateLibraryHostAnnounce
       value.trackerResponse->lost.store(true, std::memory_order_release);
     }
   }
+  value.trackerHealth.setRpcTrackerUrls(parameters.trackers,
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
   value.handle.replace_trackers(selected);
   value.status.trackerConfigured = true;
   return {};
@@ -3107,14 +3293,23 @@ std::expected<bool,storage::Error> PersistentSession::rebaseMetadata(
   }
   return true;
 }
-std::expected<void, storage::Error> PersistentSession::stopManaged(const core::TorrentHash& hash) {
+std::expected<void, storage::Error> PersistentSession::stopManaged(const core::TorrentHash& hash,
+    bool acknowledgeRetiredFailure) {
   revokeMainlineScrape(hash);
   if (!impl_->onWorker() || impl_->call || impl_->closed || impl_->poisoned) {
     return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Managed control is unavailable"});
   }
   const auto found = impl_->managed.find(hash.hex());
   if (found == impl_->managed.end()) { return {}; }
-  try { if(found->second->status.recheck&&found->second->status.retained){found->second->recheckCancelled=true;found->second->status.recheck->phase=ManagedRecheckPhase::Retiring;} impl_->forgetTrackerDhtAuthority(hash); impl_->requestStop(*found->second); return {}; }
+  try {
+    auto& value = *found->second;
+    if(value.status.recheck&&value.status.retained){value.recheckCancelled=true;value.status.recheck->phase=ManagedRecheckPhase::Retiring;}
+    impl_->forgetTrackerDhtAuthority(hash);
+    impl_->requestStop(value);
+    if (acknowledgeRetiredFailure && !value.status.retained && !value.removing && !value.handle.is_valid() &&
+        value.status.failure) { value.status.retiredFailureAcknowledged = true; }
+    return {};
+  }
   catch (...) { return std::unexpected(storage::Error{storage::ErrorCode::Io, "Cannot request torrent flush"}); }
 }
 std::expected<void, storage::Error> PersistentSession::forgetManaged(const core::TorrentHash& hash, bool removePeerHints) {
@@ -3400,6 +3595,82 @@ std::expected<void, storage::Error> PersistentSession::reorderManaged(std::span<
   if(impl_->queuePolicy){impl_->normalizeManagedPositions();}
   return {};
 }
+std::expected<bool, storage::Error> PersistentSession::moveManagedQueue(const storage::ProfileLease& lease,
+    std::span<const core::TorrentHash> targets,core::DownloadAction action) {
+  using Code = storage::ErrorCode;
+  if (!managedAvailable() || impl_->call || impl_->closingAdmission || impl_->externalQueue ||
+      !impl_->network || impl_->network->mode!=NetworkMode::Normal ||
+      impl_->network->context!=NetworkPolicyContext::ExistingLibraryPublic ||
+      !impl_->restoredDownloads.empty() || impl_->queuePositionsBlocked || !impl_->queuePolicy ||
+      !impl_->managedLease || !lease.sharesOwnership(*impl_->managedLease)) {
+    return std::unexpected(storage::Error{Code::Conflict,"The current Public queue is unavailable"});
+  }
+  const auto source = lease.sourceAccess();
+  if (!source) { return std::unexpected(source.error()); }
+  std::vector<storage::LibraryCompletionPool> pools;
+  std::vector<storage::LibraryPositionObservation> observations;
+  std::vector<const compat::OriginalLayout*> layouts;
+  pools.reserve(impl_->managed.size());
+  observations.reserve(impl_->managed.size());
+  layouts.reserve(impl_->managed.size());
+  const auto compareHash = [](const core::TorrentHash& first, const core::TorrentHash& second) {
+    return std::ranges::lexicographical_compare(first.bytes(), second.bytes());
+  };
+  std::map<core::TorrentHash, Impl::Managed*, decltype(compareHash)> owners(compareHash);
+  for (const auto& [hash,value] : impl_->managed) {
+    static_cast<void>(hash);
+    if (!value->handle.is_valid() || !value->status.retained || !value->status.checked || value->status.failure ||
+        value->stop || value->removing || value->status.verificationHeld || value->status.recheck ||
+        value->allocationIntent || value->positionTransition || value->positionTransitionLost) {
+      return std::unexpected(storage::Error{Code::Busy,"Wait for the current download transition before moving the queue"});
+    }
+    const auto policy=value->storage.capturedSavedFilePolicy();
+    observations.push_back({value->status.hash,value->storage.identity(),value->storage.capturedDownload(),
+        {policy.begin(),policy.end()},value->status.selectedComplete,value->storage.capturedQueueMappingScope()});
+    layouts.push_back(&value->storage.capturedFileLayout());
+    pools.push_back({value->status.hash,value->status.selectedComplete});
+    owners.emplace(value->status.hash,value.get());
+  }
+  bool attempted = false;
+  const auto publication = storage::moveLibraryQueue(lease,targets,action,pools,&attempted,
+      [&](const core::Document& document,const core::LibrarySnapshot& snapshot) {
+        return storage::verifyPublicLibraryPositionSources(lease,document,snapshot,observations,layouts);
+      });
+  if (!publication) {
+    if (attempted) {
+      // A failed save can already have replaced the primary. Prevent another
+      // relative move until startup reconstructs the queue from disk.
+      impl_->queuePositionsBlocked = true;
+      impl_->queuePositionsUnavailable = true;
+    }
+    return std::unexpected(publication.error());
+  }
+  for (const auto& entry : publication->order) {
+    auto& value = *owners.find(entry.hash)->second; // Storage validated the full cohort.
+    const auto position = static_cast<std::uint32_t>(entry.after);
+    value.queuePosition = position;
+    value.status.queuePosition = position;
+  }
+  if (publication->changed) {
+    // Submit incomplete positions in their final ascending order.
+    for (const auto& entry : publication->order) {
+      auto& value = *owners.find(entry.hash)->second;
+      if (value.status.selectedComplete) { break; }
+      try {
+        value.handle.queue_position_set(lt::queue_position_t{static_cast<int>(entry.after)-1});
+      } catch (...) {
+        // The original queue and policy already have the committed order.
+        // An SDK dispatch failure cannot turn this into a retryable RPC move.
+        try { detail::runtimeConsole("Could not dispatch a committed Public queue position to libtorrent") << '\n'; }
+        catch (...) {}
+      }
+    }
+  }
+  impl_->queuePositionsPending = false;
+  impl_->queuePositionsUnavailable = false;
+  impl_->queuePositionFailure.reset();
+  return publication->changed;
+}
 bool PersistentSession::managedAvailable() const noexcept {
   return impl_->onWorker() && !impl_->closed && !impl_->poisoned && !impl_->registered;
 }
@@ -3550,7 +3821,43 @@ std::vector<ManagedDownloadStatus> PersistentSession::managedDownloads() const {
   std::vector<ManagedDownloadStatus> result;
   if (!impl_->onWorker()) { return result; }
   result.reserve(impl_->managed.size());
-  for (const auto& [key, value] : impl_->managed) { static_cast<void>(key); result.push_back(value->status); }
+  for (const auto& [key, value] : impl_->managed) {
+    static_cast<void>(key);
+    auto& status = result.emplace_back(value->status);
+    if (status.retained) {
+      status.manuallyPaused = value->manualPaused;
+      status.originalPieceLength = value->storage.capturedFileLayout().pieceLength;
+      if (value->queueObservations && !status.failure) {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+        const auto facts = value->queueObservations->facts(now);
+        if (facts.durations) {
+          if (facts.idleEpoch && !facts.idleEpoch->stoppedWallMillis) {
+            status.rpcStartWallMillis = facts.idleEpoch->startedWallMillis;
+          } else {
+            status.rpcStartWallMillis = 0;
+          }
+        }
+      }
+      if (status.manuallyPaused || status.phase == ManagedPhase::Paused || status.phase == ManagedPhase::Stopping) {
+        if (value->trackerResponse) {
+          const auto& tracker = *value->trackerResponse;
+          const auto selection = tracker.response ? tracker.response->selectionStatus() : core::QueueTrackerSelectionStatus::Unknown;
+          const auto scrape = tracker.response ? tracker.response->response() : core::QueueOriginalScrapeResponse{};
+          if (!tracker.sole() || !tracker.installed.load(std::memory_order_acquire) ||
+              tracker.lost.load(std::memory_order_acquire) || selection == core::QueueTrackerSelectionStatus::Unknown ||
+              (scrape.type == core::QueueOriginalScrapeType::Error && (scrape.content || selection == core::QueueTrackerSelectionStatus::Error))) {
+            status.rpcTrackerError.reset();
+          }
+        } else if (status.trackerConfigured) { status.rpcTrackerError.reset(); }
+      } else {
+        status.rpcTrackerError = value->trackerHealth.rpcError();
+      }
+    }
+    if (!status.retained || status.failure || status.manuallyPaused ||
+        (status.phase != ManagedPhase::Downloading && status.phase != ManagedPhase::Seeding)) {
+      status.stalled.reset();
+    }
+  }
   return result;
 }
 void PersistentSession::observeTrackerAnnounces(bool enabled) noexcept {
@@ -3772,6 +4079,117 @@ std::expected<void, AccountingError> PersistentSession::setObservationSink(Appli
 void PersistentSession::clearObservationSink() noexcept {
   if (impl_->onWorker()) { impl_->sink = {}; }
 }
+std::expected<RpcPayloadActivity, storage::Error> PersistentSession::inspectRpcPayloadActivity(
+    const core::TorrentHash& hash, std::uint64_t admission) const {
+  const auto unavailable = [] {
+    return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Live payload activity is unavailable"});
+  };
+  if (!impl_->onWorker() || impl_->closed || impl_->poisoned || impl_->call || impl_->closingAdmission || !admission) {
+    return unavailable();
+  }
+  try {
+    const auto found = impl_->managed.find(hash.hex());
+    if (found == impl_->managed.end()) { return unavailable(); }
+    const auto& value = *found->second;
+    if (!value.status.retained || !value.token || value.token->number != admission ||
+        value.status.admission != admission || value.status.failure || value.stop || value.removing ||
+        value.manualPaused || !value.handle.is_valid()) {
+      return unavailable();
+    }
+#ifdef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
+    lt::torrent_status sample;
+    lt::biglybtc_payload_clock clock;
+    Impl::samplePayloadClock(value, {}, sample, clock);
+    if (clock.paused) {
+      return RpcPayloadActivity{-1, -1, clock.sampled_ms, true,
+          clock.stopped_ms > 0 ? std::optional{clock.stopped_ms} : std::nullopt};
+    }
+    if (clock.sampled_ms <= 0 || clock.started_ms <= 0 || !clock.received_known || !clock.sent_known ||
+        (sample.state != lt::torrent_status::downloading && sample.state != lt::torrent_status::finished &&
+         sample.state != lt::torrent_status::seeding)) {
+      return unavailable();
+    }
+    return RpcPayloadActivity{clock.received_idle_seconds, clock.sent_idle_seconds, clock.sampled_ms};
+#else
+    if (impl_->session && impl_->session->is_paused()) {
+      return RpcPayloadActivity{-1, -1, 0, true, value.status.rpcLatestStopMillis};
+    }
+    return unavailable();
+#endif
+  } catch (...) {
+    return unavailable();
+  }
+}
+
+std::expected<std::vector<LivePeer>, storage::Error> PersistentSession::inspectRpcPeers(
+    const core::TorrentHash& hash, std::uint64_t admission, std::size_t maximum,
+    std::size_t& remainingVisits) const {
+  const auto unavailable = [] {
+    return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Live RPC peer details are unavailable"});
+  };
+#ifdef BIGLYBTC_BOUNDED_PEER_INFO_SDK
+  if (!impl_->onWorker() || impl_->closed || impl_->poisoned || impl_->call ||
+      impl_->closingAdmission || !admission || maximum > 1024 || remainingVisits > 20000) {
+    return unavailable();
+  }
+  try {
+    const auto key = hash.hex();
+    const auto found = impl_->managed.find(key);
+    if (found == impl_->managed.end()) { return unavailable(); }
+    const auto& value = *found->second;
+    if (!value.status.retained || !value.token || value.token->number != admission ||
+        value.status.admission != admission || value.status.failure || value.stop ||
+        value.removing || value.manualPaused || !value.handle.is_valid() ||
+        (value.status.phase != ManagedPhase::Downloading && value.status.phase != ManagedPhase::Seeding)) {
+      return unavailable();
+    }
+    auto snapshot = value.handle.get_biglybtc_bounded_peer_info(
+        static_cast<int>(maximum), static_cast<int>(remainingVisits));
+    if (!snapshot.valid || snapshot.peers.size() > maximum || snapshot.visited < 0 ||
+        static_cast<std::size_t>(snapshot.visited) > remainingVisits) {
+      return unavailable();
+    }
+    remainingVisits -= static_cast<std::size_t>(snapshot.visited);
+    std::vector<LivePeer> peers;
+    peers.reserve(snapshot.peers.size());
+    for (auto& peer : snapshot.peers) {
+      LivePeer row;
+      row.i2p = bool(peer.flags & lt::peer_info::i2p_socket);
+      row.numericAddress = !row.i2p && !peer.ip.address().is_unspecified();
+      row.address = row.numericAddress ? peer.ip.address().to_string() : std::move(peer.address_name);
+      row.port = peer.ip.port();
+      row.client = std::move(peer.client);
+      row.downRate = std::max(0, peer.payload_down_speed);
+      row.upRate = std::max(0, peer.payload_up_speed);
+      row.state = bool(peer.flags & lt::peer_info::connecting) ? 1 :
+          bool(peer.flags & lt::peer_info::handshake) ? 2 : 3;
+      row.incoming = !bool(peer.flags & lt::peer_info::local_connection);
+      row.utp = bool(peer.flags & lt::peer_info::utp_socket);
+      row.holePunched = bool(peer.flags & lt::peer_info::holepunched);
+      row.webSeed = peer.web_seed;
+      row.encrypted = bool(peer.flags & (lt::peer_info::rc4_encrypted | lt::peer_info::ssl_socket));
+      row.interesting = bool(peer.flags & lt::peer_info::interesting);
+      row.choked = bool(peer.flags & lt::peer_info::choked);
+      row.remoteInterested = bool(peer.flags & lt::peer_info::remote_interested);
+      row.remoteChoked = bool(peer.flags & lt::peer_info::remote_choked);
+      row.optimistic = bool(peer.flags & lt::peer_info::optimistic_unchoke);
+      row.progressPpm = row.state == 3 ? std::clamp(peer.progress_ppm, 0, 1000000) : -1;
+      row.sources = static_cast<unsigned char>(peer.source);
+      peers.push_back(std::move(row));
+    }
+    return peers;
+  } catch (...) {
+    return std::unexpected(storage::Error{storage::ErrorCode::Io, "Cannot collect live RPC peer details"});
+  }
+#else
+  (void)hash;
+  (void)admission;
+  (void)maximum;
+  (void)remainingVisits;
+  return unavailable();
+#endif
+}
+
 std::expected<PeerSnapshot,storage::Error> PersistentSession::inspectPeers(std::size_t maximum,std::string_view selectedHash) const {
  if(!impl_->onWorker()||impl_->closed||impl_->poisoned||impl_->call||!maximum||maximum>20000){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Live peer snapshot is unavailable"});}
  try{
@@ -3795,6 +4213,44 @@ std::expected<PeerSnapshot,storage::Error> PersistentSession::inspectPeers(std::
    }
   }return out;
  }catch(...){return std::unexpected(storage::Error{storage::ErrorCode::Io,"Cannot collect live peer connections"});}
+}
+
+std::expected<PeerTransferActivity, storage::Error> PersistentSession::inspectPeerTransferActivity(
+    const core::TorrentHash& hash, std::uint64_t admission, std::size_t& remainingConnections) const {
+#ifdef BIGLYBTC_PEER_TRANSFER_ACTIVITY_SDK
+  const auto unavailable = [] {
+    return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Current peer transfer activity is unavailable"});
+  };
+  if (!managedAvailable() || impl_->call || impl_->closingAdmission || !admission) { return unavailable(); }
+  try {
+    const auto found = impl_->managed.find(hash.hex());
+    if (found == impl_->managed.end()) { return unavailable(); }
+    const auto& value = *found->second;
+    using Phase = ManagedPhase;
+    if (value.status.admission != admission || !value.token || value.token->number != admission ||
+        !value.status.retained || value.status.failure || value.stop || value.removing || value.manualPaused ||
+        !value.handle.is_valid() || (value.status.phase != Phase::Downloading && value.status.phase != Phase::Seeding)) {
+      return unavailable();
+    }
+    const auto limit = static_cast<int>(std::min(remainingConnections,
+        static_cast<std::size_t>(std::numeric_limits<int>::max())));
+    const auto activity = value.handle.get_biglybtc_peer_transfer_activity(limit);
+    if (activity.connections < 0 || activity.connections > limit) { return unavailable(); }
+    remainingConnections -= static_cast<std::size_t>(activity.connections);
+    return PeerTransferActivity{
+        static_cast<std::size_t>(activity.peers_getting_from_us),
+        static_cast<std::size_t>(activity.peers_sending_to_us),
+        static_cast<std::size_t>(activity.webseeds_sending_to_us)};
+  } catch (...) {
+    return std::unexpected(storage::Error{storage::ErrorCode::Io, "Cannot observe current peer transfers"});
+  }
+#else
+  static_cast<void>(hash);
+  static_cast<void>(admission);
+  static_cast<void>(remainingConnections);
+  return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,
+      "Current peer transfer activity requires a supporting torrent SDK"});
+#endif
 }
 
 std::expected<PeerSetEndpoints,storage::Error> PersistentSession::inspectPeerSetEndpoints(
@@ -4123,23 +4579,49 @@ std::vector<LibraryTrackerResponse> PersistentSession::libraryTrackerResponses()
   return result;
 }
 
+std::expected<std::optional<LibraryTrackerResponse>, storage::Error> PersistentSession::stoppedPublishedTrackerResponse(
+    const core::TorrentHash& hash) const {
+  using Code = storage::ErrorCode;
+  if (!impl_->onWorker() || impl_->closed || impl_->poisoned || impl_->closingAdmission) {
+    return std::unexpected(storage::Error{Code::Conflict, "Stopped tracker owner is unavailable"});
+  }
+  if (!impl_->regularTrackerRefreshKnown || impl_->stoppedPublishUnavailable.contains(hash.hex())) {
+    return std::unexpected(storage::Error{Code::Conflict, "Stopped tracker observations could not be refreshed"});
+  }
+  const auto stopped = std::ranges::find_if(impl_->stoppedPublishViews, [&](const auto& entry) { return entry.view.hash == hash; });
+  if (stopped == impl_->stoppedPublishViews.end() || !impl_->libraryUdpUnadmitted(hash)) { return {}; }
+  if (!impl_->mainlineLease || !impl_->libraryRegularTrackerMode() || !impl_->networkBinding ||
+      !networkBindingCurrent(*impl_->networkBinding)) {
+    return std::unexpected(storage::Error{Code::Conflict, "Stopped tracker route is unavailable"});
+  }
+  bool stoppedPublicationKnown = true;
+  const auto targets = impl_->regularTrackerTargets(nullptr, &hash, &stoppedPublicationKnown);
+  if (!targets) { return std::unexpected(targets.error()); }
+  if (!stoppedPublicationKnown) {
+    return std::unexpected(storage::Error{Code::Conflict, "Stopped publication configuration is unavailable"});
+  }
+  const auto target = std::ranges::find_if(*targets, [&](const auto& item) {
+    return item.publishedStopped && item.trackerResponseKey == stopped->responseKey;
+  });
+  if (target == targets->end()) { return {}; }
+  if (target->configuredTracker.starts_with("udp://")) {
+    if (!detail::libraryUdpRoute(impl_->networkBinding->effective, target->configuredTracker, true)) { return {}; }
+    const auto config = detail::libraryUdpConfiguration(*impl_->mainlineLease, &impl_->networkBinding->effective);
+    if (!config) { return std::unexpected(config.error()); }
+  } else {
+    const auto route = detail::libraryHttpRoute(impl_->networkBinding->effective, target->configuredTracker);
+    if (!route) { return {}; }
+    const auto config = detail::libraryHttpConfiguration(*impl_->mainlineLease, route->scrape.scheme() == "https",
+        nullptr, &impl_->networkBinding->effective);
+    if (!config) { return std::unexpected(config.error()); }
+  }
+  return std::optional{stopped->view};
+}
+
 std::optional<LibraryTrackerResponse> PersistentSession::publishedTrackerResponse(const core::TorrentHash& hash) const {
   if(!impl_->onWorker()||impl_->closed||impl_->poisoned||impl_->closingAdmission||!impl_->mainlineLease
       ||!impl_->libraryRegularTrackerMode()||!impl_->networkBinding||!networkBindingCurrent(*impl_->networkBinding)) { return {}; }
-  const auto stopped = std::ranges::find_if(impl_->stoppedPublishViews, [&](const auto& entry) { return entry.view.hash == hash; });
-  if (stopped != impl_->stoppedPublishViews.end() && impl_->libraryUdpUnadmitted(hash)) {
-    const auto targets = impl_->regularTrackerTargets(nullptr, &hash);
-    if (targets && std::ranges::any_of(*targets, [&](const auto& target) {
-      if (!target.publishedStopped || target.trackerResponseKey != stopped->responseKey) { return false; }
-      if (target.configuredTracker.starts_with("udp://")) {
-        return detail::libraryUdpRoute(impl_->networkBinding->effective, target.configuredTracker, true).has_value()
-            && detail::libraryUdpConfiguration(*impl_->mainlineLease, &impl_->networkBinding->effective).has_value();
-      }
-      const auto route = detail::libraryHttpRoute(impl_->networkBinding->effective, target.configuredTracker);
-      return route && detail::libraryHttpConfiguration(*impl_->mainlineLease, route->scrape.scheme() == "https",
-          nullptr, &impl_->networkBinding->effective).has_value();
-    })) { return stopped->view; }
-  }
+  if (const auto stopped = stoppedPublishedTrackerResponse(hash); stopped && *stopped) { return *stopped; }
   std::optional<LibraryTrackerResponse> latest;
   for (auto row : libraryTrackerResponses()) {
     if (row.hash == hash && (!latest || row.observedWallMillis > latest->observedWallMillis)) { latest = std::move(row); }

@@ -131,6 +131,54 @@ bool PersistentSession::cancelVerifiedFileRead(
 
 std::expected<PersistentSession::FileChannelWindowStatus,storage::Error>
 PersistentSession::seekFileChannel(const FileChannelSeek& request) {
+  return seekFileChannelWindow(request, 0);
+}
+
+std::expected<std::uint64_t, storage::Error> PersistentSession::prioritizeVerifiedFileRead(
+    const VerifiedFileSelection& source, std::uint64_t offset, std::uint64_t response) {
+  auto& engine = *impl_;
+  using Code = storage::ErrorCode;
+  const auto file = engine.verifiedFile(source);
+  if (!file) { return std::unexpected(file.error()); }
+  if (offset >= static_cast<std::uint64_t>((*file)->bytes)) {
+    return std::unexpected(storage::Error{Code::InvalidFormat, "Media read offset is outside the selected file"});
+  }
+  const bool newResponse = response == 0;
+  if (newResponse) {
+    if (engine.nextFileChannelResponse == std::numeric_limits<std::uint64_t>::max()) {
+      return std::unexpected(storage::Error{Code::Unsupported, "Media priority identities are exhausted"});
+    }
+    response = engine.nextFileChannelResponse + 1;
+  } else if (response > engine.nextFileChannelResponse) {
+    return std::unexpected(storage::Error{Code::Conflict, "Media priority identity is unavailable"});
+  }
+  // Prioritize the first missing piece. A bulk read can return a verified prefix.
+  auto window = seekFileChannelWindow({source.engine, source.hash, source.admission, source.file,
+      offset, 0, 1, 1, 0}, response);
+  if (!window) { return std::unexpected(window.error()); }
+  if (!window->scheduledPieces) {
+    return std::unexpected(storage::Error{Code::Busy, "No missing media piece can be prioritized"});
+  }
+  if (newResponse) { engine.nextFileChannelResponse = response; }
+  return response;
+}
+
+void PersistentSession::releaseVerifiedFileReadPriority(
+    const VerifiedFileSelection& source, std::uint64_t response) noexcept {
+  auto& engine = *impl_;
+  if (!response || !engine.onWorker() || source.engine != engine.identity) { return; }
+  try {
+    const auto hash = source.hash.hex();
+    const auto window = engine.fileChannelWindows.find({hash, response});
+    if (window == engine.fileChannelWindows.end() || window->second.admission != source.admission ||
+        window->second.file != source.file) { return; }
+    const auto managed = engine.managed.find(hash);
+    if (managed != engine.managed.end()) { engine.clearFileChannelResponse(*managed->second, hash, response); }
+  } catch (...) {}
+}
+
+std::expected<PersistentSession::FileChannelWindowStatus,storage::Error>
+PersistentSession::seekFileChannelWindow(const FileChannelSeek& request, std::uint64_t response) {
   constexpr std::uint32_t maxScheduled=128;
   constexpr std::size_t maxWindows=8;
   using Code=storage::ErrorCode;
@@ -154,6 +202,19 @@ PersistentSession::seekFileChannel(const FileChannelSeek& request) {
       std::uint32_t(layout.pieceLength),std::uint32_t(value->status.totalPieces),
       request.bytesPerSecond,request.bufferMilliseconds,request.minimumPieces,request.delayMilliseconds);
   if(!plan){return std::unexpected(storage::Error{Code::InvalidFormat,"File channel deadline window is out of range"});}
+  if((response&&engine.fileChannelWindows.contains({owner.hash,0}))||(!response&&engine.hasMediaPriority(owner.hash))){
+    return std::unexpected(storage::Error{Code::Busy,"Another reader owns the file channel window"});
+  }
+  const auto previous=engine.fileChannelWindows.find({owner.hash,response});
+  if(previous!=engine.fileChannelWindows.end()){
+    if(previous->second.admission!=owner.admission){
+      return std::unexpected(storage::Error{Code::Conflict,"File channel admission changed"});
+    }
+    if(response&&previous->second.file==request.file&&previous->second.offset==request.offset){
+      return FileChannelWindowStatus{plan->first,plan->count,
+          std::uint32_t(previous->second.originalPriorities.size())};
+    }
+  }
   if(request.offset==std::uint64_t(file.bytes)){
     if(!engine.clearFileChannelWindow(*value)){
       return std::unexpected(storage::Error{Code::Io,"Cannot restore file channel priorities"});
@@ -161,12 +222,8 @@ PersistentSession::seekFileChannel(const FileChannelSeek& request) {
     engine.cancelVerifiedFileReads(*value);
     return FileChannelWindowStatus{plan->first,0,0};
   }
-  const auto previous=engine.fileChannelWindows.find(owner.hash);
   if(previous==engine.fileChannelWindows.end()&&engine.fileChannelWindows.size()>=maxWindows){
     return std::unexpected(storage::Error{Code::Busy,"File channel window capacity is occupied"});
-  }
-  if(previous!=engine.fileChannelWindows.end()&&previous->second.admission!=owner.admission){
-    return std::unexpected(storage::Error{Code::Conflict,"File channel admission changed"});
   }
   try{
     const auto existing=value->handle.get_piece_priorities();
@@ -175,26 +232,28 @@ PersistentSession::seekFileChannel(const FileChannelSeek& request) {
       return std::unexpected(storage::Error{Code::Conflict,"File channel piece priorities are unavailable"});
     }
     std::map<int,lt::download_priority_t> next;
-    auto [at,created]=engine.fileChannelWindows.try_emplace(owner.hash,
-        Impl::FileChannelPriorityWindow{owner.admission,request.file,request.offset,{}});
-    auto& window=at->second;
-    const auto& old=window.originalPriorities;
     for(std::uint32_t n=0;n<std::min(plan->count,maxScheduled);++n){
       const auto piece=int(plan->first+n);
       if(sdk.is_seeding||(piece<sdk.pieces.size()&&sdk.pieces[lt::piece_index_t{piece}])){continue;}
-      const auto prior=old.find(piece);
-      const auto priority=prior==old.end()?existing[std::size_t(piece)]:prior->second;
+      const auto priority=engine.originalFileChannelPriority(owner.hash,piece).value_or(existing[std::size_t(piece)]);
       if(priority!=lt::dont_download){next.emplace(piece,priority);}
     }
-    if(!created&&(window.file!=request.file||window.offset!=request.offset)){
-      engine.cancelVerifiedFileReads(*value);
+    if(response&&next.empty()){
+      engine.clearFileChannelResponse(*value,owner.hash,response);
+      return FileChannelWindowStatus{plan->first,plan->count,0};
     }
-    for(const auto& [piece,prior]:old){
-      if(!next.contains(piece)){Impl::restoreFileChannelPriority(*value,piece,prior);}
+    auto [at,created]=engine.fileChannelWindows.try_emplace(std::pair{owner.hash,response},
+        Impl::FileChannelPriorityWindow{owner.admission,request.file,request.offset,{}});
+    auto& window=at->second;
+    if(!response&&!created&&(window.file!=request.file||window.offset!=request.offset)){
+      engine.cancelVerifiedFileReads(*value);
     }
     window.file=request.file;
     window.offset=request.offset;
-    window.originalPriorities=std::move(next);
+    const auto old=std::exchange(window.originalPriorities,std::move(next));
+    for(const auto& [piece,prior]:old){
+      if(!engine.originalFileChannelPriority(owner.hash,piece)){Impl::restoreFileChannelPriority(*value,piece,prior);}
+    }
     for(const auto& [piece,prior]:window.originalPriorities){
       static_cast<void>(prior);
       const auto offset=std::uint64_t(std::uint32_t(piece)-plan->first)*plan->spacing;
@@ -204,7 +263,7 @@ PersistentSession::seekFileChannel(const FileChannelSeek& request) {
     const auto scheduled=std::uint32_t(window.originalPriorities.size());
     return FileChannelWindowStatus{plan->first,plan->count,scheduled};
   }catch(...){
-    engine.clearFileChannelWindow(*value);
+    engine.clearFileChannelResponse(*value,owner.hash,response);
     return std::unexpected(storage::Error{Code::Io,"Cannot apply the file channel deadline window"});
   }
 }
@@ -215,6 +274,9 @@ std::expected<void,storage::Error> PersistentSession::closeFileChannel(
   auto* value=engine.verifiedReader({hash.hex(),admission});
   if(!value||identity!=engine.identity){
     return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"File channel admission changed"});
+  }
+  if(engine.hasMediaPriority(hash.hex())){
+    return std::unexpected(storage::Error{storage::ErrorCode::Busy,"A media response owns the file channel window"});
   }
   engine.cancelVerifiedFileReads(*value);
   if(!engine.clearFileChannelWindow(*value)){

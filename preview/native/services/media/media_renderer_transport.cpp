@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "media_renderer_transport.hpp"
+#include "media_renderer_discovery.hpp"
 
 #include <QAbstractEventDispatcher>
 #include <QMap>
@@ -17,7 +18,9 @@ constexpr qsizetype maximumSoap = 32 * 1024;
 constexpr qsizetype maximumMetadata = 16 * 1024;
 constexpr QLatin1StringView envelopeNamespace("http://schemas.xmlsoap.org/soap/envelope/");
 constexpr QLatin1StringView transportNamespace("urn:schemas-upnp-org:service:AVTransport:1");
+constexpr QLatin1StringView transportNamespaceV2("urn:schemas-upnp-org:service:AVTransport:2");
 constexpr QLatin1StringView connectionNamespace("urn:schemas-upnp-org:service:ConnectionManager:1");
+constexpr QLatin1StringView connectionNamespaceV2("urn:schemas-upnp-org:service:ConnectionManager:2");
 
 bool directEndpoint(const QUrl& url, const QHostAddress& address) {
   return url.isValid() && url.scheme() == QStringLiteral("http") && address.protocol() == QAbstractSocket::IPv4Protocol &&
@@ -32,7 +35,8 @@ bool timeoutAllowed(std::chrono::milliseconds timeout) {
 
 using Arguments = QMap<QString, QString>;
 
-std::optional<Arguments> expectedResponse(const QByteArray& body, QStringView action, QLatin1StringView service) {
+std::optional<Arguments> expectedResponse(const QByteArray& body, QStringView action, QLatin1StringView service,
+    bool manager) {
   QXmlStreamReader xml(body);
   xml.setEntityExpansionLimit(1);
   unsigned depth = 0;
@@ -46,7 +50,7 @@ std::optional<Arguments> expectedResponse(const QByteArray& body, QStringView ac
     }
     if (token == QXmlStreamReader::StartElement) {
       ++depth;
-      if (depth == 4 && service == connectionNamespace &&
+      if (depth == 4 && manager &&
           (xml.namespaceUri().isEmpty() || xml.namespaceUri() == service)) {
         const auto field = xml.name().toString();
         if (fields.size() >= 16 || field.size() > 64 || fields.contains(field)) { return std::nullopt; }
@@ -96,7 +100,8 @@ MediaRendererTransport::MediaRendererTransport(QUrl control, QObject* parent)
     : MediaRendererTransport(std::move(control), {}, parent) {}
 
 MediaRendererTransport::MediaRendererTransport(QUrl control, QUrl connections, QObject* parent)
-    : QObject(parent), endpoint_(std::move(control)), connections_(std::move(connections)), network_(this), deadline_(this) {
+    : QObject(parent), endpoint_(std::move(control)), connections_(std::move(connections)),
+      transportService_(transportNamespace), connectionService_(connectionNamespace), network_(this), deadline_(this) {
   network_.setProxy(QNetworkProxy::NoProxy);
   deadline_.setSingleShot(true);
   connect(&deadline_, &QTimer::timeout, this, [this] {
@@ -108,6 +113,12 @@ MediaRendererTransport::MediaRendererTransport(QUrl control, QUrl connections, Q
 MediaRendererTransport::MediaRendererTransport(QUrl control, QUrl connections, MediaLanEndpoint endpoint)
     : MediaRendererTransport(std::move(control), std::move(connections)) {
   lan_ = std::move(endpoint);
+}
+
+MediaRendererTransport::MediaRendererTransport(const MediaRendererDevice& device, MediaLanEndpoint endpoint)
+    : MediaRendererTransport(device.avTransport, device.connectionManager, std::move(endpoint)) {
+  if (device.avTransportVersion == 2) { transportService_ = transportNamespaceV2; }
+  if (device.connectionManagerVersion == 2) { connectionService_ = connectionNamespaceV2; }
 }
 
 bool MediaRendererTransport::endpointAllowed(const QUrl& url, bool resource) const {
@@ -222,6 +233,10 @@ bool MediaRendererTransport::connectionAction(Action action) {
       action == Action::Complete;
 }
 
+QLatin1StringView MediaRendererTransport::serviceNamespace(Action action) const {
+  return connectionAction(action) ? connectionService_ : transportService_;
+}
+
 void MediaRendererTransport::send(Action action) {
   if (lan_ && !lan_->available()) {
     end(action == Action::Complete ? afterCompletion_ : State::Failed);
@@ -229,7 +244,7 @@ void MediaRendererTransport::send(Action action) {
   }
   const auto name = actionName(action).toString();
   const bool manager = connectionAction(action);
-  const auto service = manager ? connectionNamespace : transportNamespace;
+  const auto service = serviceNamespace(action);
   QByteArray soap;
   QXmlStreamWriter xml(&soap);
   xml.writeStartDocument();
@@ -289,7 +304,7 @@ void MediaRendererTransport::finished(QNetworkReply* reply, Action action) {
   const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toUInt();
   const auto name = actionName(action).toString() + QStringLiteral("Response");
   const auto response = collect() && status == 200 && reply->error() == QNetworkReply::NoError
-      ? expectedResponse(input_, name, connectionAction(action) ? connectionNamespace : transportNamespace)
+      ? expectedResponse(input_, name, serviceNamespace(action), connectionAction(action))
       : std::nullopt;
   reply_ = nullptr;
   reply->deleteLater();

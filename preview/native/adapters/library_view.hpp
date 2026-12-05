@@ -22,6 +22,7 @@ struct LibrarySourceSnapshot {
   LibraryView view;
   std::shared_ptr<const EncodedDocument> cacheDocument;
   bool legacyInventory = false;
+  std::optional<core::Document> inventoryDocument{};
 };
 
 std::expected<LibraryView, Error> readLibraryView(const ProfileLease& lease);

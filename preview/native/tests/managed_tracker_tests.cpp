@@ -267,6 +267,47 @@ private slots:
     engine::detail::ManagedTrackerHealth skipped;skipped.observe("http://owned.invalid/announce",v6,1,O::Skipped);
     QCOMPARE(skipped.snapshot().state,3);QCOMPARE(skipped.routeSnapshot("http://owned.invalid/announce",v6,1).state,4);QVERIFY(skipped.snapshot().detail.find("request was not sent")!=std::string::npos);
   }
+  void rpcOnlyReportsCurrentUnambiguousTrackerFailures() {
+    engine::detail::ManagedTrackerHealth health;
+    using Outcome = engine::detail::ManagedTrackerHealth::Outcome;
+    using Error = engine::RpcTrackerError;
+    const lt::tcp::endpoint peer{lt::make_address("127.0.0.1"), 23001};
+    const std::string first = "http://first.invalid/announce";
+    const std::string second = "http://second.invalid/announce";
+    const Error refused{2, "Failed (Owned first failure)"};
+    health.setRpcTrackerUrls({first}, 1);
+    QCOMPARE(health.rpcError(), std::optional{Error{}});
+    health.observe(first, peer, 1, Outcome::Announcing, {}, -1, {}, 2);
+    health.observe(first, peer, 1, Outcome::Error, {}, -1, refused, 3);
+    QCOMPARE(health.rpcError(), std::optional{refused});
+    health.observe(first, peer, 1, Outcome::Announcing, {}, -1, {}, 4);
+    health.observe(first, peer, 1, Outcome::Skipped, {}, -1, {}, 5);
+    QCOMPARE(health.rpcError(), std::optional{refused});
+    health.observe(first, peer, 1, Outcome::Reply, {}, 0, {}, 7);
+    QVERIFY(!health.rpcError());
+    health.observe(first, peer, 1, Outcome::Announcing, {}, -1, {}, 8);
+    health.observe(first, peer, 1, Outcome::Reply, {}, 0, Error{}, 9);
+    QCOMPARE(health.rpcError(), std::optional{Error{}});
+    health.observe(first, peer, 1, Outcome::Announcing, {}, -1, {}, 10);
+    health.setRpcTrackerUrls({first}, 11);
+    health.observe(first, peer, 1, Outcome::Error, {}, -1, refused, 12);
+    QVERIFY(!health.rpcError());
+    health.setRpcTrackerUrls({second}, 13);
+    health.observe(first, peer, 1, Outcome::Error, {}, -1, refused, 14);
+    QCOMPARE(health.rpcError(), std::optional{Error{}});
+    health.loseRpcOutcome();
+    QVERIFY(!health.rpcError());
+    health.setRpcTrackerUrls({}, 15);
+    QCOMPARE(health.rpcError(), std::optional{Error{}});
+
+    engine::detail::ManagedTrackerHealth multiple;
+    multiple.setRpcTrackerUrls({first, second}, 1);
+    multiple.observe(first, peer, 1, Outcome::Announcing, {}, -1, {}, 2);
+    multiple.observe(first, peer, 1, Outcome::Error, "Timeout", -1, {}, 3);
+    multiple.observe(second, peer, 1, Outcome::Announcing, {}, -1, {}, 4);
+    multiple.observe(second, peer, 1, Outcome::Error, {}, -1, refused, 5);
+    QVERIFY(!multiple.rpcError());
+  }
   void http400PreservesActualBodyAndLimitsIt_data(){
     QTest::addColumn<bool>("large");QTest::newRow("body-with-controls")<<false;QTest::newRow("bounded-large-body")<<true;
   }
@@ -394,8 +435,55 @@ private slots:
       QVERIFY(events.incomplete);
     }
     QVERIFY((*owner)->takeTrackerAnnounces().results.empty());
+    if (observe && !httpError && !superseded && !earlierGap && !discardBuffered) {
+      const auto before = (*owner)->managedDownloads();
+      QCOMPARE(before.size(), std::size_t{1});
+#ifdef BIGLYBTC_TRACKER_FAILURE_REASON_SDK
+      QVERIFY(before.front().rpcTrackerError);
+      QCOMPARE(before.front().rpcTrackerError->code, 2);
+#endif
+      QVERIFY((*owner)->pauseManaged(*fixture.hash, true));
+      const auto paused = (*owner)->managedDownloads();
+      QCOMPARE(paused.size(), std::size_t{1});
+      QVERIFY(paused.front().manuallyPaused);
+      QCOMPARE(paused.front().rpcTrackerError, std::optional{engine::RpcTrackerError{}});
+      QVERIFY((*owner)->pauseManaged(*fixture.hash, false));
+      const auto resumed = (*owner)->managedDownloads();
+      QCOMPARE(resumed.size(), std::size_t{1});
+      QVERIFY(!resumed.front().manuallyPaused);
+      QVERIFY(!resumed.front().rpcTrackerError || resumed.front().rpcTrackerError->code == 0);
+    }
     const auto closed=(*owner)->close(std::chrono::steady_clock::now()+5s);
     QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased);
+  }
+  void pausedTrackerErrorsRequireAConfiguredScrapeObserver() {
+    test::OwnedEngineFixture fixture(false);
+    QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(), 30000);
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const auto base = QStringLiteral("http://127.0.0.1:%1/announce").arg(server.serverPort());
+    tracker(fixture, base + QStringLiteral("0"));
+    auto metadata = core::Document::parse(test::read(fixture.stateFile).toStdString());
+    QVERIFY(metadata);
+    libtorrent::entry::list_type groups;
+    for (int index = 0; index < 9; ++index) {
+      groups.emplace_back(libtorrent::entry::list_type{
+          libtorrent::entry((base + QString::number(index)).toStdString())});
+    }
+    QVERIFY(metadata->replaceValue("announce-list", test::encoded(libtorrent::entry(std::move(groups)))));
+    test::write(fixture.stateFile, QByteArray::fromStdString(metadata->serialize()));
+    auto lease = storage::ProfileLease::acquire(fixture.native());
+    QVERIFY(lease);
+    auto owner = engine::PersistentSession::create({81,82,83});
+    QVERIFY(owner && (*owner)->configureNetwork(policy(false)) && (*owner)->startIdle(*lease));
+    QVERIFY((*owner)->startManaged(*lease, {*fixture.hash, 0, true, false}));
+    QVERIFY((*owner)->pauseManaged(*fixture.hash, true));
+    const auto paused = (*owner)->managedDownloads();
+    QCOMPARE(paused.size(), std::size_t{1});
+    QVERIFY(paused.front().trackerConfigured && paused.front().manuallyPaused);
+    QVERIFY(!paused.front().rpcTrackerError);
+    const auto closed = (*owner)->close(std::chrono::steady_clock::now() + 5s);
+    QVERIFY(closed.sessionJoined && closed.retirement.storageReleased);
   }
   void udpTrackerRefusalDoesNotAuthoriseRemoval(){
     test::OwnedEngineFixture fixture(false);
@@ -430,6 +518,9 @@ private slots:
     QVERIFY2(started,started?"":started.error().message.c_str());
     const auto failed=[&]{const auto row=pollDownload(**owner);return row&&row->trackerState==3;};
     QTRY_VERIFY_WITH_TIMEOUT(failed(),15000);
+    const auto download = pollDownload(**owner);
+    QVERIFY(download);
+    QCOMPARE(download->rpcTrackerError, std::optional{engine::RpcTrackerError{}});
     const auto events=(*owner)->takeTrackerAnnounces();
     QVERIFY(refusals>0&&!events.results.empty());
     QVERIFY(std::ranges::all_of(events.results,[](const auto& outcome){return outcome.trackerMessage.empty();}));

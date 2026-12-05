@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "rpc_profile.hpp"
+#include "biglybtc/torrent_intake_options.hpp"
 #include "plugin_attributes.hpp"
 #include "torrent_state.hpp"
 #include <map>
@@ -17,6 +18,22 @@ std::int64_t integerField(const core::Node* fields, std::string_view key) {
 std::int64_t originalAddedMillis(const core::Node* attributes) {
   return integerField(attributes ? attributes->find("parameters") : nullptr, "stats.download.added.time");
 }
+
+std::int64_t originalInactiveActivityMillis(const core::Node* attributes) {
+  const auto* parameters = attributes ? attributes->find("parameters") : nullptr;
+  for (const auto key : {"stats.download.last.active.time", "stats.download.completed.time", "stats.download.added.time"}) {
+    const auto stamp = integerField(parameters, key);
+    if (stamp != 0) { return stamp; }
+  }
+  return 0;
+}
+
+void readOriginalDownloadModes(PersistedRpcIdentity& identity, const core::Node* attributes) {
+  const auto flags = core::originalDownloadFlags(attributes);
+  if (!flags) { return; }
+  identity.lowNoise = (*flags & core::OriginalLowNoiseDownloadFlag) != 0;
+  identity.metadataDownload = (*flags & core::OriginalMetadataDownloadFlag) != 0;
+}
 }
 std::expected<RpcProfileSnapshot, Error> readRpcProfileSnapshot(const ProfileLease& lease,
     std::string originalPluginDirectory, std::stop_token stop) {
@@ -33,6 +50,7 @@ std::expected<RpcProfileSnapshot, Error> readRpcProfileSnapshot(const ProfileLea
     snapshot.nextId = settings.longInteger("xmui.next.id", 1);
     snapshot.counterWrongTypes = settings.wrongTypes();
     snapshot.hideArchived = settings.boolean("xmwebui.hidearchived", false);
+    snapshot.hideLowNoise = settings.boolean("xmwebui.hidelownoise", true);
   } else if (config.error().code == ErrorCode::Missing) { snapshot.nextId = 1; }
   else { snapshot.issues.push_back({RpcProfileIssue::Scope::Counter, 0, config.error()}); }
   std::map<std::string, const core::Node*, std::less<>> cached;
@@ -62,6 +80,8 @@ std::expected<RpcProfileSnapshot, Error> readRpcProfileSnapshot(const ProfileLea
       if (attributes) {
         // No primary file read or validation on the authoritative cache path.
         result.addedMillis = originalAddedMillis(attributes);
+        result.inactiveActivityMillis = originalInactiveActivityMillis(attributes);
+        readOriginalDownloadModes(result, attributes);
         const auto value = readOriginalPluginLongMap(attributes, runtimeId, attribute);
         if (value) { result.id = *value; result.origin = RpcIdOrigin::Cache; }
         else { failure = format("Original cached RPC attribute has an invalid type"); }
@@ -77,7 +97,10 @@ std::expected<RpcProfileSnapshot, Error> readRpcProfileSnapshot(const ProfileLea
           const auto state = states->load(lease, *result.hash);
           if (!state) { failure = state.error(); }
           else {
-            result.addedMillis = originalAddedMillis(state->document().find("attributes"));
+            const auto* savedAttributes = state->document().find("attributes");
+            result.addedMillis = originalAddedMillis(savedAttributes);
+            result.inactiveActivityMillis = originalInactiveActivityMillis(savedAttributes);
+            readOriginalDownloadModes(result, savedAttributes);
             const auto value = readOriginalPluginLongAttribute(state->document(), nullptr, runtimeId, attribute);
             if (value) { result.id = value->value; result.origin = state->recoveredBackup() ? RpcIdOrigin::Backup : RpcIdOrigin::Primary; }
             else { failure = format("Original primary RPC attribute has an invalid type"); }

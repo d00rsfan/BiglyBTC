@@ -9,6 +9,7 @@
 #include <QThread>
 #include <QXmlStreamReader>
 #include <algorithm>
+#include <array>
 
 namespace biglybtc::media {
 namespace {
@@ -17,9 +18,12 @@ constexpr qsizetype maximumAnswer = 2048;
 constexpr qsizetype maximumDescription = 48 * 1024;
 constexpr std::size_t maximumProbes = 16;
 constexpr auto rendererType = "urn:schemas-upnp-org:device:MediaRenderer:1";
+constexpr auto rendererTypeV2 = "urn:schemas-upnp-org:device:MediaRenderer:2";
 constexpr QLatin1StringView xmlNamespace("urn:schemas-upnp-org:device-1-0");
 constexpr QLatin1StringView transportType("urn:schemas-upnp-org:service:AVTransport:1");
+constexpr QLatin1StringView transportTypeV2("urn:schemas-upnp-org:service:AVTransport:2");
 constexpr QLatin1StringView connectionType("urn:schemas-upnp-org:service:ConnectionManager:1");
+constexpr QLatin1StringView connectionTypeV2("urn:schemas-upnp-org:service:ConnectionManager:2");
 
 bool directUrl(const QUrl& url) {
   const QHostAddress address(url.host());
@@ -60,7 +64,9 @@ std::optional<std::pair<QUuid, QUrl>> parseAnswer(const QByteArray& packet, cons
     }
     rest = rest.sliced(end + 2);
   }
-  if (target != rendererType || usn.size() < 41 || usn.sliced(41) != "::" + target) {
+  if ((target != rendererType && target != rendererTypeV2) || usn.size() <= 43 ||
+      usn.sliced(41, 2) != "::" ||
+      (usn.sliced(43) != rendererType && usn.sliced(43) != rendererTypeV2)) {
     return std::nullopt;
   }
   const auto id = deviceId(QString::fromLatin1(usn.first(41)));
@@ -82,8 +88,9 @@ struct DeviceFields {
   QString type;
   QString id;
   QString friendly;
-  QString transport;
-  QString connection;
+  std::optional<QString> manufacturer;
+  std::array<QString, 2> transport;
+  std::array<QString, 2> connection;
 };
 
 bool readService(QXmlStreamReader& xml, DeviceFields& fields) {
@@ -98,11 +105,18 @@ bool readService(QXmlStreamReader& xml, DeviceFields& fields) {
       xml.skipCurrentElement();
     }
   }
-  auto* endpoint = type.compare(transportType, Qt::CaseInsensitive) == 0 ? &fields.transport :
-      type.compare(connectionType, Qt::CaseInsensitive) == 0 ? &fields.connection : nullptr;
+  const bool transportV2 = type.compare(transportTypeV2, Qt::CaseInsensitive) == 0;
+  const bool connectionV2 = type.compare(connectionTypeV2, Qt::CaseInsensitive) == 0;
+  auto* endpoint = transportV2 || type.compare(transportType, Qt::CaseInsensitive) == 0 ?
+      &fields.transport[transportV2] : connectionV2 || type.compare(connectionType, Qt::CaseInsensitive) == 0 ?
+      &fields.connection[connectionV2] : nullptr;
   if (endpoint) {
-    if (control.isEmpty() || !endpoint->isEmpty()) { return false; }
-    *endpoint = std::move(control);
+    if (control.isEmpty() || !endpoint->isNull()) {
+      if (!transportV2 && !connectionV2) { return false; }
+      *endpoint = QStringLiteral("");
+    } else {
+      *endpoint = std::move(control);
+    }
   }
   return !xml.hasError();
 }
@@ -116,6 +130,9 @@ bool readDevice(QXmlStreamReader& xml, DeviceFields& fields) {
       if (!uniqueText(xml, fields.id, 41)) { return false; }
     } else if (deviceElement(xml, u"friendlyName")) {
       if (!uniqueText(xml, fields.friendly, 256)) { return false; }
+    } else if (deviceElement(xml, u"manufacturer")) {
+      auto manufacturer = xml.readElementText(QXmlStreamReader::SkipChildElements).trimmed();
+      fields.manufacturer = fields.manufacturer || manufacturer.size() > 256 ? QString{} : std::move(manufacturer);
     } else if (deviceElement(xml, u"serviceList")) {
       if (services) { return false; }
       services = true;
@@ -154,23 +171,38 @@ std::optional<MediaRendererDevice> parseDescription(const QByteArray& body, cons
     }
   }
   while (!xml.atEnd()) { xml.readNext(); }
-  if (xml.hasError() || !device || fields.type != QLatin1StringView(rendererType) || deviceId(fields.id) != id ||
-      fields.friendly.isEmpty() || fields.transport.isEmpty() || fields.connection.isEmpty()) {
+  if (xml.hasError() || !device ||
+      (fields.type != QLatin1StringView(rendererType) && fields.type != QLatin1StringView(rendererTypeV2)) ||
+      deviceId(fields.id) != id ||
+      fields.friendly.isEmpty()) {
     return std::nullopt;
   }
   const auto sameAuthority = [&](const QUrl& url) { return directUrl(url) && url.authority() == location.authority(); };
   const auto base = urlBase.isEmpty() ? location : QUrl(urlBase, QUrl::StrictMode);
-  const QUrl transportPath(fields.transport, QUrl::StrictMode);
-  const QUrl connectionPath(fields.connection, QUrl::StrictMode);
-  if (!sameAuthority(base) || !transportPath.isValid() || !connectionPath.isValid()) {
-    return std::nullopt;
+  if (!sameAuthority(base)) { return std::nullopt; }
+  const auto resolve = [&](const QString& endpoint) -> QUrl {
+    if (endpoint.isEmpty()) { return {}; }
+    const QUrl path(endpoint, QUrl::StrictMode);
+    const auto url = base.resolved(path);
+    return path.isValid() && sameAuthority(url) ? url : QUrl{};
+  };
+  for (unsigned avVersion : {2u, 1u}) {
+    auto transport = resolve(fields.transport[avVersion - 1]);
+    if (!transport.isValid()) { continue; }
+    for (unsigned cmVersion : {2u, 1u}) {
+      auto connection = resolve(fields.connection[cmVersion - 1]);
+      if (connection.isValid() && transport != connection) {
+        QString rendererClass;
+        if (fields.manufacturer && fields.manufacturer->startsWith(u"sony", Qt::CaseInsensitive) &&
+            fields.friendly.startsWith(u"bravia", Qt::CaseInsensitive)) {
+          rendererClass = QStringLiteral("sony.bravia");
+        }
+        return MediaRendererDevice{id, std::move(fields.friendly), std::move(transport), std::move(connection),
+            avVersion, cmVersion, std::move(rendererClass)};
+      }
+    }
   }
-  const auto transport = base.resolved(transportPath);
-  const auto connection = base.resolved(connectionPath);
-  if (!sameAuthority(transport) || !sameAuthority(connection) || transport == connection) {
-    return std::nullopt;
-  }
-  return MediaRendererDevice{id, std::move(fields.friendly), transport, connection};
+  return std::nullopt;
 }
 } // namespace
 

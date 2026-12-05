@@ -5,6 +5,7 @@
 #include <span>
 #include <string>
 #include <vector>
+namespace biglybtc::compat { struct OriginalLayout; }
 namespace biglybtc::storage {
 struct LibraryPositionObservation {
   core::TorrentHash hash;
@@ -25,6 +26,15 @@ struct LibraryPositionNormalization {
 // Captures only mapping-affecting attributes, preserving absent/present values.
 // Source may be an authoritative cache projection; it is never edited here.
 std::expected<std::string,Error> originalQueueMappingScope(const core::Document&);
+
+// In Public-only mode, saved overlay networks remain inactive. Missing
+// original network selection uses its Public default.
+bool savedNetworkAllowsPublic(const core::Node*) noexcept;
+// Verify the checked Public cohort against the exact inventory to be edited.
+// Effective layouts are borrowed from the admissions for this synchronous check.
+std::expected<void,Error> verifyPublicLibraryPositionSources(const ProfileLease&,const core::Document&,
+    const core::LibrarySnapshot&,std::span<const LibraryPositionObservation>,
+    std::span<const compat::OriginalLayout* const>);
 
 // Requires complete current same-owner classification, exact fresh original
 // raw/full state identity and whole downloads.config CAS. No state/payload IO

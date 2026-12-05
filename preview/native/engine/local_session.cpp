@@ -1,5 +1,6 @@
 #include "original_filename_policy.hpp"
 #include "original_storage_defaults.hpp"
+#include "original_torrent_identity_lt.hpp"
 #include "local_session.hpp"
 #include "local_support.hpp"
 #include "target_traffic.hpp"
@@ -7,7 +8,10 @@
 #include "multifile_session.hpp"
 #include "../platform/utf8_path.hpp"
 #include "torrent_state.hpp"
+#include "torrent_intake.hpp"
 #include "biglybtc/file_policy.hpp"
+#include "biglybtc/original_file_links.hpp"
+#include "biglybtc/torrent_intake_options.hpp"
 #include "biglybtc/torrent_layout.hpp"
 
 #include <bit>
@@ -225,7 +229,8 @@ void errors(const std::vector<lt::alert*>& pending) {
   }
 }
 
-std::shared_ptr<lt::torrent_info> metadata(const storage::TorrentStateFile& state, bool localOnly = true) {
+std::shared_ptr<lt::torrent_info> metadata(const storage::TorrentStateFile& state, bool localOnly = true,
+    bool metadataDownload = false) {
   const auto bytes = state.document().serialize();
   lt::error_code error;
   auto info = std::make_shared<lt::torrent_info>(lt::span<const char>(bytes.data(), bytes.size()), error, lt::from_span);
@@ -238,11 +243,22 @@ std::shared_ptr<lt::torrent_info> metadata(const storage::TorrentStateFile& stat
         "Multifile metadata needs full file policy support");
     require(info->web_seeds().empty(), "Web seeds require their qualified privacy and request adapter");
   }
-  const auto hashes = info->info_hashes();
   const auto key = state.hash().bytes();
-  const char* expected = hashes.has_v1() ? hashes.v1.data() : hashes.v2.data();
-  require((key.size() == 20 || (!hashes.has_v1() && key.size() == 32))
-      && std::memcmp(key.data(), expected, key.size()) == 0, "Original state hash and inventory disagree", ErrorCode::InvalidFormat);
+  const auto* overrideHash = originalInfo ? originalInfo->find("hash-override") : nullptr;
+  if (overrideHash) {
+    require(!localOnly && metadataDownload, "Only saved metadata downloads can use a hash override", ErrorCode::InvalidFormat);
+    require(overrideHash->type == Node::Type::Bytes && overrideHash->bytes.size() == key.size() &&
+        std::memcmp(key.data(), overrideHash->bytes.data(), key.size()) == 0,
+        "Original metadata-download hash override differs from the selected torrent", ErrorCode::InvalidFormat);
+  } else if (!localOnly && info->info_hashes().has_v2()) {
+    const auto identity = take(storage::originalTorrentIdentityFromLibtorrent(state.document(), *info));
+    done(storage::validateOriginalTorrentKey(identity, state.hash(), true));
+  } else {
+    const auto hashes = info->info_hashes();
+    const char* expected = hashes.has_v1() ? hashes.v1.data() : hashes.v2.data();
+    require((key.size() == 20 || (!hashes.has_v1() && key.size() == 32))
+        && std::memcmp(key.data(), expected, key.size()) == 0, "Original state hash and inventory disagree", ErrorCode::InvalidFormat);
+  }
   info->clear_trackers();
   return info;
 }
@@ -543,7 +559,15 @@ std::expected<TorrentDetails, Error> queryTorrent(const storage::ProfileLease& l
   try {
     auto store = take(storage::TorrentStateStore::open(lease));
     auto state = take(store.load(lease, hash));
-    auto info = metadata(state, false);
+    storage::CachedTrackerFields cachedTrackers;
+    const auto authoritative = query.fileStatistics || query.restoredCompletion || query.storedTrackers ||
+        query.fileMetadata || query.fileNames || query.fileWanted
+        ? std::optional{take(store.readCachedView(lease, state, query.storedTrackers ? &cachedTrackers : nullptr))} : std::nullopt;
+    const auto& source = authoritative ? *authoritative : state.document();
+    const auto* effectiveAttributes = source.find("attributes");
+    const auto originalFlags = core::originalDownloadFlags(effectiveAttributes);
+    const bool isMetadataDownload = originalFlags && (*originalFlags & core::OriginalMetadataDownloadFlag) != 0;
+    auto info = metadata(state, false, query.fileMetadata && isMetadataDownload);
     auto inventory = take(storage::ConfigFile::load(lease, "downloads.config"));
     const auto library = core::readLibrary(inventory.document());
     require(library.has_value(), "Invalid saved library", ErrorCode::InvalidFormat);
@@ -560,8 +584,6 @@ std::expected<TorrentDetails, Error> queryTorrent(const storage::ProfileLease& l
         : entries->children.at(selected->sourceIndex);
     auto geometry = storage::readOriginalLayout(lease,state.document());
     require(geometry.has_value(), geometry ? "" : geometry.error().message, ErrorCode::InvalidFormat);
-    auto policy = compat::originalFilePolicy(entry, geometry->files.size());
-    require(policy.has_value(), policy ? "" : policy.error().message, ErrorCode::InvalidFormat);
     std::optional<std::string> displayName;
     if (const auto* attributes = state.document().find("attributes")) {
       if (const auto* value = attributes->find("displayname")) {
@@ -571,14 +593,94 @@ std::expected<TorrentDetails, Error> queryTorrent(const storage::ProfileLease& l
     }
     TorrentDetails result{info->name(), std::move(displayName), geometry->bytes,
         static_cast<int>(geometry->files.size()), info->num_pieces()};
-    std::size_t names = 0;
+    result.metadataDownload = isMetadataDownload;
+    if (isMetadataDownload) {
+      result.metadataSize = integer(effectiveAttributes->find("magnet.torrent.size"), 0);
+      if (result.metadataSize == 0) { result.metadataSize = -1; }
+      result.metadataDownloaded = integer(effectiveAttributes->find("magnet.torrent.downloaded"), 0);
+      require(result.metadataDownloaded >= 0, "Invalid downloaded metadata count", ErrorCode::InvalidFormat);
+    }
+    if (query.fileRowsLimit && !result.metadataDownload) {
+      require(geometry->files.size() <= *query.fileRowsLimit,
+          "The selected files exceed the RPC row bound", ErrorCode::InvalidFormat);
+    }
     result.originalMultifile = geometry->multifile;
-    result.entries.reserve(geometry->files.size());
-    for (std::size_t i = 0; i < geometry->files.size(); ++i) {
-      const auto& file = geometry->files[i];
-      require(file.path.size() <= 32 * 1024 * 1024 - names, "File-detail paths exceed their byte limit");
-      names += file.path.size();
-      result.entries.push_back({static_cast<int>(i), file.path, file.bytes, (*policy)[i].priority, (*policy)[i].skipped, file.padding});
+    if (!result.metadataDownload || !query.fileMetadata || query.metadataFileProgress || query.restoredCompletion) {
+      auto policy = compat::originalFilePolicy(entry, geometry->files.size());
+      require(policy.has_value(), policy ? "" : policy.error().message, ErrorCode::InvalidFormat);
+      std::size_t names = 0;
+      result.entries.reserve(geometry->files.size());
+      for (std::size_t i = 0; i < geometry->files.size(); ++i) {
+        const auto& file = geometry->files[i];
+        require(file.path.size() <= 32 * 1024 * 1024 - names, "File-detail paths exceed their byte limit");
+        names += file.path.size();
+        result.entries.push_back({static_cast<int>(i), file.path, file.bytes, (*policy)[i].priority, (*policy)[i].skipped, file.padding});
+      }
+    }
+    if (query.fileNames && !result.metadataDownload) {
+      const auto cachedLocation = [&](const std::filesystem::path& original) -> std::filesystem::path {
+        const auto* cache = effectiveAttributes ? effectiveAttributes->find("canosavedir") : nullptr;
+        if (!cache || cache->type != Node::Type::Bytes || !original.is_absolute()) { return {}; }
+        const auto originalKey = pathToUtf8(original);
+        if (originalKey.size() > 4096 || originalKey.find('\0') != originalKey.npos) { return {}; }
+        const auto mapping = cache->bytes;
+        const auto separator = mapping.find('\n');
+        if (separator == mapping.npos || mapping.substr(0, separator) != originalKey) { return {}; }
+        const auto target = mapping.substr(separator + 1);
+        require(target.size() <= 4096 && target.find('\0') == target.npos && target.find('\n') == target.npos,
+            "Saved canonical file location is unavailable", ErrorCode::InvalidFormat);
+        auto cached = pathFromUtf8(target);
+        require(cached.is_absolute(), "Saved canonical file location is not absolute", ErrorCode::InvalidFormat);
+        return cached;
+      };
+      std::filesystem::path location;
+      if (selected->saveFile) {
+        const auto leaf = pathFromUtf8(*selected->saveFile);
+        if (!leaf.empty() && leaf.filename() == leaf && leaf != "." && leaf != "..") {
+          location = cachedLocation(pathFromUtf8(selected->saveDirectory) / leaf);
+        }
+      }
+      if (location.empty()) {
+        const auto root = take(storage::resolveOriginalSaveRoot(*selected, *geometry));
+        require(root.saveFile.has_value(), "Saved file location is unavailable", ErrorCode::InvalidFormat);
+        location = pathFromUtf8(root.saveDirectory) / pathFromUtf8(*root.saveFile);
+        if (auto cached = cachedLocation(location); !cached.empty()) { location = std::move(cached); }
+      }
+      std::vector<std::string> originalPaths;
+      originalPaths.reserve(geometry->files.size());
+      std::size_t basePathBytes = 0;
+      for (const auto& file : geometry->files) {
+        auto path = pathToUtf8(geometry->multifile ? location / pathFromUtf8(file.path) : location);
+        require(path.size() <= 1024 * 1024 - basePathBytes, "The selected file locations exceed the RPC byte bound", ErrorCode::InvalidFormat);
+        basePathBytes += path.size();
+        originalPaths.push_back(std::move(path));
+      }
+      const auto links = compat::resolveOriginalFileLinks(effectiveAttributes ? effectiveAttributes->find("filelinks2") : nullptr, originalPaths);
+      require(links.has_value(), "Saved file links are unavailable", ErrorCode::InvalidFormat);
+      auto& names = result.rpcFileNames.emplace();
+      names.reserve(originalPaths.size());
+      std::size_t remaining = 1024 * 1024;
+      const auto displayPath = [](const std::filesystem::path& path) {
+        std::error_code error;
+        // Java resolves an existing file's parent while preserving its leaf spelling.
+        const bool preserveLeaf = std::filesystem::exists(path, error) && !path.parent_path().empty();
+        if (error) { return path; }
+        const auto resolved = std::filesystem::weakly_canonical(preserveLeaf ? path.parent_path() : path, error);
+        if (error) { return path; }
+        return preserveLeaf ? resolved / path.filename() : resolved;
+      };
+      const auto canonicalRoot = geometry->multifile ? displayPath(location) : std::filesystem::path{};
+      for (std::size_t index = 0; index < originalPaths.size(); ++index) {
+        const auto target = pathFromUtf8(links->byIndex[index] ? links->byIndex[index]->target : originalPaths[index]);
+        require(target.is_absolute() && !target.filename().empty(), "Saved file target is unavailable", ErrorCode::InvalidFormat);
+        const auto relative = geometry->multifile ? displayPath(target).lexically_relative(canonicalRoot) : std::filesystem::path{};
+        const bool relativeToDownload = !relative.empty() && *relative.begin() != "..";
+        const auto path = geometry->multifile ? (relativeToDownload ? relative : target) : target.filename();
+        auto name = relativeToDownload && relative == "." ? std::string{} : pathToUtf8(path);
+        require(name.size() <= remaining, "The selected file names exceed the RPC reply bound", ErrorCode::InvalidFormat);
+        remaining -= name.size();
+        names.push_back(std::move(name));
+      }
     }
     if (query.rateLimits) {
       const auto rate = [&](std::string_view name) {
@@ -589,34 +691,54 @@ std::expected<TorrentDetails, Error> queryTorrent(const storage::ProfileLease& l
       };
       result.rateLimits = TorrentRateLimits{rate("maxdl"), rate("maxul")};
     }
-    if (query.fileStatistics) {
+    if (((query.fileStatistics || query.fileWanted) && !result.metadataDownload) || query.restoredCompletion) {
       const Node emptyAttributes(Node::Type::Dictionary);
-      const auto* attributes = state.document().find("attributes");
+      const auto* attributes = source.find("attributes");
       if (!attributes) { attributes = &emptyAttributes; }
-      const auto kinds = take(storage::resolveOriginalStorageTypes(lease, hash, *geometry, *attributes));
+      const auto kinds = take(storage::readRequestedOriginalStorageTypes(lease, *geometry, *attributes));
       const auto restored = take(storage::readOriginalFilePolicies(entry, kinds.requested));
-      const auto* downloaded = attributes->find("filedownloaded");
-      const auto* counts = downloaded ? downloaded->find("downloaded") : nullptr;
-      const bool hasList = counts && counts->type == Node::Type::List;
-      auto& statistics = result.fileStatistics.emplace();
-      statistics.reserve(geometry->files.size());
-      bool readCounts = hasList;
-      for (std::size_t index = 0; index < geometry->files.size(); ++index) {
-        std::int64_t bytes = 0;
-        if (readCounts && index < counts->children.size()) {
-          const auto& value = counts->children[index];
-          if (value.type == Node::Type::Integer) { bytes = value.integer; }
-          else { readCounts = false; }
+      if (query.restoredCompletion) {
+        result.restoredCompletion = storage::restoredOriginalCompletion(*geometry,restored.restored,*attributes,
+            selected->completedBytes);
+      }
+      if (query.fileWanted && !result.metadataDownload) {
+        auto& wanted = result.rpcFileWanted.emplace();
+        wanted.reserve(geometry->files.size());
+        for (std::size_t index = 0; index < geometry->files.size(); ++index) {
+          const auto kind = kinds.requested[index];
+          const bool deleted = kind == storage::OriginalStorageKind::Compact ||
+              kind == storage::OriginalStorageKind::ReorderedCompact;
+          wanted.push_back(!restored.restored[index].skipped && !deleted);
         }
-        const auto kind = kinds.requested[index];
-        const bool deleted = kind == storage::OriginalStorageKind::Compact ||
-            kind == storage::OriginalStorageKind::ReorderedCompact;
-        statistics.push_back({bytes, !restored.restored[index].skipped && !deleted,
-            restored.restored[index].priority});
+      }
+      if (query.fileStatistics && !result.metadataDownload) {
+        const auto* downloaded = attributes->find("filedownloaded");
+        const auto* counts = downloaded ? downloaded->find("downloaded") : nullptr;
+        const bool hasList = counts && counts->type == Node::Type::List;
+        auto& statistics = result.fileStatistics.emplace();
+        statistics.reserve(geometry->files.size());
+        bool readCounts = hasList;
+        for (std::size_t index = 0; index < geometry->files.size(); ++index) {
+          std::int64_t bytes = 0;
+          if (readCounts && index < counts->children.size()) {
+            const auto& value = counts->children[index];
+            if (value.type == Node::Type::Integer) { bytes = value.integer; }
+            else { readCounts = false; }
+          }
+          const auto kind = kinds.requested[index];
+          const bool deleted = kind == storage::OriginalStorageKind::Compact ||
+              kind == storage::OriginalStorageKind::ReorderedCompact;
+          statistics.push_back({bytes, !restored.restored[index].skipped && !deleted,
+              restored.restored[index].priority});
+        }
       }
     }
     result.pieceLength=info->piece_length();result.privateTorrent=info->priv();result.comment=info->comment().substr(0,65536);result.creator=info->creator().substr(0,4096);result.created=info->creation_date();
     for(const auto& tracker:info->trackers()){if(result.trackers.size()>=256){break;}result.trackers.emplace_back(tracker.url,tracker.tier);}
+    if (query.storedTrackers && !cachedTrackers.unavailable) {
+      result.storedTrackers = storage::projectTorrentTrackers(source, true, cachedTrackers.groupList, cachedTrackers.primary);
+      result.storedTrackerSetsComplete = cachedTrackers.groupList;
+    }
     return result;
   }
   catch (const Failure& failure) { return std::unexpected(failure.error); }

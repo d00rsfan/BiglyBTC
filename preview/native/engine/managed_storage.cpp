@@ -30,6 +30,8 @@
 #include "biglybtc/saved_dnd.hpp"
 #include "biglybtc/torrent_intake_options.hpp"
 #include "biglybtc/torrent_layout.hpp"
+#include "biglybtc/application_settings.hpp"
+#include "biglybtc/queue_observations.hpp"
 
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/hasher.hpp>
@@ -44,6 +46,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <utility>
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
@@ -265,32 +268,6 @@ core::SavedDownload selected(const Document& inventory,const core::TorrentHash& 
   }}
   require(found!=nullptr,"Managed target is stale or unavailable",ErrorCode::Conflict);
   return *found;
-}
-Document authoritative(const storage::ProfileLease& lease, const storage::TorrentStateFile& state) {
-  auto result = state.document();
-  auto active=take(storage::detail::openStateDirectory(lease.directoryHandle(),"active"));
-  const auto raw=take(storage::detail::readStateFile(active.get(),"cache.dat",storage::compatibleConfigLimits().inputBytes));
-  if (!raw) { return result; }
-  auto cache = lease.decodeMetadataSnapshot("active/cache.dat",*raw,storage::compatibleConfigLimits());
-  require(cache&&cache->compressed(),"Invalid authoritative original state cache",ErrorCode::InvalidFormat);
-  const auto* entries=cache->document().find("state");
-  if (!entries) { return result; }
-  require(entries->type==Node::Type::List,"Invalid authoritative state-cache list",ErrorCode::InvalidFormat);
-  const auto wanted=state.hash().bytes();
-  const std::string_view key(reinterpret_cast<const char*>(wanted.data()),wanted.size());
-  const Node* chosen=nullptr;
-  for (const auto& item : entries->children) {
-    const auto* value=item.find("hash"); if (value&&value->type==Node::Type::Bytes&&value->bytes==key) { chosen=&item; }
-  }
-  if (chosen) {
-    for (auto [from,to] : {std::pair{"attributes","attributes"},{"azp","azureus_properties"},{"azpp","azureus_private_properties"}}) {
-      if (const auto* value=chosen->find(from)) {
-        require(value->type==Node::Type::Dictionary,"Invalid authoritative cached section",ErrorCode::InvalidFormat);
-        put(result,to,encoded(*value));
-      }
-    }
-  }
-  return result;
 }
 std::vector<Journal> journals(const Node& attributes, bool multifile, std::size_t files) {
   const auto* value=attributes.find(JournalKey); if (!value) { return {}; }
@@ -781,6 +758,30 @@ void writeProgress(storage::TorrentStateFile& state,const std::vector<std::int64
   done(state.replaceSection("resume",std::move(sections.resume)));
   done(state.replaceSection("attributes",std::move(sections.attributes)));
 }
+struct OriginalTransferSettings {
+  std::optional<std::int32_t> seedCopies;
+  std::optional<bool> matchDownloadingShareRatio;
+};
+
+std::optional<OriginalTransferSettings> originalTransferSettings(const storage::ProfileLease& lease) {
+  const auto config = storage::ConfigFile::load(lease,"biglybt.config");
+  if (!config) { return {}; }
+  const auto& copies = *core::applicationSetting(core::SettingId::OriginalQueueOption6);
+  const auto& match = *core::applicationSetting(core::SettingId::OriginalQueueOption7);
+  const auto* copyNode = config->document().find(copies.key);
+  const auto* matchNode = config->document().find(match.key);
+  OriginalTransferSettings result;
+  if (!copyNode || copyNode->type == Node::Type::Integer) {
+    const auto value = copyNode ? copyNode->integer : std::get<std::int64_t>(*copies.defaultValue);
+    result.seedCopies = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
+  }
+  if (!matchNode || matchNode->type == Node::Type::Integer) {
+    result.matchDownloadingShareRatio = matchNode ? static_cast<std::uint32_t>(matchNode->integer) != 0 :
+        std::get<bool>(*match.defaultValue);
+  }
+  return result;
+}
+
 void writeProgress(storage::TorrentStateFile& state,const std::vector<std::int64_t>& counts,
     std::size_t pieces,bool complete){
   const std::vector<std::uint8_t> flags(pieces,complete?1:0);
@@ -795,6 +796,10 @@ struct ManagedStorage::Impl {
   core::SavedDownload captured;
   ManagedQueueMetadata queue;
   bool normalOriginalLibrary=false;
+  std::optional<OriginalTransferSettings> transferSettings;
+  bool transferPrefixKnown = true;
+  bool firstTransferReadyObserved = false;
+  bool markOnlyEverSeeded = false;
   std::int64_t mergeDelta=0;std::map<int,bool> mergeLayerProofs;
   ManagedMainlinePolicy mainline;
   std::vector<compat::FilePolicy> filePolicies,savedFilePolicies;
@@ -877,6 +882,26 @@ std::expected<void,Error> ManagedStorage::validateSharedSeedSource(
   return validateExistingSnapshot();
 }
 const ManagedQueueMetadata& ManagedStorage::queueMetadata() const { return impl_->queue; }
+bool ManagedStorage::originalTransferPrefixKnown() const noexcept { return impl_->transferPrefixKnown; }
+void ManagedStorage::observeOriginalTransferReady(std::int64_t verified, std::int64_t received, std::int64_t sent) noexcept {
+  auto& owner = *impl_;
+  if (!owner.normalOriginalLibrary || !owner.transferPrefixKnown ||
+      std::exchange(owner.firstTransferReadyObserved,true)) { return; }
+  auto& queue = owner.queue;
+  if (queue.downloaded || queue.uploaded || received || sent || queue.secondsDownloading) { return; }
+  if (!owner.transferSettings) { owner.transferPrefixKnown = false; return; }
+  const auto& settings = *owner.transferSettings;
+  const auto credit = core::sourceOriginalReadyCredit(verified,owner.layout.bytes,
+      settings.seedCopies.value_or(0),settings.matchDownloadingShareRatio.value_or(false));
+  if (!credit || (credit->onlyEverSeeded && !settings.seedCopies) ||
+      (!credit->onlyEverSeeded && credit->received != 0 && !settings.matchDownloadingShareRatio)) {
+    owner.transferPrefixKnown = false;
+    return;
+  }
+  queue.downloaded = credit->received;
+  queue.uploaded = credit->sent;
+  owner.markOnlyEverSeeded |= credit->onlyEverSeeded;
+}
 const core::SavedDownload& ManagedStorage::capturedDownload() const { return impl_->captured; }
 
 std::optional<storage::ProfileBackupResumeImage> ManagedStorage::prepareBackupResume(
@@ -1100,13 +1125,20 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
       queue.badPayloadCountersLost=lost->integer==1;queue.badCounterLossSource=encoded(*lost);
     }
     require(saved.downloaded.value_or(0)>=0&&saved.uploaded.value_or(0)>=0,"Negative saved cumulative transfer counters",ErrorCode::InvalidFormat);
+    if (!saved.downloaded || !saved.uploaded) { queue.downloaded = queue.uploaded = 0; }
+    if (const auto* loss = row.find("BiglyBTC.transferTotalsLost")) {
+      queue.transferTotalsLossSource = encoded(*loss);
+    }
     auto store=take(storage::TorrentStateStore::open(lease)); auto original=take(store.load(lease,hash));
-    const auto source=authoritative(lease,original);
+    const auto source=take(store.readCachedView(lease,original));
     const auto flags=core::originalDownloadFlags(source.find("attributes"));
     require(flags.has_value(),"Invalid original download flags",ErrorCode::InvalidFormat);
     if (const auto* attributes=source.find("attributes")) {
       if(const auto* idle=attributes->find("timesinceul");idle&&idle->type==core::Node::Type::Integer){
         queue.secondsSinceUpload=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(idle->integer));
+      }
+      if (const auto* idle = attributes->find("timesincedl"); idle && idle->type == core::Node::Type::Integer) {
+        queue.secondsSinceDownload = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(idle->integer));
       }
       if(const auto* aggregate=attributes->find("agsc");aggregate&&aggregate->type==core::Node::Type::Bytes&&aggregate->bytes.size()<=128){queue.aggregateScrapeCache=std::string(aggregate->bytes);}
       if(const auto* legacy=attributes->find("scrapecache");legacy&&legacy->type==core::Node::Type::Integer){queue.legacyScrapeCache=legacy->integer;}
@@ -1146,6 +1178,16 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
     const auto geometry=storage::readOriginalLayout(lease,source);
     require(geometry.has_value(),"Invalid original managed geometry",ErrorCode::InvalidFormat); auto layout=*geometry;
     auto validated=metadata(source,hash,layout,swarmBridge);auto info=std::move(validated.info);auto identity=std::move(validated.identity);
+    if (!saved.hashFailed) {
+      if (const auto* legacy = row.find("hashfails")) {
+        queue.legacyHashFailsSource = encoded(*legacy);
+        const auto length = info->piece_length();
+        if (legacy->type == Node::Type::Integer && legacy->integer >= 0 && length > 0 &&
+            legacy->integer <= std::numeric_limits<std::int64_t>::max() / length) {
+          queue.hashFailed = legacy->integer * length;
+        } else { queue.badPayloadCountersLost = true; }
+      }
+    }
     if(purpose==ManagedStoragePurpose::Download&&policy.mode==NetworkMode::Normal
         &&policy.context==NetworkPolicyContext::ExistingLibraryPublic&&identity.selected==storage::OriginalSelectedHash::V2){
       require(selectedV2PieceLayersReady(*info),"Saved V2 Merkle piece layers are missing or invalid; automatic recheck deferred",ErrorCode::Unsupported);
@@ -1160,9 +1202,6 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
     for(const auto& retained:retainedIdentities){const auto relation=take(storage::compareOriginalTorrentIdentities(identity,retained));require(relation==storage::OriginalIdentityRelation::Distinct,"Full torrent identity is retained by another admission",ErrorCode::Conflict);}
     auto attributes=dictionary(source.find("attributes"));
     saved=take(storage::resolveOriginalSaveRoot(rawSaved,layout));
-    const auto originalQueueComplete=core::projectSavedDndProgress(layout.bytes,saved.completedBytes,
-        core::readSavedDndFacts(&attributes.root())).controllerNoDiskCompleteExcludingDnd;
-    queue.savedSelectedComplete=originalQueueComplete.value_or(saved.completedBytes&&*saved.completedBytes>=layout.bytes);
 
     const auto storageDefaults=take(storage::resolveOriginalStorageTypes(lease,hash,layout,attributes.root()));
     require(!storageDefaults.unsupportedConversion,"Original policy requires unsupported cross-family storage conversion");
@@ -1171,6 +1210,25 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
     auto savedPolicy=std::move(policies.projected);
     // Existing explicit read-only scopes retain their admitted saved policy.
     auto parsedPolicy=purpose==ManagedStoragePurpose::Download?std::move(policies.restored):savedPolicy;
+    const auto restoredComplete = storage::restoredOriginalCompletion(layout,parsedPolicy,attributes.root(),saved.completedBytes);
+    queue.savedSelectedComplete = restoredComplete.value_or(false);
+    const bool originalLibrary = purpose == ManagedStoragePurpose::Download && policy.mode == NetworkMode::Normal &&
+        policy.context == NetworkPolicyContext::ExistingLibraryPublic;
+    const auto transferSettings = originalLibrary && queue.downloaded == 0 ?
+        originalTransferSettings(lease) : std::nullopt;
+    bool transferPrefixKnown = saved.transferTotalsKnown, markOnlyEverSeeded = false;
+    if (transferPrefixKnown && originalLibrary && saved.downloaded == 0 && saved.uploaded) {
+      if (!restoredComplete) { transferPrefixKnown = false; }
+      else if (*restoredComplete) {
+        markOnlyEverSeeded = true;
+        const auto copies = transferSettings ? transferSettings->seedCopies : std::nullopt;
+        if (!copies || *copies < 0) { transferPrefixKnown = false; }
+        else if (*copies != 0) {
+          if (layout.bytes > std::numeric_limits<std::int64_t>::max() / *copies) { transferPrefixKnown = false; }
+          else { queue.downloaded = layout.bytes * *copies; }
+        }
+      }
+    }
     auto pending=journals(attributes.root(),layout.multifile,layout.files.size()); const auto save=pathFromUtf8(saved.saveDirectory);
     require(save.is_absolute()&&save.lexically_normal()==save,"Managed save directory must be absolute and normalized",ErrorCode::UnsafePath);
     const auto profilePath=take(storage::detail::stateDirectoryPath(lease.directoryHandle())).lexically_normal();
@@ -1670,7 +1728,10 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
     result->approvedProofs=std::move(approvedProofs);
     result->categoryLease=std::move(categoryLease);
     result->mainline=mainline;
-    result->normalOriginalLibrary=purpose==ManagedStoragePurpose::Download&&policy.mode==NetworkMode::Normal&&policy.context==NetworkPolicyContext::ExistingLibraryPublic;
+    result->normalOriginalLibrary = originalLibrary;
+    result->transferSettings = transferSettings;
+    result->transferPrefixKnown = transferPrefixKnown;
+    result->markOnlyEverSeeded = markOnlyEverSeeded;
     result->purpose=purpose;result->requiredPieces=std::move(requiredPieces);result->selectedLease=selectedOnly?&lease:nullptr;result->selectedScope=std::move(selectedScope); result->queue=queue; result->swarmBridge=std::move(swarmBridge); result->filePolicies=std::move(parsedPolicy);result->savedFilePolicies=std::move(savedPolicy);
     // Capture after authoritative cache hydration, defaults and conversions;
     // later classification cannot authorize a newly relinked physical map.
@@ -1805,7 +1866,8 @@ std::expected<void,Error> ManagedStorage::checkpoint(const storage::ProfileLease
     bool complete,std::int64_t received,std::int64_t sent,
     std::int64_t secondsDownloading,std::int64_t secondsSeeding,std::optional<std::int32_t> secondsSinceUpload,
     std::optional<ManagedBadPayloadBytes> badPayloadBytes,bool badPayloadComplete,std::optional<ManagedHistoryCompletionEvent> historyEvent,bool mapClassified,bool retainUnclassifiedOriginal,
-    ManagedCheckpointInventory* batch, std::optional<std::int64_t> lastActiveTagMillis) {
+    ManagedCheckpointInventory* batch, std::optional<std::int64_t> lastActiveTagMillis,
+    std::optional<SavedPayloadActivity> payloadActivity) {
   try {
     require(impl_!=nullptr,"Managed storage was moved or released",ErrorCode::Conflict); auto& owner=*impl_;
     require(owner.purpose!=ManagedStoragePurpose::AllocateOnly,"Allocation cannot publish verified piece progress",ErrorCode::Conflict);
@@ -1837,7 +1899,7 @@ std::expected<void,Error> ManagedStorage::checkpoint(const storage::ProfileLease
     const bool retainPendingMap=preservePendingProgress&&owner.pendingOriginalResume&&received==0
         &&owner.originalResumeProofs.size()==static_cast<std::size_t>(std::ranges::count_if(owner.slots,[](const auto& slot){return !slot.padding;}))
         &&std::ranges::all_of(owner.originalResumeProofs,[](const auto& proof){return bool(proof());});
-    const auto previousReceived=owner.captured.downloaded.value_or(0),previousSent=owner.captured.uploaded.value_or(0);
+    const auto previousReceived = owner.queue.downloaded, previousSent = owner.queue.uploaded;
     require(received>=0&&sent>=0&&received<=std::numeric_limits<std::int64_t>::max()-previousReceived&&sent<=std::numeric_limits<std::int64_t>::max()-previousSent,
       "Managed admission cumulative counters overflow",ErrorCode::InvalidFormat);
     std::optional<storage::ConfigFile> individual;
@@ -1847,7 +1909,8 @@ std::expected<void,Error> ManagedStorage::checkpoint(const storage::ProfileLease
     const auto& source=batch?batch->document():individual->document();
     require(current.torrentFile==owner.captured.torrentFile&&current.saveDirectory==owner.captured.saveDirectory
       &&current.saveFile==owner.captured.saveFile&&current.legacySavePath==owner.captured.legacySavePath,"Managed saved mapping changed during admission",ErrorCode::Conflict);
-    require(current.downloaded.value_or(0)==previousReceived&&current.uploaded.value_or(0)==previousSent,"Saved cumulative counters changed during managed admission",ErrorCode::Conflict);
+    require(current.downloaded == owner.captured.downloaded && current.uploaded == owner.captured.uploaded,
+      "Saved cumulative counters changed during managed admission",ErrorCode::Conflict);
     require(secondsDownloading>=0&&secondsSeeding>=0
         &&secondsDownloading<=std::numeric_limits<std::int64_t>::max()-owner.queue.secondsDownloading
         &&secondsSeeding<=std::numeric_limits<std::int64_t>::max()-owner.queue.secondsSeeding,
@@ -1856,7 +1919,21 @@ std::expected<void,Error> ManagedStorage::checkpoint(const storage::ProfileLease
     std::optional<std::string> lossSource;
     if(const auto* lost=entry.find("BiglyBTC.badPayloadCountersLost")){lossSource=encoded(*lost);}
     require(lossSource==owner.queue.badCounterLossSource,"Saved bad-payload uncertainty changed during admission",ErrorCode::Conflict);
-    for(const auto& [key,expected]:{std::pair{"discarded",owner.queue.discarded},{"hashfailbytes",owner.queue.hashFailed}}){
+    const auto optionalRaw = [&](std::string_view key) -> std::optional<std::string> {
+      const auto* value = entry.find(key);
+      return value ? std::optional{encoded(*value)} : std::nullopt;
+    };
+    require(optionalRaw("BiglyBTC.transferTotalsLost") == owner.queue.transferTotalsLossSource,
+        "Saved transfer-total uncertainty changed during admission",ErrorCode::Conflict);
+    require(current.hashFailed == owner.captured.hashFailed,
+        "Saved hash-failure byte counter changed during admission",ErrorCode::Conflict);
+    if (!owner.captured.hashFailed) {
+      const auto* legacy = entry.find("hashfails");
+      const auto currentLegacy = legacy ? std::optional{encoded(*legacy)} : std::nullopt;
+      require(currentLegacy == owner.queue.legacyHashFailsSource,
+          "Saved legacy hash failures changed during admission",ErrorCode::Conflict);
+    }
+    for(const auto& [key,expected]:{std::pair{"discarded",owner.queue.discarded},{"hashfailbytes",owner.captured.hashFailed.value_or(0)}}){
       const auto* value=entry.find(key);
       require(value?(value->type==core::Node::Type::Integer&&value->integer==expected):expected==0,
           "Saved bad-payload counters changed during admission",ErrorCode::Conflict);
@@ -1951,11 +2028,14 @@ std::expected<void,Error> ManagedStorage::checkpoint(const storage::ProfileLease
       }
     }
     put(entry,"downloaded",intValue(previousReceived+received)); put(entry,"uploaded",intValue(previousSent+sent)); if(!preservePendingProgress){put(entry,"completedbytes",intValue(total));}
+    if (!owner.transferPrefixKnown) {
+      put(entry,"BiglyBTC.transferTotalsLost","i1e");
+    }
     if(badPayloadBytes){
       if(badPayloadBytes->discarded){put(entry,"discarded",intValue(owner.queue.discarded+badPayloadBytes->discarded));}
       if(badPayloadBytes->hashFailed){put(entry,"hashfailbytes",intValue(owner.queue.hashFailed+badPayloadBytes->hashFailed));}
     }
-    if((!badPayloadBytes||!badPayloadComplete)&&received>0){
+    if (owner.queue.badPayloadCountersLost || ((!badPayloadBytes || !badPayloadComplete) && received > 0)) {
       // Preserve previously observed totals; unavailable tails cannot later be
       // mistaken for a known0 admission when reopened with a newer provider.
       put(entry,"BiglyBTC.badPayloadCountersLost","i1e");
@@ -1975,10 +2055,34 @@ std::expected<void,Error> ManagedStorage::checkpoint(const storage::ProfileLease
       }
     }
     owner.attempted=true;
-    if(secondsSinceUpload){
-      auto attributes=dictionary(owner.state.document().find("attributes"));
-      put(attributes,"timesinceul",intValue(*secondsSinceUpload));
+    if (owner.markOnlyEverSeeded) {
+      auto attributes = dictionary(owner.state.document().find("attributes"));
+      const auto flags = core::originalDownloadFlags(&attributes.root());
+      require(flags.has_value(),"Invalid original seeded flag source",ErrorCode::Conflict);
+      constexpr std::uint64_t onlyEverSeeded = 1;
+      put(attributes,"flags",intValue(std::bit_cast<std::int64_t>(*flags | onlyEverSeeded)));
       done(owner.state.replaceSection("attributes",attributes.serialize()));
+    }
+    if (secondsSinceUpload || payloadActivity) {
+      auto attributes = dictionary(owner.state.document().find("attributes"));
+      if (payloadActivity) {
+        if (payloadActivity->receivedIdleSeconds) {
+          put(attributes, "timesincedl", intValue(*payloadActivity->receivedIdleSeconds));
+        }
+        if (payloadActivity->sentIdleSeconds) {
+          put(attributes, "timesinceul", intValue(*payloadActivity->sentIdleSeconds));
+        } else if (secondsSinceUpload) {
+          put(attributes, "timesinceul", intValue(*secondsSinceUpload));
+        }
+        if (payloadActivity->stoppedWallMillis > 0) {
+          auto parameters = dictionary(attributes.find("parameters"));
+          put(parameters, "stats.download.last.active.time", intValue(payloadActivity->stoppedWallMillis));
+          put(attributes, "parameters", parameters.serialize());
+        }
+      } else if (secondsSinceUpload) {
+        put(attributes, "timesinceul", intValue(*secondsSinceUpload));
+      }
+      done(owner.state.replaceSection("attributes", attributes.serialize()));
     }
     if (lastActiveTagMillis && *lastActiveTagMillis > 0
         && owner.purpose == ManagedStoragePurpose::Download) {

@@ -12,6 +12,7 @@ std::expected<LibrarySourceSnapshot, Error> readLibrarySource(const ProfileLease
   LibrarySourceSnapshot result;
   auto& view = result.view;
   result.legacyInventory = saved->legacyMap;
+  result.inventoryDocument = file->document();
   std::optional<core::StateCache> cache;
   auto active = detail::openStateDirectory(lease.directoryHandle(), "active");
   if (!active) {

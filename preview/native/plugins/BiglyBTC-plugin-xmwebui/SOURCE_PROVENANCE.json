@@ -8,5 +8,10 @@
     "rpc_http.cpp": "168e05708696beb9705ead59920fdd3472d5266bd46c3960f1019397e0cfd52e",
     "rpc_http.hpp": "f344cd35d507f4c9901a2b3ed93b9481f08ccdb9b54f59a09032103522154672",
     "COPYING": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6"
+  },
+  "local_files_sha256": {
+    "rpc_contract.cpp": "7c5eac78480b4b5149d2bf73778d10d064b16d605346b3aa35fe51fd6b875372",
+    "rpc_contract.hpp": "c22c9cbc9516901ac4a09404acb6640a86de373d538cc77d0973b5c0f65e6a32",
+    "rpc_http.cpp": "48d6500ff34054fe06a28c05f6af129e0fc2749610412081b2b1a48df6279141"
   }
 }

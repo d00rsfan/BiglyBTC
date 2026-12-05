@@ -591,6 +591,19 @@ std::expected<libtorrent::settings_pack, NetworkPolicyError> makeNetworkSettings
   catch (const std::bad_alloc&) { return std::unexpected(NetworkPolicyError{Code::Memory, "network settings"}); }
 }
 
+std::string existingTrackerRuntimeUrl(std::string tracker) {
+  const auto scheme = tracker.find("://");
+  if (scheme == tracker.npos || lower(std::string_view(tracker).substr(0, scheme)) != "udp") { return tracker; }
+  // The original UDP URL handler uses port 80 when the saved URL has no port.
+  auto end = tracker.find_first_of("/?#", scheme + 3);
+  if (end == tracker.npos) { end = tracker.size(); }
+  auto host = std::string_view(tracker).substr(scheme + 3, end - scheme - 3);
+  if (const auto at = host.rfind('@'); at != host.npos) { host.remove_prefix(at + 1); }
+  const auto omitted = !host.empty() && (host.front() == '[' ? host.find(']') == host.size() - 1 : host.find(':') == host.npos);
+  if (omitted) { tracker.insert(end, ":80"); }
+  return tracker;
+}
+
 std::expected<void, NetworkPolicyError> applyExistingTorrentNetworkPolicy(
     const NetworkPolicy& p, const TorrentNetworkSelection& selection, libtorrent::add_torrent_params& params) {
   auto publicLeg = selection;
@@ -651,16 +664,7 @@ std::expected<void, NetworkPolicyError> applyTorrentNetworkPolicy(
       auto tracker=next.trackers[i];
       if(p.context==NetworkPolicyContext::ExistingLibraryPublic&&lower(std::string_view(tracker).substr(0,tracker.find(':')))=="dht"){continue;} // Original marker, never a tracker endpoint.
       if(p.context==NetworkPolicyContext::ExistingLibraryPublic){
-        // Original UDP URL handler defaults to80. Add only the omitted port
-        // to this runtime copy; preserve raw metadata and credentials verbatim.
-        const auto scheme=tracker.find("://");
-        if(scheme!=std::string::npos&&lower(std::string_view(tracker).substr(0,scheme))=="udp"){
-          auto end=tracker.find_first_of("/?#",scheme+3);if(end==std::string::npos){end=tracker.size();}
-          auto host=std::string_view(tracker).substr(scheme+3,end-scheme-3);
-          if(const auto at=host.rfind('@');at!=host.npos){host.remove_prefix(at+1);}
-          const bool omitted=!host.empty()&&(host.front()=='['?host.find(']')==host.size()-1:host.find(':')==host.npos);
-          if(omitted){tracker.insert(end,":80");}
-        }
+        tracker = existingTrackerRuntimeUrl(std::move(tracker));
       }
       const auto kind = urlKind(tracker, "tracker URL", p.ipv6, p.context == NetworkPolicyContext::ExistingLibraryPublic);
       if (kind == UrlKind::InactiveOverlay) { continue; }

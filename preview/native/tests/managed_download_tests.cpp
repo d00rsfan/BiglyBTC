@@ -519,6 +519,7 @@ private slots:
     QVERIFY(service->poll());const auto step=status(*service,f.hash);QVERIFY(step&&step->retained&&step->allocationBytes>0&&step->allocationBytes<step->allocationTotalBytes);QVERIFY(!service->tcpListenPort());
     QTRY_VERIFY_WITH_TIMEOUT(service->poll().has_value()&&phase(*service,f.hash,Phase::Stopped),10000);const auto done=status(*service,f.hash);QVERIFY(done&&!done->failure&&!done->retained&&done->allocationComplete);QCOMPARE(done->allocationBytes,f.bytes());QVERIFY(!done->checked&&!done->complete&&!done->selectedComplete&&done->pieces==0);QCOMPARE(done->received,std::int64_t{0});QCOMPARE(done->sent,std::int64_t{0});QVERIFY(!service->tcpListenPort());QVERIFY(f.zeroes());
     const auto saved=f.saved();QCOMPARE(f.row(saved).find("state")->integer,std::int64_t{70});QCOMPARE(f.row(saved).find("allocated")->integer,std::int64_t{1});const auto* pauses=saved.find("pause_data");QCOMPARE(bool(pauses&&!pauses->children.empty()),paused);
+    QCOMPARE(done->manuallyPaused, paused);
     const auto closed=service->close(std::chrono::steady_clock::now()+5s);QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased&&!closed.checkpointFailure);QVERIFY(f.zeroes());
   }
   void allocationStopCloseAndReopenKeepSafeStoppedIntent(){

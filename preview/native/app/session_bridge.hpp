@@ -6,10 +6,13 @@
 #include "plugin_inventory.hpp"
 #include "native_plugin_update_status.hpp"
 #include <QByteArrayView>
+#include <QJsonArray>
+#include <QUrl>
 #include "media_renderer_presentation.hpp"
 #include "activity_centre.hpp"
 #include "file_merge_presentation.hpp"
 #include <string>
+#include <stop_token>
 #include <utility>
 #include <vector>
 #include "file_operation_presentation.hpp"
@@ -188,8 +191,14 @@ public:
   bool stopLocalMedia();
   bool findLocalMediaRenderers();
   bool playLocalMediaOnRenderer(ui::Target, std::size_t, QUuid renderer,
-      std::shared_ptr<const media::FfmpegJob> conversion = {});
+      std::shared_ptr<const media::FfmpegJob> conversion = {}, std::optional<LocalMediaProgram> analyzer = {});
   bool stopLocalMediaPlayback();
+  bool playEmbeddedMedia(ui::Target, std::size_t file);
+  bool activateEmbeddedMedia(quint64 request);
+  void stopEmbeddedMediaRequest(quint64 request);
+  void stopEmbeddedMedia();
+  quint64 analyzeMediaFile(ui::Target, std::size_t file, LocalMediaProgram);
+  void cancelMediaAnalysis(quint64 request);
   bool startLocalRpc(quint16 port, QByteArrayView user, QByteArrayView password);
   bool startSavedLocalRpc(std::string pluginDirectory);
   bool stopLocalRpc();
@@ -271,6 +280,10 @@ signals:
   void localMediaReady(quint64 session, quint16 httpPort, quint16 udpPort, QByteArray publishedUrl);
   void mediaRenderersReady(quint64 session, bool scanning, biglybtc::ui::MediaRenderers);
   void mediaPlaybackReady(quint64 session, biglybtc::ui::MediaPlaybackState);
+  void embeddedMediaReady(QUrl source, QString title, quint64 request);
+  void embeddedMediaStopped(quint64 request);
+  void mediaAnalysisReady(quint64 request, QString title, QJsonArray tracks, bool sampled, QString failure);
+  void mediaAnalysisCancelled(quint64 request);
   void localRpcReady(quint64 session, quint16 port);
   void sessionClosed(quint64 session, bool joined, bool storageReleased);
   void sessionCloseWarning(QString failure);
@@ -393,7 +406,7 @@ private:
   ui::PublicationCatalogPresentation readPublicationCatalog(ui::PublicationCatalogKey);
   bool closeSessionImpl(bool withoutCheckpoint,quint64 expectedSession);
   void postMediaRenderers(quint64 session, std::optional<ui::MediaRenderers>);
-  void postMediaPlayback(quint64 session, ui::MediaPlaybackState, bool command);
+  void postMediaPlayback(quint64 session, ui::MediaPlaybackState, bool command, QString failure = {});
   bool acceptLocalServiceResult(quint64 session, bool command);
   enum class ArchiveAction { Restore, RestoreAndStart, Remove };
   bool archiveDownloads(quint64 session, QStringList hashes, ArchiveAction, bool deleteMetainfo = false,
@@ -405,8 +418,10 @@ private:
   };
   DownloadCommandResult applyDownloadAction(const ui::DownloadTargets&, core::DownloadAction, std::stop_token);
   std::expected<void, storage::Error> controlLocalRpcDownloads(ui::DownloadTargets, core::DownloadAction);
+  std::expected<void, storage::Error> moveLocalRpcQueue(const ui::DownloadTargets&, core::DownloadAction);
   std::expected<void, storage::Error> recheckLocalRpcDownloads(ui::DownloadTargets);
   std::expected<void, storage::Error> removeLocalRpcDownload(ui::DownloadTargets);
+  std::expected<void, storage::Error> reannounceLocalRpcDownloads(ui::DownloadTargets);
   std::expected<void, storage::Error> removeKeepData(const ui::Target&,std::stop_token,
       bool requireMissingLowNoiseFile=false);
   void stepMissingLowNoiseRemoval(std::stop_token);
@@ -423,6 +438,8 @@ private:
       std::function<bool(const storage::ConfigFile&)> authorizeWrite = {});
   void finishLocalRpc(quint64 session, quint16 port);
   void refreshLocalServiceMonitor();
+  void scheduleEmbeddedMediaCleanup();
+  void releaseStoppedEmbeddedMedia();
   void finishLocalMedia(quint64 session, quint16 httpPort, quint16 udpPort, QByteArray publishedUrl = {});
 #ifndef _WIN32
   void initializeNativePluginUpdates();
@@ -441,6 +458,17 @@ private:
   QTimer* localServiceMonitor_ = nullptr;
   std::optional<core::Ticket> localServiceTicket_;
   bool mediaListening_ = false;
+  struct MediaRequest {
+    quint64 id;
+    std::stop_source cancellation;
+  };
+  std::optional<MediaRequest> activeEmbeddedMedia_;
+  std::optional<MediaRequest> pendingEmbeddedMedia_;
+  std::optional<MediaRequest> mediaAnalysis_;
+  quint64 nextMediaAnalysis_ = 0;
+  quint64 pollingMediaAnalysis_ = 0;
+  quint64 nextEmbeddedMedia_ = 0;
+  bool embeddedMediaListening_ = false;
   bool rpcListening_ = false;
   QTimer* mergeMonitor_=nullptr;
   std::optional<core::Ticket> mergeTicket_;

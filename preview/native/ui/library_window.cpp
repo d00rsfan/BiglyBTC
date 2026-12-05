@@ -437,6 +437,7 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
   console->setObjectName(QStringLiteral("classic-console"));
   connect(console, &QAction::triggered, this, &LibraryWindow::showConsole);
   auto* tools = menuBar()->addMenu(tr("&Tools"));
+  tools->setObjectName(QStringLiteral("classic-tools-menu"));
   auto* backup = tools->addAction(tr("Back Up Saved Profile…"));
   backup->setObjectName(QStringLiteral("classic-backup-saved-profile"));
   connect(tools, &QMenu::aboutToShow, backup, [this, backup] { backup->setEnabled(canImport()); });
@@ -2228,6 +2229,33 @@ void LibraryWindow::filePopup(const QPoint& point) {
   menu->addSeparator();
   if (fileCompaction_) { menu->addAction(fileCompaction_.data()); }
   menu->addSeparator();for(const auto& action:filePathActions_){if(action){menu->addAction(action.data());}}
+  if ((embeddedMediaAvailable_ || mediaAnalysisAvailable_) && canImport()) {
+    const auto selection = filePolicySelection();
+    if (selection && selection->source->canPlay && selection->indices.size() == 1) {
+      const auto file = std::ranges::find(selection->source->items, selection->indices.front(), &FileItem::index);
+      if (file != selection->source->items.end() && !file->skipped && !file->padding && file->bytes > 0) {
+        menu->addSeparator();
+        const auto session = columnSession_;
+        const auto addMediaAction = [&](const QString& label, const QString& name, auto requested) {
+          auto* action = menu->addAction(label);
+          action->setObjectName(name);
+          connect(action, &QAction::triggered, this, [this, session, selection, requested] {
+            if (canImport() && session == columnSession_ && filePolicySelection() == selection) {
+              emit (this->*requested)(selection->target, selection->indices.front());
+            }
+          });
+        };
+        if (embeddedMediaAvailable_) {
+          addMediaAction(tr("Play in BiglyBTC"), QStringLiteral("files-play-embedded-media"),
+              &LibraryWindow::embeddedMediaRequested);
+        }
+        if (mediaAnalysisAvailable_) {
+          addMediaAction(tr("Media Information"), QStringLiteral("files-media-information"),
+              &LibraryWindow::mediaAnalysisRequested);
+        }
+      }
+    }
+  }
   if (localMediaPort_) {
     const auto selection = filePolicySelection();
     if (selection && selection->indices.size() == 1) {
@@ -2252,6 +2280,7 @@ void LibraryWindow::filePopup(const QPoint& point) {
             auto name = device.value();
             name.replace(u'&', QStringLiteral("&&"));
             auto* action = renderers->addAction(name);
+            action->setProperty("BiglyBTC.mediaRendererId", device.key());
             connect(action, &QAction::triggered, this, [this, session, selection, id = device.key(), encoding] {
               if (localMediaPort_ && session == columnSession_ && !mediaScanning_ && mediaRenderers_.contains(id) &&
                   filePolicySelection() == selection) {
@@ -2261,13 +2290,27 @@ void LibraryWindow::filePopup(const QPoint& point) {
           }
         };
         addRenderers(tr("Play on Media Renderer"), QStringLiteral("files-media-renderers"), MediaRendererEncoding::Original);
-        if (localMediaConversion_ && file != selection->source->items.end() &&
-            file->path.endsWith(u".mkv", Qt::CaseInsensitive)) {
+        const QStringView path = file == selection->source->items.end() ? QStringView{} : QStringView(file->path);
+        const bool matroska = path.endsWith(u".mkv", Qt::CaseInsensitive);
+        if (localMediaConversion_ && matroska) {
           addRenderers(tr("Convert to MP4 and Play"), QStringLiteral("files-converted-media-renderers"), MediaRendererEncoding::Mp4);
+        }
+        if (localMediaConversion_ && (matroska || path.endsWith(u".webm", Qt::CaseInsensitive) ||
+            path.endsWith(u".ts", Qt::CaseInsensitive) || path.endsWith(u".m2ts", Qt::CaseInsensitive) ||
+            path.endsWith(u".mp4", Qt::CaseInsensitive) || path.endsWith(u".vob", Qt::CaseInsensitive) ||
+            path.endsWith(u".mpg", Qt::CaseInsensitive) || path.endsWith(u".mpeg", Qt::CaseInsensitive))) {
           addRenderers(tr("Convert to MP4 up to 480p and Play"), QStringLiteral("files-480p-media-renderers"),
               MediaRendererEncoding::Mp4_480p);
           addRenderers(tr("Convert to MP4 up to 720p and Play"), QStringLiteral("files-720p-media-renderers"),
               MediaRendererEncoding::Mp4_720p);
+          addRenderers(tr("Convert to MP4 up to 1080p and Play"), QStringLiteral("files-1080p-media-renderers"),
+              MediaRendererEncoding::Mp4_1080p);
+          addRenderers(tr("Convert to MPEG-2 up to 720p and Play"), QStringLiteral("files-mpeg2-720p-media-renderers"),
+              MediaRendererEncoding::Mpeg2_720p);
+          addRenderers(tr("Convert to MPEG-2 up to 1080p and Play"), QStringLiteral("files-mpeg2-1080p-media-renderers"),
+              MediaRendererEncoding::Mpeg2_1080p);
+        }
+        if (localMediaConversion_ && matroska) {
           addRenderers(tr("Stream MP4 While Converting"), QStringLiteral("files-stream-media-renderers"),
               MediaRendererEncoding::Mp4Stream);
         }
@@ -2608,6 +2651,33 @@ void LibraryWindow::setMediaRenderers(quint64 session, bool scanning, MediaRende
   const bool finished = mediaScanning_ && !scanning;
   mediaScanning_ = scanning;
   mediaRenderers_ = std::move(devices);
+  if (fileMenuOpen_) {
+    QList<QPointer<QAction>> actions;
+    for (auto* menu : findChildren<QMenu*>(QStringLiteral("files-priority-context"), Qt::FindDirectChildrenOnly)) {
+      if (!menu->isVisible()) { continue; }
+      for (auto* action : menu->findChildren<QAction*>()) {
+        if (action->property("BiglyBTC.mediaRendererId").isValid()) { actions.push_back(action); }
+      }
+    }
+    const QPointer<LibraryWindow> owner(this);
+    const auto snapshot = mediaRenderers_;
+    const auto current = [&] {
+      return owner && !closing_ && session == columnSession_ && localMediaPort_ &&
+          mediaScanning_ == scanning && mediaRenderers_ == snapshot;
+    };
+    for (const auto& action : actions) {
+      if (!action) { continue; }
+      const auto renderer = snapshot.constFind(action->property("BiglyBTC.mediaRendererId").toUuid());
+      const bool enabled = !scanning && renderer != snapshot.cend();
+      auto name = enabled ? renderer.value() : QString{};
+      action->setEnabled(enabled);
+      if (!current()) { return; }
+      if (action && enabled) {
+        action->setText(name.replace(u'&', QStringLiteral("&&")));
+        if (!current()) { return; }
+      }
+    }
+  }
   if (scanning) {
     setMessage(tr("Finding media renderers…"));
   } else if (finished) {
@@ -2621,7 +2691,7 @@ void LibraryWindow::setMediaPlayback(quint64 session, MediaPlaybackState state) 
   mediaPlayback_ = state;
   switch (state) {
     case MediaPlaybackState::Idle: break;
-    case MediaPlaybackState::Preparing: setMessage(tr("Preparing MP4 for the selected renderer…")); break;
+    case MediaPlaybackState::Preparing: setMessage(tr("Preparing media for the selected renderer…")); break;
     case MediaPlaybackState::Starting: setMessage(tr("Starting media playback…")); break;
     case MediaPlaybackState::Playing: setMessage(tr("Playing on the selected renderer.")); break;
     case MediaPlaybackState::Stopping: setMessage(tr("Stopping media playback…")); break;

@@ -24,6 +24,18 @@ struct ManagedRecheckProgress {
   int goodPieces=0,badPieces=0,missingPieces=0,unknownPieces=0;
   bool pieceMapSaved=false,saveUncertain=false;
 };
+struct RpcTrackerError {
+  int code = 0;
+  std::optional<std::string> message{std::string{}};
+  bool operator==(const RpcTrackerError&) const = default;
+};
+struct RpcPayloadActivity {
+  std::int32_t receivedIdle = -1;
+  std::int32_t sentIdle = -1;
+  std::int64_t sampledWallMillis = 0;
+  bool paused = false;
+  std::optional<std::int64_t> lastCompletedStop{};
+};
 struct ManagedDownloadStatus {
   core::TorrentHash hash;
   std::uint64_t admission = 0;
@@ -35,12 +47,15 @@ struct ManagedDownloadStatus {
   std::string originalResumeDecision{};
   int trackerState=0; // 0 awaiting, 1 announcing, 2 reply, 3 error.
   std::string trackerErrorDetail{}; // SDK error/reason only; no URL, never logged.
+  std::optional<RpcTrackerError> rpcTrackerError{RpcTrackerError{}};
+  bool retiredFailureAcknowledged=false;
   std::optional<std::int64_t> secondsSinceDownload{};
   bool complete = false;
   bool retained = false;
   bool checked = false, selectedComplete = false;
   std::optional<storage::Error> failure{};
   std::optional<core::QueueReason> queueReason{};
+  std::optional<bool> stalled{}; // A current managed queue observation, only while transferring.
   std::optional<std::int32_t> seedingRank{};
   bool firstPriority = false;
   std::uint32_t unavailableQueueInputs = 0;
@@ -52,6 +67,7 @@ struct ManagedDownloadStatus {
   // Original saved payload prefix + actual accepted admission payload delta.
   // Missing means unavailable, never a persisted guess or retired receipt.
   std::optional<std::int64_t> cumulativeReceived{},cumulativeSent{};
+  std::optional<std::int32_t> uploadShareRatio{};
   std::optional<core::QueueTargetStatistics> queueTargetStatistics{};
   // Current mapped-admission request latency; absent for stock mmap/lost facts.
   std::optional<std::int64_t> diskReadLatencyMillis{},diskWriteLatencyMillis{};
@@ -78,6 +94,10 @@ struct ManagedDownloadStatus {
   std::optional<std::int64_t> lastActiveTagMillis{}; // Current retained owner's accepted sample.
   int trackerPeers=-1;bool trackerConfigured=true;
   std::optional<bool> superSeeding{}; // Synced flags from the checked, retained torrent.
+  std::int64_t originalPieceLength = 0;
+  // Zero means the observer confirmed no open peer-manager epoch.
+  std::optional<std::int64_t> rpcStartWallMillis{};
+  std::optional<std::int64_t> rpcLatestStopMillis{};
 };
 enum class MagnetPhase { Resolving, Retiring, Imported, Failed, Cancelled };
 struct PendingMagnetStatus {

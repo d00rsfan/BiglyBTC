@@ -2,6 +2,7 @@
 #include "library_window.hpp"
 #include "local_media_controls.hpp"
 #include "local_rpc_controls.hpp"
+#include "ndt7_controls.hpp"
 #include "session_bridge.hpp"
 #ifndef _WIN32
 #include "native_plugin_updates.hpp"
@@ -98,8 +99,8 @@ int main(int argc, char** argv) {
   const bool normal = defaultProfile || (argc >= 2 && std::string_view(argv[1]) == "--profile");
   const bool local = argc >= 2 && std::string_view(argv[1]) == "--experimental-local";
   if ((!normal && !local) || (normal && !defaultProfile && argc < 3) || (local && argc < 4)) {
-    std::cerr << "Usage: BiglyBTC --profile ABSOLUTE_PROFILE [--country-db ABSOLUTE_DIRECTORY] [--media-lan INTERFACE=IPV4] [--media-ffmpeg ABSOLUTE_PATH=SHA256] [--i2p-router I2CP_PORT | --private-i2p I2CP_PORT]\n"
-                 "       BiglyBTC --experimental-local GENERATED_PROFILE OWNED_PEER_PORT [--country-db ABSOLUTE_DIRECTORY] [--media-lan INTERFACE=IPV4] [--media-ffmpeg ABSOLUTE_PATH=SHA256] [--private-i2p I2CP_PORT]\n";
+    std::cerr << "Usage: BiglyBTC --profile ABSOLUTE_PROFILE [--country-db ABSOLUTE_DIRECTORY] [--media-lan INTERFACE=IPV4] [--media-ffmpeg ABSOLUTE_PATH=SHA256] [--media-info ABSOLUTE_PATH=SHA256] [--i2p-router I2CP_PORT | --private-i2p I2CP_PORT]\n"
+                 "       BiglyBTC --experimental-local GENERATED_PROFILE OWNED_PEER_PORT [--country-db ABSOLUTE_DIRECTORY] [--media-lan INTERFACE=IPV4] [--media-ffmpeg ABSOLUTE_PATH=SHA256] [--media-info ABSOLUTE_PATH=SHA256] [--private-i2p I2CP_PORT]\n";
     return 2;
   }
   auto profile = [&] {
@@ -158,6 +159,7 @@ int main(int argc, char** argv) {
   std::optional<biglybtc::app::I2pServiceOptions> i2pOptions;
   std::optional<biglybtc::app::LocalMediaInterface> mediaInterface;
   std::optional<biglybtc::app::LocalMediaFfmpeg> mediaFfmpeg;
+  std::optional<biglybtc::app::LocalMediaProgram> mediaInfo;
   for(int option=countryOption;option<argc;option+=2){
     if(option+1>=argc){std::cerr<<"Missing option value\n";return 2;}
     if(std::string_view(argv[option])=="--country-db"&&countryDatabase.empty()){
@@ -172,7 +174,14 @@ int main(int argc, char** argv) {
       }
       mediaInterface.emplace(biglybtc::app::LocalMediaInterface{
           QString::fromUtf8(value.substr(0, separator)), QString::fromLatin1(value.substr(separator + 1))});
-    } else if (std::string_view(argv[option]) == "--media-ffmpeg" && !mediaFfmpeg) {
+    } else if (std::string_view(argv[option]) == "--media-ffmpeg" || std::string_view(argv[option]) == "--media-info") {
+      const bool analysis = std::string_view(argv[option]) == "--media-info";
+      if (analysis && !biglybtc::app::mediaAnalysisSupported) {
+        std::cerr << "MediaInfo isolation is unavailable on this platform\n";
+        return 2;
+      }
+      auto& program = analysis ? mediaInfo : mediaFfmpeg;
+      if (program) { std::cerr << "Repeated media executable option\n"; return 2; }
       const std::string_view value(argv[option + 1]);
       const auto separator = value.rfind('=');
       const auto executable = value.substr(0, separator);
@@ -181,10 +190,10 @@ int main(int argc, char** argv) {
           !std::ranges::all_of(value.substr(separator + 1), [](char c) {
             return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
           })) {
-        std::cerr << "Use --media-ffmpeg ABSOLUTE_PATH=SHA256\n";
+        std::cerr << "Use " << argv[option] << " ABSOLUTE_PATH=SHA256\n";
         return 2;
       }
-      mediaFfmpeg.emplace(biglybtc::app::LocalMediaFfmpeg{
+      program.emplace(biglybtc::app::LocalMediaProgram{
 #ifdef _WIN32
           QString::fromUtf8(executable.data(), static_cast<qsizetype>(executable.size())),
 #else
@@ -296,8 +305,10 @@ int main(int argc, char** argv) {
       if(!loaded){throw std::runtime_error(loaded.error().message);}return std::move(*loaded);
     };
     biglybtc::app::SessionBridge bridge(nullptr, std::move(countryFactory), {}, std::move(schedulerFactory),std::move(i2pOptions));
-    biglybtc::app::bindLocalMediaControls(window, bridge, std::move(mediaInterface), std::move(mediaFfmpeg));
+    biglybtc::app::bindLocalMediaControls(window, bridge, std::move(mediaInterface), std::move(mediaFfmpeg),
+        std::move(mediaInfo));
     biglybtc::app::bindLocalRpcControls(window, bridge);
+    biglybtc::app::bindNetworkMeasurementControl(window);
 #ifndef _WIN32
     biglybtc::app::bindNativePluginUpdateControls(window, bridge);
     if (biglybtc::app::NativePluginPublicKey[0] != '\0') {

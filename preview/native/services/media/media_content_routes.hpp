@@ -25,6 +25,8 @@ enum class MediaRequestError { BadRequest, Unauthorized, Forbidden, NotFound, Un
 struct MediaDescriptionRequest {
   MediaDeviceDocument document;
   bool sendBody;
+  QByteArray userAgent;
+  QString rendererClass;
 };
 
 struct MediaControlRequest {
@@ -32,6 +34,7 @@ struct MediaControlRequest {
   qsizetype contentLength;
   QByteArray action;
   bool xbox;
+  QString rendererClass;
 };
 
 struct MediaRendererResource {

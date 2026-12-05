@@ -14,6 +14,7 @@ enum class MediaControlService { ContentDirectory, ConnectionManager };
 struct MediaControlReply {
   unsigned status;
   QByteArray xml;
+  bool browsed = false;
 };
 
 MediaControlReply controlMediaDevice(MediaContentServer&, MediaControlService, QByteArrayView action,

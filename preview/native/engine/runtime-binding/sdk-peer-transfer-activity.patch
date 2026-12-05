@@ -1,0 +1,83 @@
+--- a/include/libtorrent/torrent.hpp
++++ b/include/libtorrent/torrent.hpp
+@@ -798,6 +798,7 @@
+ #endif
+ 		void post_peer_info();
+ 		void get_peer_info(std::vector<peer_info>* v);
++		biglybtc_peer_transfer_activity get_biglybtc_peer_transfer_activity(int limit);
+ 		void get_download_queue(std::vector<partial_piece_info>* queue) const;
+ 		void post_download_queue();
+ 
+--- a/include/libtorrent/torrent_handle.hpp
++++ b/include/libtorrent/torrent_handle.hpp
+@@ -214,6 +214,14 @@
+ 
+ 	// for std::hash (and to support using this type in unordered_map etc.)
+ 	TORRENT_EXPORT std::size_t hash_value(torrent_handle const& h);
++
++	struct biglybtc_peer_transfer_activity
++	{
++		int connections = -1;
++		int peers_getting_from_us = 0;
++		int peers_sending_to_us = 0;
++		int webseeds_sending_to_us = 0;
++	};
+ 
+ 	// You will usually have to store your torrent handles somewhere, since it's
+ 	// the object through which you retrieve information about the torrent and
+@@ -354,6 +362,10 @@
+ 		void post_peer_info() const;
+ 		void get_peer_info(std::vector<peer_info>& v) const;
+ 
++		// A read-only census on the session thread. A negative connection count
++		// means the inspection could not finish within the supplied limit.
++		biglybtc_peer_transfer_activity get_biglybtc_peer_transfer_activity(int limit) const;
++
+ 		// calculates ``distributed_copies``, ``distributed_full_copies`` and
+ 		// ``distributed_fraction``.
+ 		static constexpr status_flags_t query_distributed_copies = 0_bit;
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -7658,6 +7658,27 @@
+ 		alerts().emplace_alert<peer_info_alert>(get_handle(), std::move(v));
+ 	}
+ 
++	biglybtc_peer_transfer_activity torrent::get_biglybtc_peer_transfer_activity(int limit)
++	{
++		if (limit < 0) return {};
++		biglybtc_peer_transfer_activity activity;
++		activity.connections = 0;
++		for (auto const peer : *this)
++		{
++			if (activity.connections == limit) return {};
++			++activity.connections;
++			if (peer->associated_torrent().expired() || peer->is_disconnecting()
++				|| peer->is_connecting() || peer->in_handshake()) continue;
++
++			auto const& stats = peer->statistics();
++			if (stats.upload_payload_rate() > 0) ++activity.peers_getting_from_us;
++			if (stats.download_payload_rate() > 0) ++activity.peers_sending_to_us;
++			if (peer->type() == connection_type::url_seed || peer->type() == connection_type::http_seed)
++				++activity.webseeds_sending_to_us;
++		}
++		return activity;
++	}
++
+ namespace {
+ 	void initialize_piece_info(piece_picker const& p
+ 		, torrent_info const& ti
+--- a/src/torrent_handle.cpp
++++ b/src/torrent_handle.cpp
+@@ -901,6 +901,12 @@
+ 	{
+ 		auto vp = &v;
+ 		sync_call(&torrent::get_peer_info, vp);
++	}
++
++	biglybtc_peer_transfer_activity torrent_handle::get_biglybtc_peer_transfer_activity(int limit) const
++	{
++		return sync_call_ret<biglybtc_peer_transfer_activity>(
++			{}, &torrent::get_biglybtc_peer_transfer_activity, limit);
+ 	}
+ 
+ 	void torrent_handle::post_peer_info() const

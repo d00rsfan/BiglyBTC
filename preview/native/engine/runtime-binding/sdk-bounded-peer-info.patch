@@ -1,0 +1,332 @@
+--- a/include/libtorrent/torrent_handle.hpp
++++ b/include/libtorrent/torrent_handle.hpp
+@@ -221,6 +221,26 @@
+ 		int peers_getting_from_us = 0;
+ 		int peers_sending_to_us = 0;
+ 		int webseeds_sending_to_us = 0;
++	};
++
++	struct biglybtc_rpc_peer_info
++	{
++		tcp::endpoint ip;
++		std::string address_name;
++		std::string client;
++		peer_flags_t flags{};
++		peer_source_flags_t source{};
++		int payload_down_speed = 0;
++		int payload_up_speed = 0;
++		int progress_ppm = 0;
++		bool web_seed = false;
++	};
++
++	struct biglybtc_bounded_peer_info
++	{
++		std::vector<biglybtc_rpc_peer_info> peers;
++		int visited = 0;
++		bool valid = false;
+ 	};
+ 
+ 	// You will usually have to store your torrent handles somewhere, since it's
+@@ -366,6 +386,10 @@
+ 		// means the inspection could not finish within the supplied limit.
+ 		biglybtc_peer_transfer_activity get_biglybtc_peer_transfer_activity(int limit) const;
+ 
++		// Bound the full connection walk and the returned rows independently.
++		// No per-peer bitfields are copied.
++		biglybtc_bounded_peer_info get_biglybtc_bounded_peer_info(int limit, int visit_limit) const;
++
+ 		// calculates ``distributed_copies``, ``distributed_full_copies`` and
+ 		// ``distributed_fraction``.
+ 		static constexpr status_flags_t query_distributed_copies = 0_bit;
+--- a/include/libtorrent/torrent.hpp
++++ b/include/libtorrent/torrent.hpp
+@@ -799,6 +799,7 @@
+ 		void post_peer_info();
+ 		void get_peer_info(std::vector<peer_info>* v);
+ 		biglybtc_peer_transfer_activity get_biglybtc_peer_transfer_activity(int limit);
++		biglybtc_bounded_peer_info get_biglybtc_bounded_peer_info(int limit, int visit_limit);
+ 		void get_download_queue(std::vector<partial_piece_info>* queue) const;
+ 		void post_download_queue();
+ 
+--- a/include/libtorrent/peer_connection.hpp
++++ b/include/libtorrent/peer_connection.hpp
+@@ -278,6 +278,8 @@
+ 
+ 	using request_flags_t = flags::bitfield_flag<std::uint8_t, struct request_flags_tag>;
+ 
++	struct biglybtc_rpc_peer_info;
++
+ 	struct TORRENT_EXTRA_EXPORT peer_connection
+ 		: peer_connection_hot_members
+ 		, aux::bandwidth_socket
+@@ -463,6 +465,7 @@
+ 		void update_interest();
+ 
+ 		void get_peer_info(peer_info& p) const override;
++		bool get_biglybtc_rpc_peer_info(biglybtc_rpc_peer_info& p) const;
+ 
+ 		// returns the torrent this connection is a part of
+ 		// may be zero if the connection is an incoming connection
+@@ -995,6 +998,7 @@
+ 		// the pieces the peer will send us if
+ 		// requested (regardless of choke state)
+ 		std::vector<piece_index_t> m_allowed_fast;
++		std::vector<piece_index_t> m_biglybtc_rpc_allowed_fast;
+ 
+ 		// pieces that has been suggested to be downloaded from this peer
+ 		// i.e. incoming suggestions
+--- a/include/libtorrent/torrent_peer.hpp
++++ b/include/libtorrent/torrent_peer.hpp
+@@ -123,6 +123,7 @@
+ 		// the number of times this torrent_peer has been
+ 		// part of a piece that failed the hash check
+ 		std::uint8_t hashfails;
++		std::uint8_t biglybtc_initial_source;
+ 
+ 		// the number of failed connection attempts
+ 		// this torrent_peer has
+--- a/src/peer_list.cpp
++++ b/src/peer_list.cpp
+@@ -870,17 +870,15 @@
+ 				if (p == nullptr) return false;
+ 
+ 				if (is_v6)
+-					p = new (p) ipv6_peer(c.remote(), false, {});
++					p = new (p) ipv6_peer(c.remote(), false, peer_info::incoming);
+ 				else
+-					p = new (p) ipv4_peer(c.remote(), false, {});
++					p = new (p) ipv4_peer(c.remote(), false, peer_info::incoming);
+ 
+ 				iter = m_peers.insert(iter, p);
+ 
+ 				if (m_round_robin >= iter - m_peers.begin()) ++m_round_robin;
+ 
+ 				i = *iter;
+-
+-				i->source = static_cast<std::uint8_t>(peer_info::incoming);
+ 			}
+ 		}
+ 
+--- a/src/torrent_peer.cpp
++++ b/src/torrent_peer.cpp
+@@ -158,6 +158,7 @@
+ 		, last_connected(0)
+ 		, port(port_)
+ 		, hashfails(0)
++		, biglybtc_initial_source(static_cast<std::uint8_t>(src))
+ 		, failcount(0)
+ 		, connectable(conn)
+ 		, optimistically_unchoked(false)
+--- a/include/libtorrent/bt_peer_connection.hpp
++++ b/include/libtorrent/bt_peer_connection.hpp
+@@ -190,6 +190,7 @@
+ #endif
+ 
+ 		void get_specific_peer_info(peer_info& p) const override;
++		std::string const& biglybtc_client_name() const { return m_client_version; }
+ 		bool in_handshake() const override;
+ 		bool packet_finished() const { return m_recv_buffer.packet_finished(); }
+ 
+--- a/include/libtorrent/web_connection_base.hpp
++++ b/include/libtorrent/web_connection_base.hpp
+@@ -99,6 +99,8 @@
+ #endif
+ 
+ 		void get_specific_peer_info(peer_info& p) const override;
++	std::string const& biglybtc_client_name() const { return m_server_string; }
++	std::string const& biglybtc_host() const { return m_host; }
+ 
+ 	protected:
+ 
+--- a/src/torrent_handle.cpp
++++ b/src/torrent_handle.cpp
+@@ -907,6 +907,12 @@
+ 	{
+ 		return sync_call_ret<biglybtc_peer_transfer_activity>(
+ 			{}, &torrent::get_biglybtc_peer_transfer_activity, limit);
++	}
++
++	biglybtc_bounded_peer_info torrent_handle::get_biglybtc_bounded_peer_info(int limit, int visit_limit) const
++	{
++		return sync_call_ret<biglybtc_bounded_peer_info>(
++			{}, &torrent::get_biglybtc_bounded_peer_info, limit, visit_limit);
+ 	}
+ 
+ 	void torrent_handle::post_peer_info() const
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -7663,6 +7663,24 @@
+ 		alerts().emplace_alert<peer_info_alert>(get_handle(), std::move(v));
+ 	}
+ 
++	biglybtc_bounded_peer_info torrent::get_biglybtc_bounded_peer_info(int limit, int visit_limit)
++	{
++		if (limit < 0 || limit > 1024 || visit_limit < 0 || visit_limit > 20000
++			|| m_connections.size() > static_cast<std::size_t>(visit_limit))
++			return {};
++		biglybtc_bounded_peer_info result;
++		for (auto const peer : *this)
++		{
++			if (peer->associated_torrent().expired() || peer->is_disconnecting()) continue;
++			if (result.peers.size() == static_cast<std::size_t>(limit)) return {};
++			result.peers.emplace_back();
++			if (!peer->get_biglybtc_rpc_peer_info(result.peers.back())) return {};
++		}
++		result.visited = static_cast<int>(m_connections.size());
++		result.valid = true;
++		return result;
++	}
++
+ 	biglybtc_peer_transfer_activity torrent::get_biglybtc_peer_transfer_activity(int limit)
+ 	{
+ 		if (limit < 0) return {};
+--- a/src/peer_connection.cpp
++++ b/src/peer_connection.cpp
+@@ -63,6 +63,8 @@
+ #include "libtorrent/torrent.hpp"
+ #include "libtorrent/peer_info.hpp"
+ #include "libtorrent/bt_peer_connection.hpp"
++#include "libtorrent/web_connection_base.hpp"
++#include "libtorrent/aux_/escape_string.hpp"
+ #include "libtorrent/web_peer_connection.hpp"
+ #include "libtorrent/http_seed_connection.hpp"
+ #include "libtorrent/error.hpp"
+@@ -1021,6 +1023,11 @@
+ 	void peer_connection::announce_piece(piece_index_t const index)
+ 	{
+ 		TORRENT_ASSERT(is_single_thread());
++		if (!m_biglybtc_rpc_allowed_fast.empty())
++		{
++			auto const torrent = associated_torrent().lock();
++			if (torrent && torrent->num_have() > 10) m_biglybtc_rpc_allowed_fast.clear();
++		}
+ 		// dont announce during handshake
+ 		if (in_handshake()) return;
+ 
+@@ -1635,6 +1642,11 @@
+ 		if (dlq_iter != m_download_queue.end())
+ 		{
+ 			pending_block const b = *dlq_iter;
++			if (!dlq_iter->timed_out && !dlq_iter->not_wanted)
++			{
++				auto const grant = std::find(m_biglybtc_rpc_allowed_fast.begin(), m_biglybtc_rpc_allowed_fast.end(), r.piece);
++				if (grant != m_biglybtc_rpc_allowed_fast.end()) m_biglybtc_rpc_allowed_fast.erase(grant);
++			}
+ 			bool const remove_from_picker = !dlq_iter->timed_out && !dlq_iter->not_wanted;
+ 			m_download_queue.erase(dlq_iter);
+ 			TORRENT_ASSERT(m_outstanding_bytes >= r.length);
+@@ -3539,6 +3551,14 @@
+ #endif
+ 				return;
+ 			}
++
++			// BiglyBT considers any valid grant up to ten local pieces for the RPC
++			// effective choke state, independently of libtorrent's piece selection.
++			if (t->num_have() > 10) m_biglybtc_rpc_allowed_fast.clear();
++			else if (m_biglybtc_rpc_allowed_fast.size() < 20
++				&& std::find(m_biglybtc_rpc_allowed_fast.begin(), m_biglybtc_rpc_allowed_fast.end(), index)
++					== m_biglybtc_rpc_allowed_fast.end())
++				m_biglybtc_rpc_allowed_fast.push_back(index);
+ 
+ 			// if we already have the piece, we can
+ 			// ignore this message
+@@ -4629,6 +4649,99 @@
+ 		return std::max(2, ret);
+ 	}
+ 
++	bool peer_connection::get_biglybtc_rpc_peer_info(biglybtc_rpc_peer_info& p) const
++	{
++		TORRENT_ASSERT(is_single_thread());
++#if TORRENT_USE_I2P
++		if (aux::is_i2p(m_socket))
++		{
++			p.flags |= peer_info::i2p_socket;
++			if (m_peer_info && m_peer_info->is_i2p_addr)
++			{
++				p.ip.port(m_peer_info->port);
++				auto const destination = m_peer_info->dest();
++				if (destination.size() == 60 && destination.substr(52) == ".b32.i2p"
++					&& std::all_of(destination.begin(), destination.begin() + 52,
++						[](char c) { return (c >= 'a' && c <= 'z') || (c >= '2' && c <= '7'); }))
++					p.address_name.assign(destination.data(), destination.size());
++				else if (!destination.empty() && destination.size() <= 1024)
++				{
++					try
++					{
++						auto const decoded = base64decode_i2p(destination);
++						if (!decoded.empty())
++						{
++							auto const digest = hasher256(decoded).final();
++							p.address_name = base32encode_i2p({digest.data(), digest.size()}) + ".b32.i2p";
++						}
++					}
++					catch (lt::system_error const&) {} // No usable address during connection setup.
++				}
++			}
++		}
++		else
++#endif
++		{
++			p.ip = remote();
++		}
++
++		std::string const* name = nullptr;
++		if (type() == connection_type::bittorrent)
++		{
++			auto const& bt = static_cast<bt_peer_connection const&>(*this);
++			name = &bt.biglybtc_client_name();
++#ifndef TORRENT_DISABLE_ENCRYPTION
++			if (bt.rc4_encrypted()) p.flags |= peer_info::rc4_encrypted;
++#endif
++		}
++		else
++		{
++			auto const& web = static_cast<web_connection_base const&>(*this);
++			name = &web.biglybtc_client_name();
++			p.web_seed = true;
++			if (p.ip.address().is_unspecified())
++			{
++				// A SOCKS proxy may resolve the origin without supplying a numeric address.
++				auto const& host = web.biglybtc_host();
++				if (host.size() <= 1024) p.address_name = host;
++			}
++		}
++		p.client.assign(name->data(), std::min(name->size(), std::size_t{1024}));
++		if (is_ssl(m_socket)) p.flags |= peer_info::ssl_socket;
++		if (is_utp(m_socket)) p.flags |= peer_info::utp_socket;
++		if (is_outgoing()) p.flags |= peer_info::local_connection;
++		if (is_connecting()) p.flags |= peer_info::connecting;
++		else if (in_handshake()) p.flags |= peer_info::handshake;
++		if (is_interesting()) p.flags |= peer_info::interesting;
++		if (is_choked()) p.flags |= peer_info::choked;
++		if (is_peer_interested() && !is_seed()) p.flags |= peer_info::remote_interested;
++		auto const torrent = associated_torrent().lock();
++		if (!torrent) return false;
++		if (has_peer_choked() && (m_biglybtc_rpc_allowed_fast.empty() || torrent->num_have() > 10))
++			p.flags |= peer_info::remote_choked;
++		if (m_peer_info && m_peer_info->optimistically_unchoked) p.flags |= peer_info::optimistic_unchoke;
++		if (m_holepunch_mode) p.flags |= peer_info::holepunched;
++		if (m_peer_info) p.source = peer_source_flags_t(m_peer_info->biglybtc_initial_source);
++		p.payload_down_speed = statistics().download_payload_rate();
++		p.payload_up_speed = statistics().upload_payload_rate();
++
++		p.progress_ppm = 0;
++		if (get_bitfield().empty()) return true;
++		if (!torrent->valid_metadata()) return false;
++		auto const& info = torrent->torrent_file();
++		int const pieces = info.num_pieces();
++		auto const total = info.total_size();
++		if (pieces <= 0 || get_bitfield().size() != pieces || m_num_pieces < 0
++			|| m_num_pieces > pieces || total <= 0 || total > (std::numeric_limits<std::int64_t>::max)() / 1000)
++			return false;
++		piece_index_t const last{pieces - 1};
++		auto available = std::int64_t(m_num_pieces) * info.piece_length();
++		if (has_piece(last)) available -= info.piece_length() - info.piece_size(last);
++		if (available < 0 || available > total) return false;
++		p.progress_ppm = static_cast<int>(available * 1000 / total) * 1000;
++		return true;
++	}
++
+ 	void peer_connection::get_peer_info(peer_info& p) const
+ 	{
+ 		TORRENT_ASSERT(is_single_thread());

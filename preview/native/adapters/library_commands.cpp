@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <limits>
 #include <new>
 #include <string>
@@ -92,6 +93,13 @@ std::expected<void,Error> editDownloadRow(core::Document& row, const core::Saved
       if (auto changed = replace(row,"stopped",integer(after.startup == State::Stopped ? 1 : 0)); !changed) { return std::unexpected(changed.error()); }
     }
   }
+  if (before.restoredError && !after.restoredError) {
+    for (const auto* key : {"errorType", "errorDetails", "errorFlags"}) {
+      if (row.find(key) && !row.eraseValue(key)) {
+        return failure(ErrorCode::InvalidFormat, "Cannot clear the saved download error");
+      }
+    }
+  }
   if (before.forceStart != after.forceStart) {
     if (auto changed = replace(row,"forceStart",integer(after.forceStart ? 1 : 0)); !changed) { return std::unexpected(changed.error()); }
     if (row.find("startStopLocked")) {
@@ -119,45 +127,92 @@ void force(core::SavedDownload& value) {
     if (value.startup == State::Stopped || value.startup == State::Queued) { state(value,State::Waiting); }
   }
 }
-std::expected<void,Error> reorder(const Snapshot& saved, const core::TorrentHash& target, Action action,
-    std::span<const LibraryCompletionPool> pools, LibraryCommandResult& result,
-    std::unordered_map<std::size_t,std::int64_t>& edits) {
-  if (pools.size() != saved.downloads.size() || pools.empty()) {
+std::expected<void,Error> reorder(const Snapshot& saved, std::span<const core::TorrentHash> targets,
+    Action action, std::span<const LibraryCompletionPool> completionPools, LibraryCommandResult& result,
+    std::unordered_map<std::size_t,std::int64_t>& edits, std::vector<LibraryPositionChange>* finalOrder) {
+  if (completionPools.size() != saved.downloads.size() || completionPools.empty()) {
     return failure(ErrorCode::Unsupported,"Moves require qualified completion pools for every saved download");
   }
-  std::unordered_map<std::string,bool> completion;
-  for (const auto& item : pools) {
-    if (!completion.emplace(item.hash.hex(),item.complete).second) { return failure(ErrorCode::Conflict,"Duplicate completion-pool identity"); }
+  using Group = std::vector<const core::SavedDownload*>;
+  std::array<Group,2> groups;
+  std::unordered_map<std::string,std::size_t> completion;
+  for (const auto& item : completionPools) {
+    const std::size_t group = item.complete ? 1 : 0;
+    if (!completion.emplace(item.hash.hex(),group).second) {
+      return failure(ErrorCode::Conflict,"Duplicate completion-pool identity");
+    }
+    groups[group].push_back(nullptr);
   }
-  std::array<std::size_t,2> counts{};
+  struct Selection {
+    const core::SavedDownload* row;
+    std::size_t group;
+  };
+  std::unordered_map<std::string,Selection> available;
   for (const auto& item : saved.downloads) {
-    if (!item.hash || !completion.contains(item.hash->hex())) { return failure(ErrorCode::Unsupported,"Incomplete saved-download completion classification"); }
-    ++counts[completion.at(item.hash->hex()) ? 1U : 0U];
-  }
-  std::array<std::unordered_set<std::int64_t>,2> positions;
-  for (const auto& item : saved.downloads) {
-    const auto group = completion.at(item.hash->hex()) ? 1U : 0U;
-    if (!item.position || *item.position < 1 || static_cast<std::uint64_t>(*item.position) > counts[group]
-        || !positions[group].insert(*item.position).second) {
+    if (!item.hash) {
+      return failure(ErrorCode::Unsupported,"Incomplete saved-download completion classification");
+    }
+    const auto key = item.hash->hex();
+    const auto group = completion.find(key);
+    if (group == completion.end()) {
+      return failure(ErrorCode::Unsupported,"Incomplete saved-download completion classification");
+    }
+    auto& order = groups[group->second];
+    if (!item.position || *item.position < 1 || static_cast<std::uint64_t>(*item.position) > order.size() ||
+        order[*item.position - 1]) {
       return failure(ErrorCode::Unsupported,"Saved positions require startup normalization before moving");
     }
+    order[*item.position - 1] = &item;
+    available.emplace(key,Selection{&item,group->second});
   }
-  const bool group = completion.at(target.hex()); const auto old = *result.before.position;
-  const auto limit = static_cast<std::int64_t>(counts[group ? 1U : 0U]);
-  const auto next = action == Action::MoveTop ? 1 : action == Action::MoveBottom ? limit
-      : action == Action::MoveUp ? std::max<std::int64_t>(1,old-1) : std::min(limit,old+1);
-  if (next == old) { return {}; }
-  for (const auto& item : saved.downloads) {
-    if (completion.at(item.hash->hex()) != group) { continue; }
-    auto position = *item.position;
-    if (*item.hash == target) { position = next; }
-    else if (next < old && position >= next && position < old) { ++position; }
-    else if (next > old && position > old && position <= next) { --position; }
-    if (position != *item.position) {
-      result.positions.push_back({*item.hash,*item.position,position}); edits.emplace(item.sourceIndex,position);
+  std::unordered_set<const core::SavedDownload*> seen;
+  std::vector<Selection> selected;
+  for (const auto& hash : targets) {
+    const auto row = available.find(hash.hex());
+    if (row == available.end() || !seen.insert(row->second.row).second) {
+      return failure(ErrorCode::Conflict,"Saved queue selection is stale or duplicated");
+    }
+    selected.push_back(row->second);
+  }
+  if (action == Action::MoveUp || action == Action::MoveDown) {
+    std::ranges::stable_sort(selected, [action](const Selection& a, const Selection& b) {
+      return action == Action::MoveUp ? a.row->position < b.row->position : b.row->position < a.row->position;
+    });
+  } else if (action == Action::MoveBottom) {
+    std::ranges::reverse(selected);
+  }
+  std::array<std::ptrdiff_t,2> bottom{
+      std::ssize(groups[0])-1, std::ssize(groups[1])-1};
+  std::ptrdiff_t top = 0;
+  for (const auto& row : selected) {
+    auto& order = groups[row.group];
+    const auto current = std::ranges::find(order,row.row) - order.begin();
+    auto next = current;
+    switch (action) {
+      case Action::MoveTop: next = top++; break;
+      case Action::MoveBottom: next = bottom[row.group]--; break;
+      case Action::MoveUp: --next; break;
+      case Action::MoveDown: ++next; break;
+      default: return failure(ErrorCode::Unsupported,"Unknown saved queue move");
+    }
+    if (next < 0 || next >= std::ssize(order) || next == current) { continue; }
+    if (next < current) { std::rotate(order.begin()+next,order.begin()+current,order.begin()+current+1); }
+    else { std::rotate(order.begin()+current,order.begin()+current+1,order.begin()+next+1); }
+  }
+  for (const auto& order : groups) {
+    std::int64_t position = 0;
+    for (const auto* row : order) {
+      ++position;
+      if (position != *row->position) { edits.emplace(row->sourceIndex,position); }
+      if (finalOrder) { finalOrder->push_back({*row->hash,*row->position,position}); }
     }
   }
-  result.after.position = next;
+  for (const auto& row : saved.downloads) {
+    const auto next = edits.find(row.sourceIndex);
+    if (next == edits.end()) { continue; }
+    if (row.hash == result.before.hash) { result.after.position = next->second; }
+    result.positions.push_back({*row.hash,*row.position,next->second});
+  }
   return {};
 }
 } // namespace
@@ -220,7 +275,9 @@ std::expected<void, Error> detail::writeArchiveTagPause(core::Document& document
 
 struct ControllerStopRequest {LibraryControllerStopTarget target;LibraryControllerState observed;};
 static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const ProfileLease& lease,
-    const core::TorrentHash& hash, Action action, std::span<const LibraryCompletionPool> pools, bool clearForceOnly,std::optional<ControllerStopRequest> controllerStop={},bool controllerQueue=false) {
+    const core::TorrentHash& hash, Action action, std::span<const LibraryCompletionPool> pools, bool clearForceOnly,std::optional<ControllerStopRequest> controllerStop={},bool controllerQueue=false,
+    std::span<const core::TorrentHash> queueTargets={}, std::vector<LibraryPositionChange>* finalOrder=nullptr,
+    bool* saveAttempted=nullptr, const QueuePositionSourceCheck& sourceCheck={}) {
   bool saving = false;
   try {
     auto allowed=requireNoPendingSubscriptionAcquisition(lease);if(!allowed){return std::unexpected(allowed.error());}
@@ -232,6 +289,10 @@ static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const P
     if (file->recoverySource() == RecoverySource::Saving) { return failure(ErrorCode::Conflict,"Resolve the existing recovery file before a library command"); }
     auto saved = inventory(file->document());
     if (!saved) { return std::unexpected(saved.error()); }
+    if (sourceCheck) {
+      const auto verified=sourceCheck(file->document(),*saved);
+      if (!verified) { return std::unexpected(verified.error()); }
+    }
     const auto found = std::find_if(saved->downloads.begin(),saved->downloads.end(),[&](const auto& item) { return item.hash && *item.hash == hash; });
     if (found == saved->downloads.end()) { return failure(ErrorCode::Conflict,"Saved-download target is stale or unavailable"); }
     LibraryCommandResult result{action,*found,*found,pauseFor(*saved,hash),pauseFor(*saved,hash),{},false,file->recoverySource()};
@@ -249,7 +310,10 @@ static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const P
       // Direct stopIt does not edit GlobalManager's paused-download registry.
     }else if (clearForceOnly || action == Action::CancelForceStart) { result.after.forceStart = false; }
     else if (moveAction(action)) {
-      if (auto moved = reorder(*saved,hash,action,pools,result,positions); !moved) { return std::unexpected(moved.error()); }
+      const auto targets = queueTargets.empty() ? std::span{&hash,1} : queueTargets;
+      if (auto moved = reorder(*saved,targets,action,pools,result,positions,finalOrder); !moved) {
+        return std::unexpected(moved.error());
+      }
     } else if (action == Action::Pause) {
       if (!result.pauseBefore) {
         result.pauseAfter = core::SavedPause{hash,result.before.forceStart,1};
@@ -277,9 +341,15 @@ static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const P
     } else if (action == Action::ForceStart) {
       result.pauseAfter.reset(); force(result.after);
     }
+    if (result.before.restoredError &&
+        ((action == Action::Stop && !result.pauseBefore && !controllerStop) ||
+          (beforeState == State::Stopped && result.after.startup != State::Stopped))) {
+      result.after.restoredError = false;
+      result.after.restoredErrorDetails.reset();
+    }
     const bool rowChanged = result.before.originalState != result.after.originalState
         || result.before.startup != result.after.startup || result.before.forceStart != result.after.forceStart
-        || result.before.position != result.after.position;
+        || result.before.position != result.after.position || result.before.restoredError != result.after.restoredError;
     const bool pauseChanged = !samePause(result.pauseBefore,result.pauseAfter);
     result.changed = rowChanged || pauseChanged || !positions.empty();
     if (!result.changed) { return result; }
@@ -320,6 +390,7 @@ static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const P
     const auto target = std::find_if(checked->downloads.begin(),checked->downloads.end(),[&](const auto& item) { return item.hash && *item.hash == hash; });
     if (target == checked->downloads.end() || target->originalState != result.after.originalState
         || target->startup != result.after.startup || target->forceStart != result.after.forceStart || target->position != result.after.position
+        || target->restoredError != result.after.restoredError
         || !samePause(pauseFor(*checked,hash),result.pauseAfter)) {
       return failure(ErrorCode::InvalidFormat,"Edited saved-download intent failed validation");
     }
@@ -336,6 +407,7 @@ static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const P
     std::expected<LibraryCommandResult,Error> prepared(std::move(result));
     allowed=requireNoPendingSubscriptionAcquisition(lease);if(!allowed){return std::unexpected(allowed.error());}
     saving = true;
+    if (saveAttempted) { *saveAttempted = true; }
     auto committed = file->save(lease);
     if (!committed) { return std::unexpected(committed.error()); }
     return prepared;
@@ -347,6 +419,21 @@ static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const P
 std::expected<LibraryCommandResult,Error> applyLibraryCommand(const ProfileLease& lease,
     const core::TorrentHash& hash, Action action, std::span<const LibraryCompletionPool> pools) {
   return applyLibraryCommandImpl(lease,hash,action,pools,false);
+}
+std::expected<LibraryQueueMove,Error> moveLibraryQueue(const ProfileLease& lease,
+    std::span<const core::TorrentHash> targets, Action action, std::span<const LibraryCompletionPool> pools,
+    bool* saveAttempted, const QueuePositionSourceCheck& sourceCheck) {
+  if (saveAttempted) { *saveAttempted = false; }
+  if (targets.empty() || !moveAction(action)) {
+    return failure(ErrorCode::Unsupported,"A saved queue move requires at least one selected download");
+  }
+  LibraryQueueMove result{};
+  result.order.reserve(pools.size());
+  const auto moved = applyLibraryCommandImpl(lease,targets.front(),action,pools,false,{},false,targets,
+      &result.order,saveAttempted,sourceCheck);
+  if (!moved) { return std::unexpected(moved.error()); }
+  result.changed = moved->changed;
+  return result;
 }
 std::expected<LibraryCommandResult,Error> applyLibraryControllerQueue(const ProfileLease& lease,const core::TorrentHash& hash){
   return applyLibraryCommandImpl(lease,hash,Action::Queue,{},false,{},true);

@@ -9,6 +9,15 @@
 namespace biglybtc::core {
 // Exact Java-long arithmetic and int narrowing; physical byte counters remain
 // independently validated. Negative results besides infinity−1 are legitimate.
+struct OriginalTransferCredit {
+  std::int64_t received = 0, sent = 0;
+  bool onlyEverSeeded = false;
+};
+// Original first disk READY credit for a row with no received/sent/time totals.
+// The caller checks that this admission has a verified original byte count.
+std::optional<OriginalTransferCredit> sourceOriginalReadyCredit(std::int64_t verified,
+    std::int64_t total, std::int32_t seedCopies, bool matchDownloadingShareRatio) noexcept;
+
 std::int32_t sourceQueueShareRatio(std::int64_t downloaded,std::int64_t uploaded,
     std::int64_t discarded,std::int64_t failed) noexcept;
 std::int64_t sourceQueueSum(std::int64_t,std::int64_t) noexcept;

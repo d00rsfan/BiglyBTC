@@ -14,11 +14,18 @@ struct LocalMediaInterface {
   QString address;
 };
 
-struct LocalMediaFfmpeg {
+struct LocalMediaProgram {
   QString executable;
   QByteArray sha256;
 };
+using LocalMediaFfmpeg = LocalMediaProgram;
+
+#if defined(__linux__)
+inline constexpr bool mediaAnalysisSupported = true;
+#else
+inline constexpr bool mediaAnalysisSupported = false;
+#endif
 
 void bindLocalMediaControls(ui::LibraryWindow&, SessionBridge&, std::optional<LocalMediaInterface> = {},
-    std::optional<LocalMediaFfmpeg> = {});
+    std::optional<LocalMediaFfmpeg> = {}, std::optional<LocalMediaProgram> mediaInfo = {});
 } // namespace biglybtc::app

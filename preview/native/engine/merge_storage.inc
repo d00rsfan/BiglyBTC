@@ -106,22 +106,41 @@ std::expected<ManagedStorage::VerifiedFileRead,Error> ManagedStorage::prepareVer
     const auto& metadata=*impl_->params.ti;
     const auto pieceLength=static_cast<std::uint64_t>(metadata.piece_length());
     const auto absolute=static_cast<std::uint64_t>(file.offset)+offset;
-    const auto piece=lt::piece_index_t{static_cast<int>(absolute/pieceLength)};
+    const auto first=static_cast<int>(absolute/pieceLength);
     const auto from=absolute%pieceLength;
-    const auto pieceBytes=static_cast<std::uint32_t>(metadata.piece_size(piece));
-    require(from<pieceBytes,"Verified file and piece bounds disagree",ErrorCode::Conflict);
-    const auto count=std::min({std::uint64_t(maximum),fileBytes-offset,pieceBytes-from});
-    auto read=take(prepareMergeRead(lease,absolute-from,pieceBytes));
-    auto verify=take(prepareMergeVerifier(static_cast<int>(piece)));
-    return VerifiedFileRead{[read=std::move(read),verify=std::move(verify),from,count](std::stop_token stop)
+    const auto count=std::min(std::uint64_t(maximum),fileBytes-offset);
+    const std::size_t maxPieces=maximum>64*1024 ? 32 : 1;
+    std::vector<std::pair<std::uint32_t,MergeVerifier>> proofs;
+    std::uint32_t readBytes=0;
+    for(int piece=first;piece<metadata.num_pieces()&&proofs.size()<maxPieces&&readBytes<from+count;++piece){
+      const auto pieceBytes=static_cast<std::uint32_t>(metadata.piece_size(lt::piece_index_t{piece}));
+      if(pieceBytes>MergeMaximumPieceBytes-readBytes){break;}
+      proofs.emplace_back(pieceBytes,take(prepareMergeVerifier(piece)));
+      readBytes+=pieceBytes;
+    }
+    require(from<readBytes,"Verified file and piece bounds disagree",ErrorCode::Conflict);
+    auto read=prepareMergeRead(lease,absolute-from,readBytes);
+    // Adjacent files may share both boundary pieces with this file. A batch
+    // can exceed the fragment limit even when each piece fits on its own.
+    if(!read&&proofs.size()>1&&(read.error().code==ErrorCode::Unsupported||read.error().code==ErrorCode::Missing)){
+      return prepareVerifiedFileRead(lease,index,offset,64*1024);
+    }
+    if(!read){return std::unexpected(read.error());}
+    return VerifiedFileRead{[read=std::move(*read),proofs=std::move(proofs),from,count](std::stop_token stop)
         ->std::expected<std::vector<char>,Error>{
       try{
         auto bytes=take(read(stop));
-        require(!stop.stop_requested(),"Verified file read cancelled",ErrorCode::Cancelled);
-        require(verify(bytes),"Torrent piece is unavailable or fails verification",ErrorCode::Missing);
+        std::uint32_t verified=0;
+        for(const auto& [size,verify]:proofs){
+          require(!stop.stop_requested(),"Verified file read cancelled",ErrorCode::Cancelled);
+          if(!verify(std::span<const char>(bytes).subspan(verified,size))){break;}
+          verified+=size;
+        }
+        require(verified>from,"Torrent piece is unavailable or fails verification",ErrorCode::Missing);
         require(!stop.stop_requested(),"Verified file read cancelled",ErrorCode::Cancelled);
         const auto start=bytes.begin()+static_cast<std::ptrdiff_t>(from);
-        return std::vector<char>(start,start+static_cast<std::ptrdiff_t>(count));
+        const auto length=std::min<std::uint64_t>(count,verified-from);
+        return std::vector<char>(start,start+static_cast<std::ptrdiff_t>(length));
       }catch(const Failure& failure){return std::unexpected(failure.error);}
       catch(...){return std::unexpected(Error{ErrorCode::Io,"Cannot read verified file bytes"});}
     }};

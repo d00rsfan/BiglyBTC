@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "ffmpeg_process.hpp"
-#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
-#include <QFileInfo>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QThread>
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <span>
 #include <fcntl.h>
 #ifdef _WIN32
 #include "../../platform/windows_file_owner.hpp"
@@ -81,11 +81,12 @@ bool sameOutput(const QFile& growing, const QFile& joined) {
 #endif
 }
 
-QString containerName(FfmpegContainer value) {
+QString containerName(FfmpegContainer value, bool input = false) {
   switch(value){
   case FfmpegContainer::Matroska:return QStringLiteral("matroska");
   case FfmpegContainer::Mp4:return QStringLiteral("mp4");
   case FfmpegContainer::MpegTs:return QStringLiteral("mpegts");
+  case FfmpegContainer::MpegProgramStream:return input ? QStringLiteral("mpeg") : QStringLiteral("vob");
   }
   return {};
 }
@@ -113,16 +114,36 @@ constexpr std::array aacSampleRates{7350, 8000, 11025, 12000, 16000, 22050, 2400
 
 bool validAudioBounds(const FfmpegAudioBounds& bounds) {
   return bounds.sampleRate >= aacSampleRates.front() && bounds.sampleRate <= aacSampleRates.back() &&
-      (bounds.channels == 1 || bounds.channels == 2);
+      (bounds.channels == 1 || bounds.channels == 2) &&
+      (bounds.bitrate == 0 || (bounds.bitrate >= 8000 && bounds.bitrate <= 512000));
 }
 
-QString audioWithinBounds(const FfmpegAudioBounds& bounds) {
+QString audioWithinBounds(const FfmpegAudioBounds& bounds, std::span<const int> allowedRates, bool stereoOnly) {
   QStringList rates;
-  for (const auto rate : aacSampleRates) {
+  for (const auto rate : allowedRates) {
     if (rate <= bounds.sampleRate) { rates.push_back(QString::number(rate)); }
   }
-  return QStringLiteral("aformat=sample_rates=%1:channel_layouts=%2").arg(
-      rates.join(u'|'), bounds.channels == 2 ? QStringLiteral("stereo|mono") : QStringLiteral("mono"));
+  auto layout = QStringLiteral("mono");
+  if (bounds.channels == 2) {
+    layout = stereoOnly ? QStringLiteral("stereo") : QStringLiteral("stereo|mono");
+  }
+  return QStringLiteral("aformat=sample_rates=%1:channel_layouts=%2").arg(rates.join(u'|'), layout);
+}
+
+bool validMpeg2(const FfmpegJob& job) {
+  const auto& config = *job.mpeg2;
+  constexpr std::array sampleRates{32000, 44100, 48000};
+  return job.output == FfmpegContainer::MpegProgramStream && job.requireAudio && job.videoBounds && job.audioBounds &&
+      config.videoBitrateKbps > 0 && config.videoBitrateKbps <= config.maximumVideoBitrateKbps &&
+      config.maximumVideoBitrateKbps <= 50000 && config.videoBufferKbits > 0 && config.videoBufferKbits <= 16000 &&
+      !config.audioSampleRates.empty() && std::ranges::all_of(config.audioSampleRates, [&](int sampleRate) {
+        return std::ranges::find(sampleRates, sampleRate) != sampleRates.end();
+      }) && std::ranges::any_of(config.audioSampleRates, [&](int sampleRate) {
+        return sampleRate <= job.audioBounds->sampleRate;
+      }) && !config.audioBitrates.empty() && std::ranges::all_of(config.audioBitrates, [&](int bitrate) {
+        return mpeg2AudioBitrateSupported(bitrate, 1) || mpeg2AudioBitrateSupported(bitrate, 2);
+      }) && std::ranges::find(config.audioBitrates, job.audioBounds->bitrate) != config.audioBitrates.end() &&
+      mpeg2AudioBitrateSupported(job.audioBounds->bitrate, job.audioBounds->channels);
 }
 
 QString scaleWithinBounds(const FfmpegVideoBounds& bounds) {
@@ -141,34 +162,44 @@ QString scaleWithinBounds(const FfmpegVideoBounds& bounds) {
   return QStringLiteral("scale=w='if(gt(%1,0),%1,NAN)':h='if(gt(%2,0),%2,NAN)'").arg(width, height);
 }
 
-bool stageProgram(const FfmpegProgram& program, const QString& destination) {
-  constexpr qint64 maxExecutable = 64 * 1024 * 1024;
-  const QFileInfo info(program.executable);
-  if(!info.isAbsolute() || !info.isFile() || !info.isExecutable() || info.isSymLink() ||
-      program.sha256.size() != 32 || info.size() <= 0 || info.size() > maxExecutable){
-    return false;
+QByteArray rangeDescriptor(const FfmpegRangeSource& source) {
+  const auto& url = source.url;
+  const auto port = url.port();
+  if (!url.isValid() || url.scheme() != QStringLiteral("http") || port <= 0 ||
+      url.authority() != QStringLiteral("127.0.0.1:%1").arg(port) || url.hasQuery() || url.hasFragment() ||
+      !url.path().startsWith(QStringLiteral("/Content/")) || source.password.size() != 32 ||
+      !std::ranges::all_of(source.password, [](char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+      })) {
+    return {};
   }
-  QFile source(program.executable);
-  QFile target(destination);
-  if(!source.open(QIODevice::ReadOnly) ||
-      !target.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFileDevice::WriteOwner | QFileDevice::ReadOwner)){
-    return false;
-  }
-  // Verify the bytes copied into the private job directory, then execute
-  // that same copy. A later replacement of the source pathname is irrelevant.
-  QCryptographicHash hash(QCryptographicHash::Sha256);
-  qint64 copied = 0;
-  while(!source.atEnd()){
-    const QByteArray chunk = source.read(64 * 1024);
-    if(chunk.isEmpty() || chunk.size() > maxExecutable - copied || target.write(chunk) != chunk.size()){
-      return false;
-    }
-    hash.addData(chunk);
-    copied += chunk.size();
-  }
-  return copied > 0 && hash.result() == program.sha256 && target.flush() &&
-      target.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+  auto authenticated = url;
+  authenticated.setUserName(QString::fromLatin1(FfmpegRangeSource::user));
+  authenticated.setPassword(QString::fromLatin1(source.password));
+  const auto address = authenticated.toEncoded();
+  if (address.contains('\'') || address.contains('\r') || address.contains('\n')) { return {}; }
+  // The private credential travels over the child's input pipe. Native code
+  // constructs this one-file descriptor from the owned loopback listener.
+  return "ffconcat version 1.0\nfile '" + address + "'\n"
+      "option auth_type basic\noption seekable 1\noption max_redirects 0\noption icy 0\n"
+      "option format_whitelist mov,mp4,m4a,3gp,3g2,mj2\n"
+      "option enable_drefs 0\noption use_absolute_path 0\n";
 }
+
+}
+
+bool mpeg2AudioBitrateSupported(int bitrate, int channels) noexcept {
+  // The MPEG-1 Layer II channel modes permit different rates (ISO/IEC 11172-3 §2.4.2.3).
+  switch (bitrate) {
+    case 32000: case 48000: case 56000: case 80000:
+      return channels == 1;
+    case 224000: case 256000: case 320000: case 384000:
+      return channels == 2;
+    case 64000: case 96000: case 112000: case 128000: case 160000: case 192000:
+      return channels == 1 || channels == 2;
+    default:
+      return false;
+  }
 }
 
 FfmpegProcess::FfmpegProcess(QObject* parent):QObject(parent),process_(this),deadline_(this),forceStop_(this) {
@@ -181,8 +212,17 @@ FfmpegProcess::FfmpegProcess(QObject* parent):QObject(parent),process_(this),dea
   connect(&process_,&QProcess::started,this,[this]{
     if(stopCause_){process_.terminate();return;}
     state_=FfmpegJobState::Running;
+    if (rangeInput_) {
+      const bool sent = push(rangeDescriptor_) == rangeDescriptor_.size();
+      rangeDescriptor_.clear();
+      if (!sent || !finishInput()) { stop(FfmpegJobState::Failed); }
+    }
   });
-  connect(&process_, &QProcess::bytesWritten, this, [this](qint64 count){ writtenBytes_ += count; });
+  connect(&process_, &QProcess::bytesWritten, this, [this](qint64 count) {
+    writtenBytes_ += count;
+    if (count > 0) { extendActivityDeadline(); }
+    if (inputClosed_ && writtenBytes_ == submittedBytes_) { process_.closeWriteChannel(); }
+  });
   connect(&process_,&QProcess::readyReadStandardOutput,this,[this]{readProgress();});
   connect(&process_,&QProcess::readyReadStandardError,this,[this]{readDiagnostic();});
   connect(&process_,&QProcess::errorOccurred,this,[this](QProcess::ProcessError error){
@@ -199,15 +239,23 @@ FfmpegProcess::~FfmpegProcess() {
   }
 }
 
-std::expected<void,QString> FfmpegProcess::start(const FfmpegJob& job) {
+std::expected<void,QString> FfmpegProcess::start(const FfmpegJob& job, const FfmpegRangeSource* range) {
   if(QThread::currentThread()!=thread()||state_!=FfmpegJobState::Idle){
     return std::unexpected(QStringLiteral("Media process owner is unavailable"));
   }
-  const auto source=containerName(job.input),target=containerName(job.output);
+  const auto source=containerName(job.input, true),target=containerName(job.output);
+  auto descriptor = range ? rangeDescriptor(*range) : QByteArray{};
   if(source.isEmpty()||target.isEmpty()||
+      (range && (job.input != FfmpegContainer::Mp4 || descriptor.isEmpty() || descriptor.size() > maxChunk)) ||
       (job.geometry && (job.videoBounds || !validGeometry(*job.geometry))) ||
       (job.videoBounds && !validVideoBounds(*job.videoBounds)) ||
       (job.audioBounds && !validAudioBounds(*job.audioBounds)) ||
+      (job.mpeg2 && !validMpeg2(job)) || (job.output == FfmpegContainer::MpegProgramStream && !job.mpeg2) ||
+      (job.h264Profile && job.mpeg4Profile) ||
+      (job.mpeg4Profile && job.videoBounds &&
+          (job.videoBounds->width > 640 || job.videoBounds->height > 480)) ||
+      ((job.h264Profile || job.mpeg4Profile) && (job.output != FfmpegContainer::Mp4 || !job.requireAudio ||
+          !job.videoBounds || !job.audioBounds || job.fragmentMp4)) ||
       (job.fragmentMp4 && job.output != FfmpegContainer::Mp4) ||
       job.deadline<=std::chrono::milliseconds(0)||job.deadline>std::chrono::hours(1)){
     return std::unexpected(QStringLiteral("Media job or pinned executable is invalid"));
@@ -222,29 +270,95 @@ std::expected<void,QString> FfmpegProcess::start(const FfmpegJob& job) {
 #else
   const QString executable = work_->filePath(QStringLiteral("ffmpeg"));
 #endif
-  if(!stageProgram(job.program, executable)){
+  if(!stageMediaProgram(job.program, executable)){
     work_.reset();
     return std::unexpected(QStringLiteral("Cannot stage the pinned media executable"));
   }
   output_=work_->filePath(QStringLiteral("output.media"));
   fragmentMp4_ = job.fragmentMp4;
+  rangeInput_ = range != nullptr;
+  rangeDescriptor_ = std::move(descriptor);
+  timeout_ = job.timeout;
   QStringList arguments{
     QStringLiteral("-nostdin"),QStringLiteral("-hide_banner"),QStringLiteral("-loglevel"),QStringLiteral("error"),
     QStringLiteral("-nostats"),QStringLiteral("-progress"),QStringLiteral("pipe:1"),
-    QStringLiteral("-protocol_whitelist"),QStringLiteral("pipe"),QStringLiteral("-f"),source,
   };
+  if (rangeInput_) {
+    arguments.append({QStringLiteral("-xerror"), QStringLiteral("-abort_on"), QStringLiteral("empty_output_stream"),
+        QStringLiteral("-protocol_whitelist"), QStringLiteral("pipe,http,tcp"),
+        QStringLiteral("-f"), QStringLiteral("concat"), QStringLiteral("-safe"), QStringLiteral("0")});
+  } else {
+    arguments << QStringLiteral("-protocol_whitelist") << QStringLiteral("pipe") << QStringLiteral("-f") << source;
+  }
+  if (job.input == FfmpegContainer::Mp4 && !rangeInput_) {
+    arguments << QStringLiteral("-enable_drefs") << QStringLiteral("0")
+        << QStringLiteral("-use_absolute_path") << QStringLiteral("0");
+  }
   if (fragmentMp4_) {
     arguments << QStringLiteral("-probesize") << QStringLiteral("262144")
         << QStringLiteral("-analyzeduration") << QStringLiteral("1000000");
   }
+  const auto videoCodec = job.mpeg2 ? QStringLiteral("mpeg2video") :
+      job.mpeg4Profile ? QStringLiteral("mpeg4") : QStringLiteral("libx264");
   arguments.append({
     QStringLiteral("-i"),QStringLiteral("pipe:0"),
-    QStringLiteral("-map"),QStringLiteral("0:v:0"),QStringLiteral("-map"),
+    QStringLiteral("-map"),job.h264Profile || job.mpeg4Profile || job.mpeg2
+        ? QStringLiteral("0:V:0") : QStringLiteral("0:v:0"),
+    QStringLiteral("-map"),
     job.requireAudio ? QStringLiteral("0:a:0") : QStringLiteral("0:a:0?"),
-    QStringLiteral("-c:v"),QStringLiteral("libx264"),QStringLiteral("-preset"),QStringLiteral("ultrafast"),
-    QStringLiteral("-threads"),QStringLiteral("1"),QStringLiteral("-pix_fmt"),QStringLiteral("yuv420p"),
-    QStringLiteral("-c:a"),QStringLiteral("aac"),
+    QStringLiteral("-c:v"),videoCodec,
+    QStringLiteral("-threads"),QStringLiteral("1"),
+    QStringLiteral("-pix_fmt"),QStringLiteral("yuv420p"),
+    QStringLiteral("-c:a"),job.mpeg2 ? QStringLiteral("mp2") : QStringLiteral("aac"),
   });
+  if (const auto& config = job.mpeg2) {
+    const auto kilobits = [](int value) { return QString::number(value) + u'k'; };
+    arguments.append({QStringLiteral("-b:v"), kilobits(config->videoBitrateKbps),
+        QStringLiteral("-maxrate"), kilobits(config->maximumVideoBitrateKbps),
+        QStringLiteral("-bufsize"), kilobits(config->videoBufferKbits)});
+  } else if (job.mpeg4Profile) {
+    const bool ps3 = *job.mpeg4Profile == FfmpegMpeg4Profile::PlayStation3Sd;
+    // FFmpeg defaults to Simple Profile Level 1, which cannot represent the
+    // SD presets. ISO/IEC 14496-2 Amd.2 allows 80 and 112 units of 16,384
+    // buffer bits for Levels 4a and 5, respectively.
+    arguments.append({
+        QStringLiteral("-profile:v"), QStringLiteral("0"),
+        QStringLiteral("-level:v"), ps3 ? QStringLiteral("4") : QStringLiteral("5"),
+        QStringLiteral("-b:v"), ps3 ? QStringLiteral("1500k") : QStringLiteral("2500k"),
+        QStringLiteral("-maxrate"), ps3 ? QStringLiteral("2500k") : QStringLiteral("5000k"),
+        QStringLiteral("-bufsize"), ps3 ? QStringLiteral("1310720") : QStringLiteral("1835008"),
+        QStringLiteral("-fpsmax"), QStringLiteral("30"),
+    });
+  } else if (job.h264Profile) {
+    // Translate the shipped libx264 presets and overrides to the pinned FFmpeg.
+    // Let x264 signal the level appropriate to the encoded dimensions and rate.
+    const bool high = *job.h264Profile == FfmpegH264Profile::High;
+    arguments.append({
+        QStringLiteral("-preset"), QStringLiteral("medium"), QStringLiteral("-profile:v"),
+        high ? QStringLiteral("high") : QStringLiteral("baseline"),
+        QStringLiteral("-g"), QStringLiteral("50"), QStringLiteral("-bf"), high ? QStringLiteral("4") : QStringLiteral("0"),
+        QStringLiteral("-coder:v"), high ? QStringLiteral("cabac") : QStringLiteral("vlc"),
+        QStringLiteral("-refs"), high ? QStringLiteral("4") : QStringLiteral("2"),
+        QStringLiteral("-maxrate"), high ? QStringLiteral("15000k") : QStringLiteral("12000k"),
+        QStringLiteral("-bufsize"), high ? QStringLiteral("8000k") : QStringLiteral("10000k"),
+        QStringLiteral("-crf"), QStringLiteral("20"), QStringLiteral("-motion-est"), QStringLiteral("umh"),
+    });
+    if (high) {
+      // Both console profiles declare 30 fps. Let lower-rate inputs keep their cadence.
+      arguments.append({
+          QStringLiteral("-fpsmax"), QStringLiteral("30"), QStringLiteral("-keyint_min"), QStringLiteral("25"),
+          QStringLiteral("-qmin"), QStringLiteral("10"),
+          QStringLiteral("-qmax"), QStringLiteral("51"), QStringLiteral("-qdiff"), QStringLiteral("4"),
+          QStringLiteral("-direct-pred"), QStringLiteral("spatial"), QStringLiteral("-partitions"),
+          QStringLiteral("i8x8,i4x4,p8x8,b8x8"), QStringLiteral("-x264-params"),
+          QStringLiteral("weightp=2:8x8dct=1:mixed-refs=1:fast-pskip=1:mbtree=1"),
+      });
+    } else {
+      arguments << QStringLiteral("-x264-params") << QStringLiteral("weightp=0:8x8dct=0:mbtree=1");
+    }
+  } else {
+    arguments << QStringLiteral("-preset") << QStringLiteral("ultrafast");
+  }
   if (job.geometry) {
     const auto& video = *job.geometry;
     auto filter = QStringLiteral("scale=%1:%2").arg(video.width).arg(video.height);
@@ -260,7 +374,14 @@ std::expected<void,QString> FfmpegProcess::start(const FfmpegJob& job) {
     arguments << QStringLiteral("-vf") << scaleWithinBounds(*job.videoBounds);
   }
   if (job.audioBounds) {
-    arguments << QStringLiteral("-af") << audioWithinBounds(*job.audioBounds);
+    const auto rates = job.mpeg2 ? std::span<const int>(job.mpeg2->audioSampleRates) : std::span<const int>(aacSampleRates);
+    const bool stereoOnly = job.mpeg2 && !mpeg2AudioBitrateSupported(job.audioBounds->bitrate, 1);
+    auto filter = audioWithinBounds(*job.audioBounds, rates, stereoOnly);
+    if (job.mpeg2 && job.mpeg2->doubleVolume) { filter.prepend(QStringLiteral("volume=2,")); }
+    arguments << QStringLiteral("-af") << filter;
+    if (job.audioBounds->bitrate) {
+      arguments << QStringLiteral("-b:a") << QString::number(job.audioBounds->bitrate);
+    }
   }
   if (fragmentMp4_) {
     arguments << QStringLiteral("-movflags") << QStringLiteral("+frag_keyframe+empty_moov+default_base_moof")
@@ -292,7 +413,8 @@ qint64 FfmpegProcess::push(QByteArrayView bytes) {
 bool FfmpegProcess::finishInput() {
   if(QThread::currentThread()!=thread()||state_!=FfmpegJobState::Running||inputClosed_){return false;}
   inputClosed_=true;
-  process_.closeWriteChannel();
+  // Close the Windows pipe after the queued writes have reached it.
+  if (writtenBytes_ == submittedBytes_) { process_.closeWriteChannel(); }
   return true;
 }
 
@@ -328,13 +450,38 @@ void FfmpegProcess::readProgress() {
     if(pending_.endsWith('\r')){pending_.chop(1);}
     const auto line=QString::fromLatin1(pending_);
     pending_.clear();
-    if(progress_.consume(line)==FfmpegProgressLine::Malformed){
+    const auto status = progress_.consume(line);
+    if(status==FfmpegProgressLine::Malformed){
       stop(FfmpegJobState::Failed);
       return;
+    }
+    if (status == FfmpegProgressLine::Sample && timeout_ == FfmpegTimeout::Inactivity) {
+      recordEncodingProgress(*progress_.latest());
     }
     first=end+1;
   }
 }
+void FfmpegProcess::recordEncodingProgress(const FfmpegProgressSample& sample) {
+  const std::array positions{sample.frames.value_or(0), sample.elapsedMicroseconds.value_or(0),
+      sample.outputBytes.value_or(0)};
+  bool advanced = false;
+  for (std::size_t index = 0; index < positions.size(); ++index) {
+    if (positions[index] > encodedProgress_[index]) {
+      encodedProgress_[index] = positions[index];
+      advanced = true;
+    }
+  }
+  if (advanced) { extendActivityDeadline(); }
+}
+
+void FfmpegProcess::extendActivityDeadline() {
+  if (timeout_ == FfmpegTimeout::Inactivity && state_ == FfmpegJobState::Running) { deadline_.start(); }
+}
+
+void FfmpegProcess::rangeProgress() {
+  if (rangeInput_ && QThread::currentThread() == thread()) { extendActivityDeadline(); }
+}
+
 void FfmpegProcess::readDiagnostic() {
   const auto raw=process_.readAllStandardError();
   const auto left=maxDiagnostic-diagnostics_.size();
@@ -371,7 +518,12 @@ void FfmpegProcess::failToStart() {
   output_.clear();
 }
 QString FfmpegProcess::diagnostics() const {
-  return QString::fromUtf8(diagnostics_);
+  auto detail = QString::fromUtf8(diagnostics_);
+  if (rangeInput_) {
+    static const QRegularExpression credential(QStringLiteral("transcoder:[0-9a-f]{1,32}"));
+    detail.replace(credential, QStringLiteral("transcoder:[redacted]"));
+  }
+  return detail;
 }
 QString FfmpegProcess::resultFile()const {
   return QThread::currentThread()==thread()&&state_==FfmpegJobState::Produced?output_:QString{};

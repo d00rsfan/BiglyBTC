@@ -54,6 +54,8 @@ void observeLibraryHttpTime(const std::string& key,const core::QueueTrackerTermi
     libraryHttpObservedNanos.insert_or_assign(key,stamp);libraryHttpObservedWall.insert_or_assign(key,terminal.observedWallMillis);}
 }
 std::vector<LibraryTrackerResponse> regularTrackerViews;
+bool regularTrackerRefreshKnown=true;
+std::set<std::string> stoppedPublishUnavailable;
 struct StoppedPublishObservation {
   LibraryTrackerResponse view;
   std::string responseKey;
@@ -113,7 +115,7 @@ bool libraryRegularTrackerMode()const noexcept {return libraryHttpRegularMode()|
 // Current normal admissions are borrowed for metadata authentication only.
 // Their actual ring is the sole LT terminal producer; no status sampling or
 // hidden handle is introduced by this regular HTTP consumer.
-std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularTrackerTargets(SavedTrackerPurpose purpose,std::vector<std::string>* inventory=nullptr,const core::TorrentHash* onlyHash=nullptr){
+std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularTrackerTargets(SavedTrackerPurpose purpose,std::vector<std::string>* inventory=nullptr,const core::TorrentHash* onlyHash=nullptr,bool* stoppedPublicationKnown=nullptr){
   std::vector<ManagedMainlineScrapeObservation> active;
   for(const auto& [key,entry]:managed){(void)key;const auto& value=*entry;
     if(!sameMainlineProfileLease()||!value.token||!value.status.admission||value.token->number!=value.status.admission
@@ -125,7 +127,7 @@ std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularTrac
     const auto handle=managedByHandle.find(value.handle);if(handle==managedByHandle.end()||handle->second!=&value){continue;}
     active.push_back({&value.storage,value.status.admission,value.status.complete});
   }
-  auto targets=readCurrentMainlineScrapeTargets(*mainlineLease,active,true,inventory,purpose,onlyHash,onlyHash?nullptr:&savedTrackerMetadata);
+  auto targets=readCurrentMainlineScrapeTargets(*mainlineLease,active,true,inventory,purpose,onlyHash,onlyHash?nullptr:&savedTrackerMetadata,stoppedPublicationKnown);
   if(!targets){return targets;}
   // The live Mainline path keeps its existing scope/producer. Only genuine
   // permission-excluded rows, or a policy with no Mainline service, enter this
@@ -149,8 +151,8 @@ std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularTier
     return !udp; // Existing HTTP-only tier authority keeps its original scope.
   });return targets;
 }
-std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularHttpTargets(std::vector<std::string>* inventory=nullptr,bool includeTiers=true,const core::TorrentHash* onlyHash=nullptr){
-  auto targets=regularTrackerTargets(SavedTrackerPurpose::RegularHttp,inventory,onlyHash);if(!targets){return targets;}
+std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularHttpTargets(std::vector<std::string>* inventory=nullptr,bool includeTiers=true,const core::TorrentHash* onlyHash=nullptr,bool* stoppedPublicationKnown=nullptr){
+  auto targets=regularTrackerTargets(SavedTrackerPurpose::RegularHttp,inventory,onlyHash,stoppedPublicationKnown);if(!targets){return targets;}
   // This transport owns HTTP(S), never silently tries a mixed UDP tier.
   std::erase_if(*targets,[](const auto& target){const auto http=[](const auto& url){return url.starts_with("http://")||url.starts_with("https://");};
     return !http(target.configuredTracker)||std::ranges::any_of(target.configuredTrackers,[&](const auto& item){return !http(item.url);});});
@@ -158,17 +160,17 @@ std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularHttp
     for(auto& group:*tiers){if(std::ranges::any_of(group.configuredTrackers,[](const auto& member){return member.url.starts_with("http://")||member.url.starts_with("https://");})){targets->push_back(std::move(group));}}}
   return targets;
 }
-std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularUdpTargets(std::vector<std::string>* inventory=nullptr,bool includeTiers=true,const core::TorrentHash* onlyHash=nullptr){
-  auto targets=regularTrackerTargets(SavedTrackerPurpose::RegularUdp,inventory,onlyHash);if(!targets){return targets;}
+std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularUdpTargets(std::vector<std::string>* inventory=nullptr,bool includeTiers=true,const core::TorrentHash* onlyHash=nullptr,bool* stoppedPublicationKnown=nullptr){
+  auto targets=regularTrackerTargets(SavedTrackerPurpose::RegularUdp,inventory,onlyHash,stoppedPublicationKnown);if(!targets){return targets;}
   // A single UDP URL retains its original regular scope; saved tiers are separate.
   std::erase_if(*targets,[](const auto& target){return !target.configuredTrackers.empty()||!target.configuredTracker.starts_with("udp://");});
   if(includeTiers){auto tiers=regularTierTargets(nullptr,onlyHash);if(!tiers){return tiers;}targets->insert(targets->end(),std::make_move_iterator(tiers->begin()),std::make_move_iterator(tiers->end()));}
   return targets;
 }
-std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularTrackerTargets(std::vector<std::string>* inventory=nullptr,const core::TorrentHash* onlyHash=nullptr){
+std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularTrackerTargets(std::vector<std::string>* inventory=nullptr,const core::TorrentHash* onlyHash=nullptr,bool* stoppedPublicationKnown=nullptr){
   std::vector<SavedMainlineScrapeTarget> result;
-  if(libraryHttpRegularMode()){auto rows=regularHttpTargets(inventory,false,onlyHash);if(!rows){return rows;}result=std::move(*rows);}
-  if(libraryUdpRegularMode()){auto rows=regularUdpTargets(inventory,false,onlyHash);if(!rows){return rows;}result.insert(result.end(),std::make_move_iterator(rows->begin()),std::make_move_iterator(rows->end()));}
+  if(libraryHttpRegularMode()){auto rows=regularHttpTargets(inventory,false,onlyHash,stoppedPublicationKnown);if(!rows){return rows;}result=std::move(*rows);}
+  if(libraryUdpRegularMode()){auto rows=regularUdpTargets(inventory,false,onlyHash,stoppedPublicationKnown);if(!rows){return rows;}result.insert(result.end(),std::make_move_iterator(rows->begin()),std::make_move_iterator(rows->end()));}
   if(libraryUdpRegularMode()){auto tiers=regularTierTargets(inventory,onlyHash);if(!tiers){return tiers;}result.insert(result.end(),std::make_move_iterator(tiers->begin()),std::make_move_iterator(tiers->end()));}
   return result;
 }
@@ -328,11 +330,13 @@ void advanceLibraryHttp(Clock::time_point now){
   }
   else if(!libraryHttp.active()){if(response!=trackerResponses.end()){response->second->cancelRequest();}finishDormantTracker(hash,request);}
 }
-bool prepareLibraryHttp(SavedMainlineScrapeTarget& target,std::int64_t now,bool& pendingEligibility,bool regularPoll=false,bool dispatch=true,bool regularAuthority=false){
+bool prepareLibraryHttp(SavedMainlineScrapeTarget& target,std::int64_t now,bool& pendingEligibility,
+    bool regularPoll=false,bool dispatch=true,bool regularAuthority=false,bool* configurationFailed=nullptr){
   pendingEligibility=false;
   if(!mainlineLease||!networkBinding||!network||!network->httpTrackers||!networkBindingCurrent(*networkBinding)||!libraryHttpAdmissionCurrent(target)){return false;}
   const auto route=detail::libraryHttpRoute(networkBinding->effective,target.configuredTracker);if(!route){return false;}
-  const auto config=detail::libraryHttpConfiguration(*mainlineLease,route&&route->scrape.scheme()=="https",nullptr,&networkBinding->effective);if(!config){return false;}
+  const auto config=detail::libraryHttpConfiguration(*mainlineLease,route&&route->scrape.scheme()=="https",nullptr,&networkBinding->effective);
+  if(!config){if(configurationFailed){*configurationFailed=true;}return false;}
   const auto configuration=detail::libraryHttpRouteScope(*route,config->scope);
   auto scope=configuredTrackerScope(target.scope,configuration);
   if(!scope){return false;}

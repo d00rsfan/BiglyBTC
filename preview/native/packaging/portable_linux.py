@@ -109,6 +109,7 @@ def make_archive(deb, destination, notices_root):
             "This build targets Ubuntu 26.04 or a compatible Linux system. It includes Qt, ICU,\n"
             "the torrent engine and selected shared libraries. The host provides glibc,\n"
             "graphics and window-system libraries, CA certificates and standard shell tools.\n"
+            "Embedded playback uses the system libmpv2 package, version 0.41.0 or newer.\n"
             "Extract the directory and launch BiglyBTC from its top level.\n"
             "Copying the complete directory preserves its relative runtime paths.\n")
         run("tar", "-czf", work / output.name, "-C", work, name)

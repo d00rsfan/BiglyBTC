@@ -40,6 +40,11 @@ struct SavedDownload {
   std::optional<std::int64_t> completedBytes;
   bool hasFilePriorities = false;
   std::optional<std::int64_t> discarded{},hashFailed{},creationTime{},uploadLimit{};
+  std::optional<std::int64_t> hashFailedCount{};
+  bool badPayloadCountersKnown = true;
+  bool transferTotalsKnown = true;
+  bool restoredError = false;
+  std::optional<std::string> restoredErrorDetails{};
 };
 
 struct SavedPause {

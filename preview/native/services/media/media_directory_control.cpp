@@ -223,7 +223,7 @@ MediaControlReply controlMediaDevice(MediaContentServer& server, MediaControlSer
       return fail(Fault::Failed);
     }
   }
-  MediaControlReply result{200, {}};
+  MediaControlReply result{200, {}, *action == Action::Browse};
   QXmlStreamWriter xml(&result.xml);
   envelope(xml);
   xml.writeStartElement(QStringLiteral("u:") + name(*action) + QStringLiteral("Response"));

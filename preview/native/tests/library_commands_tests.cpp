@@ -2,6 +2,7 @@
 #include "biglybtc/queue_positions.hpp"
 #ifdef BIGLYBTC_HAVE_QUEUE_POSITIONS
 #include "queue_positions.hpp"
+#include "original_filename_policy.hpp"
 #include <zlib.h>
 #include <openssl/evp.h>
 #endif
@@ -128,8 +129,13 @@ std::string positionDigest(std::string_view bytes){
   require(EVP_Digest(bytes.data(),bytes.size(),out.data(),&size,EVP_sha1(),nullptr)==1&&size==20,"Actual original fixture SHA1");
   return {reinterpret_cast<const char*>(out.data()),size};
 }
-PositionRecord positionRecord(Area& area,char label,std::optional<std::int64_t> position,bool complete){
-  const std::string info="d6:lengthi1e4:name1:"+std::string(1,label)+"12:piece lengthi16384e6:pieces"+b(positionDigest(std::string(1,label)))+'e';
+PositionRecord positionRecord(Area& area,char label,std::optional<std::int64_t> position,bool complete,
+    bool multifile=false){
+  const std::string layout=multifile
+      ? "5:filesld6:lengthi1e4:pathl3:a@xeed6:lengthi1e4:pathl3:byzeee"
+      : "6:lengthi1e";
+  const std::string info="d"+layout+"4:name1:"+std::string(1,label)+"12:piece lengthi16384e6:pieces"
+      +b(positionDigest(std::string(multifile?2:1,label)))+'e';
   const auto rawHash=positionDigest(info);const auto key=core::TorrentHash::parse(rawHash);require(key.has_value(),"Actual position identity");
   auto source=core::Document::parse("d4:info"+info+"6:opaqueli7e3:rawee",storage::compatibleConfigLimits());require(source.has_value(),"Original position state");
   storage::OriginalFullInfoHashes full;full.v1.emplace();std::copy_n(reinterpret_cast<const std::byte*>(rawHash.data()),20,full.v1->begin());
@@ -251,6 +257,56 @@ int main() {
       area.write("biglybt.config","de");
       facts=positionFacts({a,b});area.write("downloads.config.saving","foreign");result=storage::normalizeLibraryPositions(*area.lease,facts);require(!result,"Existing unpublished source cannot be overwritten");unchanged(area,before);require(area.read("downloads.config.saving")=="foreign","Original failure leaves foreign saving untouched");
     });
+    test("rpc-queue-proof-covers-effective-layout-and-every-public-route",[] {
+      Area area;
+      const auto selected=positionRecord(area,'a',2,false);
+      const auto neighbor=positionRecord(area,'b',1,false,true);
+      area.write("downloads.config",inventory(selected.row+neighbor.row));
+      area.acquire();
+      const auto stateLayout=[&](const PositionRecord& row) {
+        auto state=core::Document::parse(area.read("active/"+row.hash.hex()+".dat"));
+        require(state.has_value(),"Read fixture state for its admitted layout");
+        auto layout=storage::readOriginalLayout(*area.lease,*state);
+        require(layout.has_value(),"Read actual admitted filename layout");
+        return std::move(*layout);
+      };
+      const auto first=stateLayout(selected),second=stateLayout(neighbor);
+      require(second.multifile&&second.files.front().path=="a@x","Filename conversion affects only an unselected leaf");
+      auto observations=positionFacts({selected,neighbor});
+      observations[1].policy.push_back({false,0});
+      const std::array<const compat::OriginalLayout*,2> layouts{&first,&second};
+      const std::array<core::TorrentHash,1> targets{selected.hash};
+      const std::array<storage::LibraryCompletionPool,2> pools{{{selected.hash,false},{neighbor.hash,false}}};
+      const auto move=[&] {
+        return storage::moveLibraryQueue(*area.lease,targets,Action::MoveUp,pools,nullptr,
+            [&](const core::Document& document,const core::LibrarySnapshot& snapshot) {
+              return storage::verifyPublicLibraryPositionSources(*area.lease,document,snapshot,observations,layouts);
+            });
+      };
+      const auto baseline=stamp(area);
+      area.write("biglybt.config","d"+b("File.Character.Conversions")+b("@=#")+"e");
+      auto moved=move();
+      require(!moved&&moved.error().message.find("decoded file paths")!=std::string::npos,
+          "A changed decoded leaf invalidates the unselected checked admission");
+      unchanged(area,baseline);
+      area.write("biglybt.config","de");
+
+      const auto hash=neighbor.hash.bytes();
+      const std::string bytes(reinterpret_cast<const char*>(hash.data()),hash.size());
+      const auto setNetworks=[&](std::string_view networks) {
+        const auto row="d4:hash"+b(bytes)+"10:attributesd8:networks"+std::string(networks)+"ee";
+        area.write("active/cache.dat",positionGzip("d5:statel"+row+"ee"));
+      };
+      setNetworks("l3:I2Pe");
+      moved=move();
+      require(!moved&&moved.error().message.find("verified Public route")!=std::string::npos,
+          "The authoritative cache removes an unselected row from the Public cohort");
+      unchanged(area,baseline);
+      setNetworks("l3:I2P6:Publice");
+      moved=move();
+      require(moved&&moved->changed,"A saved overlay can remain inactive with Public explicitly selected");
+      require(area.read("downloads.config.bak")==baseline.bytes,"Only the qualified queue move may publish");
+    });
 #endif
     test("start-stop-force-with-opaque-preservation",[] {
       Area area; const auto other = entry('b',75,0,2); area.write("downloads.config",inventory(entry('a')+other)); area.acquire();
@@ -324,6 +380,49 @@ int main() {
       auto up = area.command('c',Action::MoveUp,pools); require(up.positions.size()==2&&saved(area,'c').position==1,"Up reverses neighbor move");
       area.command('c',Action::MoveBottom,pools); require(saved(area,'a').position==1&&saved(area,'b').position==2&&saved(area,'c').position==3,"Bottom shifts own pool");
       require(rawRow(area,'d')+rawRow(area,'e')==complete,"other completion pool byte-exact");
+    });
+    test("queue-batch-original-order-and-atomic-write",[] {
+      struct Case {
+        Action action;
+        std::string_view ids;
+        std::array<int,6> positions;
+      };
+      const std::array cases{
+          Case{Action::MoveTop,"adef",{1,1,2,2,3,3}},
+          Case{Action::MoveBottom,"abc",{2,3,3,1,1,2}},
+          Case{Action::MoveUp,"acf",{1,1,2,3,3,2}},
+          Case{Action::MoveDown,"adf",{3,1,1,3,2,2}}
+      };
+      const auto initial = inventory(entry('c')+entry('a',70,0,2)+entry('e',70,0,3)
+          +entry('b')+entry('d',70,0,2)+entry('f',70,0,3));
+      const std::array<storage::LibraryCompletionPool,6> pools{{
+          {hash('a'),false},{hash('b'),true},{hash('c'),false},
+          {hash('d'),true},{hash('e'),false},{hash('f'),true}
+      }};
+      for (const auto& row : cases) {
+        Area area;
+        area.write("downloads.config",initial);
+        area.acquire();
+        const auto opaque = rawRoot(area,"opaque");
+        const auto before = stamp(area);
+        for (const auto& invalid : {std::array{hash('a'),hash('z')}, std::array{hash('a'),hash('a')}}) {
+          const auto rejected = storage::moveLibraryQueue(*area.lease,invalid,row.action,pools);
+          require(!rejected && rejected.error().code==Code::Conflict,"Reject a stale or duplicate batch before publication");
+          unchanged(area,before);
+          require(!std::filesystem::exists(area.root/"downloads.config.bak"),"Refused selection leaves no backup");
+        }
+        std::vector<core::TorrentHash> targets;
+        for (const auto id : row.ids) { targets.push_back(hash(id)); }
+        const auto moved = storage::moveLibraryQueue(*area.lease,targets,row.action,pools);
+        require(moved && moved->changed && moved->order.size()==pools.size(),
+            "Queue batch applies and returns both complete position groups");
+        const std::string_view ids = "abcdef";
+        for (std::size_t n = 0; n < ids.size(); ++n) {
+          require(saved(area,ids[n]).position==row.positions[n],"Saved queue position matches the original batch trace");
+        }
+        require(area.read("downloads.config.bak")==initial,"Queue batch publishes one complete preimage");
+        require(rawRoot(area,"opaque")==opaque,"Queue batch preserves opaque data");
+      }
     });
     test("move-pools-required-exact-and-unique",[] {
       Area area; area.write("downloads.config",inventory(entry('a')+entry('b',70,0,2))); area.acquire();

@@ -132,6 +132,7 @@ std::expected<libtorrent::settings_pack, NetworkPolicyError> makeNetworkSettings
 // tracker/webseed mutations must go through the same policy boundary.
 // Only for actual saved selections read by managed storage; no Public
 // remains refused. Known I2P/Tor legs stay saved but inactive. Standard applyTorrentNetworkPolicy stays strict for intake.
+std::string existingTrackerRuntimeUrl(std::string savedUrl);
 std::expected<void, NetworkPolicyError> applyExistingTorrentNetworkPolicy(
     const NetworkPolicy&, const TorrentNetworkSelection&, libtorrent::add_torrent_params&);
 std::expected<void, NetworkPolicyError> applyTorrentNetworkPolicy(

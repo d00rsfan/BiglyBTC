@@ -1,0 +1,219 @@
+--- a/include/libtorrent/alert_types.hpp
++++ b/include/libtorrent/alert_types.hpp
+@@ -190,6 +190,12 @@
+ #endif
+ 	};
+ 
++	struct biglybtc_tracker_alert_observation
++	{
++		std::int64_t monotonic_nanoseconds = 0;
++		bool comparable_reply = false;
++	};
++
+ 	// This is a base class used for alerts that are associated with a
+ 	// specific tracker. It derives from torrent_alert since a tracker
+ 	// is also associated with a specific torrent.
+@@ -197,7 +203,7 @@
+ 	{
+ 		// internal
+ 		TORRENT_UNEXPORT tracker_alert(aux::stack_allocator& alloc, torrent_handle const& h
+-			, tcp::endpoint const& ep, string_view u);
++			, tcp::endpoint const& ep, string_view u, bool comparable_reply = false);
+ 
+ #if TORRENT_ABI_VERSION == 1
+ 		TORRENT_DEPRECATED static int const alert_type = 2;
+@@ -210,6 +216,7 @@
+ 
+ 		// returns a 0-terminated string of the tracker's URL
+ 		char const* tracker_url() const;
++		biglybtc_tracker_alert_observation biglybtc_observation() const noexcept;
+ 
+ 	private:
+ 		aux::allocation_slot m_url_idx;
+@@ -563,6 +570,9 @@
+ 		// if the tracker sent a "failure reason" string, it will be returned
+ 		// here.
+ 		char const* failure_reason() const;
++		// The stored byte count excludes the trailing terminator. SIZE_MAX
++		// denotes an unavailable allocation.
++		std::size_t biglybtc_failure_reason_size() const noexcept;
+ 
+ 		// hidden
+ 		char const* error_message() const { return failure_reason(); }
+@@ -678,7 +688,7 @@
+ 		// internal
+ 		TORRENT_UNEXPORT tracker_reply_alert(aux::stack_allocator& alloc
+ 			, torrent_handle const& h, tcp::endpoint const& ep
+-			, int np, protocol_version v, string_view u);
++			, int np, protocol_version v, string_view u, bool comparable_reply);
+ 
+ 		TORRENT_DEFINE_ALERT(tracker_reply_alert, 15)
+ 
+--- a/include/libtorrent/tracker_manager.hpp
++++ b/include/libtorrent/tracker_manager.hpp
+@@ -305,6 +305,8 @@
+ 
+ 		void fail(error_code const& ec, operation_t op, char const* msg = ""
+ 			, seconds32 interval = seconds32(0), seconds32 min_interval = seconds32(0));
++		void fail_with_message(error_code const& ec, operation_t op, std::string msg
++			, seconds32 interval, seconds32 min_interval);
+ 		virtual void start() = 0;
+ 		virtual void close() = 0;
+ 		aux::listen_socket_handle const& bind_socket() const { return m_req.outgoing_socket; }
+--- a/src/alert.cpp
++++ b/src/alert.cpp
+@@ -45,6 +45,7 @@
+ #include <string>
+ #include <cstdio> // for snprintf
+ #include <cinttypes> // for PRId64 et.al.
++#include <limits>
+ 
+ #include "libtorrent/config.hpp"
+ #include "libtorrent/alert.hpp"
+@@ -157,18 +158,36 @@
+ 	}
+ 
+ 	tracker_alert::tracker_alert(aux::stack_allocator& alloc
+-		, torrent_handle const& h, tcp::endpoint const& ep, string_view u)
++		, torrent_handle const& h, tcp::endpoint const& ep, string_view u, bool const comparable_reply)
+ 		: torrent_alert(alloc, h)
+ 		, local_endpoint(ep)
+-		, m_url_idx(alloc.copy_string(u))
+ #if TORRENT_ABI_VERSION == 1
+ 		, url(u)
+ #endif
+-	{}
++	{
++		biglybtc_tracker_alert_observation observation{};
++		observation.monotonic_nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
++			std::chrono::steady_clock::now().time_since_epoch()).count();
++		observation.comparable_reply = comparable_reply;
++		if (u.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)()) - sizeof(observation) - 1) return;
++		m_url_idx = alloc.allocate(static_cast<int>(sizeof(observation) + u.size() + 1));
++		if (!m_url_idx.is_valid()) return;
++		auto* const storage = alloc.ptr(m_url_idx);
++		std::memcpy(storage, &observation, sizeof(observation));
++		if (!u.empty()) std::memcpy(storage + sizeof(observation), u.data(), u.size());
++		storage[sizeof(observation) + u.size()] = '\0';
++	}
+ 
+ 	char const* tracker_alert::tracker_url() const
+ 	{
+-		return m_alloc.get().ptr(m_url_idx);
++		return m_url_idx.is_valid() ? m_alloc.get().ptr(m_url_idx) + sizeof(biglybtc_tracker_alert_observation) : "";
++	}
++
++	biglybtc_tracker_alert_observation tracker_alert::biglybtc_observation() const noexcept
++	{
++		biglybtc_tracker_alert_observation observation{};
++		if (m_url_idx.is_valid()) std::memcpy(&observation, m_alloc.get().ptr(m_url_idx), sizeof(observation));
++		return observation;
+ 	}
+ 
+ 	std::string tracker_alert::message() const
+@@ -379,7 +398,6 @@
+ 		, times_in_row(times)
+ 		, error(e)
+ 		, op(operation)
+-		, m_msg_idx(alloc.copy_string(m))
+ #if TORRENT_ABI_VERSION == 1
+ 		, status_code(e && e.category() == http_category() ? e.value() : -1)
+ 		, msg(m)
+@@ -388,11 +406,27 @@
+ 		, version(v)
+ 	{
+ 		TORRENT_ASSERT(!u.empty());
++		auto const size = m.size();
++		if (size > static_cast<std::size_t>((std::numeric_limits<int>::max)()) - sizeof(size) - 1) return;
++		m_msg_idx = alloc.allocate(static_cast<int>(sizeof(size) + size + 1));
++		if (!m_msg_idx.is_valid()) return;
++		auto* const storage = alloc.ptr(m_msg_idx);
++		std::memcpy(storage, &size, sizeof(size));
++		if (size != 0) std::memcpy(storage + sizeof(size), m.data(), size);
++		storage[sizeof(size) + size] = '\0';
+ 	}
+ 
+ 	char const* tracker_error_alert::failure_reason() const
+ 	{
+-		return m_alloc.get().ptr(m_msg_idx);
++		return m_msg_idx.is_valid() ? m_alloc.get().ptr(m_msg_idx) + sizeof(std::size_t) : "";
++	}
++
++	std::size_t tracker_error_alert::biglybtc_failure_reason_size() const noexcept
++	{
++		if (!m_msg_idx.is_valid()) return (std::numeric_limits<std::size_t>::max)();
++		std::size_t size = 0;
++		std::memcpy(&size, m_alloc.get().ptr(m_msg_idx), sizeof(size));
++		return size;
+ 	}
+ 
+ 	std::string tracker_error_alert::message() const
+@@ -509,8 +543,8 @@
+ 
+ 	tracker_reply_alert::tracker_reply_alert(aux::stack_allocator& alloc
+ 		, torrent_handle const& h, tcp::endpoint const& ep
+-		, int np, protocol_version v, string_view u)
+-		: tracker_alert(alloc, h, ep, u)
++		, int np, protocol_version v, string_view u, bool const comparable_reply)
++		: tracker_alert(alloc, h, ep, u, comparable_reply)
+ 		, num_peers(np)
+ 		// TODO: move this field into tracker_alert
+ 		, version(v)
+--- a/src/http_tracker_connection.cpp
++++ b/src/http_tracker_connection.cpp
+@@ -470,8 +470,17 @@
+ 
+ 		if (ecode)
+ 		{
+-			fail(ecode, operation_t::bittorrent
+-				, resp.failure_reason.c_str()
++			if (ecode == errors::tracker_failure && data.size() > 128 * 1024)
++			{
++				// The original discards oversized decoded HTTP bodies before reading the reason.
++				ecode = errors::invalid_tracker_response;
++				resp.failure_reason = std::string{};
++			}
++			// Retain one byte beyond the display bound so consumers can distinguish
++			// an oversized reason from one they can show in full.
++			if (resp.failure_reason.size() > 4097) resp.failure_reason = resp.failure_reason.substr(0, 4097);
++			fail_with_message(ecode, operation_t::bittorrent
++				, std::move(resp.failure_reason)
+ 				, resp.interval, resp.min_interval);
+ 			close();
+ 			return;
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -3860,8 +3860,13 @@
+ 		auto const report_reply = [&](int peer_count) {
+ 			// Post unconditionally if the announce was triggered manually.
+ 			if (m_ses.alerts().should_post<tracker_reply_alert>() || r.triggered_manually)
++			{
++				auto const meaning = r.biglybtc_response_fields.meaning;
+ 				m_ses.alerts().emplace_alert<tracker_reply_alert>(
+-					get_handle(), local_endpoint, peer_count, v, r.url);
++					get_handle(), local_endpoint, peer_count, v, r.url,
++					meaning == BiglybtcTrackerResponseMeaningV1::OriginalHttpFields
++						|| meaning == BiglybtcTrackerResponseMeaningV1::OriginalUdpFields);
++			}
+ 		};
+ 		if (!m_enable_tracker_peers)
+ 		{
+--- a/src/tracker_manager.cpp
++++ b/src/tracker_manager.cpp
+@@ -163,9 +163,15 @@
+ 	void tracker_connection::fail(error_code const& ec, operation_t const op
+ 		, char const* msg, seconds32 const interval, seconds32 const min_interval)
+ 	{
++		fail_with_message(ec, op, msg, interval, min_interval);
++	}
++
++	void tracker_connection::fail_with_message(error_code const& ec, operation_t const op
++		, std::string msg, seconds32 const interval, seconds32 const min_interval)
++	{
+ 		// we need to post the error to avoid deadlock
+ 		post(get_executor(), std::bind(&tracker_connection::fail_impl
+-			, shared_from_this(), ec, op, std::string(msg), interval, min_interval));
++			, shared_from_this(), ec, op, std::move(msg), interval, min_interval));
+ 	}
+ 
+ 	void tracker_connection::fail_impl(error_code const& ec, operation_t const op

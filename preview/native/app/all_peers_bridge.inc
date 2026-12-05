@@ -34,17 +34,7 @@ void SessionBridge::publishPeers(){
    auto location=locations.find(row.address);
    if(location==locations.end()){
      const QHostAddress address(row.address);
-     core::PeerNumericEndpoint endpoint;
-     bool ipv4=false;
-     const auto v4=address.toIPv4Address(&ipv4);
-     if(ipv4){
-       endpoint.family=core::PeerAddressFamily::V4;
-       for(std::size_t i=0;i<4;++i){endpoint.address[i]=static_cast<std::uint8_t>(v4>>(24-i*8));}
-     }else if(address.protocol()==QAbstractSocket::IPv6Protocol){
-       endpoint.family=core::PeerAddressFamily::V6;
-       const auto v6=address.toIPv6Address();
-       std::copy(std::begin(v6.c),std::end(v6.c),endpoint.address.begin());
-     }
+     const auto endpoint = numericPeerEndpoint(address);
      PeerLocation result;
      if(engine::detail::classifyPeerPayloadEndpoint(endpoint)==core::PeerNetworkClass::NonLocal){
        if(packet->countryAvailable){

@@ -99,6 +99,34 @@ bool SessionBridge::torrentOptions(ui::TorrentOptionsCommand command){
  });
 }
 
+std::expected<void, storage::Error> SessionBridge::reannounceLocalRpcDownloads(ui::DownloadTargets targets) {
+  using Code = storage::ErrorCode;
+  if (!host_ || !host_->engine || !host_->engine->managedAvailable() || !host_->lastSnapshot ||
+      host_->fileRecoveryRequired || host_->recoveryDrainStarted) {
+    return std::unexpected(storage::Error{Code::Conflict, "A current download owner is required"});
+  }
+  const auto downloads = host_->engine->managedDownloads();
+  std::vector<const engine::ManagedDownloadStatus*> selected;
+  try {
+    for (const auto& target : targets) {
+      host_->accepts(target);
+      const auto hash = identity(target);
+      const auto live = std::ranges::find(downloads, hash, &engine::ManagedDownloadStatus::hash);
+      if (live != downloads.end() && live->retained && host_->route(hash) == Host::Route::Public) {
+        selected.push_back(&*live);
+      }
+    }
+  } catch (const Failure& error) {
+    return std::unexpected(error.error);
+  }
+  for (const auto* live : selected) {
+    // xmwebui treats each tracker request as best effort.
+    const auto result = host_->engine->requestTorrentTracker(live->hash, live->admission, false);
+    if (!result) { qInfo() << "Local RPC tracker request skipped:" << text(result.error().message); }
+  }
+  return {};
+}
+
 bool SessionBridge::torrentTracker(ui::TorrentTrackerCommand command){
  if(profileClosed_||busy_||closingSession_||!command.request||command.session!=publishedColumnLayoutSession_){return false;}
  return dispatch([this,command](std::stop_token stop){QString failure;
