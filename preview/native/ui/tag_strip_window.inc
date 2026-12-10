@@ -17,7 +17,17 @@ void LibraryWindow::requestTagChipAssignment(QString key,QTableView* source,QByt
  const auto found=tagStripData_->byKey.constFind(key);if(found==tagStripData_->byKey.cend()){return;}const auto& chip=tagStripData_->chips[*found];TagChipAssignmentCommand command;command.session=columnSession_;command.request=++tagChipAssignmentRequest_;
  if(chip.kind==TagChipKind::Manual){if(!chip.tagId||!chip.membershipKnown){setMessage(tr("This tag membership is unavailable"));return;}command.kind=TagChipAssignmentKind::Manual;command.tagId=chip.tagId;}else{command.kind=TagChipAssignmentKind::Category;if(chip.kind==TagChipKind::Category){command.category=chip.name;}}
  command.longPress=hashes.isEmpty();if(!command.longPress){const auto end=hashes.indexOf('\n');if(end<0||hashes.first(end)!="session:"+QByteArray::number(columnSession_)){return;}hashes.remove(0,end+1);}if(command.longPress){for(const auto& row:source->selectionModel()->selectedRows()){hashes+=row.data(LibraryModel::HashRole).toString().toLatin1();hashes+='\n';}}
- if(hashes.size()>7*1024*1024){return;}QSet<QString> seen;for(const auto& encoded:hashes.split('\n')){if(encoded.isEmpty()){continue;}const auto hash=QString::fromLatin1(encoded).toLower();const auto row=model_->rowFor(hash);const auto target=model_->targetAt(row);if(!target||target->hash.compare(hash,Qt::CaseInsensitive)!=0||seen.contains(hash)||command.targets.size()>=LibraryModel::MaximumRows){return;}seen.insert(hash);command.targets.push_back(*target);}
+ if(hashes.size()>7*1024*1024){return;}
+ QSet<QString> seen;
+ for(const auto& encoded:hashes.split('\n')){
+  if(encoded.isEmpty()){continue;}
+  const auto hash=QString::fromLatin1(encoded);
+  const auto target=model_->targetAt(model_->rowFor(hash));
+  const auto canonical=hash.toUpper();
+  if(!target||seen.contains(canonical)||command.targets.size()>=LibraryModel::MaximumRows){return;}
+  seen.insert(canonical);
+  command.targets.push_back(*target);
+ }
  if(command.targets.empty()){setMessage(tr("Select torrents to assign this category or tag"));return;}pendingTagChipAssignment_=command;for(auto* strip:tagStrips_){strip->setWritable(false);}emit tagChipAssignmentRequested(std::move(command));
 }
 void LibraryWindow::rejectTagChipAssignment(const TagChipAssignmentCommand& command){setTagChipAssignmentResult({command.session,command.request,command.targets.size(),0,0,false,tr("Library assignment could not be queued")});}

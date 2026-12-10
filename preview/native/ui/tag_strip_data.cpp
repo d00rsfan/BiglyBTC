@@ -44,7 +44,22 @@ std::expected<TagStripPresentation,TagStripDataError> makeTagStripData(quint64 s
 bool tagChipShown(const TagChip& chip,const TagStripSettings& settings,bool completed){if(chip.kind==TagChipKind::Manual){return settings.tags&&(!settings.tagsCompletedOnly||completed)&&(!settings.filtersOnly||chip.filter);}return settings.categories&&(!settings.categoriesCompletedOnly||completed);}
 void TagStripSelection::click(const QString& key,bool control){if(selected_.contains(key)){if(selected_.size()==1){selected_={AllTagChip};}else{selected_.remove(key);}}else if(!control||key==AllTagChip){selected_={key};}else{selected_.remove(AllTagChip);selected_.insert(key);}}
 bool TagStripSelection::accepts(const QString& hash,const QString& category)const{
- const auto matches=[&](const QString& key){if(key==AllTagChip){return true;}if(!data_){return false;}const auto found=data_->byKey.constFind(key);if(found==data_->byKey.cend()){return false;}const auto& chip=data_->chips[*found];switch(chip.kind){case TagChipKind::All:return true;case TagChipKind::Category:return !category.isNull()&&category==chip.name;case TagChipKind::Uncategorised:return category.isNull()||!data_->categories.contains(category);case TagChipKind::Manual:return chip.membershipKnown&&chip.hashes.contains(hash);}return false;};
+ const auto matches=[&](const QString& key){
+  if(key==AllTagChip){return true;}
+  if(!data_){return false;}
+  const auto found=data_->byKey.constFind(key);
+  if(found==data_->byKey.cend()){return false;}
+  const auto& chip=data_->chips[*found];
+  switch(chip.kind){
+   case TagChipKind::All:return true;
+   case TagChipKind::Category:return !category.isNull()&&category==chip.name;
+   case TagChipKind::Uncategorised:return category.isNull()||!data_->categories.contains(category);
+   case TagChipKind::Manual:
+    // Membership keys use the canonical uppercase TorrentHash::hex() form.
+    return chip.membershipKnown&&chip.hashes.contains(hash.toUpper());
+  }
+  return false;
+ };
  if(inclusive_){return std::ranges::any_of(selected_,matches);}return std::ranges::all_of(selected_,matches);
 }
 }
