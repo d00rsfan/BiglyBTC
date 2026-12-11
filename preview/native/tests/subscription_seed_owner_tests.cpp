@@ -3,11 +3,15 @@
 #include "subscription_seed_owner.hpp"
 #include "metadata_disk_router.hpp"
 
+#include <boost/asio/error.hpp>
+#include <libtorrent/alert_types.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/torrent_status.hpp>
 #include <QCoreApplication>
+#include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QUdpSocket>
 #include <QtEndian>
 
 #include <algorithm>
@@ -15,6 +19,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace {
 namespace state=biglybtc::storage::detail;
@@ -39,6 +44,64 @@ template<class Predicate> bool waitFor(const Predicate& predicate) {
     std::this_thread::sleep_for(20ms);
   }
   return true;
+}
+
+unsigned short probeLoopbackPort(unsigned short previous=0) {
+  constexpr int dynamicPortStart=49152;
+  constexpr int dynamicPortCount=16384;
+  constexpr int portStride=257;
+  unsigned short candidate=0;
+  std::string failure="No distinct TCP and UDP loopback port available";
+  for(int attempt=0;attempt<64;++attempt) {
+    QUdpSocket udp;
+    if(udp.bind(QHostAddress::LocalHost,candidate,QAbstractSocket::DontShareAddress)) {
+      candidate=udp.localPort();
+      if(candidate!=previous) {
+        QTcpServer tcp;
+        if(tcp.listen(QHostAddress::LocalHost,candidate)) { return candidate; }
+        failure=tcp.errorString().toStdString();
+      }
+    } else {
+      failure=udp.errorString().toStdString();
+    }
+    // If the OS-selected port or a later candidate is blocked, step beyond
+    // the local exclusion range and check both protocols again.
+    candidate=static_cast<unsigned short>(dynamicPortStart+(candidate+portStride)%dynamicPortCount);
+  }
+  throw std::runtime_error(failure);
+}
+
+unsigned short loopbackPort(lt::session& session,unsigned short requestedPort) {
+  int retries=3;
+  std::string failure="Bind isolated loopback listener";
+  std::vector<lt::alert*> alerts;
+  if(!waitFor([&] {
+    session.pop_alerts(&alerts);
+    for(const auto* alert:alerts) {
+      const auto* ready=lt::alert_cast<lt::listen_succeeded_alert>(alert);
+      if(ready&&ready->port==requestedPort&&ready->socket_type==lt::socket_type_t::tcp) {
+        return true;
+      }
+      const auto* failed=lt::alert_cast<lt::listen_failed_alert>(alert);
+      if(!failed||failed->port!=requestedPort) { continue; }
+      failure=failed->message();
+      if(retries==0 || (failed->op!=lt::operation_t::sock_bind&&failed->op!=lt::operation_t::sock_listen)
+          || (failed->error!=boost::asio::error::address_in_use
+          && failed->error!=boost::asio::error::access_denied)) {
+        throw std::runtime_error(failure);
+      }
+      // Both probes have closed by the time the SDK binds. A competing
+      // socket in that window calls for a new candidate.
+      --retries;
+      requestedPort=probeLoopbackPort(requestedPort);
+      lt::settings_pack settings;
+      settings.set_str(lt::settings_pack::listen_interfaces,"127.0.0.1:"+std::to_string(requestedPort));
+      session.apply_settings(std::move(settings));
+      break;
+    }
+    return false;
+  })) { throw std::runtime_error(failure); }
+  return requestedPort;
 }
 
 void handshake(QTcpSocket& socket,unsigned short port,const engine::SubscriptionSeedHash& hash) {
@@ -107,8 +170,13 @@ void check(const biglybtc::core::Node& fixture,Source mode) {
     return engine::SubscriptionSeedSource{source.metainfo,directory};
   };
 
+  const auto requestedPort=probeLoopbackPort();
   lt::settings_pack settings;
-  settings.set_str(lt::settings_pack::listen_interfaces,"127.0.0.1:0");
+  settings.set_str(lt::settings_pack::listen_interfaces,"127.0.0.1:"+std::to_string(requestedPort));
+  settings.set_int(lt::settings_pack::alert_mask,
+      static_cast<int>(lt::alert_category::error|lt::alert_category::status));
+  settings.set_int(lt::settings_pack::max_retry_port_bind,0);
+  settings.set_bool(lt::settings_pack::listen_system_port_fallback,false);
   settings.set_bool(lt::settings_pack::enable_dht,false);
   settings.set_bool(lt::settings_pack::enable_lsd,false);
   settings.set_bool(lt::settings_pack::enable_upnp,false);
@@ -118,12 +186,12 @@ void check(const biglybtc::core::Node& fixture,Source mode) {
   sessionParams.disk_io_constructor=engine::detail::metadataDiskConstructor(disks);
   lt::session session(std::move(sessionParams));
   engine::detail::SubscriptionSeedOwner owner;
+  const auto port=loopbackPort(session,requestedPort);
   owner.refresh(session,*disks,std::span{&hash,1},resolve);
-  require(waitFor([&]{return session.is_listening()&&session.listen_port()!=0;}),"Bind isolated loopback listener");
   require(session.get_torrents().empty()&&prepared==0,"Watching needs no live torrent or payload read");
 
   QTcpSocket first;
-  handshake(first,session.listen_port(),hash);
+  handshake(first,port,hash);
   if(first.state()!=QAbstractSocket::UnconnectedState) {
     require(first.waitForDisconnected(3000),"First handshake closes while the owner checks the payload");
   }
@@ -142,7 +210,7 @@ void check(const biglybtc::core::Node& fixture,Source mode) {
 
   if(mode==Source::Valid) {
     QTcpSocket peer;
-    handshake(peer,session.listen_port(),hash);
+    handshake(peer,port,hash);
     require(readExact(peer,68).mid(28,20)==QByteArray(hash.data(),hash.size()),
         "Retry uses Java's signed peer-wire identity");
     const QByteArray interested=QByteArray::fromHex("0000000102");

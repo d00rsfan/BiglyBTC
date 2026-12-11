@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the pinned Ubuntu compiler
+      - name: Install GCC 16 on Ubuntu
         if: runner.os == 'Linux'
         run: bash migration/tools/hosted_preview_dependencies.sh --install compiler-only "$RUNNER_TEMP/plugin-sdk-deps"
       - name: Record and select the Apple compiler

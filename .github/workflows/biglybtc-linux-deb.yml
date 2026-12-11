@@ -22,7 +22,8 @@ jobs:
   package:
     # Explicit GA label: https://github.com/actions/runner-images/issues/14747
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # Include the bounded cold-cache APT install in the packaging budget.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -161,12 +162,13 @@ jobs:
           test "${#packages[@]}" -eq 1
           docker run --rm --platform "linux/$BIGLYBTC_PACKAGE_ARCH" --mount "type=bind,source=${packages[0]},target=/tmp/package.deb,readonly" \
             --mount "type=bind,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/runner-ca-certificates.crt,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/migration/tools/ubuntu-amd64-mirrors.txt,target=/tmp/ubuntu-amd64-mirrors.txt,readonly" \
             --env DEBIAN_FRONTEND=noninteractive --env QT_QPA_PLATFORM=offscreen \
             ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db \
             bash -euo pipefail -c '
               sed -i "s|^URIs: http://|URIs: https://|" /etc/apt/sources.list.d/ubuntu.sources
               if test "$(dpkg --print-architecture)" = amd64; then
-                sed -i -E "s~^URIs: https://(archive|security)\.ubuntu\.com/ubuntu/?$~URIs: https://mirrors.mit.edu/ubuntu~" /etc/apt/sources.list.d/ubuntu.sources
+                sed -i -E "s~^URIs: https://(archive|security)\.ubuntu\.com/ubuntu/?$~URIs: mirror+file:/tmp/ubuntu-amd64-mirrors.txt~" /etc/apt/sources.list.d/ubuntu.sources
               fi
               apt_options=(-o Acquire::Retries=3 -o Acquire::https::Timeout=30
                 -o Acquire::https::CaInfo=/tmp/runner-ca-certificates.crt)

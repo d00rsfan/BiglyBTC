@@ -18,7 +18,6 @@ case "$variant" in compiler-only|qt-core|bundled-qt|system-qt) ;; *) exit 2 ;; e
 case "${RUNNER_ARCH:-}" in
   X64)
     architecture=amd64
-    apt_mirror=https://mirrors.mit.edu/ubuntu
     qt_host=linux_x64
     aqt_host=linux
     qt_arch=linux_gcc_64
@@ -27,7 +26,6 @@ case "${RUNNER_ARCH:-}" in
     ;;
   ARM64)
     architecture=arm64
-    apt_mirror=https://ports.ubuntu.com/ubuntu-ports
     qt_host=linux_arm64
     aqt_host=linux_arm64
     qt_arch=linux_gcc_arm64
@@ -41,10 +39,14 @@ source /etc/os-release
 [[ $destination == /* && $destination != *$'\n'* && $destination != *$'\r'* && ! -e $destination ]] || exit 2
 mkdir -m 700 "$destination"
 exec > >(tee "$destination/bootstrap.log") 2>&1
-compiler_version=16-20260322-1ubuntu1
-packages=("gcc-16=$compiler_version" "g++-16=$compiler_version" "libstdc++-16-dev=$compiler_version"
+# Keep GCC 16 while allowing APT to select a consistent Ubuntu package revision.
+packages=(gcc-16 g++-16 libstdc++-16-dev
   ca-certificates curl cmake ninja-build pkgconf dpkg-dev binutils git python3-venv zlib1g-dev libssl-dev)
+apt_install_timeout=10m
 if [[ $variant == bundled-qt || $variant == system-qt ]]; then
+  # A cold desktop runner can spend nearly ten minutes downloading over 400 MB
+  # before dpkg starts. Allow time for both phases.
+  apt_install_timeout=20m
   packages+=(libboost1.90-dev=1.90.0-6ubuntu1 libtorrent-rasterbar-dev=2.0.12-1 libtorrent-rasterbar2.0t64=2.0.12-1 libmaxminddb-dev libarchive-dev libmpv-dev)
 fi
 if [[ $variant != compiler-only ]]; then
@@ -53,14 +55,16 @@ if [[ $variant != compiler-only ]]; then
     libxcb-xkb1 libxcb-shape0 libx11-xcb1 libfontconfig1 libfreetype6 libdbus-1-3
     libglib2.0-0t64 libgtk-3-0t64 libwayland-client0 libwayland-cursor0 libwayland-egl1)
 fi
-# Hosted amd64 runners have timed out contacting Canonical's archive. Use the
-# MIT Ubuntu archive mirror over HTTPS with the runner's Ubuntu signing keys.
-# ARM64 keeps the Ubuntu Ports mirror. Preserve the original runner settings
-# in the evidence directory.
+# Keep the runner's Ubuntu signing keys and record the mirror configuration.
+# APT can try the amd64 fallback during both index and package downloads.
 if [[ -e /etc/apt/apt-mirrors.txt ]]; then
   [[ -f /etc/apt/apt-mirrors.txt && ! -L /etc/apt/apt-mirrors.txt ]] || { echo "Unexpected APT mirror list type" >&2; exit 1; }
   cp /etc/apt/apt-mirrors.txt "$destination/apt-mirrors-before.txt"
-  printf '%s\n' "$apt_mirror" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+  if [[ $architecture == amd64 ]]; then
+    sudo tee /etc/apt/apt-mirrors.txt < "$(dirname -- "$0")/ubuntu-amd64-mirrors.txt" >/dev/null
+  else
+    printf '%s\n' https://ports.ubuntu.com/ubuntu-ports | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+  fi
   cp /etc/apt/apt-mirrors.txt "$destination/apt-mirrors-selected.txt"
 fi
 apt_options=(-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2)
@@ -69,12 +73,11 @@ if [[ $variant == system-qt ]]; then
   packages+=(qt6-base-dev qt6-base-dev-tools qt6-qpa-plugins qt6-wayland)
 fi
 printf '%s\n' "${packages[@]}" > "$destination/requested-packages.txt"
-sudo env DEBIAN_FRONTEND=noninteractive timeout --signal=TERM --kill-after=15s 600s apt-get "${apt_options[@]}" install --yes --no-install-recommends "${packages[@]}"
+sudo env DEBIAN_FRONTEND=noninteractive timeout --verbose --signal=TERM --kill-after=15s "$apt_install_timeout" \
+  apt-get "${apt_options[@]}" install --yes --no-install-recommends "${packages[@]}"
 dpkg-query -W -f='${binary:Package}\t${Version}\n' > "$destination/installed-packages.tsv"
 /usr/bin/gcc-16 --version | tee "$destination/compiler-c.txt"
 /usr/bin/g++-16 --version | tee "$destination/compiler.txt"
-grep -F '16.0.1 20260322' "$destination/compiler.txt" >/dev/null
-grep -F 'r16-8246-g569ace1fa50' "$destination/compiler.txt" >/dev/null
 qt_prefix=/usr
 if [[ $variant == bundled-qt || $variant == qt-core ]]; then
   # Installer wheel pinned by SHA256; aqt retains its normal archive hash checks.
