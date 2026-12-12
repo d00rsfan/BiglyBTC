@@ -44,6 +44,27 @@ struct RpcMainlineScrape {
   std::int64_t completedMillis = 0;
 };
 
+inline RpcMainlineScrape combineMainlineObservations(RpcMainlineScrape announced,
+    std::int64_t swarmCompletedMillis, bool announceDeadlinePending,
+    const std::optional<RpcMainlineScrape>& passive) {
+  if (!announceDeadlinePending) { announced.nextSeconds = 0; }
+  if (passive) {
+    if (passive->completedMillis >= swarmCompletedMillis) {
+      announced.seeders = passive->seeders;
+      announced.leechers = passive->leechers;
+      if (passive->completedMillis > announced.completedMillis) {
+        announced.completedMillis = passive->completedMillis;
+        announced.completedSeconds = passive->completedSeconds;
+        // The Java mlDHT scrape replaces the schedule for the stopped or
+        // scrape-only source. A live announcer owns its current schedule.
+        if (!announced.running) { announced.nextSeconds = passive->nextSeconds; }
+      }
+    }
+    announced.running = announced.running || passive->running;
+  }
+  return announced;
+}
+
 struct RpcAzureusDht {
   int seeders, leechers, peers;
   std::int64_t completedSeconds, nextSeconds;

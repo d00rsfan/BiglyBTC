@@ -388,6 +388,8 @@ public:
   // Release retained path descriptors/obsolete overlay only after successful
   // flush, exact handle removal and compatible checkpoint. Owner counters stay.
   std::expected<void, storage::Error> forgetManaged(const core::TorrentHash&, bool removePeerHints = false);
+  // Called by the owner after a committed library removal or archive transition.
+  void discardMainlineAnnounceHistory(const core::TorrentHash&) noexcept;
   // A changed shared payload can invalidate its checkpoint after the read-only
   // SDK owner was removed. Release only that exact detached seeding admission.
   std::expected<void, storage::Error> forgetRevokedSharedSeed(const core::TorrentHash&, std::uint64_t admission);

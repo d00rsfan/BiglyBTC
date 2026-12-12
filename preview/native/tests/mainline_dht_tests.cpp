@@ -8,6 +8,9 @@
 #include "managed_storage.hpp"
 #include "managed_file_details.hpp"
 #include "managed_tracker_responses.hpp"
+#include "download_archive.hpp"
+#include "file_operations.hpp"
+#include "torrent_intake.hpp"
 #include "original_torrent_identity_lt.hpp"
 #include "mainline_checkpoint.hpp"
 #include "owned_engine_fixture.hpp"
@@ -285,25 +288,53 @@ private slots:
 #endif
   }
 
-  void mainlineTrackerResultRetiresWithTheTorrent_data() {
+  void mainlineAnnounceHistorySurvivesOrdinaryRetirement_data() {
     QTest::addColumn<bool>("mayAnnounce");
-    QTest::newRow("lookup-only") << false;
+    QTest::addColumn<bool>("fullV2");
+    QTest::newRow("lookup-only") << false << false;
+    QTest::newRow("full-v2-library-key") << false << true;
 #ifdef BIGLYBTC_MAINLINE_SWARM_SDK
-    QTest::newRow("announce-with-swarm-estimates") << true;
+    QTest::newRow("announce-with-swarm-estimates") << true << false;
 #endif
   }
 
-  void mainlineTrackerResultRetiresWithTheTorrent() {
+  void mainlineAnnounceHistorySurvivesOrdinaryRetirement() {
 #ifndef BIGLYBTC_MAINLINE_PEERS_SDK
     QSKIP("The selected SDK does not correlate Mainline peer replies");
 #else
     QFETCH(bool, mayAnnounce);
+    QFETCH(bool, fullV2);
 #ifdef BIGLYBTC_MAINLINE_SWARM_SDK
     constexpr bool aggregateSwarm = true;
 #else
     constexpr bool aggregateSwarm = false;
 #endif
     test::OwnedEngineFixture source(false);
+    const auto configPath = source.profile + "/biglybt.config";
+    const auto inventoryPath = source.profile + "/downloads.config";
+    const auto pluginEnabled = dictionary({{"Peer Source Selection Default.Plugin", "i1e"}});
+    if (fullV2) {
+      const auto name = source.files.front().relative.toUtf8();
+      const auto piecesRoot = QCryptographicHash::hash(QByteArray("a"), QCryptographicHash::Sha256);
+      const auto leaf = dictionary({{"length", "i1e"}, {"pieces root", string(piecesRoot)}});
+      const auto info = dictionary({{"file tree", dictionary({{name, dictionary({{"", leaf}})}})},
+          {"meta version", "i2e"}, {"name", string(name)}, {"piece length", "i16384e"}});
+      const auto hash = QCryptographicHash::hash(info, QCryptographicHash::Sha256);
+      const auto full = core::TorrentHash::parse(hash.toStdString());
+      QVERIFY(full && full->bytes().size() == 32);
+      auto metadata = core::Document::parse(test::read(source.stateFile).toStdString());
+      QVERIFY(metadata && metadata->replaceValue("info", info.toStdString()));
+      source.hash = *full;
+      source.stateFile = source.profile + "/active/" + QString::fromStdString(full->hex()) + ".dat";
+      test::write(source.stateFile, bytes(metadata->serialize()));
+      test::write(source.payload + '/' + source.files.front().relative, "b");
+      test::write(inventoryPath, dictionary({{"downloads", list({dictionary({
+          {"torrent_hash", string(hash)}, {"torrent", string(source.stateFile.toUtf8())},
+          {"save_dir", string(source.payload.toUtf8())}, {"save_file", string(name)}, {"persistent", "i1e"},
+          {"state", "i75e"}, {"position", "i1e"}, {"downloaded", "i0e"}, {"uploaded", "i0e"},
+          {"completedbytes", "i0e"}, {"file_priorities", "li1ee"}})})}}));
+      test::write(configPath, pluginEnabled);
+    }
     auto lease = storage::ProfileLease::acquire(source.native());
     QVERIFY(lease && source.hash);
     QTcpServer peer;
@@ -316,6 +347,7 @@ private slots:
     auto policy = localPolicy();
     policy.mainlinePort = dhtPort(peer.serverPort());
     policy.incomingTcp = mayAnnounce;
+    policy.pluginPeers = !fullV2;
     auto actual = owner(7350);
     QVERIFY(actual->configureNetwork(policy));
     QVERIFY(actual->configureMainlineBootstrap({{"127.0.0.1", fixture.port()}}));
@@ -339,19 +371,180 @@ private slots:
     QCOMPARE(live->leechers, aggregateSwarm ? 1 : -1);
     QCOMPARE(fixture.scrapes() > 0, aggregateSwarm);
     QCOMPARE(fixture.announced(wanted) > 0, mayAnnounce);
-    const auto showsRetiredObservation = [](const std::optional<engine::RpcMainlineScrape>& result) {
-      return result && (result->running || result->nextSeconds != 0 || result->peers != -1);
+    const auto checkHistory = [&] {
+      const auto result = read();
+      QVERIFY(result);
+      QVERIFY(!result->running);
+      QCOMPARE(result->peers, live->peers);
+      QCOMPARE(result->seeders, live->seeders);
+      QCOMPARE(result->leechers, live->leechers);
+      QCOMPARE(result->completedSeconds, live->completedSeconds);
+      QCOMPARE(result->nextSeconds, live->nextSeconds);
     };
     QVERIFY(actual->pauseManaged(*source.hash, true));
-    QVERIFY(!showsRetiredObservation(read()));
+    checkHistory();
+    const auto paused = actual->mainlineDiscovery();
+    const auto previousGets = fixture.gets(wanted);
+    QTest::qWait(1200);
+    QVERIFY(actual->poll());
+    QCOMPARE(actual->mainlineDiscovery().lookups, paused.lookups);
+    QCOMPARE(actual->mainlineDiscovery().announces, paused.announces);
+    QCOMPARE(actual->mainlineDiscovery().deliveredPeers, paused.deliveredPeers);
+    QCOMPARE(fixture.gets(wanted), previousGets);
+    fixture.hold(wanted);
+    QVERIFY(actual->pauseManaged(*source.hash, false));
+    QTRY_VERIFY_WITH_TIMEOUT((actual->poll().has_value() && read() && read()->running &&
+        read()->nextSeconds > live->nextSeconds && fixture.gets(wanted) > previousGets), 12000);
+    QCOMPARE(read()->completedSeconds, live->completedSeconds);
+    QCOMPARE(actual->mainlineDiscovery().deliveredPeers, paused.deliveredPeers);
     QVERIFY(actual->stopManaged(*source.hash));
+    fixture.release();
     QTRY_VERIFY_WITH_TIMEOUT((actual->poll().has_value() && managed(*actual, *source.hash) &&
         !managed(*actual, *source.hash)->retained), 15000);
-    QVERIFY(!showsRetiredObservation(read()));
+    QCOMPARE(actual->mainlineDiscovery().deliveredPeers, paused.deliveredPeers);
+    checkHistory();
+    QVERIFY(actual->forgetManaged(*source.hash));
+    checkHistory();
+
+    const auto savedState = test::read(source.stateFile);
+    auto changed = core::Document::parse(savedState.toStdString());
+    QVERIFY(changed && changed->find("attributes"));
+    const auto attributes = core::encodeValue(*changed->find("attributes"));
+    QVERIFY(attributes);
+    auto denied = core::Document::parse(*attributes);
+    QVERIFY(denied);
+    const auto setAttributes = [&](const core::Document& values) {
+      QVERIFY(changed->replaceValue("attributes", values.serialize()));
+      test::write(source.stateFile, bytes(changed->serialize()));
+    };
+    for (const auto& [key, encoding] : std::array<std::pair<std::string_view, std::string_view>, 5>{{
+        {"peersourcesdenied", "l6:Plugine"}, {"peersourcesdenied", "l3:DHTe"},
+        {"peersourcesdenied", std::string_view("l4:D\0HTe", 8)}, {"networks", "l3:I2pe"},
+        {"parameters", "d25:stats.download.added.timei123e" "e"}}}) {
+      auto edited = *denied;
+      QVERIFY(edited.replaceValue(key, std::string(encoding)));
+      setAttributes(edited);
+      QVERIFY(!read());
+    }
+    QVERIFY(denied->eraseValue("peersources"));
+    setAttributes(*denied);
+    if (fullV2) {
+      QVERIFY(QFile::remove(configPath));
+      QVERIFY(!read());
+      test::write(configPath, "de");
+      QVERIFY(!read());
+    }
+    test::write(configPath, dictionary({{"Peer Source Selection Default.Plugin", "i0e"}}));
+    QVERIFY(!read());
+    test::write(configPath, dictionary({{"Peer Source Selection Default.Plugin", "i2e"}}));
+    QVERIFY(!read());
+    QVERIFY(denied->eraseValue("networks"));
+    setAttributes(*denied);
+    test::write(configPath, dictionary({{"Network Selection Default.Public", "i0e"},
+        {"Peer Source Selection Default.Plugin", "i1e"}}));
+    QVERIFY(!read());
+    if (fullV2) { test::write(configPath, pluginEnabled); }
+    else { QVERIFY(QFile::remove(configPath)); }
+    test::write(source.stateFile, savedState);
+    auto noBackup = core::Document::parse(savedState.toStdString());
+    QVERIFY(noBackup && noBackup->replaceValue("azureus_properties", "d17:dht_backup_enablei0ee"));
+    test::write(source.stateFile, bytes(noBackup->serialize()));
+    QVERIFY(!read());
+    test::write(source.stateFile, savedState);
+    checkHistory();
+
+    const auto savedInventory = test::read(inventoryPath);
+    auto inventory = core::Document::parse(savedInventory.toStdString());
+    QVERIFY(inventory);
+    const auto* downloads = inventory->find("downloads");
+    QVERIFY(downloads && downloads->children.size() == 1);
+    const auto encodedDownload = core::encodeValue(downloads->children.front());
+    QVERIFY(encodedDownload);
+    auto replaced = core::Document::parse(*encodedDownload);
+    QVERIFY(replaced);
+    const auto* creation = replaced->find("creationTime");
+    QVERIFY(!creation); // Native and older Java records can omit creationTime.
+    QVERIFY(replaced->replaceValue("creationTime", creation && creation->integer == 1 ? "i2e" : "i1e"));
+    QVERIFY(inventory->replaceValue("downloads", "l" + replaced->serialize() + "e"));
+    test::write(inventoryPath, bytes(inventory->serialize()));
+    QVERIFY(!read());
+    test::write(inventoryPath, savedInventory);
+    checkHistory();
+
+    if (mayAnnounce) {
+      QVERIFY(storage::applyLibraryCommand(*lease, *source.hash, core::DownloadAction::Stop));
+      test::write(source.payload + '/' + source.files.front().relative, source.files.front().expected);
+      auto complete = core::Document::parse(savedState.toStdString());
+      QVERIFY(complete && complete->replaceValue("resume", "d4:datad11:resume data8:" +
+          std::string(8, '\1') + "5:validi1eee"));
+      test::write(source.stateFile, bytes(complete->serialize()));
+      checkHistory();
+      const auto archived = storage::archiveStoppedDownload(*lease, *source.hash, 1700000000000);
+      QVERIFY2(archived, archived ? "" : archived.error().message.c_str());
+      actual->discardMainlineAnnounceHistory(*source.hash);
+      const auto restored = storage::restoreArchivedDownload(*lease, *source.hash);
+      QVERIFY2(restored, restored ? "" : restored.error().message.c_str());
+    } else {
+      const auto metadataPath = source.root.path() + "/reimport.torrent";
+      test::write(metadataPath, savedState);
+      auto removal = storage::prepareFileOperation(*lease, {*source.hash, storage::FileOperationKind::RemoveKeepData});
+      QVERIFY2(removal, removal ? "" : removal.error().message.c_str());
+      const auto confirmed = storage::confirmFileOperation(*removal, removal->preview().approvalScopeDigest, false);
+      QVERIFY(confirmed);
+      const auto removed = storage::applyFileOperation(*lease, std::move(*removal), *confirmed);
+      QVERIFY2(removed, removed ? "" : removed.error().message.c_str());
+      actual->discardMainlineAnnounceHistory(*source.hash);
+      if (fullV2) {
+        // Restore the same explicit key and generation to exercise the
+        // removal fence independently of differences in a new intake row.
+        test::write(source.stateFile, savedState);
+        test::write(inventoryPath, savedInventory);
+      } else {
+        const auto reimported = storage::importTorrent(*lease, metadataPath.toStdString(), source.payload.toStdString(), true);
+        QVERIFY2(reimported, reimported ? "" : reimported.error().message.c_str());
+        QCOMPARE(*reimported, *source.hash);
+      }
+    }
+    QVERIFY(engine::queryCurrentTorrent(*actual, *lease, *source.hash, {.storedTrackers = true}));
+    QVERIFY(!read());
     QVERIFY2(fixture.failure.isEmpty(), qPrintable(fixture.failure));
     const auto closed = actual->close(std::chrono::steady_clock::now() + 5s);
     QVERIFY(closed.sessionJoined && closed.retirement.storageReleased && !closed.checkpointFailure);
 #endif
+  }
+
+  void mainlinePassiveScrapeCombinesCountsAndKeepsAnnouncePeerHistory() {
+    engine::RpcMainlineScrape announced{-1, -1, 200, false, 3, 1100, 200100};
+    engine::RpcMainlineScrape passive{4, 7, 199, true, -1, 0, 199900};
+    auto combined = engine::combineMainlineObservations(announced, 0, true, passive);
+    QCOMPARE(combined.seeders, 4);
+    QCOMPARE(combined.peers, 3);
+    QCOMPARE(combined.completedSeconds, 200);
+    QCOMPARE(combined.nextSeconds, 1100);
+    QVERIFY(combined.running);
+
+    passive.completedMillis = 201000;
+    passive.completedSeconds = 201;
+    combined = engine::combineMainlineObservations(announced, 0, true, passive);
+    QCOMPARE(combined.leechers, 7);
+    QCOMPARE(combined.peers, 3);
+    QCOMPARE(combined.completedSeconds, 201);
+    QCOMPARE(combined.nextSeconds, 0);
+    QVERIFY(combined.running);
+
+    passive.running = false;
+    announced.running = true;
+    combined = engine::combineMainlineObservations(announced, 0, true, passive);
+    QCOMPARE(combined.nextSeconds, 1100);
+    QVERIFY(combined.running);
+
+    announced.running = false;
+    announced.seeders = 5;
+    combined = engine::combineMainlineObservations(announced, 202000, false, passive);
+    QCOMPARE(combined.seeders, 5);
+    QCOMPARE(combined.completedSeconds, 200);
+    QCOMPARE(combined.nextSeconds, 0);
+    QVERIFY(!combined.running);
   }
 
   void queuedScrapeUsesActualLiveNodesExplicitDialectAndNeverAnnounces(){

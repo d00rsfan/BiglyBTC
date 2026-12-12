@@ -243,6 +243,7 @@ struct PersistentSession::Impl {
     bool mainlineTrackerHealthy=false;
     detail::ManagedTrackerHealth trackerHealth;
     Clock::time_point mainlineNext{};
+    std::int64_t mainlineNextSeconds = 0;
     struct MainlineAnnounce {
       std::uint64_t request;
       std::vector<lt::tcp::endpoint> peers;
@@ -251,6 +252,11 @@ struct PersistentSession::Impl {
       std::int64_t swarmCompletedMillis = 0;
     };
     std::optional<MainlineAnnounce> mainlineAnnounce;
+    void resetMainlineAnnouncer() noexcept {
+      mainlineAnnounce.reset();
+      mainlineNext = {};
+      mainlineNextSeconds = 0;
+    }
     bool observedSeeding = false, selectedForQueue = false;
     std::optional<DormantSeed> retiringSeed;
     bool policyHeld = false, completedTransition = false, completionHandled = false;
@@ -363,6 +369,21 @@ struct PersistentSession::Impl {
     ~Managed(){if(mixedLifetime){mixedLifetime->attached=false;mixedLifetime->retained=false;}}
   };
   std::map<std::string, std::unique_ptr<Managed>> managed;
+  struct MainlineAnnounceHistory {
+    storage::OriginalFullInfoHashes full;
+    detail::MainlineLibraryGeneration generation;
+    RpcMainlineScrape observation;
+    std::int64_t swarmCompletedMillis;
+    Clock::time_point next;
+    std::uint64_t sequence;
+  };
+  struct MainlineHashLess {
+    bool operator()(const core::TorrentHash& left, const core::TorrentHash& right) const noexcept {
+      return std::ranges::lexicographical_compare(left.bytes(), right.bytes());
+    }
+  };
+  std::map<core::TorrentHash, MainlineAnnounceHistory, MainlineHashLess> mainlineHistory;
+  std::uint64_t mainlineHistorySequence = 0;
 #ifdef BIGLYBTC_LAN_TRACKER
   std::unique_ptr<lan::TrackerTransport> lanTracker;
   Clock::time_point lanNextOpen{};
@@ -1525,8 +1546,7 @@ struct PersistentSession::Impl {
   void requestStop(Managed& value) {
     value.status.superSeeding.reset();
     value.status.stalled.reset();
-    value.mainlineAnnounce.reset();
-    value.mainlineNext = {};
+    value.resetMainlineAnnouncer();
     cancelMerge(value);
     cancelVerifiedFileReads(value);
     clearFileChannelWindow(value);
@@ -3283,8 +3303,7 @@ std::expected<void, storage::Error> PersistentSession::pauseManaged(const core::
   auto& value = *found->second;
   if(value.status.recheck||value.status.verificationHeld){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Verification is held; cancel or wait for actual completion"});}
   if(paused){
-    value.mainlineAnnounce.reset();
-    value.mainlineNext = {};
+    value.resetMainlineAnnouncer();
     impl_->cancelMerge(value);impl_->clearFileChannelWindow(value);
   }
   if(value.manualPaused!=paused){value.trackerHealth.restartRpcAnnouncer(
@@ -3494,6 +3513,9 @@ std::expected<void, storage::Error> PersistentSession::stopManaged(const core::T
 std::expected<void, storage::Error> PersistentSession::forgetManaged(const core::TorrentHash& hash, bool removePeerHints) {
   return releaseManagedDescriptors(hash, removePeerHints, std::nullopt);
 }
+void PersistentSession::discardMainlineAnnounceHistory(const core::TorrentHash& hash) noexcept {
+  if (impl_->onWorker()) { impl_->mainlineHistory.erase(hash); }
+}
 std::expected<void, storage::Error> PersistentSession::forgetRevokedSharedSeed(const core::TorrentHash& hash,
     std::uint64_t admission) {
   return releaseManagedDescriptors(hash, true, admission);
@@ -3503,7 +3525,8 @@ std::expected<void, storage::Error> PersistentSession::releaseManagedDescriptors
   if (!impl_->onWorker() || impl_->call || impl_->registered || impl_->closed || impl_->poisoned) {
     return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Managed retirement is unavailable"});
   }
-  const auto found = impl_->managed.find(hash.hex());
+  const auto key = hash.hex();
+  const auto found = impl_->managed.find(key);
   if (found == impl_->managed.end()) { return {}; }
   const auto& value = *found->second;
   const bool revokedReadOnly = revokedShare && value.status.admission == *revokedShare && value.seedIntent &&
@@ -3526,7 +3549,7 @@ std::expected<void, storage::Error> PersistentSession::releaseManagedDescriptors
   impl_->managedByHandle.erase(value.handle);
   impl_->managed.erase(found); // Releases ManagedStorage's path/file descriptors.
   impl_->queuePositionsPending=true;impl_->queuePositionsUnavailable=true;
-  if (removePeerHints) { impl_->importPeers.erase(hash.hex()); }
+  if (removePeerHints) { impl_->importPeers.erase(key); }
   return {};
 }
 std::expected<core::TorrentHash,storage::Error> PersistentSession::createHybridCompanion(

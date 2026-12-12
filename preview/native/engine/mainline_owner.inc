@@ -269,6 +269,8 @@ void observeOriginalMainline() noexcept {
 }
 void closeMainline(bool retainBindSource = false) noexcept {
   mainlineStatus.admittedScrapeCandidates.clear();
+  mainlineHistory.clear();
+  mainlineHistorySequence = 0;
   if(mainline){
     try{const auto closed=mainline->close();observeOriginalMainline();
       if(!closed){mainlineStatus.failure=closed.error();}}
@@ -276,7 +278,7 @@ void closeMainline(bool retainBindSource = false) noexcept {
     mainline.reset(); // Joins before releasing the source/SAME-OFD token below.
     for (const auto& [key, member] : managed) {
       static_cast<void>(key);
-      member->mainlineAnnounce.reset();
+      member->resetMainlineAnnouncer();
     }
   }
   if (retainBindSource) { return; }
@@ -446,25 +448,51 @@ std::expected<std::optional<RpcMainlineScrape>,storage::Error> rpcMainlineScrape
       estimate->completedWallMillis/1000,live&&target.pluginPeerSource, -1, 0, estimate->completedWallMillis};
 }
 
-void applyRpcMainlineAnnounce(const storage::ProfileLease& lease, const Managed& value,
-    std::optional<RpcMainlineScrape>& result) const {
-  if (!value.mainlineAnnounce || !network || !network->dht || !mainline || !mainlineLease ||
-      !mainlineLease->sharesOwnership(lease) || !networkBinding || !networkBindingCurrent(*networkBinding) ||
-      mainlineStatus.state != MainlineDiscoveryStatus::State::Running || !discoverable(value) ||
-      !value.storage.originalPluginPeerSourceEnabled(network->pluginPeers)) { return; }
-  if (mainlineBindCapture && (!validateOriginalMainlineBindSource() || !mainlineBindCapture->validate())) { return; }
+static MainlineAnnounceHistory mainlineAnnounceObservation(const Managed& value,
+    const detail::MainlineLibraryGeneration& generation) {
   const auto& announce = *value.mainlineAnnounce;
-  const auto now = Clock::now();
-  const auto wallNow = std::chrono::system_clock::now().time_since_epoch();
-  const auto next = value.mainlineNext > now ?
-      std::chrono::duration_cast<std::chrono::seconds>(wallNow + (value.mainlineNext - now)).count() : 0;
-  const auto peers = static_cast<int>(announce.peers.size());
-  if (result && result->completedMillis >= announce.swarmCompletedMillis) {
-    result->peers = peers;
-    return;
+  return {value.storage.identity().full, generation,
+      {announce.swarm ? announce.swarm->seeds : -1, announce.swarm ? announce.swarm->peers : -1,
+          announce.completedMillis / 1000, false, static_cast<int>(announce.peers.size()),
+          value.mainlineNextSeconds, announce.completedMillis},
+      announce.swarmCompletedMillis, value.mainlineNext, 0};
+}
+
+void rememberMainlineAnnounce(const Managed& value) {
+  const auto& generation = value.storage.mainlineLibraryGeneration();
+  if (!generation) { return; }
+  const auto& hash = value.status.hash;
+  if (mainlineHistory.size() == MainlineDhtService::MaximumActiveHashes && !mainlineHistory.contains(hash)) {
+    mainlineHistory.erase(std::ranges::min_element(mainlineHistory, {}, [](const auto& entry) {
+      return entry.second.sequence;
+    }));
   }
-  result = RpcMainlineScrape{announce.swarm ? announce.swarm->seeds : -1, announce.swarm ? announce.swarm->peers : -1,
-      announce.completedMillis / 1000, true, peers, next, announce.swarmCompletedMillis};
+  auto observation = mainlineAnnounceObservation(value, *generation);
+  observation.sequence = ++mainlineHistorySequence;
+  mainlineHistory.insert_or_assign(hash, std::move(observation));
+}
+
+void applyRpcMainlineAnnounce(const storage::ProfileLease& lease, const core::TorrentHash& hash, const Managed* live,
+    TorrentDetails& details) const {
+  const auto& source = details.mainlineHistorySource;
+  if (!source || !network || !network->dht || !mainline || !mainlineLease ||
+      !mainlineLease->sharesOwnership(lease) || !networkBinding || !networkBindingCurrent(*networkBinding) ||
+      mainlineStatus.state != MainlineDiscoveryStatus::State::Running) { return; }
+  if (mainlineBindCapture && (!validateOriginalMainlineBindSource() || !mainlineBindCapture->validate())) { return; }
+  const bool running = live && live->storage.identity().full == source->full &&
+      live->storage.mainlineLibraryGeneration() == source->generation && discoverable(*live);
+  const auto current = running && live->mainlineAnnounce
+      ? std::optional{mainlineAnnounceObservation(*live, source->generation)} : std::nullopt;
+  const auto found = mainlineHistory.find(hash);
+  const auto* history = found != mainlineHistory.end() ? &found->second : nullptr;
+  if (current) { history = &*current; }
+  if (!history || history->full != source->full || history->generation != source->generation) { return; }
+  auto historical = history->observation;
+  historical.running = running;
+  const auto deadline = running ? live->mainlineNext : history->next;
+  if (running) { historical.nextSeconds = live->mainlineNextSeconds; }
+  auto& result = details.rpcMainlineScrape;
+  result = combineMainlineObservations(historical, history->swarmCompletedMillis, deadline > Clock::now(), result);
 }
 std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> savedScrapeTargets(const core::TorrentHash* onlyHash=nullptr){
   if(!mainlineLease||!network||!networkBinding||network->mode!=NetworkMode::Normal||!network->dht
@@ -859,10 +887,7 @@ void advanceMainline() noexcept {
     for (auto& [key,entry]:managed) {
       static_cast<void>(key); auto& value=*entry;
       if (!discoverable(value)) {
-        if (value.mainlineAnnounce) {
-          value.mainlineAnnounce.reset();
-          value.mainlineNext = {};
-        }
+        value.resetMainlineAnnouncer();
         continue;
       }
       const auto hash=discoveryHash(value.storage.identity().originalKey);
@@ -874,6 +899,9 @@ void advanceMainline() noexcept {
         const auto port=session->listen_port();
         if (announce && network->incomingTcp && port>0 && mainline->announce(hash, port, value.status.admission)) { ++mainlineStatus.announces; }
         value.mainlineNext=now+15min;
+        const auto wallDeadline = std::chrono::system_clock::now().time_since_epoch() + 15min;
+        value.mainlineNextSeconds = std::max<std::int64_t>(0,
+            std::chrono::duration_cast<std::chrono::seconds>(wallDeadline).count());
       }else if(peerAdvanced){
         // Only a real newly confirmed PORT bootstrap re-arms this lookup.
         // It never adds an announce or a nominal/per-poll retry.
@@ -932,6 +960,7 @@ void advanceMainline() noexcept {
               observation.peers.push_back(peer);
             }
           }
+          rememberMainlineAnnounce(value);
         }
         for (const auto& peer:reply.peers) { if(peer.address().is_v6()&&!network->ipv6){continue;} value.handle.connect_peer(peer,lt::peer_info::dht); ++mainlineStatus.deliveredPeers; }
       }

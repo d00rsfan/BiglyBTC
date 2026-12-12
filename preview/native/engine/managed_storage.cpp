@@ -802,6 +802,7 @@ struct ManagedStorage::Impl {
   bool markOnlyEverSeeded = false;
   std::int64_t mergeDelta=0;std::map<int,bool> mergeLayerProofs;
   ManagedMainlinePolicy mainline;
+  std::optional<MainlineLibraryGeneration> mainlineGeneration;
   std::vector<compat::FilePolicy> filePolicies,savedFilePolicies;
   std::string queueMappingScope;
   storage::TorrentStateStore store;
@@ -903,6 +904,9 @@ void ManagedStorage::observeOriginalTransferReady(std::int64_t verified, std::in
   owner.markOnlyEverSeeded |= credit->onlyEverSeeded;
 }
 const core::SavedDownload& ManagedStorage::capturedDownload() const { return impl_->captured; }
+const std::optional<MainlineLibraryGeneration>& ManagedStorage::mainlineLibraryGeneration() const {
+  return impl_->mainlineGeneration;
+}
 
 std::optional<storage::ProfileBackupResumeImage> ManagedStorage::prepareBackupResume(
     const storage::ProfileLease& lease,std::span<const std::uint8_t> verified) const try {
@@ -1150,6 +1154,8 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
     }
     auto store=take(storage::TorrentStateStore::open(lease)); auto original=take(store.load(lease,hash));
     const auto source=take(store.readCachedView(lease,original));
+    const auto mainlineGeneration = inventory.recoverySource() == storage::RecoverySource::Primary && !original.recoveredBackup()
+        ? readMainlineLibraryGeneration(row, source.find("attributes")) : std::nullopt;
     const auto flags=core::originalDownloadFlags(source.find("attributes"));
     require(flags.has_value(),"Invalid original download flags",ErrorCode::InvalidFormat);
     if (const auto* attributes=source.find("attributes")) {
@@ -1747,6 +1753,7 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
     result->approvedProofs=std::move(approvedProofs);
     result->categoryLease=std::move(categoryLease);
     result->mainline=mainline;
+    result->mainlineGeneration = mainlineGeneration;
     result->normalOriginalLibrary = originalLibrary;
     result->transferSettings = transferSettings;
     result->transferPrefixKnown = transferPrefixKnown;

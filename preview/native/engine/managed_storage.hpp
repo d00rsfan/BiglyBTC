@@ -11,6 +11,7 @@
 #include "profile_backup.hpp"
 #include "biglybtc/torrent_intake_options.hpp"
 #include "original_torrent_identity.hpp"
+#include "mainline_library_generation.hpp"
 #include "managed_payload_claim.hpp"
 
 #include <libtorrent/add_torrent_params.hpp>
@@ -171,6 +172,7 @@ public:
   bool originalTransferPrefixKnown() const noexcept;
   // Captured original mapping for passive same-admission group authority.
   const core::SavedDownload& capturedDownload() const;
+  const std::optional<MainlineLibraryGeneration>& mainlineLibraryGeneration() const;
   // A backup owner supplies the verified map captured before its SDK cache
   // flush. These bytes are staged only for the separate backup directory.
   std::optional<storage::ProfileBackupResumeImage> prepareBackupResume(

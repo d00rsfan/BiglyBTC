@@ -554,6 +554,46 @@ std::expected<LocalReport, Error> continueLocal(PersistentSession& owner,
   catch (const std::exception& failure) { return std::unexpected(Error{ErrorCode::Io, failure.what()}); }
 }
 
+static bool permitsMainlineHistory(const storage::ProfileLease& lease, const core::Document& source,
+    const Node* attributes, bool defaultPluginPeers) {
+  if (!uniqueMainlineDictionary(source.root())) { return false; }
+  if (const auto* az = source.find("azureus_properties")) {
+    if (!uniqueMainlineDictionary(*az)) { return false; }
+    const auto* backup = az->find("dht_backup_enable");
+    if (backup && (backup->type != Node::Type::Integer || backup->integer != 1)) { return false; }
+  }
+  const auto* networks = attributes ? attributes->find("networks") : nullptr;
+  const auto* peers = attributes ? attributes->find("peersources") : nullptr;
+  const auto* denied = attributes ? attributes->find("peersourcesdenied") : nullptr;
+  for (const auto* list : {networks, peers, denied}) {
+    if (list && (list->type != Node::Type::List || list->children.size() > 16 ||
+        !std::ranges::all_of(list->children, [](const Node& value) {
+          return value.type == Node::Type::Bytes && value.bytes.size() <= 128 && !value.bytes.contains('\0');
+        }))) { return false; }
+  }
+  const auto includes = [](const Node* list, std::string_view name) {
+    return list && std::ranges::any_of(list->children, [name](const Node& value) { return value.bytes == name; });
+  };
+  if ((networks && !includes(networks, "Public")) ||
+      (peers && (!includes(peers, "DHT") || !includes(peers, "Plugin"))) ||
+      includes(denied, "DHT") || includes(denied, "Plugin")) { return false; }
+  if (networks && peers) { return true; }
+  const auto saving = fileio::stateStampAt(lease.directoryHandle(), "biglybt.config.saving");
+  if (!saving || *saving) { return false; }
+  const auto settings = storage::ConfigFile::load(lease, "biglybt.config");
+  if (!settings) { return settings.error().code == ErrorCode::Missing && (peers || defaultPluginPeers); }
+  if (settings->recoverySource() != storage::RecoverySource::Primary ||
+      !uniqueMainlineDictionary(settings->document().root())) { return false; }
+  const auto enabled = [&](std::string_view name) {
+    const auto* value = settings->document().find(name);
+    return !value || (value->type == Node::Type::Integer && value->integer != 0);
+  };
+  const auto* plugin = settings->document().find("Peer Source Selection Default.Plugin");
+  const bool pluginEnabled = plugin ? plugin->type == Node::Type::Integer && plugin->integer == 1 : defaultPluginPeers;
+  return (networks || enabled("Network Selection Default.Public")) &&
+      (peers || (enabled("Peer Source Selection Default.DHT") && pluginEnabled));
+}
+
 std::expected<TorrentDetails, Error> queryTorrent(const storage::ProfileLease& lease, const core::TorrentHash& hash,
     TorrentDetailQuery query) {
   try {
@@ -765,6 +805,16 @@ std::expected<TorrentDetails, Error> queryTorrent(const storage::ProfileLease& l
         return value.type == Node::Type::Bytes && value.bytes == "Incoming";
       })) {
         result.rpcIncoming.enabled = false;
+      }
+      if (query.mainlineHistory && !result.privateTorrent && originalFlags && !result.metadataDownload && selected->persistent &&
+          !state.recoveredBackup() && inventory.recoverySource() == storage::RecoverySource::Primary) {
+        const auto generation = readMainlineLibraryGeneration(entry, effectiveAttributes);
+        if (generation && permitsMainlineHistory(lease, source, effectiveAttributes, query.defaultPluginPeers)) {
+          const auto identity = storage::originalTorrentIdentityFromLibtorrent(source, *info);
+          if (identity && storage::validateOriginalTorrentKey(*identity, hash, true)) {
+            result.mainlineHistorySource = TorrentDetails::MainlineHistorySource{identity->full, *generation};
+          }
+        }
       }
     }
     return result;

@@ -319,4 +319,24 @@ Basic-authenticated script requests. See `p10-merge-candidate-focused.log`.
 
 The results apply to the local release candidate on
 `3bf1f1b1dae033494c46595afb56996de261ee13`. The remaining P10 capabilities
-are recorded in the migration handoff.
+are recorded in `migration/OPEN_WORK.md` in the BiglyBT workspace.
+
+## Mainline announce history after PR #1
+
+This follow-up starts from BiglyBTC `06adf8ba926b32e5c7af868b64de941db7c1d3c6`.
+BiglyBT `cb8c6cb9bb97916cbc7e80338a017200ffc3e71f`, mlDHT
+`3b12515c5541ed75cfb4f795b672d4e786df9f45` and xmwebui
+`c9ab8f7cd62b2874f7385772992c0288a224e85d` are the Java references.
+Both RPC formats retain the last accepted peer count and announce time
+when a torrent stops. A newer scrape in the queued state updates the
+swarm counts and reports a zero next announce time with the peer count
+still present. The Java probe recorded those rows in `java-mainline-history-r2.log`.
+
+The native cache belongs to one Mainline service binding and retains only
+count and timing observations. RPC reads check the current saved identity,
+library generation, Public network and peer source settings. Durable
+removal and archive transitions clear the cached announce. The tests cover
+packet delivery across stop and resume and the result after descriptor
+retirement. Tracker scrape history outside active publication, the
+Azureus DHT stopped-download presence cycle and the remaining P10 RPC
+and external Pairing features are still listed in the handoff.

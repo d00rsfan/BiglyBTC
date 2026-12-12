@@ -76,22 +76,23 @@ std::expected<CurrentTorrentDetails,storage::Error> detail::PersistentCall::quer
     detail::require(lease.valid() && profile && profile->directory,"File details require a valid held profile",storage::ErrorCode::UnsafePath);
     detail::require(!impl.profileBound||(profile->device==impl.profileDevice&&profile->inode==impl.profileInode),"File details cannot cross owner profiles",storage::ErrorCode::Conflict);
     detail::require(!impl.managedLease||lease.sharesOwnership(*impl.managedLease),"File-details profile ownership changed",storage::ErrorCode::Conflict);
-    const auto found = impl.managed.find(hash.hex());
+    const auto key = hash.hex();
+    const auto found = impl.managed.find(key);
     const bool retained = found != impl.managed.end() && found->second->status.retained;
+    const auto* retainedMember = retained ? found->second.get() : nullptr;
+    const bool announceHistory = query.storedTrackers &&
+        ((retainedMember && retainedMember->mainlineAnnounce) || impl.mainlineHistory.contains(hash));
     auto saved = engine::queryTorrent(lease, hash,
         {query.fileStatistics && !retained, query.rateLimits && !retained, query.restoredCompletion && !retained,
          query.storedTrackers, query.fileNames, query.fileRowsLimit, query.fileMetadata, query.fileWanted && !retained,
-         query.metadataFileProgress, query.absoluteFilePaths});
+         query.metadataFileProgress, query.absoluteFilePaths, announceHistory, impl.network && impl.network->pluginPeers});
     if (!saved) { return std::unexpected(saved.error()); }
     if (!impl.network || !impl.network->webSeeds) { saved->rpcWebSeeds.reset(); }
     if (query.storedTrackers) {
-      auto estimate=impl.rpcMainlineScrape(lease,hash,retained?found->second.get():nullptr);
+      auto estimate=impl.rpcMainlineScrape(lease,hash,retainedMember);
       if (!estimate) { return std::unexpected(estimate.error()); }
       saved->rpcMainlineScrape=std::move(*estimate);
-      if (retained && !saved->privateTorrent) {
-        impl.applyRpcMainlineAnnounce(lease, *found->second, saved->rpcMainlineScrape);
-      }
-      const auto key = hash.hex();
+      impl.applyRpcMainlineAnnounce(lease, hash, retainedMember, *saved);
       const auto scrape = impl.azureusScrapes.find(key);
       const auto ticket = impl.azureusTickets.find(key);
       if (scrape != impl.azureusScrapes.end() && ticket != impl.azureusTickets.end() &&
@@ -101,7 +102,7 @@ std::expected<CurrentTorrentDetails,storage::Error> detail::PersistentCall::quer
         if (allowed && *allowed) { saved->rpcAzureusDht = scrape->second; }
       }
 #ifdef BIGLYBTC_LAN_TRACKER
-      saved->rpcLanTracker = impl.rpcLanTracker(retained ? found->second.get() : nullptr);
+      saved->rpcLanTracker = impl.rpcLanTracker(retainedMember);
 #endif
     }
     if (!retained) {

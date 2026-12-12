@@ -4,6 +4,8 @@
 #include "biglybtc/library.hpp"
 #include "biglybtc/engine_statistics.hpp"
 #include "biglybtc/target_traffic.hpp"
+#include "mainline_library_generation.hpp"
+#include "original_torrent_identity.hpp"
 #include "profile.hpp"
 #include "rpc_tracker_observation.hpp"
 
@@ -93,6 +95,11 @@ struct TorrentDetails {
   std::optional<std::vector<std::string>> absoluteFilePaths{};
   bool metadataDownload = false;
   std::int64_t metadataSize = -1, metadataDownloaded = 0;
+  struct MainlineHistorySource {
+    storage::OriginalFullInfoHashes full;
+    detail::MainlineLibraryGeneration generation;
+  };
+  std::optional<MainlineHistorySource> mainlineHistorySource{};
 };
 
 struct TorrentDetailQuery {
@@ -106,6 +113,8 @@ struct TorrentDetailQuery {
   bool fileWanted = false;
   bool metadataFileProgress = false;
   bool absoluteFilePaths = false;
+  bool mainlineHistory = false;
+  bool defaultPluginPeers = true;
 };
 
 // Experimental linear continuation. No discovery, tracker, web-seed,
