@@ -148,6 +148,16 @@ private slots:
  void anOrdinarySeedMustYieldContactsWithoutTurningItsClaimIntoOtherPeersVotes(){
   Actor owner(QHostAddress("127.121.32.1"),false),seed(QHostAddress("127.121.32.2"),false),other(QHostAddress("127.121.32.3"),false);
   QVERIFY(seed.transport.allowPeer(owner.transport.endpoint()));QVERIFY(other.transport.allowPeer(owner.transport.endpoint()));QVERIFY(other.transport.allowPeer(seed.transport.endpoint()));QVERIFY(seed.transport.attachKnownPeer(other.transport.endpoint(),55,std::chrono::steady_clock::now()+3s));
+  // A hint is not advertised until the ping confirms this contact.
+  const auto confirmedContact = [&] {
+    const auto snapshot = seed.transport.routingSnapshot();
+    return snapshot && std::ranges::any_of(std::span(snapshot->contacts).first(snapshot->contactCount),
+        [&](const auto& value) {
+          return value.contact.address.port == other.transport.endpoint().port
+              && value.protocolSource == udp::RoutingProtocolSource::Packet;
+        });
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(confirmedContact(), 3000);
   std::optional<shared::AddressResult> result;const auto permit=[](auto end,std::move_only_function<void()> callback){if(std::chrono::steady_clock::now()>=end){return false;}callback();return true;};
   // Only one normal seed is supplied. It challenges the placeholder first;
   // the corrected follow-up yields another reporter. That reporter must see
