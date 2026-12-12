@@ -1349,6 +1349,13 @@ void LibraryWindow::offerRecoveryClose(quint64 session){
   closing_=true;sessionCloseRequested_=true;updateActions();if(!guard){return;}
   emit sessionCloseWithoutCheckpointRequested(session);
 }
+bool LibraryWindow::requestLocalRpcClose(quint64 session) {
+  if (!session || session != columnSession_ || busy_ || closing_ || !sessionCloseEnabled_) { return false; }
+  const QPointer<LibraryWindow> alive(this);
+  close();
+  return alive && closing_ && sessionCloseRequested_;
+}
+
 void LibraryWindow::completeSessionClose() {
   if (!closing_ || !sessionCloseRequested_ || sessionCloseAcknowledged_) { return; }
   sessionCloseAcknowledged_ = true;

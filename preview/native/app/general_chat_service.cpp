@@ -665,15 +665,19 @@ class Owner final:public QObject {
  bool ratingReadPermit(std::size_t,std::string,biglybtc::core::MoveOnlyFunction<void(bool)>);
  void ratingForget(std::shared_ptr<RatingWork>);
 
+ struct TorrentGroup {
+  std::set<nodes::NodeId> seen;
+  std::vector<engine::AzureusPeer> peers;
+ };
  struct Torrent {
   engine::AzureusTorrentTarget target;nodes::NodeId root{};
   std::array<Clock::time_point,3> next{};bool permitted=false,retiring=false;
+  std::array<std::shared_ptr<const TorrentGroup>,3> completedLookups;
   std::array<std::map<nodes::NodeId,std::vector<nodes::Contact>>,3> published;
   std::array<std::set<nodes::NodeId>,3> publicationQueued;
 
   explicit Torrent(engine::AzureusTorrentTarget value):target(std::move(value)){}
  };
- struct TorrentGroup {std::set<nodes::NodeId> seen;};
  struct TorrentLookup {
   std::shared_ptr<Torrent> torrent;std::size_t lane=0;nodes::NodeId key{};
   services::azureus_control::LookupController control;std::map<std::uint64_t,udp::Ticket> tickets;
@@ -708,12 +712,15 @@ class Owner final:public QObject {
      std::shared_ptr<std::optional<std::int32_t>> reserved={});
  bool torrentAllowed(const Torrent&,std::size_t,bool=false)const;
  void syncTorrents();void torrentTick();void cancelTorrentLookups(const std::shared_ptr<Torrent>&);
+ void cancelTorrentLookup(const std::shared_ptr<TorrentLookup>&);
  bool beginTorrentLookup(std::shared_ptr<TorrentLookup>);
  void pumpTorrentLookup(std::shared_ptr<TorrentLookup>);
  void torrentReply(std::shared_ptr<TorrentLookup>,std::uint64_t,udp::FindValueOutcome);
  void torrentNodeReply(std::shared_ptr<TorrentLookup>,std::uint64_t,udp::DetailedFindNodeOutcome);
  void diversifyTorrent(std::shared_ptr<TorrentLookup>,std::int8_t);
  void finishTorrentLookup(std::shared_ptr<TorrentLookup>);
+ void queueTorrentPeers(engine::AzureusPeerBatch);
+ void observeTorrentLookup(const TorrentLookup&);
  void publishTorrent(std::shared_ptr<TorrentLookup>,bool=false);
  void pumpTorrentPublication(std::shared_ptr<TorrentPublication>);
  void withdrawTorrent(const std::shared_ptr<Torrent>&);

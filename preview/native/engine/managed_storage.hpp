@@ -106,6 +106,9 @@ public:
       std::span<const storage::OriginalTorrentIdentity>,
       std::shared_ptr<const ManagedPayloadCounterBridge>,ManagedStoragePurpose);
   std::string preparedStateSnapshot()const;
+  const core::Node* savedPublicTrackerPeerCache() const;
+  bool permitsLanDiscovery(bool defaultPluginSource) const;
+  bool originalPluginPeerSourceEnabled(bool defaultPluginSource) const;
   std::string_view originalResumeDecision()const noexcept;
   // Internal checkpoint metadata result only; neither getter mints a receipt.
   bool historyCompletionRecorded()const noexcept;
@@ -204,7 +207,8 @@ public:
       bool badPayloadComplete = true,std::optional<ManagedHistoryCompletionEvent> historyEvent = {},
       bool mapClassified = false,bool retainUnclassifiedOriginal = false,
       ManagedCheckpointInventory* batch = nullptr, std::optional<std::int64_t> lastActiveTagMillis = {},
-      std::optional<SavedPayloadActivity> payloadActivity = {});
+      std::optional<SavedPayloadActivity> payloadActivity = {},
+      std::optional<std::string> trackerCache = {});
 private:
   static std::expected<ManagedStorage,storage::Error> prepareImpl(
       const storage::ProfileLease&,const core::TorrentHash&,const NetworkPolicy&,

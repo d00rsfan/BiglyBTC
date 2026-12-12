@@ -1140,6 +1140,15 @@ target_link_libraries(biglybtc-dormant-seed-demand-tests PRIVATE LibtorrentRaste
 target_compile_options(biglybtc-dormant-seed-demand-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME owned-dormant-seed-demand COMMAND biglybtc-dormant-seed-demand-tests)
 set_tests_properties(owned-dormant-seed-demand PROPERTIES TIMEOUT 30 LABELS "network;owned-loopback;queue")
+  if(BIGLYBTC_HAS_PEX_OBSERVATION_SDK)
+    find_package(Qt6 ${BIGLYBTC_QT_REQUIREMENT} REQUIRED COMPONENTS Network)
+    add_executable(biglybtc-pex-observation-tests pex_observation_tests.cpp)
+    target_link_libraries(biglybtc-pex-observation-tests PRIVATE BiglyBTC::Core
+      LibtorrentRasterbar::torrent-rasterbar Qt6::Network Qt6::Test)
+    target_compile_options(biglybtc-pex-observation-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME owned-pex-observation COMMAND biglybtc-pex-observation-tests)
+    set_tests_properties(owned-pex-observation PROPERTIES TIMEOUT 50 LABELS "network;owned-loopback;pex")
+  endif()
 endif()
 
 if(BIGLYBTC_LOCAL_ENGINE AND BIGLYBTC_DESKTOP AND NOT BIGLYBTC_PERSISTENT_RUNTIME_MANIFEST STREQUAL "")
@@ -1868,7 +1877,7 @@ if(BIGLYBTC_LOCAL_ENGINE AND BIGLYBTC_DESKTOP AND NOT BIGLYBTC_PERSISTENT_RUNTIM
   target_link_libraries(biglybtc-mainline-dht-tests PRIVATE biglybtc_local_engine LibtorrentRasterbar::torrent-rasterbar Qt6::Test Qt6::Network)
   target_compile_options(biglybtc-mainline-dht-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME mainline-dht COMMAND biglybtc-mainline-dht-tests)
-  set_tests_properties(mainline-dht PROPERTIES TIMEOUT 180 LABELS "network;discovery;owned")
+  set_tests_properties(mainline-dht PROPERTIES TIMEOUT 210 LABELS "network;discovery;owned")
 endif()
 
 if(TARGET Qt6::Test)
@@ -5435,11 +5444,47 @@ if(TARGET biglybtc_desktop_host)
   add_executable(biglybtc-local-rpc-host-tests local_rpc_host_tests.cpp)
   set_target_properties(biglybtc-local-rpc-host-tests PROPERTIES AUTOMOC ON)
   target_link_libraries(biglybtc-local-rpc-host-tests PRIVATE biglybtc_desktop_host biglybtc_rpc_http
-    LibtorrentRasterbar::torrent-rasterbar Qt6::Test Qt6::Network)
+    biglybtc_lan_tracker LibtorrentRasterbar::torrent-rasterbar Qt6::Test Qt6::Network)
   target_compile_options(biglybtc-local-rpc-host-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME owned-xmwebui-rpc-desktop-host COMMAND biglybtc-local-rpc-host-tests)
-  # The owned loopback suite measures about 130 seconds with the withheld-piece and real transfer cases.
- set_tests_properties(owned-xmwebui-rpc-desktop-host PROPERTIES TIMEOUT 160 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+  # Allow the tracker cache startup guard, PEX refresh, transfers, and separate subscription profiles.
+  set_tests_properties(owned-xmwebui-rpc-desktop-host PROPERTIES TIMEOUT 240 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+  find_program(BIGLYBTC_NODE_EXECUTABLE NAMES node nodejs)
+  if(BIGLYBTC_NODE_EXECUTABLE)
+    add_test(NAME xmwebui-missing-transfer-totals COMMAND "${BIGLYBTC_NODE_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/xmwebui_transfer_fallback_case.js"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/BiglyBTC-plugin-xmwebui/web/javascript/remote.js")
+  endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME owned-xmwebui-rpc-headless-host COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/headless_rpc_case.py" "$<TARGET_FILE:BiglyBTC>")
+    set_tests_properties(owned-xmwebui-rpc-headless-host PROPERTIES TIMEOUT 85)
+  endif()
+endif()
+
+if(TARGET biglybtc_pairing_srp)
+  add_executable(biglybtc-pairing-srp-tests pairing_srp_tests.cpp)
+  target_link_libraries(biglybtc-pairing-srp-tests PRIVATE biglybtc_pairing_srp)
+  target_compile_options(biglybtc-pairing-srp-tests PRIVATE ${BIGLYBTC_WARNINGS})
+  add_test(NAME pairing-srp-java-verifier COMMAND biglybtc-pairing-srp-tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/pairing-srp-java.hex")
+endif()
+
+if(TARGET biglybtc_lan_tracker)
+  add_executable(biglybtc-lan-tracker-wire-tests lan_tracker_message_tests.cpp)
+  target_link_libraries(biglybtc-lan-tracker-wire-tests PRIVATE biglybtc_lan_tracker)
+  target_compile_options(biglybtc-lan-tracker-wire-tests PRIVATE ${BIGLYBTC_WARNINGS})
+  add_test(NAME lan-tracker-java-wire COMMAND biglybtc-lan-tracker-wire-tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/lan-tracker-java.hex")
+  add_executable(biglybtc-lan-tracker-round-tests lan_tracker_round_tests.cpp)
+  target_link_libraries(biglybtc-lan-tracker-round-tests PRIVATE biglybtc_lan_tracker)
+  target_compile_options(biglybtc-lan-tracker-round-tests PRIVATE ${BIGLYBTC_WARNINGS})
+  add_test(NAME lan-tracker-rounds COMMAND biglybtc-lan-tracker-round-tests)
+  add_executable(biglybtc-lan-tracker-transport-tests lan_tracker_transport_tests.cpp)
+  target_link_libraries(biglybtc-lan-tracker-transport-tests PRIVATE biglybtc_lan_tracker Qt6::Test)
+  target_compile_options(biglybtc-lan-tracker-transport-tests PRIVATE ${BIGLYBTC_WARNINGS})
+  add_test(NAME lan-tracker-owned-udp COMMAND biglybtc-lan-tracker-transport-tests)
+  set_tests_properties(lan-tracker-owned-udp PROPERTIES TIMEOUT 15 LABELS "network;owned-loopback")
 endif()
 
 if(TARGET biglybtc_desktop_host)

@@ -1050,6 +1050,25 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareMixedPublic(const sto
   return prepareImpl(lease,hash,policy,claimed,identities,std::move(bridge),purpose,nullptr,&mixed);
 }
 std::string ManagedStorage::preparedStateSnapshot()const{return impl_->state.document().serialize();}
+const core::Node* ManagedStorage::savedPublicTrackerPeerCache() const {
+  const auto& state = impl_->state.document();
+  const auto attributes = dictionary(state.find("attributes"));
+  const auto selected = networks(state, attributes.root());
+  if (!selected.publicNetwork || selected.i2p || selected.tor || impl_->params.ti->priv()) { return nullptr; }
+  return state.find("tracker_cache");
+}
+bool ManagedStorage::permitsLanDiscovery(bool defaultPluginSource) const {
+  const auto& state = impl_->state.document();
+  const auto attributes = dictionary(state.find("attributes"));
+  const auto selected = networks(state, attributes.root());
+  return selected.publicNetwork && !selected.i2p && !selected.tor && !impl_->params.ti->priv() &&
+      originalPeerSourceEnabled(attributes.root(), "Plugin", defaultPluginSource || attributes.find("peersources"));
+}
+bool ManagedStorage::originalPluginPeerSourceEnabled(bool defaultPluginSource) const {
+  const auto* attributes = impl_->state.document().find("attributes");
+  if (!attributes) { return defaultPluginSource; }
+  return originalPeerSourceEnabled(*attributes, "Plugin", defaultPluginSource || attributes->find("peersources"));
+}
 bool ManagedStorage::historyCompletionRecorded()const noexcept{return impl_&&impl_->historyRecorded;}
 std::optional<std::int64_t> ManagedStorage::historyCheckpointBytes()const noexcept{return impl_?impl_->historyBytes:std::nullopt;}
 std::optional<storage::ErrorCode> ManagedStorage::historyCompletionProblem()const noexcept{return impl_?impl_->historyProblem:std::optional{ErrorCode::Conflict};}
@@ -1867,7 +1886,7 @@ std::expected<void,Error> ManagedStorage::checkpoint(const storage::ProfileLease
     std::int64_t secondsDownloading,std::int64_t secondsSeeding,std::optional<std::int32_t> secondsSinceUpload,
     std::optional<ManagedBadPayloadBytes> badPayloadBytes,bool badPayloadComplete,std::optional<ManagedHistoryCompletionEvent> historyEvent,bool mapClassified,bool retainUnclassifiedOriginal,
     ManagedCheckpointInventory* batch, std::optional<std::int64_t> lastActiveTagMillis,
-    std::optional<SavedPayloadActivity> payloadActivity) {
+    std::optional<SavedPayloadActivity> payloadActivity, std::optional<std::string> trackerCache) {
   try {
     require(impl_!=nullptr,"Managed storage was moved or released",ErrorCode::Conflict); auto& owner=*impl_;
     require(owner.purpose!=ManagedStoragePurpose::AllocateOnly,"Allocation cannot publish verified piece progress",ErrorCode::Conflict);
@@ -2093,6 +2112,9 @@ std::expected<void,Error> ManagedStorage::checkpoint(const storage::ProfileLease
         put(attributes, tag::LastActiveAttribute, intValue(*lastActiveTagMillis));
         done(owner.state.replaceSection("attributes", attributes.serialize()));
       }
+    }
+    if (trackerCache && owner.purpose == ManagedStoragePurpose::Download) {
+      static_cast<void>(owner.state.replaceSection("tracker_cache", std::move(*trackerCache)));
     }
     // A real accepted checked-state event supplies its retained time and state.
     // Prepare the metadata in a local dictionary; malformed auxiliary fields

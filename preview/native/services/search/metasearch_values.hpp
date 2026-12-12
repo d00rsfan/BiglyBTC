@@ -40,7 +40,8 @@ std::expected<void,MetasearchValueError> validateMetasearchRecipeQuery(const Met
 struct MetasearchCatalogRow {
   SavedMetasearchSelector selected;
   std::string name;
-  std::optional<std::int32_t> type,selectionState;
+  std::optional<std::int32_t> type,selectionState,origin;
+  std::optional<std::string> iconUrl;
   std::optional<MetasearchValueError> issue;
   std::string diagnostic;
   std::optional<MetasearchRecipe> recipe;

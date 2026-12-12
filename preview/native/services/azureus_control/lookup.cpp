@@ -24,8 +24,10 @@ bool permittedOwned(const LookupOptions& options,const Contact& contact)noexcept
 std::size_t valueLimit(const LookupOptions& o)noexcept{return o.valueBudget==LookupValueBudget::DistributedDatabase?LookupController::MaximumDdbValues:LookupController::MaximumValues;}
 std::size_t maximumSlices(const LookupOptions& o)noexcept{return o.valueBudget==LookupValueBudget::DistributedDatabase?LookupController::MaximumDdbSlices:LookupController::MaximumSlices;}
 bool validOptions(const LookupOptions& o)noexcept{
-  if(o.valueBudget!=LookupValueBudget::Bounded&&o.valueBudget!=LookupValueBudget::DistributedDatabase){return false;}
+  if(o.valueBudget!=LookupValueBudget::Bounded&&o.valueBudget!=LookupValueBudget::DistributedDatabase&&
+      o.valueBudget!=LookupValueBudget::TorrentPeers){return false;}
   if(o.valueBudget==LookupValueBudget::DistributedDatabase&&(o.kind!=LookupKind::Value||o.flags!=0)){return false;}
+  if(o.valueBudget==LookupValueBudget::TorrentPeers&&(o.kind!=LookupKind::Value||(o.flags!=1&&o.flags!=2))){return false;}
   return (o.addressScope==LookupAddressScope::OwnedLoopback||(o.addressScope==LookupAddressScope::PublicNode&&o.kind==LookupKind::Node)||(o.addressScope==LookupAddressScope::PublicValue&&o.kind==LookupKind::Value&&(o.flags==0||o.flags==1||o.flags==2)))&&(o.kind==LookupKind::Value||o.kind==LookupKind::Node)&&(o.kind!=LookupKind::Node||o.flags==0)&&o.parallelism>0&&o.parallelism<=LookupController::MaximumParallelism&&o.accuracy>0&&o.accuracy<=20&&o.maximumContacts>=o.parallelism&&o.maximumContacts<=LookupController::MaximumContacts&&(o.addressScope!=LookupAddressScope::OwnedLoopback||o.maximumContacts<=LookupController::MaximumOwnedContacts)&&o.maximumValues>0&&o.maximumValues<=valueLimit(o)&&o.timeoutMillis>0&&o.timeoutMillis<=300000&&(o.flags==0||o.flags==1||o.flags==2||o.flags==8);
 }
 int distance(const NodeId& a,const NodeId& b,const NodeId& target)noexcept{
@@ -190,7 +192,10 @@ std::expected<void,LookupError> LookupController::values(std::uint64_t id,std::s
     if(found.bytes.size()>azureus_values::maximumValueBytes||!validContact(found.originator)){stop(LookupStop::Capacity,now);bump();return std::unexpected(LookupError::Invalid);}
     const auto duplicate=[&](const auto& old){return old.value.originator.id==found.originator.id&&old.value.bytes==found.bytes;};
     if(std::any_of(data_.results.begin(),data_.results.end(),duplicate)||std::any_of(additions.begin(),additions.end(),duplicate)){++duplicates;continue;}
-    if(data_.results.size()+additions.size()==data_.options.maximumValues){if(data_.options.valueBudget==LookupValueBudget::DistributedDatabase){clipped=true;break;}stop(LookupStop::Capacity,now);bump();return std::unexpected(LookupError::Limit);}
+    if(data_.results.size()+additions.size()==data_.options.maximumValues){
+      if(data_.options.valueBudget!=LookupValueBudget::Bounded){clipped=true;break;}
+      stop(LookupStop::Capacity,now);bump();return std::unexpected(LookupError::Limit);
+    }
     additions.push_back({id,found});
   }
   if(duplicates>std::numeric_limits<std::uint64_t>::max()-data_.duplicateValues){stop(LookupStop::Overflow,now);bump();return std::unexpected(LookupError::Overflow);}

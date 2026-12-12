@@ -7,6 +7,7 @@
 #include "persistent_session.hpp"
 #include "persistent_runtime_guard.hpp"
 #include "managed_storage.hpp"
+#include "managed_file_details.hpp"
 #include "managed_tracker_responses.hpp"
 #include <cstdint>
 #include <set>
@@ -194,13 +195,21 @@ private slots:
   void dormantPrivateSeedConfirmsOnlyAfterTheOwnedUdpScrape(){
     test::OwnedEngineFixture saved(false);RegularUdpEndpoint endpoint;endpoint.scrapePeers=0;
     prepareRegularUdp(saved,endpoint.url(),true,false,false);
+    auto source = core::Document::parse(test::read(saved.stateFile).toStdString());
+    QVERIFY(source && source->find("attributes"));
+    const auto raw = core::encodeValue(*source->find("attributes"));
+    QVERIFY(raw);
+    auto attributes = core::Document::parse(*raw);
+    QVERIFY(attributes && attributes->replaceValue("peersources", "l7:Tracker8:Incominge") &&
+        source->replaceValue("attributes", attributes->serialize()));
+    test::write(saved.stateFile, QByteArray::fromStdString(source->serialize()));
     endpoint.expectedHash=QByteArray(reinterpret_cast<const char*>(saved.hash->bytes().data()),20);
     auto network=policy();network.httpTrackers=false;network.dht=false;
     network.context=engine::NetworkPolicyContext::ExistingLibraryPublic;
     test::write(saved.profile+"/biglybt.config",regularUdpSettings(false));
     auto lease=storage::ProfileLease::acquire(saved.native());QVERIFY(lease);
     const auto targets=engine::readCurrentMainlineScrapeTargets(*lease,{},true,nullptr,engine::SavedTrackerPurpose::RegularUdp,&*saved.hash);
-    QVERIFY(targets&&targets->size()==1&&targets->front().privateV1);
+    QVERIFY(targets&&targets->size()==1&&targets->front().dormantPrivateSeed&&targets->front().full.v1);
     auto made=engine::PersistentSession::create({8991,8992,8993});QVERIFY(made);auto owner=std::move(*made);
     core::QueuePolicy queue;queue.lightSeedingEnabled=true;queue.ignoreZeroPeers=true;queue.reservedLightSeedSlots=1;
     QVERIFY(owner->configureNetwork(network));QVERIFY(owner->configureQueuePolicy(queue));QVERIFY(owner->startIdle(*lease));
@@ -210,7 +219,21 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(owner->poll()&&swarm().has_value(),15000);
     QCOMPARE(endpoint.scrapes,1);QCOMPARE(swarm()->swarm.peers,0);QVERIFY(!swarm()->dormantDemandConfirmed);
     endpoint.scrapePeers=8;endpoint.holdScrape=true;
+    const auto incomingReady = [&]() -> std::optional<bool> {
+      const auto current = engine::queryCurrentTorrent(*owner, *lease, *saved.hash,
+          {.storedTrackers = true, .trackerStats = true});
+      if (!current) {
+        qWarning("Incoming query failed: %s", current.error().message.c_str());
+        return {};
+      }
+      const auto& incoming = current->details.rpcIncoming;
+      if (current->admission || incoming.running || incoming.total || incoming.tcp || incoming.utp) { return {}; }
+      return incoming.awaitingActivation;
+    };
+    QCOMPARE(incomingReady(), std::optional{false});
     owner->watchDormantSeedDemand(std::span(&*saved.hash,1));
+    QTRY_COMPARE_WITH_TIMEOUT(incomingReady(), std::optional{true}, 4000);
+    QCOMPARE(endpoint.scrapes,1);
     QTcpSocket peer;
     peer.connectToHost(QHostAddress::LocalHost,network.listenPort);
     QVERIFY(peer.waitForConnected(2000));
@@ -220,6 +243,7 @@ private slots:
     QTRY_COMPARE_WITH_TIMEOUT(peer.state(),QAbstractSocket::UnconnectedState,2000);
     QTRY_VERIFY_WITH_TIMEOUT(owner->poll()&&endpoint.scrapes==2,15000);
     QCOMPARE(swarm()->swarm.peers,0);QVERIFY(!swarm()->dormantDemandConfirmed&&owner->managedDownloads().empty());
+    QCOMPARE(incomingReady(), std::optional{true});
     endpoint.release();
     QTRY_VERIFY_WITH_TIMEOUT(owner->poll()&&swarm()&&swarm()->dormantDemandConfirmed,15000);
     QCOMPARE(swarm()->swarm.peers,8);
@@ -228,6 +252,7 @@ private slots:
     QVERIFY(owner->managedDownloads().empty());
     owner->revokeMainlineScrape(*saved.hash);
     QVERIFY(owner->savedTrackerSwarms().empty());
+    QCOMPARE(incomingReady(), std::optional{false});
   }
   void directRegularUdpSavedRowsRequireTrackerButNotDhtOrPayload_data(){
     QTest::addColumn<int>("mode");QTest::newRow("global-DHT-disabled")<<0;QTest::newRow("private")<<1;QTest::newRow("DHT-source-denied")<<2;
@@ -415,16 +440,32 @@ private slots:
     QCOMPARE(estimate[0].hash,*failed.hash);QCOMPARE(estimate[0].counts.responses,std::size_t{1});
     QCOMPARE(estimate[0].counts.seeds,1);QCOMPARE(estimate[0].counts.peers,1);QVERIFY(estimate[0].startedWallMillis>0);
     QCOMPARE(failedWire.scrapes(),1);QCOMPARE(failedWire.gets(failedHash),1);
+    const auto activeDetails=engine::queryCurrentTorrent(*bad,*failedLease,*failed.hash,
+        {.storedTrackers=true,.trackerStats=true});
+    QVERIFY2(activeDetails,activeDetails?"":activeDetails.error().message.c_str());
+    QCOMPARE(activeDetails->admission,badAdmission);
+    QVERIFY(activeDetails->details.rpcMainlineScrape);
+    QVERIFY(activeDetails->details.rpcMainlineScrape->running);
+    QCOMPARE(activeDetails->details.rpcMainlineScrape->seeders,1);
+    QCOMPARE(activeDetails->details.rpcMainlineScrape->leechers,1);
+    QCOMPARE(activeDetails->details.rpcMainlineScrape->completedSeconds,estimate[0].completedWallMillis/1000);
     // The other real owner has passed the same production startup barrier.
     // Its actual valid announce counts survive any failed RPC; no synthetic
     // HTTP/Java cache or absence-of-response is used as this permission fact.
     QVERIFY(good->mainlineScrapeEstimates().empty());QCOMPARE(healthyWire.scrapes(),0);QCOMPARE(healthyWire.gets(healthyHash),0);
+    const auto healthyDetails=engine::queryCurrentTorrent(*good,*healthyLease,*healthy.hash,
+        {.storedTrackers=true,.trackerStats=true});
+    QVERIFY2(healthyDetails,healthyDetails?"":healthyDetails.error().message.c_str());
+    QVERIFY(!healthyDetails->details.rpcMainlineScrape);
     for(auto* owner:{bad.get(),good.get()}){
       const auto state=owner->mainlineDiscovery();QCOMPARE(state.lookups,std::uint64_t{0});QCOMPARE(state.announces,std::uint64_t{0});QCOMPARE(state.deliveredPeers,std::uint64_t{0});
       const auto values=owner->managedDownloads();QCOMPARE(values.size(),std::size_t{1});QCOMPARE(values[0].received,std::int64_t{0});QCOMPARE(values[0].sent,std::int64_t{0});
     }
     QCOMPARE(bad->managedDownloads()[0].admission,badAdmission);QCOMPARE(good->managedDownloads()[0].admission,goodAdmission);QVERIFY(!peer.hasPendingConnections());
     QVERIFY(bad->pauseManaged(*failed.hash,true));QVERIFY(bad->mainlineScrapeEstimates().empty());QVERIFY(good->stopManaged(*healthy.hash));
+    const auto pausedDetails=engine::queryCurrentTorrent(*bad,*failedLease,*failed.hash,{.storedTrackers=true});
+    QVERIFY2(pausedDetails,pausedDetails?"":pausedDetails.error().message.c_str());
+    QVERIFY(!pausedDetails->details.rpcMainlineScrape);
     QVERIFY(!good->managedTrackerResponse(*healthy.hash,goodAdmission));
     const auto ca=bad->close(std::chrono::steady_clock::now()+10s),cb=good->close(std::chrono::steady_clock::now()+10s);
     QVERIFY(ca.sessionJoined&&ca.retirement.storageReleased&&!ca.checkpointFailure);QVERIFY(cb.sessionJoined&&cb.retirement.storageReleased&&!cb.checkpointFailure);

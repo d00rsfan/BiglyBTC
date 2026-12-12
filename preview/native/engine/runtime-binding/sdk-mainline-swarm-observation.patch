@@ -1,0 +1,310 @@
+--- a/include/libtorrent/aux_/session_impl.hpp
++++ b/include/libtorrent/aux_/session_impl.hpp
+@@ -115,6 +115,7 @@
+ namespace libtorrent {
+ 
+ 	struct BiglybtcMainlinePeerRequest;
++struct BiglybtcMainlineSwarmRequest;
+ 
+ TORRENT_VERSION_NAMESPACE_3
+ 	struct plugin;
+@@ -550,6 +551,7 @@
+ 				, std::string salt = std::string());
+ 
+ 			void biglybtc_observe_mainline_peers(BiglybtcMainlinePeerRequest const&);
++			void biglybtc_observe_mainline_swarm(BiglybtcMainlineSwarmRequest const&);
+ 			void dht_get_peers(sha1_hash const& info_hash);
+ 			void dht_announce(sha1_hash const& info_hash, int port = 0, dht::announce_flags_t flags = {});
+ 
+--- /dev/null
++++ b/include/libtorrent/biglybtc_mainline_swarm.hpp
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#ifndef TORRENT_BIGLYBTC_MAINLINE_SWARM_HPP_INCLUDED
++#define TORRENT_BIGLYBTC_MAINLINE_SWARM_HPP_INCLUDED
++
++#include "libtorrent/biglybtc_mainline_peers.hpp"
++#include "libtorrent/span.hpp"
++
++#define TORRENT_BIGLYBTC_MAINLINE_SWARM_ABI 1
++
++namespace libtorrent {
++
++struct BiglybtcMainlineSwarmObserver : BiglybtcMainlinePeerObserver
++{
++	// Views are valid only for the duration of the session-thread callback.
++	virtual void on_traversals(std::size_t count) noexcept = 0;
++	virtual void on_response(span<char const> body) noexcept = 0;
++	virtual void on_traversal_complete() noexcept = 0;
++};
++
++struct BiglybtcMainlineSwarmRequest
++{
++	sha1_hash hash;
++	int port = 0; // Zero requests lookups only.
++	std::shared_ptr<BiglybtcMainlineSwarmObserver> observer;
++};
++
++}
++
++#endif
+--- a/include/libtorrent/kademlia/dht_tracker.hpp
++++ b/include/libtorrent/kademlia/dht_tracker.hpp
+@@ -65,6 +65,7 @@
+ }
+ 
+ namespace libtorrent {
++struct BiglybtcMainlineSwarmRequest;
+ namespace dht {
+ 
+ 	struct TORRENT_EXTRA_EXPORT dht_tracker final
+@@ -116,6 +117,7 @@
+ 
+ 		dht_state state() const;
+ 
++		void biglybtc_observe_mainline_swarm(BiglybtcMainlineSwarmRequest const&);
+ 		void get_peers(sha1_hash const& ih
+ 			, std::function<void(std::vector<tcp::endpoint> const&)> f);
+ 		void announce(sha1_hash const& ih, int listen_port, announce_flags_t flags
+--- a/include/libtorrent/kademlia/get_peers.hpp
++++ b/include/libtorrent/kademlia/get_peers.hpp
+@@ -39,6 +39,7 @@
+ #include <libtorrent/kademlia/find_data.hpp>
+ 
+ namespace libtorrent {
++struct BiglybtcMainlineSwarmObserver;
+ namespace dht {
+ 
+ struct get_peers : find_data
+@@ -46,6 +47,8 @@
+ 	using data_callback = std::function<void(std::vector<tcp::endpoint> const&)>;
+ 
+ 	void got_peers(std::vector<tcp::endpoint> const& peers);
++	void observe_swarm(std::shared_ptr<BiglybtcMainlineSwarmObserver> observer);
++	void got_swarm_response(bdecode_node const& response);
+ 
+ 	get_peers(node& dht_node, node_id const& target
+ 		, data_callback dcallback
+@@ -60,6 +63,7 @@
+ 		, node_id const& id) override;
+ 
+ 	data_callback m_data_callback;
++	std::shared_ptr<BiglybtcMainlineSwarmObserver> m_swarm_observer;
+ 	bool m_noseeds;
+ };
+ 
+--- a/include/libtorrent/kademlia/node.hpp
++++ b/include/libtorrent/kademlia/node.hpp
+@@ -64,6 +64,7 @@
+ }
+ 
+ namespace libtorrent {
++struct BiglybtcMainlineSwarmRequest;
+ namespace dht {
+ 
+ struct traversal_algorithm;
+@@ -151,6 +152,7 @@
+ 	int data_size() const { return int(m_storage.num_torrents()); }
+ #endif
+ 
++	void biglybtc_observe_mainline_swarm(BiglybtcMainlineSwarmRequest const&);
+ 	void get_peers(sha1_hash const& info_hash
+ 		, std::function<void(std::vector<tcp::endpoint> const&)> dcallback
+ 		, std::function<void(std::vector<std::pair<node_entry, std::string>> const&)> ncallback
+--- a/include/libtorrent/session_handle.hpp
++++ b/include/libtorrent/session_handle.hpp
+@@ -73,6 +73,7 @@
+ namespace libtorrent {
+ 
+ 	struct BiglybtcMainlinePeerRequest;
++struct BiglybtcMainlineSwarmRequest;
+ 
+ 	struct torrent;
+ 
+@@ -548,6 +549,7 @@
+ 		//
+ 		// For possible flags, see announce_flags_t.
+ 		void biglybtc_observe_mainline_peers(BiglybtcMainlinePeerRequest const&);
++		void biglybtc_observe_mainline_swarm(BiglybtcMainlineSwarmRequest const&);
+ 		void dht_get_peers(sha1_hash const& info_hash);
+ 		void dht_announce(sha1_hash const& info_hash, int port = 0, dht::announce_flags_t flags = {});
+ 
+--- a/src/kademlia/dht_tracker.cpp
++++ b/src/kademlia/dht_tracker.cpp
+@@ -37,6 +37,7 @@
+ */
+ 
+ #include "libtorrent/kademlia/dht_tracker.hpp"
++#include "libtorrent/biglybtc_mainline_swarm.hpp"
+ 
+ #include <libtorrent/config.hpp>
+ 
+@@ -349,6 +350,13 @@
+ 		}
+ 
+ 		return nullptr;
++	}
++
++	void dht_tracker::biglybtc_observe_mainline_swarm(BiglybtcMainlineSwarmRequest const& request)
++	{
++		request.observer->on_traversals(m_nodes.size() * 2);
++		for (auto& n : m_nodes)
++			n.second.dht.biglybtc_observe_mainline_swarm(request);
+ 	}
+ 
+ 	void dht_tracker::get_peers(sha1_hash const& ih
+--- a/src/kademlia/get_peers.cpp
++++ b/src/kademlia/get_peers.cpp
+@@ -36,6 +36,7 @@
+ */
+ 
+ #include <libtorrent/kademlia/get_peers.hpp>
++#include <libtorrent/biglybtc_mainline_swarm.hpp>
+ #include <libtorrent/kademlia/node.hpp>
+ #include <libtorrent/kademlia/dht_observer.hpp>
+ #include <libtorrent/socket_io.hpp>
+@@ -60,6 +61,8 @@
+ 		timeout();
+ 		return;
+ 	}
++
++	static_cast<get_peers*>(algorithm())->got_swarm_response(r);
+ 
+ 	// look for peers
+ 	bdecode_node const n = r.dict_find_list("values");
+@@ -119,6 +122,18 @@
+ 	if (m_data_callback) m_data_callback(peers);
+ }
+ 
++void get_peers::observe_swarm(std::shared_ptr<BiglybtcMainlineSwarmObserver> observer)
++{
++	m_swarm_observer = std::move(observer);
++}
++
++void get_peers::got_swarm_response(bdecode_node const& response)
++{
++	if (!m_swarm_observer) return;
++	auto const id = response.dict_find_string("id");
++	if (id && id.string_length() == 20) m_swarm_observer->on_response(response.data_section());
++}
++
+ get_peers::get_peers(
+ 	node& dht_node
+ 	, node_id const& target
+@@ -144,6 +159,11 @@
+ 	e["q"] = "get_peers";
+ 	a["info_hash"] = target().to_string();
+ 	if (m_noseeds) a["noseed"] = 1;
++	if (m_swarm_observer)
++	{
++		a["scrape"] = 1;
++		a["noseed"] = m_noseeds ? 1 : 0;
++	}
+ 
+ 	if (m_node.observer() != nullptr)
+ 	{
+@@ -246,6 +266,7 @@
+ 
+ 	auto ta = std::make_shared<get_peers>(m_node, target()
+ 		, m_data_callback, m_nodes_callback, m_noseeds);
++	ta->observe_swarm(std::move(m_swarm_observer));
+ 
+ 	// don't call these when the obfuscated_get_peers
+ 	// is done, we're passing them on to be called when
+--- a/src/kademlia/node.cpp
++++ b/src/kademlia/node.cpp
+@@ -69,6 +69,7 @@
+ 
+ #include "libtorrent/kademlia/refresh.hpp"
+ #include "libtorrent/kademlia/get_peers.hpp"
++#include "libtorrent/biglybtc_mainline_swarm.hpp"
+ #include "libtorrent/kademlia/get_item.hpp"
+ #include "libtorrent/kademlia/msg.hpp"
+ #include <libtorrent/kademlia/put_data.hpp>
+@@ -431,6 +432,37 @@
+ 	send_single_refresh(node, m_table.num_active_buckets());
+ }
+ 
++void node::biglybtc_observe_mainline_swarm(BiglybtcMainlineSwarmRequest const& request)
++{
++	auto observer = request.observer;
++	auto on_peers = [observer](std::vector<tcp::endpoint> const& peers)
++	{
++		observer->on_peers(peers);
++	};
++	// Preserve ordinary peer delivery and token handling. Some nodes return only
++	// Bloom filters for scrape=1, and others withhold the write token.
++	get_peers(request.hash, std::move(on_peers), [this, observer, port = request.port, hash = request.hash](
++		std::vector<std::pair<node_entry, std::string>> const& nodes)
++	{
++		if (port != 0) announce_fun(nodes, *this, port, hash, {});
++		observer->on_traversal_complete();
++	}, {});
++	dht::get_peers::data_callback ignore_peers;
++	auto on_complete = [observer](std::vector<std::pair<node_entry, std::string>> const&)
++	{
++		observer->on_traversal_complete();
++	};
++	std::shared_ptr<dht::get_peers> traversal;
++	if (m_settings.get_bool(settings_pack::dht_privacy_lookups))
++		traversal = std::make_shared<dht::obfuscated_get_peers>(*this, request.hash
++			, ignore_peers, std::move(on_complete), false);
++	else
++		traversal = std::make_shared<dht::get_peers>(*this, request.hash
++			, ignore_peers, std::move(on_complete), false);
++	traversal->observe_swarm(std::move(observer));
++	traversal->start();
++}
++
+ void node::get_peers(sha1_hash const& info_hash
+ 	, std::function<void(std::vector<tcp::endpoint> const&)> dcallback
+ 	, std::function<void(std::vector<std::pair<node_entry, std::string>> const&)> ncallback
+--- a/src/session_handle.cpp
++++ b/src/session_handle.cpp
+@@ -36,6 +36,7 @@
+ #include "libtorrent/session_handle.hpp"
+ #include "libtorrent/aux_/session_impl.hpp"
+ #include "libtorrent/biglybtc_mainline_peers.hpp"
++#include "libtorrent/biglybtc_mainline_swarm.hpp"
+ #include "libtorrent/aux_/session_call.hpp"
+ #include "libtorrent/aux_/throw.hpp"
+ #include "libtorrent/aux_/path.hpp"
+@@ -730,6 +731,15 @@
+ #endif
+ 	}
+ 
++	void session_handle::biglybtc_observe_mainline_swarm(BiglybtcMainlineSwarmRequest const& request)
++	{
++#ifndef TORRENT_DISABLE_DHT
++		async_call(&session_impl::biglybtc_observe_mainline_swarm, request);
++#else
++		TORRENT_UNUSED(request);
++#endif
++	}
++
+ 	void session_handle::dht_get_peers(sha1_hash const& info_hash)
+ 	{
+ #ifndef TORRENT_DISABLE_DHT
+--- a/src/session_impl.cpp
++++ b/src/session_impl.cpp
+@@ -86,6 +86,7 @@
+ #include "libtorrent/socket.hpp"
+ #include "libtorrent/aux_/session_impl.hpp"
+ #include "libtorrent/biglybtc_mainline_peers.hpp"
++#include "libtorrent/biglybtc_mainline_swarm.hpp"
+ #include "biglybtc_tag_gate.hpp"
+ #include "libtorrent/biglybtc_tag_gate.hpp"
+ #ifndef TORRENT_DISABLE_DHT
+@@ -6422,6 +6423,12 @@
+ 			m_dht->announce(request.hash, request.port, {}, std::move(observe));
+ 	}
+ 
++	void session_impl::biglybtc_observe_mainline_swarm(BiglybtcMainlineSwarmRequest const& request)
++	{
++		if (!m_dht || !request.observer || request.port < 0 || request.port > 65535) return;
++		m_dht->biglybtc_observe_mainline_swarm(request);
++	}
++
+ 	void session_impl::dht_get_peers(sha1_hash const& info_hash)
+ 	{
+ 		if (!m_dht) return;

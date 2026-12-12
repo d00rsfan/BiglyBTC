@@ -274,6 +274,10 @@ void closeMainline(bool retainBindSource = false) noexcept {
       if(!closed){mainlineStatus.failure=closed.error();}}
     catch(...){try{mainlineStatus.failure=storage::Error{storage::ErrorCode::Io,"Original Mainline service join could not be acknowledged"};}catch(...){}}
     mainline.reset(); // Joins before releasing the source/SAME-OFD token below.
+    for (const auto& [key, member] : managed) {
+      static_cast<void>(key);
+      member->mainlineAnnounce.reset();
+    }
   }
   if (retainBindSource) { return; }
   mainlineRebindAt.reset();
@@ -378,22 +382,97 @@ bool sameMainlineProfileLease() const noexcept {
       && storage::detail::sameStateIdentity(*managedProfile, *mainline)
       && mainline->device == profileDevice && mainline->inode == profileInode;
 }
+std::optional<ManagedMainlineScrapeObservation> currentMainlineScrapeObservation(const Managed& value) const {
+  if(!sameMainlineProfileLease()||!value.token||value.token->number!=value.status.admission
+      ||!value.status.admission||value.storage.identity().originalKey!=value.status.hash
+      ||!value.status.retained||!value.status.checked||value.status.failure
+      ||value.stop||value.removing||value.manualPaused||value.policyHeld||value.status.verificationHeld||value.status.recheck
+      ||value.seedIntent||value.allocationIntent||!value.handle.is_valid()
+      ||(value.trackerResponse&&!value.trackerResponse->sole())
+      ||(value.status.phase!=ManagedPhase::Downloading&&value.status.phase!=ManagedPhase::Seeding)){return {};}
+  const auto handle=managedByHandle.find(value.handle);
+  if(handle==managedByHandle.end()||handle->second!=&value){return {};}
+  return ManagedMainlineScrapeObservation{&value.storage,value.status.admission,value.status.complete};
+}
+std::expected<std::optional<RpcMainlineScrape>,storage::Error> rpcMainlineScrape(
+    const storage::ProfileLease& lease,const core::TorrentHash& hash,const Managed* live) const {
+  if(!mainline||mainlineStatus.state!=MainlineDiscoveryStatus::State::Running){
+    return std::nullopt;
+  }
+  const auto admission=live?live->status.admission:0;
+  const auto estimate=mainlineScrapes.retainedEstimate(hash,admission);
+  if(!estimate||estimate->completedWallMillis<=0){return std::nullopt;}
+  if(!network||!network->dht||!mainlineLease||!mainlineLease->sharesOwnership(lease)
+      ||!networkBinding||!networkBindingCurrent(*networkBinding)){return std::nullopt;}
+  if(mainlineBindCapture&&(!validateOriginalMainlineBindSource()||!mainlineBindCapture->validate())){
+    return std::nullopt;
+  }
+  const auto observation=live?currentMainlineScrapeObservation(*live):std::nullopt;
+  if(live&&!observation){return std::nullopt;}
+  if(!live&&!libraryUdpUnadmitted(hash)){return std::nullopt;}
+  // Reauthenticate the saved input without running the scheduler or opening a tracker socket.
+  const auto current=readCurrentMainlineScrapeTargets(lease,
+      observation?std::span(&*observation,1):std::span<const ManagedMainlineScrapeObservation>{},
+      true,nullptr,SavedTrackerPurpose::MainlineBackup,&hash);
+  if(!current){return std::unexpected(current.error());}
+  if(current->size()!=1){return std::nullopt;}
+  const auto& target=current->front();
+  if(target.admission!=admission){return std::nullopt;}
+  const auto matches=[&](const SavedMainlineScrapeTarget& member){
+    if(member.admission||member.trackerResponseKey.empty()){return member.scope==estimate->scope;}
+    const auto& effective=networkBinding->effective;
+    std::optional<std::string> scope;
+    if(member.configuredTracker.starts_with("udp://")){
+      if(!network->udpTrackers){return false;}
+      const auto route=detail::libraryUdpRoute(effective,member.configuredTracker,false);
+      if(!route){return false;}
+      const auto config=detail::libraryUdpConfiguration(lease,&effective);
+      if(config){scope=configuredTrackerScope(member.scope,detail::libraryUdpRouteScope(*route,*config));}
+    }else{
+      if(!network->httpTrackers){return false;}
+      const auto route=detail::libraryHttpRoute(effective,member.configuredTracker);
+      if(!route){return false;}
+      const auto config=detail::libraryHttpConfiguration(lease,route->scrape.scheme()=="https",nullptr,&effective);
+      if(config){scope=configuredTrackerScope(member.scope,detail::libraryHttpRouteScope(*route,config->scope));}
+    }
+    return scope&&*scope==estimate->scope;
+  };
+  const bool matchingScope=target.configuredTrackers.empty()?matches(target):std::ranges::any_of(target.configuredTrackers,[&](const auto& member){
+    const auto selected=selectConfiguredMainlineTracker(target,member.responseKey);
+    return selected&&matches(*selected);
+  });
+  if(!matchingScope){return std::nullopt;}
+  return RpcMainlineScrape{estimate->counts.seeds,estimate->counts.peers,
+      estimate->completedWallMillis/1000,live&&target.pluginPeerSource, -1, 0, estimate->completedWallMillis};
+}
+
+void applyRpcMainlineAnnounce(const storage::ProfileLease& lease, const Managed& value,
+    std::optional<RpcMainlineScrape>& result) const {
+  if (!value.mainlineAnnounce || !network || !network->dht || !mainline || !mainlineLease ||
+      !mainlineLease->sharesOwnership(lease) || !networkBinding || !networkBindingCurrent(*networkBinding) ||
+      mainlineStatus.state != MainlineDiscoveryStatus::State::Running || !discoverable(value) ||
+      !value.storage.originalPluginPeerSourceEnabled(network->pluginPeers)) { return; }
+  if (mainlineBindCapture && (!validateOriginalMainlineBindSource() || !mainlineBindCapture->validate())) { return; }
+  const auto& announce = *value.mainlineAnnounce;
+  const auto now = Clock::now();
+  const auto wallNow = std::chrono::system_clock::now().time_since_epoch();
+  const auto next = value.mainlineNext > now ?
+      std::chrono::duration_cast<std::chrono::seconds>(wallNow + (value.mainlineNext - now)).count() : 0;
+  const auto peers = static_cast<int>(announce.peers.size());
+  if (result && result->completedMillis >= announce.swarmCompletedMillis) {
+    result->peers = peers;
+    return;
+  }
+  result = RpcMainlineScrape{announce.swarm ? announce.swarm->seeds : -1, announce.swarm ? announce.swarm->peers : -1,
+      announce.completedMillis / 1000, true, peers, next, announce.swarmCompletedMillis};
+}
 std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> savedScrapeTargets(const core::TorrentHash* onlyHash=nullptr){
   if(!mainlineLease||!network||!networkBinding||network->mode!=NetworkMode::Normal||!network->dht
       ||network->proxy.kind!=NetworkProxyKind::None){return std::vector<SavedMainlineScrapeTarget>{};}
   std::vector<ManagedMainlineScrapeObservation> admitted;
   for(const auto& [key,entry]:managed){
-    (void)key;const auto& value=*entry;
-    if(!sameMainlineProfileLease()||!value.token||value.token->number!=value.status.admission
-        ||!value.status.admission||value.storage.identity().originalKey!=value.status.hash
-        ||!value.status.retained||!value.status.checked||value.status.failure
-        ||value.stop||value.removing||value.manualPaused||value.policyHeld||value.status.verificationHeld||value.status.recheck
-        ||value.seedIntent||value.allocationIntent||!value.handle.is_valid()
-        ||(value.trackerResponse&&!value.trackerResponse->sole())
-        ||(value.status.phase!=ManagedPhase::Downloading&&value.status.phase!=ManagedPhase::Seeding)){continue;}
-    const auto handle=managedByHandle.find(value.handle);
-    if(handle==managedByHandle.end()||handle->second!=&value){continue;}
-    admitted.push_back({&value.storage,value.status.admission,value.status.complete});
+    (void)key;
+    if(const auto observed=currentMainlineScrapeObservation(*entry)){admitted.push_back(*observed);}
   }
   std::vector<std::string> inventoryHashes;
   auto targets=readCurrentMainlineScrapeTargets(*mainlineLease,admitted,true,&inventoryHashes,SavedTrackerPurpose::MainlineBackup,onlyHash,onlyHash?nullptr:&savedTrackerMetadata);if(!targets){return targets;}
@@ -473,7 +552,9 @@ void advanceMainlineScrapes(Clock::time_point now) noexcept {
     const auto active=mainlineScrapes.activeTarget();
     auto fresh=savedScrapeTargets(active?&active->hash:nullptr);std::optional<SavedMainlineScrapeTarget> target;
     if(fresh&&active){const auto row=std::ranges::find(*fresh,active->hash,&SavedMainlineScrapeTarget::hash);if(row!=fresh->end()){target=*row;}}
-    mainlineScrapes.completed(result.round,result,target,millis,scrapeRandom());
+    const auto wall=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    mainlineScrapes.completed(result.round,result,target,millis,scrapeRandom(),wall);
     if(target&&!target->trackerResponseKey.empty()){
       const auto owner=trackerResponses.find(target->trackerResponseKey);
       const auto estimates=mainlineScrapes.estimates();const auto accepted=std::ranges::find(estimates,result.round,&MainlineScrapeEstimate::round);
@@ -584,7 +665,8 @@ void advanceRegularTrackers(Clock::time_point now)noexcept {
       const auto content=response->second->response();
       if(content.type!=core::QueueOriginalScrapeType::Unknown&&content.content){
         if (target.publishedStopped) {
-          stoppedPublishViews.push_back({{target.hash,content,observed->second},target.trackerResponseKey});
+          stoppedPublishViews.push_back({{target.hash,content,observed->second},target.trackerResponseKey,
+              response->second->settledScrapeStatistics()});
           continue;
         }
         const auto stamp=libraryHttpObservedNanos.find(target.trackerResponseKey);
@@ -776,20 +858,28 @@ void advanceMainline() noexcept {
     }
     for (auto& [key,entry]:managed) {
       static_cast<void>(key); auto& value=*entry;
-      if (!discoverable(value)) { continue; }
+      if (!discoverable(value)) {
+        if (value.mainlineAnnounce) {
+          value.mainlineAnnounce.reset();
+          value.mainlineNext = {};
+        }
+        continue;
+      }
       const auto hash=discoveryHash(value.storage.identity().originalKey);
       if (!retain(hash)) { continue; }
       if (now>=value.mainlineNext) {
-        if (mainline->lookup(hash)) { ++mainlineStatus.lookups; }
+        if (mainline->lookup(hash, value.status.admission, true)) { ++mainlineStatus.lookups; }
         const bool announce=value.storage.mainlinePolicy().announce
             && (!network->mainlineBackupOnly || !value.mainlineTrackerHealthy);
         const auto port=session->listen_port();
-        if (announce && network->incomingTcp && port>0 && mainline->announce(hash,port)) { ++mainlineStatus.announces; }
+        if (announce && network->incomingTcp && port>0 && mainline->announce(hash, port, value.status.admission)) { ++mainlineStatus.announces; }
         value.mainlineNext=now+15min;
       }else if(peerAdvanced){
         // Only a real newly confirmed PORT bootstrap re-arms this lookup.
         // It never adds an announce or a nominal/per-poll retry.
-        if(mainline->lookup(hash)){++mainlineStatus.lookups;}
+        if (const auto queued = mainline->lookupAfterPeerBootstrap(hash, value.status.admission); queued && *queued) {
+          ++mainlineStatus.lookups;
+        }
       }
     }
     for (auto& [key,entry]:magnets) {
@@ -799,10 +889,10 @@ void advanceMainline() noexcept {
       if (!retain(hash)) { continue; }
       if (now>=value.mainlineNext) {
         for (const auto& node:value.intent.dhtNodes) { static_cast<void>(mainline->addNode(node)); }
-        if (mainline->lookup(hash)) { ++mainlineStatus.lookups; }
+        if (mainline->lookup(hash, value.status.admission)) { ++mainlineStatus.lookups; }
         value.mainlineNext=now+15min; // Metadata discovery NEVER announces.
       }else if(peerAdvanced){
-        if(mainline->lookup(hash)){++mainlineStatus.lookups;}
+        if(mainline->lookup(hash, value.status.admission)){++mainlineStatus.lookups;}
       }
     }
     for (const auto& hash:mainlineActive) {
@@ -821,12 +911,34 @@ void advanceMainline() noexcept {
     for (const auto& reply:*replies) {
       for (auto& [key,entry]:managed) {
         static_cast<void>(key); auto& value=*entry;
-        if (!discoverable(value) || discoveryHash(value.storage.identity().originalKey)!=reply.hash) { continue; }
+        if (!discoverable(value) || discoveryHash(value.storage.identity().originalKey)!=reply.hash ||
+            (reply.request && reply.admission != value.status.admission)) { continue; }
+        if (reply.request && (!reply.peers.empty() || reply.swarm)) {
+          if (!value.mainlineAnnounce || value.mainlineAnnounce->request != reply.request) {
+            const auto& prior = value.mainlineAnnounce;
+            value.mainlineAnnounce = Managed::MainlineAnnounce{reply.request, {}, 0,
+                prior ? prior->swarm : std::nullopt, prior ? prior->swarmCompletedMillis : 0};
+          }
+          auto& observation = *value.mainlineAnnounce;
+          observation.completedMillis = std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch()).count();
+          if (reply.swarm) {
+            observation.swarm = reply.swarm;
+            observation.swarmCompletedMillis = observation.completedMillis;
+          }
+          for (const auto& peer : reply.peers) {
+            if (observation.peers.size() == MainlineDhtService::MaximumPeers) { break; }
+            if (std::ranges::find(observation.peers, peer) == observation.peers.end()) {
+              observation.peers.push_back(peer);
+            }
+          }
+        }
         for (const auto& peer:reply.peers) { if(peer.address().is_v6()&&!network->ipv6){continue;} value.handle.connect_peer(peer,lt::peer_info::dht); ++mainlineStatus.deliveredPeers; }
       }
       for (auto& [key,entry]:magnets) {
         static_cast<void>(key); auto& value=*entry;
-        if (!discoverable(value) || discoveryHash(value.intent.hash)!=reply.hash) { continue; }
+        if (!discoverable(value) || discoveryHash(value.intent.hash)!=reply.hash ||
+            (reply.request && reply.admission != value.status.admission)) { continue; }
         for (const auto& peer:reply.peers) { if(peer.address().is_v6()&&!network->ipv6){continue;} value.handle.connect_peer(peer,lt::peer_info::dht); ++mainlineStatus.deliveredPeers; }
       }
     }

@@ -48,7 +48,18 @@ struct AzureusTorrentSources::Impl {
  std::shared_ptr<const storage::ConfigFile> config;std::optional<storage::LibrarySourceSnapshot> library;
  std::map<std::string,const storage::LibraryItem*> rows;std::set<std::string> duplicates,paused;
  std::map<std::string,const Node*> cache;
- struct Metadata {std::string stamp;bool ready=false,allowed=false,decentralised=false,requested=false,acceptsPeers=false;storage::OriginalFullInfoHashes full;};std::map<std::string,Metadata> metadata;
+ struct Metadata {
+   std::string stamp;
+   bool ready=false,allowed=false,decentralised=false,requested=false,acceptsPeers=false,passive=false;
+   storage::OriginalFullInfoHashes full;
+ };
+ std::map<std::string,Metadata> metadata;
+ std::map<std::string,AzureusSavedScrape> savedScrapeCandidates;
+ std::string savedScrapeCursor;
+ std::expected<const Metadata*,Error> inspect(const core::TorrentHash&,bool defaultDht);
+ bool queuedOrPaused(const std::string& key,const storage::LibraryItem& row)const {
+   return row.saved.startup==core::StartupState::Queued || paused.contains(key);
+ }
  std::expected<void,Error> refresh(){
    const auto root=lease->directoryHandle();const auto configStamp=stamp(root,"biglybt.config"),inventoryStamp=stamp(root,"downloads.config");
    if(configStamp.empty()||inventoryStamp.empty()){return error("Current primary DHT tracker settings/inventory required");}
@@ -61,6 +72,7 @@ struct AzureusTorrentSources::Impl {
    if(!cfg||!source||cfg->recoverySource()!=storage::RecoverySource::Primary||!unique(cfg->document().root())||source->view.cacheWarning){return error("Cannot authenticate current DHT tracker source");}
    if(stamp(root,"biglybt.config")!=configStamp||stamp(root,"downloads.config")!=inventoryStamp){return error("DHT tracker source changed while reading");}
    config=std::make_shared<storage::ConfigFile>(std::move(*cfg));library=std::move(*source);rows.clear();duplicates.clear();paused.clear();cache.clear();metadata.clear();
+   savedScrapeCandidates.clear();savedScrapeCursor.clear();
    for(const auto& row:library->view.items){if(row.saved.hash){const auto key=row.saved.hash->hex();if(!rows.emplace(key,&row).second){duplicates.insert(key);}}}
    for(const auto& row:library->view.pauses){paused.insert(row.hash.hex());}
    if(library->cacheDocument){const auto* list=library->cacheDocument->document().find("state");if(list&&list->type==Node::Type::List){for(const auto& item:list->children){const auto* key=item.find("hash");if(key&&key->type==Node::Type::Bytes){const auto hash=core::TorrentHash::parse(key->bytes);if(hash){cache.insert_or_assign(hash->hex(),&item);}}}}}
@@ -77,41 +89,99 @@ std::expected<bool,Error> AzureusTorrentSources::check(const AzureusTorrentTarge
 std::expected<bool,Error> AzureusTorrentSources::checkPeerDelivery(const AzureusTorrentTarget& target) {
  return checkCurrent(target, false, true);
 }
-std::expected<bool,Error> AzureusTorrentSources::checkCurrent(
-    const AzureusTorrentTarget& target, bool withdrawing, bool deliveringPeers) {
- if(!target.live||(!withdrawing&&!target.live->load())||!target.admission||!target.tcpPort||!target.udpPort){return false;}
- auto access=impl_->lease->sourceAccess();if(!access){return std::unexpected(access.error());}auto fresh=impl_->refresh();if(!fresh){return std::unexpected(fresh.error());}
- const auto& config=impl_->config->document();const auto enabled=boolean(config.find("Plugin.DHT.dht.enabled"),true),defaultDht=boolean(config.find("Peer Source Selection Default.DHT"),true);
- if(!enabled||!*enabled||!defaultDht){return false;}
- const auto key=target.hash.hex();const auto row=impl_->rows.find(key);if(row==impl_->rows.end()||impl_->duplicates.contains(key)||(!withdrawing&&impl_->paused.contains(key))||!row->second->saved.persistent||(!withdrawing&&row->second->saved.startup==core::StartupState::Stopped)){return false;}
- const auto encryption=boolean(config.find("network.transport.encrypted.require"),false);if(!encryption||*encryption!=target.crypto){return false;}
- const auto* port=config.find("TCP.Listen.Port");if(port&&(port->type!=Node::Type::Integer||port->integer!=target.tcpPort)){return false;}
- const auto active = storage::detail::openStateDirectory(impl_->lease->directoryHandle(), "active");
- if (!active) { return false; }
+std::expected<const AzureusTorrentSources::Impl::Metadata*,Error> AzureusTorrentSources::Impl::inspect(
+    const core::TorrentHash& hash,bool defaultDht) {
+ const auto key=hash.hex();
+ const auto active = storage::detail::openStateDirectory(lease->directoryHandle(), "active");
+ if (!active) { return nullptr; }
  const auto fileStamp = stamp(active->get(), key + ".dat");
- if (fileStamp.empty()) { return false; }
- auto& memo=impl_->metadata[key];if(memo.stamp!=fileStamp||!memo.ready){
-   auto store=storage::TorrentStateStore::open(*impl_->lease);if(!store){return std::unexpected(store.error());}auto state=store->load(*impl_->lease,target.hash);if(!state||state->recoveredBackup()){return false;}
-   auto document=state->document();const auto cached=impl_->cache.find(key);
-   if(cached!=impl_->cache.end()){for(auto [from,to]:{std::pair{"attributes","attributes"},{"azp","azureus_properties"},{"azpp","azureus_private_properties"}}){if(const auto* field=cached->second->find(from)){auto encoded=core::encodeValue(*field,storage::compatibleConfigLimits());if(field->type!=Node::Type::Dictionary||!encoded||!document.replaceValue(to,std::move(*encoded))){return false;}}}}
-   const auto* subject=document.find("info");if(!unique(document.root())||!subject||!unique(*subject)){return false;}
-   libtorrent::error_code ec;const auto raw=document.serialize();libtorrent::torrent_info info(libtorrent::span<const char>(raw.data(),raw.size()),ec,libtorrent::from_span);if(ec){return false;}
+ if (fileStamp.empty()) { return nullptr; }
+ auto& memo=metadata[key];if(memo.stamp!=fileStamp||!memo.ready){
+   auto store=storage::TorrentStateStore::open(*lease);if(!store){return std::unexpected(store.error());}auto state=store->load(*lease,hash);if(!state||state->recoveredBackup()){return nullptr;}
+   auto document=state->document();const auto cached=cache.find(key);
+   if(cached!=cache.end()){for(auto [from,to]:{std::pair{"attributes","attributes"},{"azp","azureus_properties"},{"azpp","azureus_private_properties"}}){if(const auto* field=cached->second->find(from)){auto encoded=core::encodeValue(*field,storage::compatibleConfigLimits());if(field->type!=Node::Type::Dictionary||!encoded||!document.replaceValue(to,std::move(*encoded))){return nullptr;}}}}
+   const auto* subject=document.find("info");if(!unique(document.root())||!subject||!unique(*subject)){return nullptr;}
+   libtorrent::error_code ec;const auto raw=document.serialize();libtorrent::torrent_info info(libtorrent::span<const char>(raw.data(),raw.size()),ec,libtorrent::from_span);if(ec){return nullptr;}
    const auto identity=storage::originalTorrentIdentityFromLibtorrent(document,info);
-   if(!identity||!storage::validateOriginalTorrentKey(*identity,target.hash,true)||identity->full!=target.full||info.priv()){return false;}
+   if(!identity||!storage::validateOriginalTorrentKey(*identity,hash,true)||info.priv()){return nullptr;}
    const auto* attributes=document.find("attributes"),*properties=document.find("azureus_properties");
-   if((attributes&&!unique(*attributes))||(properties&&!unique(*properties))){return false;}
-   const auto publicNetwork=listHas(attributes?attributes->find("networks"):nullptr,"Public",true),dht=listHas(attributes?attributes->find("peersources"):nullptr,"DHT",*defaultDht),denied=listHas(attributes?attributes->find("peersourcesdenied"):nullptr,"DHT",false);
+   if((attributes&&!unique(*attributes))||(properties&&!unique(*properties))){return nullptr;}
+   const auto* networks=attributes?attributes->find("networks"):nullptr;
+   const auto publicNetwork=listHas(networks,"Public",true),dht=listHas(attributes?attributes->find("peersources"):nullptr,"DHT",defaultDht),denied=listHas(attributes?attributes->find("peersourcesdenied"):nullptr,"DHT",false);
    const auto* announce=document.find("announce");const bool decentralised=announce&&announce->type==Node::Type::Bytes&&announce->bytes.starts_with("dht:");
    const auto backup=boolean(properties?properties->find("dht_backup_enable"):nullptr,true),requested=boolean(properties?properties->find("dht_backup_requested"):nullptr,false);
    memo.allowed=publicNetwork&&*publicNetwork&&dht&&denied&&backup&&requested
        &&(decentralised||(*backup&&*dht&&!*denied));
    memo.acceptsPeers = acceptsAnnouncedPeers(attributes);
-   memo.decentralised=decentralised;memo.requested=requested&&*requested;memo.full=identity->full;memo.ready=true;memo.stamp=fileStamp;++impl_->parses;
+   const auto& settings=config->document();
+   const auto i2p=listHas(networks,"I2P",boolean(settings.find("Network Selection Default.I2P"),false).value_or(true));
+   const auto tor=listHas(networks,"Tor",boolean(settings.find("Network Selection Default.Tor"),false).value_or(true));
+   const auto publicDefault=boolean(settings.find("Network Selection Default.Public"),true);
+   memo.passive=hash.bytes().size()==20&&decentralised&&publicNetwork&&*publicNetwork&&
+       (networks||publicDefault.value_or(false))&&i2p&&!*i2p&&tor&&!*tor&&dht&&*dht&&denied&&!*denied;
+   memo.decentralised=decentralised;memo.requested=requested&&*requested;memo.full=identity->full;memo.ready=true;memo.stamp=fileStamp;++parses;
  }
+ return &memo;
+}
+std::expected<bool,Error> AzureusTorrentSources::checkCurrent(
+    const AzureusTorrentTarget& target, bool withdrawing, bool deliveringPeers) {
+ if(!target.live||(!withdrawing&&!target.live->load())||!target.admission){return false;}
+ if(target.scrapeOnly&&(withdrawing||deliveringPeers||target.subscriptionSeed||
+     target.tcpPort||target.udpPort||target.seeding)){return false;}
+ if(!target.scrapeOnly&&(!target.tcpPort||!target.udpPort)){return false;}
+ auto access=impl_->lease->sourceAccess();if(!access){return std::unexpected(access.error());}auto fresh=impl_->refresh();if(!fresh){return std::unexpected(fresh.error());}
+ const auto& config=impl_->config->document();const auto enabled=boolean(config.find("Plugin.DHT.dht.enabled"),true),defaultDht=boolean(config.find("Peer Source Selection Default.DHT"),true);
+ if(!enabled||!*enabled||!defaultDht){return false;}
+ const auto key=target.hash.hex();const auto row=impl_->rows.find(key);
+ if(row==impl_->rows.end()||impl_->duplicates.contains(key)||!row->second->saved.persistent){return false;}
+ if(target.scrapeOnly){
+   if(!impl_->queuedOrPaused(key,*row->second)){return false;}
+   const auto metadata=impl_->inspect(target.hash,*defaultDht);
+   if(!metadata){return std::unexpected(metadata.error());}
+   return *metadata&&(*metadata)->passive&&(*metadata)->full==target.full;
+ }
+ if(!withdrawing&&(impl_->paused.contains(key)||row->second->saved.startup==core::StartupState::Stopped)){return false;}
+ const auto encryption=boolean(config.find("network.transport.encrypted.require"),false);if(!encryption||*encryption!=target.crypto){return false;}
+ const auto* port=config.find("TCP.Listen.Port");if(port&&(port->type!=Node::Type::Integer||port->integer!=target.tcpPort)){return false;}
+ const auto metadata=impl_->inspect(target.hash,*defaultDht);
+ if(!metadata){return std::unexpected(metadata.error());}
+ if(!*metadata){return false;}
+ const auto& memo=**metadata;
  if (memo.full != target.full || !memo.allowed || (deliveringPeers && !memo.acceptsPeers)) { return false; }
  if(withdrawing||memo.decentralised||memo.requested){return true;}
  const auto offline=boolean(config.find("Plugin.DHT Tracker.dhttracker.tracknormalwhenoffline"),true),limited=boolean(config.find("Plugin.DHT Tracker.dhttracker.tracklimitedwhenonline"),true);
  if(!offline||!limited){return false;}if(!*offline||!target.trackerHealthy){return true;}
  return *limited&&target.swarmSize&&(*target.swarmSize<=16||target.selection%*target.swarmSize<16);
+}
+
+std::expected<std::vector<AzureusSavedScrape>,Error> AzureusTorrentSources::savedScrapes() {
+ const auto access=impl_->lease->sourceAccess();if(!access){return std::unexpected(access.error());}
+ const auto fresh=impl_->refresh();if(!fresh){return std::unexpected(fresh.error());}
+ const auto& settings=impl_->config->document();
+ const auto enabled=boolean(settings.find("Plugin.DHT.dht.enabled"),true);
+ const auto defaultDht=boolean(settings.find("Peer Source Selection Default.DHT"),true);
+ if(!enabled.value_or(false)||!defaultDht){return std::vector<AzureusSavedScrape>{};}
+ auto at=impl_->rows.upper_bound(impl_->savedScrapeCursor);
+ if(at==impl_->rows.end()){at=impl_->rows.begin();}
+ for(std::size_t examined=0;at!=impl_->rows.end()&&examined<64;++examined,++at){
+   const auto& [key,row]=*at;
+   impl_->savedScrapeCursor=key;
+   if(!row->saved.hash||!row->saved.persistent||impl_->duplicates.contains(key)||!impl_->queuedOrPaused(key,*row)){
+     impl_->savedScrapeCandidates.erase(key);
+     continue;
+   }
+   const auto metadata=impl_->inspect(*row->saved.hash,*defaultDht);
+   if(!metadata){return std::unexpected(metadata.error());}
+   if(*metadata&&(*metadata)->passive){
+     if(impl_->savedScrapeCandidates.size()<MaximumAzureusTorrentTargets||impl_->savedScrapeCandidates.contains(key)){
+       impl_->savedScrapeCandidates.insert_or_assign(key,AzureusSavedScrape{*row->saved.hash,(*metadata)->full});
+     }
+   }else{impl_->savedScrapeCandidates.erase(key);}
+ }
+ if(at==impl_->rows.end()){impl_->savedScrapeCursor.clear();}
+ std::vector<AzureusSavedScrape> result;
+ result.reserve(impl_->savedScrapeCandidates.size());
+ for(const auto& [key,row]:impl_->savedScrapeCandidates){static_cast<void>(key);result.push_back(row);}
+ return result;
 }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "managed_download.hpp"
+#include "rpc_tracker_observation.hpp"
 #include <libtorrent/socket.hpp>
 #include <map>
 #include <algorithm>
@@ -32,6 +33,8 @@ public:
       if (outcome == Outcome::Reply || outcome == Outcome::Error) {
         entry.rpcTerminal = rpcStamp;
         entry.rpcTerminalDispatch = std::exchange(entry.rpcDispatch, -1);
+        if (outcome == Outcome::Reply && rpcError) { entry.rpcPeers = peers; }
+        entry.rpcSucceeded = outcome == Outcome::Reply;
         entry.rpcError = std::move(rpcError);
       }
     }
@@ -64,6 +67,7 @@ private:
     for (auto& [key, entry] : entries_) {
       (void)key;
       entry.rpcDispatch = entry.rpcTerminalDispatch = entry.rpcTerminal = -1;
+      entry.rpcPeers = -1;
       entry.rpcError.reset();
     }
   }
@@ -86,16 +90,34 @@ public:
     }
     return result.value_or(RpcTrackerError{});
   }
-  std::optional<std::map<std::string, std::int64_t, std::less<>>> rpcTrackerTerminals() const {
-    std::map<std::string, std::int64_t, std::less<>> result;
+  std::optional<RpcTrackerAnnounces> rpcTrackerTerminals() const {
+    RpcTrackerAnnounces result;
     if (rpcUrls_.empty()) { return result; }
     if (rpcGap_ || overflow_) { return {}; }
-    for (const auto& url : rpcUrls_) { result.emplace(url, 0); }
+    for (const auto& url : rpcUrls_) { result.try_emplace(url); }
     for (const auto& [key, entry] : entries_) {
       if (entry.rpcTerminal < 0) { continue; }
-      if (entry.rpcTerminalDispatch < 0) { return {}; }
-      auto& latest = result[std::get<0>(key)];
-      latest = std::max(latest, entry.rpcTerminal);
+      if (entry.rpcTerminalDispatch < 0 || entry.rpcTerminalDispatch > entry.rpcTerminal) { return {}; }
+      auto& latest = result.at(std::get<0>(key));
+      if (entry.rpcTerminal < latest.completedNanos) {
+        continue;
+      }
+      if (entry.rpcTerminal == latest.completedNanos) {
+        // Equal clock values from different routes do not establish which
+        // route supplied the latest terminal. Its ordering time is still known.
+        latest = RpcTrackerAnnounce{.completedNanos = latest.completedNanos};
+        continue;
+      }
+      latest = RpcTrackerAnnounce{.completedNanos = entry.rpcTerminal};
+      if (entry.rpcError) {
+        latest.peers = entry.rpcPeers;
+        latest.succeeded = entry.rpcSucceeded;
+        latest.result = entry.rpcError->message;
+        const auto& endpoint = std::get<1>(key);
+        latest.localAddress = endpoint.address().to_string();
+        latest.localPort = endpoint.port();
+        latest.protocol = std::get<2>(key);
+      }
     }
     return result;
   }
@@ -126,6 +148,8 @@ private:
   struct Entry {
     Outcome outcome=Outcome::Announcing; std::string detail; unsigned long long sequence=0; int peers=-1;
     std::int64_t rpcDispatch=-1, rpcTerminalDispatch=-1, rpcTerminal=-1;
+    int rpcPeers = -1;
+    bool rpcSucceeded = false;
     std::optional<RpcTrackerError> rpcError{};
   };
   std::map<Key,Entry> entries_;unsigned long long sequence_=0;bool overflow_=false;

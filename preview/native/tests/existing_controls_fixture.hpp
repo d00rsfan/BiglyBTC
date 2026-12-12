@@ -19,6 +19,17 @@ inline void require(bool value,const char* text){if(!value){throw std::runtime_e
 inline std::string b(std::string_view value){return std::to_string(value.size())+":"+std::string(value);}
 inline void write(const QString& path,const QByteArray& bytes){require(QDir().mkpath(QFileInfo(path).absolutePath()),"Cannot create owned fixture directory");QFile f(path);require(f.open(QIODevice::WriteOnly|QIODevice::Truncate)&&f.write(bytes)==bytes.size()&&f.flush(),"Cannot write actual fixture file");}
 inline QByteArray read(const QString& path){QFile f(path);require(f.open(QIODevice::ReadOnly),"Cannot read actual fixture file");return f.readAll();}
+inline quint16 reservePeerPort() {
+ QTcpServer tcp;
+ QUdpSocket udp;
+ for (int attempt = 0; attempt < 32; ++attempt) {
+  require(tcp.listen(QHostAddress::LocalHost, 0), "Cannot reserve fixture TCP port");
+  const auto port = tcp.serverPort();
+  if (udp.bind(QHostAddress::LocalHost, port, QUdpSocket::DontShareAddress)) { return port; }
+  tcp.close();
+ }
+ throw std::runtime_error("Cannot select a private fixture port available on both TCP and UDP");
+}
 struct Profile {
  QTemporaryDir root{QStringLiteral("/tmp/biglybtc-existing-controls-XXXXXX")};QString path,payload,state;QByteArray original;core::TorrentHash hash;bool paused=false;
  Profile(bool corrupt,bool missing,bool pause):paused(pause){
@@ -27,7 +38,7 @@ struct Profile {
   auto metadata=core::Document::parse("de");require(bool(metadata)&&bool(metadata->replaceValue("attributes","d8:networksl6:Publice10:storetypesl1:Le14:unknown.future3:rawe"))&&bool(metadata->replaceValue("info",rawInfo))&&bool(metadata->replaceValue("unknown.future","3:raw")),"Cannot construct real ordinary state");write(state,QByteArray::fromStdString(metadata->serialize()));
   auto row=core::Document::parse("de");require(bool(row),"Cannot construct ordinary existing row");for(const auto& [key,value]:std::vector<std::pair<std::string,std::string>>{{"torrent_hash",b(digest.toStdString())},{"torrent",b(state.toStdString())},{"save_dir",b((root.path()+"/data").toStdString())},{"save_file","10:sample.bin"},{"persistent","i1e"},{"state","i70e"},{"position","i1e"},{"forceStart","i0e"},{"file_priorities","li1ee"},{"unknown.future","l3:rawi7ee"}}){require(bool(row->replaceValue(key,value)),"Cannot populate ordinary existing row");}
   auto inventory=core::Document::parse("de");require(bool(inventory)&&bool(inventory->replaceValue("downloads","l"+row->serialize()+"e"))&&bool(inventory->replaceValue("unknown.future","3:raw")),"Cannot populate existing inventory");if(paused){require(bool(inventory->replaceValue("pause_data","ld4:hash"+b(digest.toStdString())+"5:forcei1e5:owneri1eee")),"Cannot preserve genuine paused force intent");}write(path+"/downloads.config",QByteArray::fromStdString(inventory->serialize()));write(path+"/tables.config","de");write(path+"/biglybt.config","de");
-  auto lease=storage::ProfileLease::acquire(path.toStdString());require(bool(lease),"Cannot hold fixture profile");auto settings=storage::ConfigFile::load(*lease,"biglybt.config");require(bool(settings),"Cannot load actual fixture settings");QTcpServer tcp;require(tcp.listen(QHostAddress::LocalHost,0),"Cannot select private fixture port");const auto port=tcp.serverPort();for(const auto* key:{"TCP.Listen.Port","UDP.Listen.Port","UDP.NonData.Listen.Port"}){require(bool(settings->document().replaceValue(key,"i"+std::to_string(port)+"e")),"Cannot set private fixture port");}for(const auto* key:{"Download History Enabled","TCP.Listen.Port.Enable","peercontrol.udp.public.enable","Plugin.DHT.dht.enabled","Plugin.mldht.enable","PluginInfo.mldht.enabled","Peer Source Selection Default.DHT","Peer Source Selection Default.PeerExchange","Peer Source Selection Default.Tracker","Plugin.UPnP.upnp.enable","Plugin.UPnP.natpmp.enable","IPV6 Enable Support"}){require(bool(settings->document().replaceValue(key,"i0e")),"Cannot isolate normal existing fixture");}require(bool(settings->document().replaceValue("Bind IP","9:127.0.0.1"))&&bool(settings->document().replaceValue("Enforce Bind IP","i1e"))&&bool(settings->save(*lease)),"Cannot save private existing settings");
+  auto lease=storage::ProfileLease::acquire(path.toStdString());require(bool(lease),"Cannot hold fixture profile");auto settings=storage::ConfigFile::load(*lease,"biglybt.config");require(bool(settings),"Cannot load actual fixture settings");const auto port=reservePeerPort();for(const auto* key:{"TCP.Listen.Port","UDP.Listen.Port","UDP.NonData.Listen.Port"}){require(bool(settings->document().replaceValue(key,"i"+std::to_string(port)+"e")),"Cannot set private fixture port");}for(const auto* key:{"Download History Enabled","TCP.Listen.Port.Enable","peercontrol.udp.public.enable","Plugin.DHT.dht.enabled","Plugin.mldht.enable","PluginInfo.mldht.enabled","Peer Source Selection Default.DHT","Peer Source Selection Default.PeerExchange","Peer Source Selection Default.Tracker","Plugin.UPnP.upnp.enable","Plugin.UPnP.natpmp.enable","IPV6 Enable Support"}){require(bool(settings->document().replaceValue(key,"i0e")),"Cannot isolate normal existing fixture");}require(bool(settings->document().replaceValue("Bind IP","9:127.0.0.1"))&&bool(settings->document().replaceValue("Enforce Bind IP","i1e"))&&bool(settings->save(*lease)),"Cannot save private existing settings");
  }
 };
 }
