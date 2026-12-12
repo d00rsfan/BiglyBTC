@@ -96,6 +96,7 @@ struct LibraryTrackerResponse {
   std::int64_t observedWallMillis=0;
   std::uint64_t admission=0; // Zero is saved-only; nonzero requires this exact live owner.
   bool completePrivateSeedResume=false;
+  std::optional<std::pair<std::string, RpcTrackerScrape>> stoppedTrackerScrape{};
 };
 // Actual retained per-URL tracker observation for one live managed admission.
 // It is not a best-active selection, regular scrape/queue permission or rank.

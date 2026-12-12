@@ -6,6 +6,7 @@
 #include "persistent_session.hpp"
 #include "magnet_intake.hpp"
 #include "managed_storage.hpp"
+#include "managed_file_details.hpp"
 #include "managed_tracker_responses.hpp"
 #include "original_torrent_identity_lt.hpp"
 #include "mainline_checkpoint.hpp"
@@ -217,6 +218,142 @@ class MainlineDhtTests final : public QObject {
   Q_OBJECT
 private slots:
 
+  void latePeerReplyCannotEnterReplacementAdmission_data() {
+    QTest::addColumn<bool>("observeSwarm");
+    QTest::newRow("peers") << false;
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+    QTest::newRow("peers-and-estimates") << true;
+#endif
+  }
+
+  void latePeerReplyCannotEnterReplacementAdmission() {
+#ifndef BIGLYBTC_MAINLINE_PEERS_SDK
+    QSKIP("The selected SDK does not correlate Mainline peer replies");
+#else
+    QFETCH(bool, observeSwarm);
+    QTcpServer previousPeer, currentPeer;
+    QVERIFY(previousPeer.listen(QHostAddress::LocalHost, 0));
+    QVERIFY(currentPeer.listen(QHostAddress::LocalHost, 0));
+    OwnedKrpc fixture(previousPeer.serverPort());
+    const auto wanted = hash('X');
+    fixture.allow(wanted);
+    fixture.scrapePeerItems(false);
+    fixture.hold(wanted);
+    auto options = ::options(fixture, previousPeer.serverPort());
+    options.bootstrapNodes.clear();
+    auto created = engine::MainlineDhtService::create(localPolicy(), options);
+    QVERIFY(created);
+    auto& service = **created;
+    Observations observed;
+    QVERIFY(service.addNode({"127.0.0.1", fixture.port()}));
+    QTRY_VERIFY_WITH_TIMEOUT((observed.pump(service), fixture.bootstrapQueries > 0), 15000);
+    QVERIFY(service.lookup(wanted, 71, observeSwarm));
+    if (observeSwarm) {
+      const auto refreshed = service.lookupAfterPeerBootstrap(wanted, 71);
+      QVERIFY(refreshed && !*refreshed);
+    }
+    QTRY_VERIFY_WITH_TIMEOUT((observed.pump(service), fixture.gets(wanted) > 0 &&
+        (!observeSwarm || fixture.scrapes() > 0)), 15000);
+    if (observeSwarm) {
+      const auto refreshed = service.lookupAfterPeerBootstrap(wanted, 71);
+      QVERIFY(refreshed && !*refreshed);
+    }
+    QVERIFY(service.forget(wanted));
+    QVERIFY(service.lookup(wanted, 72, observeSwarm));
+    fixture.release();
+    fixture.scrapeReply("BFse", true);
+    fixture.peerPort(currentPeer.serverPort());
+    fixture.allowWithExtraPeers(wanted, {currentPeer.serverPort(), currentPeer.serverPort()});
+    const auto estimateSeen = [&] {
+      return std::ranges::any_of(observed.values, [](const auto& reply) { return reply.swarm.has_value(); });
+    };
+    QTRY_VERIFY_WITH_TIMEOUT((observed.pump(service), observed.contains(wanted, currentPeer.serverPort()) &&
+        (!observeSwarm || estimateSeen())), 15000);
+    QVERIFY2(observed.failure.isEmpty(), qPrintable(observed.failure));
+    QVERIFY2(fixture.failure.isEmpty(), qPrintable(fixture.failure));
+    QVERIFY(!observed.contains(wanted, previousPeer.serverPort()));
+    for (const auto& reply : observed.values) {
+      QCOMPARE(reply.admission, std::uint64_t{72});
+      QVERIFY(reply.request > 0);
+      if (!reply.peers.empty()) { QCOMPARE(reply.peers.size(), std::size_t{1}); }
+      if (reply.swarm) {
+        QCOMPARE(reply.swarm->seeds, 0);
+        QCOMPARE(reply.swarm->peers, 0);
+      }
+    }
+    QVERIFY(service.close());
+#endif
+  }
+
+  void mainlineTrackerResultRetiresWithTheTorrent_data() {
+    QTest::addColumn<bool>("mayAnnounce");
+    QTest::newRow("lookup-only") << false;
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+    QTest::newRow("announce-with-swarm-estimates") << true;
+#endif
+  }
+
+  void mainlineTrackerResultRetiresWithTheTorrent() {
+#ifndef BIGLYBTC_MAINLINE_PEERS_SDK
+    QSKIP("The selected SDK does not correlate Mainline peer replies");
+#else
+    QFETCH(bool, mayAnnounce);
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+    constexpr bool aggregateSwarm = true;
+#else
+    constexpr bool aggregateSwarm = false;
+#endif
+    test::OwnedEngineFixture source(false);
+    auto lease = storage::ProfileLease::acquire(source.native());
+    QVERIFY(lease && source.hash);
+    QTcpServer peer;
+    QVERIFY(peer.listen(QHostAddress::LocalHost, 0));
+    OwnedKrpc fixture(peer.serverPort());
+    const auto wanted = lt::sha1_hash(reinterpret_cast<const char*>(source.hash->bytes().data()));
+    fixture.allowWithExtraPeers(wanted, {peer.serverPort(), peer.serverPort()});
+    fixture.scrapeReply("BFsd");
+    fixture.scrapePeerItems(false);
+    auto policy = localPolicy();
+    policy.mainlinePort = dhtPort(peer.serverPort());
+    policy.incomingTcp = mayAnnounce;
+    auto actual = owner(7350);
+    QVERIFY(actual->configureNetwork(policy));
+    QVERIFY(actual->configureMainlineBootstrap({{"127.0.0.1", fixture.port()}}));
+    QVERIFY(actual->startIdle(*lease));
+    if (mayAnnounce) {
+      QTRY_VERIFY_WITH_TIMEOUT((actual->poll().has_value() && actual->tcpListenPort().has_value()), 12000);
+      fixture.announcePort(*actual->tcpListenPort());
+    }
+    QVERIFY(actual->startManaged(*lease, {.hash = *source.hash, .forceStart = true}));
+    const auto read = [&]() -> std::optional<engine::RpcMainlineScrape> {
+      const auto result = engine::queryCurrentTorrent(*actual, *lease, *source.hash,
+          {.storedTrackers = true, .trackerStats = true});
+      return result ? result->details.rpcMainlineScrape : std::nullopt;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT((actual->poll().has_value() && read() && read()->peers == 1 &&
+        (!aggregateSwarm || (read()->seeders == 1 && read()->leechers == 1)) &&
+        (!mayAnnounce || fixture.announced(wanted) > 0)), 20000);
+    const auto live = read();
+    QVERIFY(live && live->running && live->completedSeconds > 0 && live->nextSeconds >= live->completedSeconds);
+    QCOMPARE(live->seeders, aggregateSwarm ? 1 : -1);
+    QCOMPARE(live->leechers, aggregateSwarm ? 1 : -1);
+    QCOMPARE(fixture.scrapes() > 0, aggregateSwarm);
+    QCOMPARE(fixture.announced(wanted) > 0, mayAnnounce);
+    const auto showsRetiredObservation = [](const std::optional<engine::RpcMainlineScrape>& result) {
+      return result && (result->running || result->nextSeconds != 0 || result->peers != -1);
+    };
+    QVERIFY(actual->pauseManaged(*source.hash, true));
+    QVERIFY(!showsRetiredObservation(read()));
+    QVERIFY(actual->stopManaged(*source.hash));
+    QTRY_VERIFY_WITH_TIMEOUT((actual->poll().has_value() && managed(*actual, *source.hash) &&
+        !managed(*actual, *source.hash)->retained), 15000);
+    QVERIFY(!showsRetiredObservation(read()));
+    QVERIFY2(fixture.failure.isEmpty(), qPrintable(fixture.failure));
+    const auto closed = actual->close(std::chrono::steady_clock::now() + 5s);
+    QVERIFY(closed.sessionJoined && closed.retirement.storageReleased && !closed.checkpointFailure);
+#endif
+  }
+
   void queuedScrapeUsesActualLiveNodesExplicitDialectAndNeverAnnounces(){
     test::OwnedEngineFixture saved(false);auto lease=storage::ProfileLease::acquire(saved.native());QVERIFY(lease);
     const auto inventoryBefore=test::read(saved.profile+"/downloads.config"),stateBefore=test::read(saved.stateFile);
@@ -246,6 +383,7 @@ private slots:
     const auto estimates=consumer.estimates();QCOMPARE(estimates.size(),std::size_t{1});QCOMPARE(estimates[0].counts.seeds,1);QCOMPARE(estimates[0].startedWallMillis,123456);
     core::QueueTorrentFacts seed;
     seed.token=1;seed.complete=true;seed.sizeBytes=16384;
+    seed.externallyNotFirstPriority=true;
     seed.swarm=core::QueueSwarm{1,0,true,true};
     const auto oldDecision=core::evaluateQueue(core::QueuePolicy{},std::span(&seed,1),{});
     QVERIFY(oldDecision);QCOMPARE(oldDecision->decisions.front().reason,core::QueueReason::IgnoreZeroPeers);
@@ -574,7 +712,7 @@ private slots:
     QCOMPARE(engine::QueuedMainlineScrapes::delayMillis(true,59),119000);QCOMPARE(engine::QueuedMainlineScrapes::delayMillis(false,599),1799000);
     QVERIFY(!queue.due(59999));QVERIFY(queue.due(60000));QVERIFY(queue.started(*key,target.scope,1,9000));
     engine::MainlineDhtScrape result{1,lt::sha1_hash(raw.data()),services::mainline_scrape::Dialect::OriginalBFse,{4,7,0,1},false};
-    queue.completed(1,result,target,120000,0);QCOMPARE(queue.estimates().size(),std::size_t{1});QCOMPARE(queue.estimates()[0].counts.peers,7);
+    queue.completed(1,result,target,120000,0,13000);QCOMPARE(queue.estimates().size(),std::size_t{1});QCOMPARE(queue.estimates()[0].counts.peers,7);
     QVERIFY(!queue.queuedTrackerlessEstimate(*key,8999));
     auto eligible=queue.queuedTrackerlessEstimate(*key,9001);QVERIFY(eligible);
     QCOMPARE(eligible->counts.peers,7);
@@ -585,8 +723,13 @@ private slots:
     QVERIFY(queue.due(1320000));QVERIFY(queue.started(*key,target.scope,2,12000));result.round=2;result.summary={0,0,0,1};queue.completed(2,result,target,1320000,0);
     QCOMPARE(queue.estimates().size(),std::size_t{1});QCOMPARE(queue.estimates()[0].round,std::uint64_t{1});
     QVERIFY(!queue.queuedTrackerlessEstimate(*key,12001));
+    const auto retained=queue.retainedEstimate(*key,0);
+    QVERIFY(retained);
+    QCOMPARE(retained->completedWallMillis,std::int64_t{13000});
+    QVERIFY(!queue.retainedEstimate(*key,41));
     QVERIFY(queue.reconcile(std::span(&target,1),99999999,0));QCOMPARE(queue.estimates().size(),std::size_t{1});
     QVERIFY(queue.started(*key,target.scope,3,13000));queue.revoke(*key);result.round=3;result.summary={2,1,0,1};queue.completed(3,result,target,99999999,0);QVERIFY(queue.estimates().empty());
+    QVERIFY(!queue.retainedEstimate(*key,0));
     QVERIFY(queue.reconcile(std::span(&target,1),99999999,0));QVERIFY(!queue.due(INT64_MAX));
     target.scope=std::string(64,'b');QVERIFY(queue.reconcile(std::span(&target,1),99999999,0));QVERIFY(queue.due(INT64_MAX));
     engine::QueuedMainlineScrapes beforeLoad;beforeLoad.revoke(*key);QVERIFY(beforeLoad.reconcile(std::span(&target,1),0,0));QVERIFY(!beforeLoad.due(INT64_MAX));

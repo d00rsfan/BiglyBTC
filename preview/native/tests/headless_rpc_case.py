@@ -1,0 +1,373 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+from contextlib import contextmanager
+import base64
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def bencode(value):
+    if isinstance(value, int):
+        return f"i{value}e".encode()
+    if isinstance(value, dict):
+        pairs = (bencode(key) + bencode(value[key]) for key in sorted(value))
+        return b"d" + b"".join(pairs) + b"e"
+    if isinstance(value, list):
+        return b"l" + b"".join(bencode(item) for item in value) + b"e"
+    raw = value.encode() if isinstance(value, str) else value
+    return str(len(raw)).encode() + b":" + raw
+
+
+def reserve_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def profile_settings(rpc_port, peer_port):
+    defaults = {
+        key: 0
+        for key in (
+            "Download History Enabled", "peercontrol.udp.public.enable", "Plugin.DHT.dht.enabled",
+            "Plugin.mldht.enable", "PluginInfo.mldht.enabled", "Peer Source Selection Default.DHT",
+            "Peer Source Selection Default.Tracker", "Peer Source Selection Default.PeerExchange",
+            "Plugin.UPnP.upnp.enable", "Plugin.UPnP.natpmp.enable", "IPV6 Enable Support",
+        )
+    }
+    defaults.update({
+        "Bind IP": "127.0.0.1", "Enforce Bind IP": 1, "TCP.Listen.Port.Enable": 1,
+        "TCP.Listen.Port": peer_port, "UDP.Listen.Port": peer_port, "UDP.NonData.Listen.Port": peer_port,
+        "PluginInfo.xmwebui.enabled": 1, "Plugin.xmwebui.Enable": 1, "Plugin.xmwebui.Port": rpc_port,
+        "Plugin.xmwebui.Protocol": "HTTP", "Plugin.xmwebui.Mode": "Full", "Plugin.xmwebui.Password Enable": 0,
+        "Plugin.xmwebui.User": "rpc-fixture", "Plugin.xmwebui.Password": hashlib.sha1(b"profile-token").digest(),
+    })
+    return defaults
+
+
+def rpc(port, payload, token=None, auth=True):
+    headers = {"Content-Type": "application/json"}
+    if auth:
+        headers["Authorization"] = "Basic " + base64.b64encode(b"rpc-fixture:profile-token").decode()
+    if token:
+        headers["X-Transmission-Session-Id"] = token
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("POST", "/transmission/rpc", json.dumps(payload), headers)
+        response = conn.getresponse()
+        return response.status, response.getheader("X-Transmission-Session-Id"), response.read()
+    finally:
+        conn.close()
+
+
+def wait_for_token(process, port):
+    end = time.monotonic() + 15
+    while time.monotonic() < end and process.poll() is None:
+        try:
+            status, token, _ = rpc(port, {})
+        except OSError:
+            time.sleep(0.05)
+            continue
+        assert status == 409 and token
+        return token
+    raise AssertionError("The saved loopback RPC listener did not start")
+
+
+def simple_api(port, target, method="GET", headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request(method, target, headers=headers or {})
+        response = conn.getresponse()
+        return response.status, response.getheader("Content-Type"), response.read()
+    finally:
+        conn.close()
+
+
+def check_simple_api(app, scratch, env, port, peer_port):
+    profile = scratch / "simple-api-profile"
+    profile.mkdir(mode=0o700)
+    settings = {key: value for key, value in profile_settings(port, peer_port).items() if "xmwebui" not in key}
+    prefix = "Plugin.azintsimpleapi."
+    settings.update({prefix + "Port": port, prefix + "apikey": "isolated-profile-token"})
+    config = profile / "biglybt.config"
+    config.write_bytes(bencode(settings))
+    command = [app, "--headless-simple-api", str(profile)]
+    refused = subprocess.run(command, env=env, capture_output=True, timeout=15)
+    assert refused.returncode == 1 and b"Enable the saved Simple API listener" in refused.stderr, refused
+    assert not (profile / "downloads.config").exists()
+
+    settings[prefix + "Enable"] = 1
+    config.write_bytes(bencode(settings))
+    payload = b"owned fixture bytes"
+    name = "simple-api.bin"
+    data_path = scratch / "mapped-simple-api.bin"
+    data_path.write_bytes(payload)
+    info = {"length": len(payload), "name": name, "piece length": 16384, "pieces": hashlib.sha1(payload).digest()}
+    hash_bytes = hashlib.sha1(bencode(info)).digest()
+    info_hash = hash_bytes.hex().upper()
+    (profile / "active").mkdir()
+    state = profile / "active" / (info_hash + ".dat")
+    state.write_bytes(bencode({"info": info, "attributes": {
+        "networks": ["Public"], "storetypes": ["L"], "filedownloaded": {"downloaded": [len(payload)]},
+        "filelinks2": [f"0\n{scratch / name}\n{data_path}"],
+    }}))
+    (profile / "downloads.config").write_bytes(bencode({"downloads": [{
+        "torrent_hash": hash_bytes, "torrent": str(state), "save_dir": str(scratch), "save_file": name,
+        "persistent": 1, "state": 70, "position": 1, "file_priorities": [1],
+    }]}))
+    (profile / "tag.config").write_bytes(bencode({
+        "3": {"1": {"n": "Simple API tag", "o": [base64.b32encode(hash_bytes)]}},
+    }))
+    archived_hash = b"a" * 20
+    archived_path = str(scratch / "archived.bin")
+    archived = {"hash": archived_hash, "name": "Archived fixture", "l": archived_path,
+                "dt": 5000, "dc": 3100, "s": 4096, "t": ["Archive tag"]}
+    prior_archive = dict(archived, hash=b"b" * 20, name="Previous archive", dt=4000)
+    prior_archive.pop("t")
+    history = {"u": 20, "h": hash_bytes, "n": name, "s": str(data_path),
+               "a": 1200, "c": -1, "r": -1, "z": len(payload)}
+    dead = {"u": 21, "h": archived_hash, "n": "Archived fixture", "s": archived_path,
+            "a": 2300, "c": 3100, "r": 4200, "z": 4096, "t": ["History tag"]}
+    saved_sources = {
+        profile / "dlarchive.config": bencode({"stubs": [prior_archive, archived]}),
+        profile / "dlhistorya.config": bencode({"records": [history]}),
+        profile / "dlhistoryd.config": bencode({"records": [dead]}),
+    }
+    for path, contents in saved_sources.items():
+        path.write_bytes(contents)
+    subscription_id, file_stem, saved_subscription, definition = (
+        Path(__file__).with_name("fixtures") / "subscription-rpc-edit.hex"
+    ).read_text().splitlines()[:4]
+    (profile / "subscriptions.config").write_bytes(bytes.fromhex(saved_subscription))
+    subscriptions = profile / "subs"
+    subscriptions.mkdir()
+    (subscriptions / (file_stem + ".biglybt")).write_bytes(bytes.fromhex(definition))
+    result_path = subscriptions / (file_stem + ".results")
+    keys = [b"owned-res1", b"owned-res2", b"owned-res3"]
+    result_ids = [base64.b32encode(key).decode() for key in keys]
+    rows = [
+        {"key": keys[0], "read": 0, "result_json": '{"n":"First","opaque":"preserved"}'},
+        {"key": keys[1], "read": 0, "result_json": '{"n":"Second"}'},
+        {"key": keys[2], "read": 0, "deleted": 1, "dls": int(time.time() // 86400)},
+    ]
+    initial_results = bencode({"results": rows})
+    result_path.write_bytes(initial_results)
+    with running(command, env) as process:
+        end = time.monotonic() + 15
+        query = "/?ApiKey=isolated%2Dprofile%2Dtoken&MeThoD=TeSt"
+        while time.monotonic() < end and process.poll() is None:
+            try:
+                code, _, body = simple_api(port, query)
+                assert code == 200 and body == b"OK"
+                break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise AssertionError("The saved Simple API listener did not start")
+        assert simple_api(port, "/?method=test")[0] == 403
+        assert simple_api(port, "/?method=test&apikey=wrong")[0] == 403
+        assert simple_api(port, query + "&apikey=wrong")[0] == 400
+        assert simple_api(port, query, headers={"Origin": "http://fixture.invalid"})[0] == 403
+        assert simple_api(port, query, headers={"Host": "fixture.invalid"})[0] == 400
+        assert simple_api(port, query, method="POST")[0] == 405
+        code, mime, body = simple_api(port, "/?apikey=isolated-profile-token&method=listdownloads")
+        assert code == 200 and mime == "application/json; charset=UTF-8", (code, mime, body)
+        assert json.loads(body) == [{
+            "DisplayName": name, "InfoHash": info_hash, "SavePath": str(data_path),
+            "SavePathType": "File", "Tags": ["Simple API tag"],
+        }], body
+        file_query = "/?apikey=isolated-profile-token&method=listfiles"
+        for identity in (info_hash, base64.b32encode(hash_bytes).decode().lower()):
+            code, mime, body = simple_api(port, file_query + "&hash=" + identity)
+            assert code == 200 and mime == "application/json; charset=UTF-8", (code, mime, body)
+            assert json.loads(body) == [{
+                "Index": 0, "Size": len(payload), "Downloaded": len(payload), "Name": name,
+                "RelativePath": name, "DataPath": str(data_path), "IsPad": False,
+                "IsSkipped": False, "Priority": 1,
+            }], body
+        assert simple_api(port, file_query + "&hash=invalid")[0] == 400
+        assert simple_api(port, file_query + "&hash=" + info_hash + "&calc_root_hashes=true")[0] == 501
+        code, mime, body = simple_api(port, "/?apikey=isolated-profile-token&method=listarchiveddownloads")
+        assert code == 200 and mime == "application/json; charset=UTF-8", (code, mime, body)
+        records = json.loads(body)
+        assert [row["AddTime"] for row in records] == [5000, 4000]
+        archive_fields = {"DisplayName": "Archived fixture", "InfoHash": archived_hash.hex().upper(),
+                          "SavePath": archived_path, "AddTime": 5000, "CompleteTime": 3100,
+                          "Size": 4096, "Tags": ["Archive tag"]}
+        assert records[0] == archive_fields, records
+        assert "Tags" not in records[1], records
+        code, mime, body = simple_api(port, "/?apikey=isolated-profile-token&method=listdownloadhistory")
+        assert code == 200 and mime == "application/json; charset=UTF-8", (code, mime, body)
+        records = json.loads(body)
+        assert records == [
+            dict(archive_fields, AddTime=2300, RemoveTime=4200, ArchiveTime=5000, Tags=["History tag"]),
+            {"DisplayName": name, "InfoHash": info_hash, "SavePath": str(data_path),
+             "AddTime": 1200, "CompleteTime": 0, "RemoveTime": 0, "ArchiveTime": 0, "Size": len(payload), "Tags": []},
+        ], records
+        assert all(path.read_bytes() == contents for path, contents in saved_sources.items())
+        assert not (scratch / name).exists() and data_path.read_bytes() == payload
+        mark = "/?method=markresultsread&apikey="
+        authorized = mark + "isolated-profile-token"
+        subscription = "&subscription_id=" + subscription_id
+        single = "&subscription_result_id=" + result_ids[0].lower()
+        multiple = "&subscription_result_ids=%20" + result_ids[1] + "%20," + result_ids[2] + ",missing"
+        assert simple_api(port, mark + "wrong" + subscription + single)[0] == 403
+        assert simple_api(port, authorized + single)[0] == 500
+        assert simple_api(port, authorized + subscription)[0] == 500
+        assert simple_api(port, authorized + "&subscription_id=missing" + single)[0] == 500
+        assert result_path.read_bytes() == initial_results
+        code, _, body = simple_api(port, authorized + subscription + single + multiple)
+        assert code == 200 and body == b"", (code, body)
+        rows[0]["read"] = 1
+        assert result_path.read_bytes() == bencode({"results": rows})
+        assert simple_api(port, authorized + subscription + multiple + "," + result_ids[1])[0] == 200
+        rows[1]["read"] = 1
+        expected_results = bencode({"results": rows})
+        assert result_path.read_bytes() == expected_results
+        assert simple_api(port, authorized + subscription + single)[0] == 200
+        assert result_path.read_bytes() == expected_results
+        assert simple_api(port, "/?apikey=wrong&method=shutdown")[0] == 403
+        assert simple_api(port, "/?apikey=isolated-profile-token&method=update")[0] == 501
+        code, _, body = simple_api(port, "/?apikey=isolated-profile-token&method=shutdown")
+        assert code == 200 and body == b"", (code, body)
+        assert process.wait(timeout=15) == 0
+    assert result_path.read_bytes() == expected_results
+    print("Simple API read its saved profile, saved subscription results and acknowledged shutdown")
+
+
+def check_console(app, scratch, env, port, peer_port):
+    profile = scratch / "console-profile"
+    profile.mkdir(mode=0o700)
+    settings = {key: value for key, value in profile_settings(port, peer_port).items() if "xmwebui" not in key}
+    (profile / "biglybt.config").write_bytes(bencode(settings))
+    data = bytes(index % 251 for index in range(16384))
+    name = "owned-console.bin"
+    payload = scratch / name
+    payload.write_bytes(data)
+    info = {"length": len(data), "name": name, "piece length": 16384, "pieces": hashlib.sha1(data).digest()}
+    raw_hash = hashlib.sha1(bencode(info)).digest()
+    info_hash = raw_hash.hex().upper()
+    (profile / "active").mkdir()
+    state = profile / "active" / (info_hash + ".dat")
+    state.write_bytes(bencode({
+        "info": info, "attributes": {"networks": ["Public"], "storetypes": ["L"]},
+        "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01"}},
+    }))
+    inventory = profile / "downloads.config"
+    inventory.write_bytes(bencode({"downloads": [{
+        "torrent_hash": raw_hash, "torrent": str(state), "save_dir": str(scratch), "save_file": name,
+        "persistent": 1, "state": 70, "position": 1, "file_priorities": [1],
+    }]}))
+    command = [app, "--console", str(profile)]
+    commands = f"show torrents\nstart 1\nshow t\nstop hash {info_hash}\nshow torrents\nquit\n"
+    result = subprocess.run(command, input=commands, env=env, capture_output=True, text=True, timeout=20)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert result.stdout.count("1  owned-console.bin") == 3, output
+    assert "stage=applied action=0 targets=1 failures=0" in output, output
+    assert "stage=applied action=1 targets=1 failures=0" in output, output
+    assert "storage_released=1" in output and b"5:statei70e" in inventory.read_bytes(), output
+    assert payload.read_bytes() == data
+    eof = subprocess.run(command, input="", env=env, capture_output=True, text=True, timeout=15)
+    assert eof.returncode == 0 and "storage_released=1" in eof.stdout + eof.stderr, eof
+    print("Console started and stopped a saved torrent and released the profile on quit and EOF")
+
+
+@contextmanager
+def running(command, env):
+    with tempfile.TemporaryFile() as log:
+        process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            yield process
+        except Exception:
+            log.seek(0)
+            print(log.read().decode(errors="replace"), file=sys.stderr)
+            raise
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def main(app):
+    with tempfile.TemporaryDirectory(prefix="biglybtc-headless-rpc-") as temporary:
+        scratch = Path(temporary).resolve()
+        profile = scratch / "profile"
+        profile.mkdir(mode=0o700)
+        env = dict(os.environ, QT_QPA_PLATFORM="invalid-for-headless-fixture")
+        for key in ("DISPLAY", "WAYLAND_DISPLAY"):
+            env.pop(key, None)
+        for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"):
+            directory = scratch / key.lower()
+            directory.mkdir(mode=0o700)
+            env[key] = str(directory)
+        command = [app, "--headless-rpc", str(profile)]
+        rpc_port, peer_port = reserve_port(), reserve_port()
+        while peer_port == rpc_port:
+            peer_port = reserve_port()
+        settings = profile_settings(rpc_port, peer_port)
+        config = profile / "biglybt.config"
+        config.write_bytes(bencode(settings))
+
+        refused = subprocess.run(command, env=env, capture_output=True, timeout=15)
+        assert refused.returncode == 1 and b"password protection must be enabled" in refused.stderr, refused
+        assert not (profile / "downloads.config").exists()
+        settings["Plugin.xmwebui.Password Enable"] = 1
+        config.write_bytes(bencode(settings))
+
+        with running(command, env) as process:
+            token = wait_for_token(process, rpc_port)
+            assert rpc(rpc_port, {}, auth=False)[0] == 401
+            duplicate = subprocess.run(command, env=env, capture_output=True, timeout=15)
+            assert duplicate.returncode == 1, duplicate
+            assert wait_for_token(process, rpc_port) == token
+            status, _, body = rpc(rpc_port, {
+                "method": "session-get", "tag": 3, "arguments": {"fields": ["rpc-version", "rpc-version-minimum"]},
+            }, token)
+            assert status == 200 and json.loads(body) == {
+                "tag": 3, "result": "success", "arguments": {"rpc-version": 17, "rpc-version-minimum": 6},
+            }, body
+            status, _, body = rpc(rpc_port, {
+                "jsonrpc": "2.0", "id": 4, "method": "session_get", "params": {"fields": ["rpc_version_semver"]},
+            }, token)
+            assert status == 200 and json.loads(body) == {
+                "jsonrpc": "2.0", "id": 4, "result": {"rpc_version_semver": "6.0.0"},
+            }, body
+            status, _, body = rpc(rpc_port, {
+                "jsonrpc": "2.0", "id": 1, "method": "vuze_lifecycle", "params": {"cmd": "status"},
+            }, token)
+            assert status == 200 and json.loads(body) == {"jsonrpc": "2.0", "id": 1, "result": {"state": 1}}, body
+            status, _, body = rpc(rpc_port, {
+                "method": "vuze-lifecycle", "tag": 2, "arguments": {"cmd": "close"},
+            }, token)
+            assert status == 200 and json.loads(body) == {"tag": 2, "result": "success", "arguments": {}}, body
+            assert process.wait(timeout=15) == 0
+        print("JSON-RPC2 status and Transmission close passed without a display")
+
+        settings["Plugin.xmwebui.Mode"] = "View"
+        config.write_bytes(bencode(settings))
+        with running(command, env) as process:
+            token = wait_for_token(process, rpc_port)
+            status, _, _ = rpc(rpc_port, {
+                "jsonrpc": "2.0", "id": 3, "method": "vuze_lifecycle", "params": {"cmd": "close"},
+            }, token)
+            assert status == 403
+            process.terminate()
+            assert process.wait(timeout=15) == 0
+        print("View rejected RPC close and SIGTERM checkpointed and released the profile")
+        check_simple_api(app, scratch, env, rpc_port, peer_port)
+        check_console(app, scratch, env, rpc_port, peer_port)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

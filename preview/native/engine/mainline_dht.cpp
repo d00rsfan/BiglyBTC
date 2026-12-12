@@ -15,7 +15,6 @@
 #include "../adapters/state_file_io.hpp"
 #include <atomic>
 #include "../platform/module_symbols.hpp"
-#include <mutex>
 #include <tuple>
 #else
 #define BIGLYBTC_HAS_ORIGINAL_MAINLINE_IDENTITY 0
@@ -29,6 +28,12 @@
 #include <libtorrent/session_params.hpp>
 #include <libtorrent/kademlia/dht_state.hpp>
 #include <libtorrent/socket_type.hpp>
+#ifdef BIGLYBTC_MAINLINE_PEERS_SDK
+#include <libtorrent/biglybtc_mainline_peers.hpp>
+#endif
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+#include <libtorrent/biglybtc_mainline_swarm.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -37,9 +42,11 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <set>
+#include <span>
 #include <string_view>
 #include <thread>
 
@@ -289,10 +296,110 @@ lt::dht::dht_state boundedCheckpoint(const lt::dht::dht_state& state, bool ipv4,
 
 #include "mainline_original_identity.inc"
 
+#ifdef BIGLYBTC_MAINLINE_PEERS_SDK
+struct MainlinePeerReplies {
+  std::mutex mutex;
+  std::vector<lt::tcp::endpoint> peers;
+  std::uint64_t callbacks = 0;
+  bool lost = false;
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+  std::optional<services::mainline_scrape::Aggregate> aggregate;
+  std::size_t traversals = 0;
+  bool swarmFinished = false;
+  std::optional<services::mainline_scrape::Summary> swarm;
+#endif
+};
+
+class MainlinePeerObserver final : public
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+    lt::BiglybtcMainlineSwarmObserver {
+#else
+    lt::BiglybtcMainlinePeerObserver {
+#endif
+public:
+  explicit MainlinePeerObserver(std::weak_ptr<MainlinePeerReplies> receiver)
+      : receiver_(std::move(receiver)) {}
+
+  void on_peers(const std::vector<lt::tcp::endpoint>& candidates) noexcept override {
+    const auto receiver = receiver_.lock();
+    if (!receiver) { return; }
+    std::scoped_lock lock(receiver->mutex);
+    if (receiver->lost) { return; }
+    if (!available(receiver->callbacks)) { receiver->lost = true; return; }
+    ++receiver->callbacks;
+    try {
+      const auto count = std::min(candidates.size(), MainlineDhtService::MaximumPeers);
+      for (const auto& candidate : std::span(candidates).first(count)) {
+        if (receiver->peers.size() == MainlineDhtService::MaximumPeers) { break; }
+        if (std::ranges::find(receiver->peers, candidate) == receiver->peers.end()) {
+          receiver->peers.push_back(candidate);
+        }
+      }
+    } catch (...) { receiver->lost = true; }
+  }
+
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+  void on_traversals(std::size_t count) noexcept override {
+    if (const auto receiver = receiver_.lock()) {
+      std::scoped_lock lock(receiver->mutex);
+      receiver->traversals = count;
+      receiver->swarmFinished = count == 0;
+      if (count) { receiver->aggregate.emplace(); }
+    }
+  }
+
+  void on_response(lt::span<const char> body) noexcept override {
+    const auto receiver = receiver_.lock();
+    if (!receiver) { return; }
+    namespace scrape = services::mainline_scrape;
+    const std::string_view bytes(body.data(), static_cast<std::size_t>(body.size()));
+    auto sample = scrape::decode(bytes);
+    if (!sample && sample.error() == scrape::Error::AmbiguousDialect) {
+      sample = scrape::decode(bytes, scrape::Dialect::LibtorrentBFsd);
+    }
+    if (!sample || (!sample->seeds && !sample->peers && !sample->decodedPeerItems)) { return; }
+    std::scoped_lock lock(receiver->mutex);
+    if (receiver->aggregate && !receiver->aggregate->add(*sample)) {
+      receiver->aggregate.reset();
+    }
+  }
+
+  void on_traversal_complete() noexcept override {
+    if (const auto receiver = receiver_.lock()) {
+      std::scoped_lock lock(receiver->mutex);
+      if (receiver->traversals && --receiver->traversals == 0) {
+        receiver->swarmFinished = true;
+        if (receiver->aggregate) {
+          const auto summary = receiver->aggregate->finish();
+          receiver->aggregate.reset();
+          if (summary && summary->responses) { receiver->swarm = *summary; }
+        }
+      }
+    }
+  }
+#endif
+
+private:
+  std::weak_ptr<MainlinePeerReplies> receiver_;
+};
+#endif
+
 } // namespace
 
 struct MainlineDhtService::Impl {
-  struct Request { bool lookup = false, lookupIssued = false; unsigned short port = 0; bool announceIssued = false; };
+  struct Request {
+    bool lookup = false, lookupIssued = false;
+    unsigned short port = 0;
+    bool announceIssued = false;
+    std::uint64_t admission = 0;
+#ifdef BIGLYBTC_MAINLINE_PEERS_SDK
+    std::uint64_t observation = 0;
+    std::shared_ptr<MainlinePeerReplies> replies;
+#endif
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+    bool observeSwarm = false;
+#endif
+  };
   struct PeerProbe { UdpEndpoint endpoint; bool issued=false, finished=false; lt::sha1_hash nodeId{}; };
   struct ScrapeRound;
   struct RouteCheck { PeerProbe* probe=nullptr; std::uint64_t generation=0; ScrapeRound* scrape=nullptr; };
@@ -313,6 +420,9 @@ struct MainlineDhtService::Impl {
     }
   };
   std::map<lt::sha1_hash, Request,DispersedHashOrder> requests;
+#ifdef BIGLYBTC_MAINLINE_PEERS_SDK
+  std::uint64_t lastPeerObservation = 0;
+#endif
   // Bound registrations independently from paced network work. Round-robin
   // prevents newly rearmed early hashes starving a large library's tail.
   std::optional<lt::sha1_hash> requestCursor;
@@ -358,13 +468,17 @@ struct MainlineDhtService::Impl {
     scrapeCookies.clear();scrapeRounds.clear();completedScrapes.clear();activeScrape=0;
     return error(Code::Io, message);
   }
-  std::expected<Request*, storage::Error> request(lt::sha1_hash hash) {
+  std::expected<Request*, storage::Error> request(lt::sha1_hash hash, std::uint64_t admission) {
     if (hash.is_all_zeros()) { return error(Code::InvalidFormat, "Invalid Mainline DHT info hash"); }
     auto found = requests.find(hash);
     if (found == requests.end()) {
       if (requests.size() == MaximumActiveHashes) { return error(Code::Busy, "Mainline DHT active hash limit"); }
       found = requests.try_emplace(hash).first;
       status.activeHashes = requests.size();
+    }
+    if (found->second.admission != admission) {
+      found->second = Request{};
+      found->second.admission = admission;
     }
     return &found->second;
   }
@@ -480,27 +594,56 @@ std::expected<std::unique_ptr<MainlineDhtService>, storage::Error> MainlineDhtSe
   catch (...) { return error(Code::Io, "Mainline DHT startup failed"); }
 }
 
-std::expected<void, storage::Error> MainlineDhtService::lookup(lt::sha1_hash hash) {
+std::expected<void, storage::Error> MainlineDhtService::lookup(
+    lt::sha1_hash hash, std::uint64_t admission, [[maybe_unused]] bool observeSwarm) {
   try {
     auto valid = impl_->check(); if (!valid) { return valid; }
-    auto requested = impl_->request(hash); if (!requested) { return std::unexpected(requested.error()); }
+    auto requested = impl_->request(hash, admission); if (!requested) { return std::unexpected(requested.error()); }
     (*requested)->lookup = true;
     (*requested)->lookupIssued = false;
+#ifdef BIGLYBTC_MAINLINE_PEERS_SDK
+    (*requested)->replies.reset();
+#endif
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+    (*requested)->observeSwarm = observeSwarm;
+#endif
     return {};
   } catch (...) { return impl_->fail("Mainline DHT lookup registration failed"); }
 }
-std::expected<void, storage::Error> MainlineDhtService::announce(lt::sha1_hash hash, unsigned short actualPeerPort) {
+std::expected<bool, storage::Error> MainlineDhtService::lookupAfterPeerBootstrap(
+    lt::sha1_hash hash, std::uint64_t admission) {
+  if (const auto valid = impl_->check(); !valid) { return std::unexpected(valid.error()); }
+  const auto prior = impl_->requests.find(hash);
+  if (prior != impl_->requests.end() && prior->second.admission == admission) {
+    const auto& request = prior->second;
+    if (request.lookup && !request.lookupIssued) { return false; }
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+    if (request.observeSwarm && request.replies) {
+      std::scoped_lock lock(request.replies->mutex);
+      if (!request.replies->swarmFinished || request.replies->swarm || request.replies->callbacks) { return false; }
+    }
+#endif
+  }
+  const auto started = lookup(hash, admission, true);
+  if (!started) { return std::unexpected(started.error()); }
+  return true;
+}
+std::expected<void, storage::Error> MainlineDhtService::announce(
+    lt::sha1_hash hash, unsigned short actualPeerPort, std::uint64_t admission) {
   try {
     auto valid = impl_->check(); if (!valid) { return valid; }
     if (actualPeerPort == 0 || actualPeerPort == impl_->port) {
       return error(Code::InvalidFormat, "Mainline DHT requires the distinct actual transfer port");
     }
-    auto requested = impl_->request(hash); if (!requested) { return std::unexpected(requested.error()); }
+    auto requested = impl_->request(hash, admission); if (!requested) { return std::unexpected(requested.error()); }
     if ((*requested)->port != 0 && (*requested)->port != actualPeerPort) {
       return error(Code::Conflict, "Mainline DHT hash already has a different announcement port");
     }
     (*requested)->port = actualPeerPort;
     (*requested)->announceIssued = false;
+#ifdef BIGLYBTC_MAINLINE_PEERS_SDK
+    (*requested)->replies.reset();
+#endif
     return {};
   } catch (...) { return impl_->fail("Mainline DHT announce registration failed"); }
 }
@@ -549,7 +692,10 @@ std::expected<std::vector<MainlineDhtPeers>, storage::Error> MainlineDhtService:
     }
     std::vector<lt::alert*> alerts;
     impl_->session->pop_alerts(&alerts); // This is the only consumer of this session.
+    std::vector<MainlineDhtPeers> output;
+#ifndef BIGLYBTC_MAINLINE_PEERS_SDK
     std::map<lt::sha1_hash, std::vector<lt::tcp::endpoint>> results;
+#endif
     for (const auto* alert : alerts) {
       if (lt::alert_cast<lt::alerts_dropped_alert>(alert)) { return impl_->fail("Mainline DHT alerts were lost", true); }
       if (const auto* failed=lt::alert_cast<lt::listen_failed_alert>(alert)) {
@@ -641,6 +787,7 @@ std::expected<std::vector<MainlineDhtPeers>, storage::Error> MainlineDhtService:
         }
         continue;
       }
+#ifndef BIGLYBTC_MAINLINE_PEERS_SDK
       const auto* reply = lt::alert_cast<lt::dht_get_peers_reply_alert>(alert);
       if (!reply || !impl_->requests.contains(reply->info_hash)) { continue; }
       if (!available(impl_->status.replies)) { return impl_->fail("Mainline DHT reply counter overflow", true); }
@@ -655,7 +802,38 @@ std::expected<std::vector<MainlineDhtPeers>, storage::Error> MainlineDhtService:
         peers.push_back(peer);
         if (peers.size() == MaximumPeers) { break; }
       }
+#endif
     }
+#ifdef BIGLYBTC_MAINLINE_PEERS_SDK
+    for (const auto& [hash, request] : impl_->requests) {
+      if (!request.replies) { continue; }
+      std::vector<lt::tcp::endpoint> peers;
+      std::uint64_t callbacks;
+      std::optional<services::mainline_scrape::Summary> swarm;
+      {
+        std::scoped_lock lock(request.replies->mutex);
+        if (request.replies->lost) {
+          impl_->status.observationsLost = true;
+          continue;
+        }
+        callbacks = std::exchange(request.replies->callbacks, 0);
+        peers.swap(request.replies->peers);
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+        swarm = std::exchange(request.replies->swarm, std::nullopt);
+#endif
+      }
+      if (!callbacks && !swarm) { continue; }
+      if (!available(impl_->status.replies, callbacks)) {
+        return impl_->fail("Mainline DHT reply counter overflow", true);
+      }
+      impl_->status.replies += callbacks;
+      std::erase_if(peers, [&](const auto& peer) { return !impl_->validPeer(peer); });
+      output.push_back({hash, std::move(peers), request.admission, request.observation, swarm});
+    }
+#else
+    output.reserve(results.size());
+    for (auto& [hash, peers] : results) { output.push_back({hash, std::move(peers)}); }
+#endif
     if (impl_->deferredStartup && (impl_->status.phase == MainlineDhtPhase::Listening
         ||(impl_->originalIdentity&&impl_->originalIdentity->listenerSeen()))) {
       if(impl_->originalIdentity){auto fresh=impl_->originalIdentity->validate();if(!fresh){return impl_->fail("Original Mainline identity changed before enable");}}
@@ -711,13 +889,39 @@ std::expected<std::vector<MainlineDhtPeers>, storage::Error> MainlineDhtService:
         auto& [hash,request]=*next++;impl_->requestCursor=hash;
         if((!request.lookup||request.lookupIssued)&&(request.port==0||request.announceIssued)){continue;}
         --impl_->requestCredits;
+#ifdef BIGLYBTC_MAINLINE_PEERS_SDK
+        if (!available(impl_->lastPeerObservation)) { return impl_->fail("Mainline lookup generation overflow", true); }
+        request.observation = ++impl_->lastPeerObservation;
+        request.replies = std::make_shared<MainlinePeerReplies>();
+        auto observer = std::make_shared<MainlinePeerObserver>(request.replies);
+#endif
         if (request.lookup && !request.lookupIssued) {
           if (!available(impl_->status.lookups)) { return impl_->fail("Mainline DHT request counter overflow", true); }
-          impl_->session->dht_get_peers(hash); request.lookupIssued = true; ++impl_->status.lookups;
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+          // The observed announce owns the ordinary peer lookup and its paired scrape.
+          if (request.port == 0 || request.announceIssued) {
+            if (request.observeSwarm) { impl_->session->biglybtc_observe_mainline_swarm({hash, 0, observer}); }
+            else { impl_->session->biglybtc_observe_mainline_peers({hash, 0, observer}); }
+          }
+#elif defined(BIGLYBTC_MAINLINE_PEERS_SDK)
+          impl_->session->biglybtc_observe_mainline_peers({hash, 0, observer});
+#else
+          impl_->session->dht_get_peers(hash);
+#endif
+          request.lookupIssued = true;
+          ++impl_->status.lookups;
         }
         if (request.port != 0 && !request.announceIssued) {
           if (!available(impl_->status.announces)) { return impl_->fail("Mainline DHT request counter overflow", true); }
-          impl_->session->dht_announce(hash, request.port); request.announceIssued = true; ++impl_->status.announces;
+#ifdef BIGLYBTC_MAINLINE_SWARM_SDK
+          impl_->session->biglybtc_observe_mainline_swarm({hash, request.port, observer});
+#elif defined(BIGLYBTC_MAINLINE_PEERS_SDK)
+          impl_->session->biglybtc_observe_mainline_peers({hash, request.port, observer});
+#else
+          impl_->session->dht_announce(hash, request.port);
+#endif
+          request.announceIssued = true;
+          ++impl_->status.announces;
         }
       }
     }
@@ -748,12 +952,9 @@ std::expected<std::vector<MainlineDhtPeers>, storage::Error> MainlineDhtService:
       }
       if(!round.closed&&std::chrono::steady_clock::now()>=round.deadline){impl_->finishScrape(round,true);}
     }
-    std::vector<MainlineDhtPeers> output;
-    output.reserve(results.size());
-    for (auto& [hash, peers] : results) {
-      if (!available(impl_->status.deliveredPeers, peers.size())) { return impl_->fail("Mainline DHT peer counter overflow", true); }
-      impl_->status.deliveredPeers += peers.size();
-      output.push_back({hash, std::move(peers)});
+    for (const auto& batch : output) {
+      if (!available(impl_->status.deliveredPeers, batch.peers.size())) { return impl_->fail("Mainline DHT peer counter overflow", true); }
+      impl_->status.deliveredPeers += batch.peers.size();
     }
     impl_->reclaimScrapes();
     return output;

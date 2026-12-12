@@ -204,6 +204,7 @@ public:
   NativeSessionPresentation nativeSessionSnapshot() const { return latestNativeSession_; }
   NativeActivityPresentation nativeActivitySnapshot() const { return latestNativeActivity_; }
   void enableSessionCloseHandshake() { sessionCloseEnabled_ = true; }
+  bool requestLocalRpcClose(quint64 session);
   void completeSessionClose();
   void offerRecoveryClose(quint64 session);
   void retrySessionClose() { sessionCloseRequested_ = false; closing_ = false; updateStatusMessage(); updateActions(); }

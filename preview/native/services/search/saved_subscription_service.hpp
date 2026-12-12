@@ -9,7 +9,6 @@ namespace biglybtc::search {
 enum class SubscriptionServiceMode {ReadOnlyPreview,Normal};
 enum class SubscriptionCheckRouting {Default,I2pOnly,MixedDefaults};
 enum class SubscriptionServiceError {Source,WrongWorker,Unsupported,Busy,Cancelled,Limit,PendingWrite,Memory};
-enum class SubscriptionResultAction {MarkRead,MarkUnread,Delete};
 struct SubscriptionCheckOutcome {
   SavedSubscriptionSelector selected;
   bool stored=false,cancelled=false;
@@ -43,6 +42,9 @@ public:
       const storage::ProfileLease&,std::uint64_t,SavedSubscriptionSelector,
       const std::vector<std::string>& exactKeys,SubscriptionResultAction,
       std::vector<SavedSubscriptionResultSelector>* automaticCandidates=nullptr);
+  std::expected<void,SubscriptionServiceError> changeResultStates(
+      const storage::ProfileLease&,std::uint64_t,SavedSubscriptionSelector,
+      std::span<const SubscriptionResultEdit>,std::vector<SavedSubscriptionResultSelector>* automaticCandidates=nullptr);
   // Called only from the existing Host idle continuation. Due checks never run
   // in preview and use the same actual source/transport/store as manual checks.
   std::expected<std::optional<SubscriptionCheckOutcome>,SubscriptionServiceError> poll(

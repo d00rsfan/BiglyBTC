@@ -5,10 +5,10 @@
 #include "biglybtc/engine_statistics.hpp"
 #include "biglybtc/target_traffic.hpp"
 #include "profile.hpp"
+#include "rpc_tracker_observation.hpp"
 
 #include <chrono>
 #include <functional>
-#include <map>
 #include <stop_token>
 
 namespace biglybtc::engine {
@@ -79,9 +79,18 @@ struct TorrentDetails {
   std::optional<core::TorrentIntakeTrackerFields> storedTrackers{};
   bool storedTrackerSetsComplete=false;
   bool trackerHelperActive=false;
-  std::optional<std::map<std::string, std::int64_t, std::less<>>> trackerTerminals{std::in_place};
+  std::optional<RpcTrackerAnnounces> trackerTerminals{std::in_place};
+  RpcTrackerScrapes stoppedTrackerScrapes{};
+  std::optional<RpcTrackerPeerCache> rpcTrackerPeerCache{};
+  std::optional<RpcLanTracker> rpcLanTracker{};
+  std::optional<RpcWebSeeds> rpcWebSeeds{};
+  std::optional<RpcMainlineScrape> rpcMainlineScrape{};
+  std::optional<RpcAzureusDht> rpcAzureusDht{};
+  RpcPex rpcPex{};
+  RpcIncomingConnections rpcIncoming{};
   std::optional<std::vector<std::string>> rpcFileNames{};
   std::optional<std::vector<bool>> rpcFileWanted{};
+  std::optional<std::vector<std::string>> absoluteFilePaths{};
   bool metadataDownload = false;
   std::int64_t metadataSize = -1, metadataDownloaded = 0;
 };
@@ -96,6 +105,7 @@ struct TorrentDetailQuery {
   bool fileMetadata = false;
   bool fileWanted = false;
   bool metadataFileProgress = false;
+  bool absoluteFilePaths = false;
 };
 
 // Experimental linear continuation. No discovery, tracker, web-seed,

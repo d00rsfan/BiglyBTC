@@ -40,6 +40,8 @@ struct MainlineDhtOptions {
 struct MainlineDhtPeers {
   libtorrent::sha1_hash hash;
   std::vector<libtorrent::tcp::endpoint> peers;
+  std::uint64_t admission = 0, request = 0;
+  std::optional<services::mainline_scrape::Summary> swarm{};
 };
 struct MainlineDhtScrape {
   std::uint64_t round=0;
@@ -83,9 +85,13 @@ public:
   MainlineDhtService& operator=(const MainlineDhtService&) = delete;
 
   // Each explicit call re-arms a round; calls before the next poll coalesce.
-  std::expected<void, storage::Error> lookup(libtorrent::sha1_hash);
+  // Scheduled library lookups may also observe the swarm while metadata lookups only request peers.
+  std::expected<void, storage::Error> lookup(libtorrent::sha1_hash, std::uint64_t admission = 0, bool observeSwarm = false);
+  // A peer hint can refresh a library lookup after its preceding swarm results are delivered.
+  std::expected<bool, storage::Error> lookupAfterPeerBootstrap(libtorrent::sha1_hash, std::uint64_t admission);
   // This bounded service requires a distinct DHT/transfer port.
-  std::expected<void, storage::Error> announce(libtorrent::sha1_hash, unsigned short actualPeerPort);
+  std::expected<void, storage::Error> announce(libtorrent::sha1_hash, unsigned short actualPeerPort,
+      std::uint64_t admission = 0);
   std::expected<void, storage::Error> addNode(const std::pair<std::string, int>&);
   // Numeric endpoint supplied by an authenticated current peer PORT event.
   // One bounded lifetime probe per endpoint; no DNS, retry or peer authority.

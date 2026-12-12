@@ -102,7 +102,8 @@ Torrent.Fields.StatsExtra = [
     'haveUnchecked',
     'haveValid',
     'peers',
-    'startDate'
+    'startDate',
+    'trackerStats'
 ];
 
 /***

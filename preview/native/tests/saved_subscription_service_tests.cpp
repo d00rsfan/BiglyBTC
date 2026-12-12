@@ -51,6 +51,33 @@ class SavedSubscriptionServiceTests final:public QObject {
  Q_OBJECT
 private slots:
  void cleanup(){failRename=0;failRollbackSync=false;faultRoot.clear();}
+
+ void mixedReadChangesPublishTogether() {
+   f::Profile area("http://feeds.example.org/feed");
+   history(area, row("first-key1", "First") + row("second-key", "Second", true), 1, 1);
+   const auto source = area.sourceBytes();
+   const auto service = s::SavedSubscriptionService::open(*area.lease, area.path.toStdString(), 1,
+       s::SubscriptionServiceMode::Normal);
+   QVERIFY(service);
+   const auto ready = s::SavedSubscriptionSourceSnapshot::read(*area.lease, area.path.toStdString(), 1, area.selector());
+   QVERIFY2(ready, ready ? "" : qPrintable(QString::number(static_cast<int>(ready.error()))));
+   const std::array invalid{s::SubscriptionResultEdit{"first-key1", s::SubscriptionResultAction::MarkRead},
+       s::SubscriptionResultEdit{"missing-id", s::SubscriptionResultAction::MarkUnread}};
+   QVERIFY(!(*service)->changeResultStates(*area.lease, 1, area.selector(), invalid));
+   QCOMPARE(area.sourceBytes(), source);
+
+   const std::array valid{s::SubscriptionResultEdit{"first-key1", s::SubscriptionResultAction::MarkRead},
+       s::SubscriptionResultEdit{"second-key", s::SubscriptionResultAction::MarkUnread}};
+   const auto applied = (*service)->changeResultStates(*area.lease, 1, area.selector(), valid);
+   QVERIFY2(applied, applied ? "" : qPrintable(QString::number(static_cast<int>(applied.error()))));
+   const auto history = (*service)->results(*area.lease, 1, area.selector());
+   QVERIFY(history && history->rows.size() == 2);
+   QVERIFY(history->rows[0].read && !history->rows[1].read);
+   QCOMPARE(read(area.bodyPath), area.body);
+   QVERIFY(!QFile::exists(area.path + "/.subscriptions-native-write"));
+   QVERIFY((*service)->close());
+ }
+
  void anonymousRssRecordsRefreshUsingTheSavedRoute_data(){
    QTest::addColumn<int>("route");
    QTest::newRow("i2p") << 0;

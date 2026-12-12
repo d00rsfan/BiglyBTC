@@ -689,7 +689,7 @@ LocalRssPublisher::Reply LocalRssPublisher::get(QByteArrayView target,const Loca
     if (stop.stop_requested()) { return unavailable; }
     if (!row.subscribed || row.issue || row.anonymous || row.searchTemplate || row.selected.shortId.size() != 10
         || row.downloadNetwork == search::detail::SubscriptionDownloadNetwork::I2p) { continue; }
-    const QByteArray id = base32(row.selected.shortId);
+    const QByteArray id = search::subscriptionId(row.selected.shortId).toLatin1();
     if (index) {
       listing += "<li><a href=\"/subscriptions/" + id + "\">" + row.name.toHtmlEscaped().toUtf8() + "</a></li>";
       if (listing.size() > MaxResponse) { return unavailable; }

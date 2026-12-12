@@ -14,10 +14,15 @@
 #include <QAction>
 #include <QCryptographicHash>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QNetworkAccessManager>
+#include <QNetworkProxy>
 #include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSignalSpy>
@@ -194,7 +199,9 @@ private slots:
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&terminal(packets),10000);
   QVERIFY2(last(packets)->backgroundAccepted,qPrintable(diagnostic(packets)));
   const auto childCache=[&]()->QString{
-   const auto catalog=sharing::readSharingValues(test::read(config).toStdString());
+   QFile snapshot(config);
+   if (!snapshot.open(QIODevice::ReadOnly)) { return {}; }
+   const auto catalog=sharing::readSharingValues(snapshot.readAll().toStdString());
    if (!catalog || catalog->rows.size()!=2 || catalog->rows.back().selected.file!=area.source.toStdString()) { return {}; }
    const auto cache=area.path+"/shares/"+QString::fromStdString(catalog->rows.back().selected.cacheFile);
    return QFileInfo::exists(cache)?cache:QString{};
@@ -283,6 +290,24 @@ private slots:
   const auto payload = test::read(area.source);
   const auto torrent = area.root.path() + "/remote.torrent";
   const auto name = QFileInfo(area.source).fileName().toStdString();
+  quint16 rpcPort = 0;
+  if (!live) {
+   QTcpServer reservation;
+   QVERIFY(reservation.listen(QHostAddress::LocalHost));
+   rpcPort = reservation.serverPort();
+   const auto configPath = area.path + "/biglybt.config";
+   auto config = core::Document::parse(test::read(configPath).toStdString());
+   const auto tokenHash = QCryptographicHash::hash(QByteArrayView("generated-token"), QCryptographicHash::Sha1);
+   QVERIFY(config && config->replaceValue("PluginInfo.xmwebui.enabled", "i1e") &&
+       config->replaceValue("Plugin.xmwebui.Enable", "i1e") &&
+       config->replaceValue("Plugin.xmwebui.Password Enable", "i1e") &&
+       config->replaceValue("Plugin.xmwebui.Port", "i" + std::to_string(rpcPort) + "e") &&
+       config->replaceValue("Plugin.xmwebui.Protocol", "4:HTTP") &&
+       config->replaceValue("Plugin.xmwebui.Mode", "4:full") &&
+       config->replaceValue("Plugin.xmwebui.User", b("generated-user")) &&
+       config->replaceValue("Plugin.xmwebui.Password", b(tokenHash.toStdString())));
+   test::write(configPath, QByteArray::fromStdString(config->serialize()));
+  }
   std::string pieces;
   for (qsizetype offset = 0; offset < payload.size(); offset += 16384) {
    pieces += QCryptographicHash::hash(payload.mid(offset, 16384), QCryptographicHash::Sha1).toStdString();
@@ -300,7 +325,9 @@ private slots:
    auto state = core::Document::parse(test::read(stateFile).toStdString());
    QVERIFY(state && state->replaceValue("resume", "d4:datad11:resume data4:\1\1\1\1" "5:validi1eee"));
    auto attrs = core::Document::parse(core::encodeValue(*state->find("attributes")).value());
-   QVERIFY(attrs && attrs->replaceValue("skipfss", "i0e") && state->replaceValue("attributes", attrs->serialize()));
+   QVERIFY(attrs && attrs->replaceValue("skipfss", "i0e") &&
+       (live || attrs->replaceValue("Plugin.xmwebui.xmui.dl.id", "i37e")) &&
+       state->replaceValue("attributes", attrs->serialize()));
    test::write(stateFile, QByteArray::fromStdString(state->serialize()));
    const auto inventoryFile = area.path + "/downloads.config";
    auto inventory = core::Document::parse(test::read(inventoryFile).toStdString());
@@ -395,6 +422,41 @@ private slots:
   auto* page = static_cast<ui::SavedHostingPage*>(controls->parentWidget());
   page->table().selectRow(0);
   QVERIFY(controls->findChild<QLabel*>("publication-status")->text().contains("5 seeds, 6 leechers"));
+  if (!live) {
+   QSignalSpy listening(&bridge, &app::SessionBridge::localRpcReady);
+   QVERIFY(bridge.startSavedLocalRpc("xmwebui"));
+   QTRY_COMPARE_WITH_TIMEOUT(listening.size(), 1, 5000);
+   QCOMPARE(listening.first().at(1).toUInt(), uint(rpcPort));
+   QNetworkAccessManager client;
+   client.setProxy(QNetworkProxy::NoProxy);
+   QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:%1/transmission/rpc").arg(rpcPort)));
+   request.setRawHeader("Authorization", "Basic " + QByteArray("generated-user:generated-token").toBase64());
+   request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+   const QByteArray query = R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackerStats"]}})";
+   auto* challenge = client.post(request, query);
+   QTRY_VERIFY_WITH_TIMEOUT(challenge->isFinished(), 4000);
+   QCOMPARE(challenge->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), 409);
+   const auto token = challenge->rawHeader("X-Transmission-Session-Id");
+   QVERIFY(!token.isEmpty());
+   request.setRawHeader("X-Transmission-Session-Id", token);
+   auto* reply = client.post(request, query);
+   QTRY_VERIFY_WITH_TIMEOUT(reply->isFinished(), 4000);
+   const auto body = QJsonDocument::fromJson(reply->readAll()).object();
+   QCOMPARE(body.value("result"), QJsonValue("success"));
+   const auto rows = body.value("arguments").toObject().value("torrents").toArray();
+   QCOMPARE(rows.size(), 1);
+   const auto trackers = rows.first().toObject().value("trackerStats").toArray();
+   QCOMPARE(trackers.size(), 5);
+   const auto stats = trackers.first().toObject();
+   QCOMPARE(stats.value("seederCount"), QJsonValue(5));
+   QCOMPARE(stats.value("leecherCount"), QJsonValue(6));
+   QCOMPARE(stats.value("downloadCount"), QJsonValue(9));
+   QCOMPARE(stats.value("announceState"), QJsonValue(0));
+   QCOMPARE(stats.value("lastAnnouncePeerCount"), QJsonValue(-1));
+   QCOMPARE(stats.value("lastScrapeResult"), QJsonValue("Scrape OK"));
+   QVERIFY(stats.value("lastAnnounceTime").toInteger() > 0);
+   QVERIFY(stats.value("nextAnnounceTime").toInteger() > stats.value("lastAnnounceTime").toInteger());
+  }
   auto* remove = button(window, ui::PublicationKind::Tracker, "tracker-remove-row");
   QVERIFY(remove->isEnabled());
   remove->click();

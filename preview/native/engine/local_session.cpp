@@ -617,7 +617,7 @@ std::expected<TorrentDetails, Error> queryTorrent(const storage::ProfileLease& l
         result.entries.push_back({static_cast<int>(i), file.path, file.bytes, (*policy)[i].priority, (*policy)[i].skipped, file.padding});
       }
     }
-    if (query.fileNames && !result.metadataDownload) {
+    if ((query.fileNames || query.absoluteFilePaths) && !result.metadataDownload) {
       const auto cachedLocation = [&](const std::filesystem::path& original) -> std::filesystem::path {
         const auto* cache = effectiveAttributes ? effectiveAttributes->find("canosavedir") : nullptr;
         if (!cache || cache->type != Node::Type::Bytes || !original.is_absolute()) { return {}; }
@@ -657,9 +657,10 @@ std::expected<TorrentDetails, Error> queryTorrent(const storage::ProfileLease& l
       }
       const auto links = compat::resolveOriginalFileLinks(effectiveAttributes ? effectiveAttributes->find("filelinks2") : nullptr, originalPaths);
       require(links.has_value(), "Saved file links are unavailable", ErrorCode::InvalidFormat);
-      auto& names = result.rpcFileNames.emplace();
-      names.reserve(originalPaths.size());
+      if (query.fileNames) { result.rpcFileNames.emplace().reserve(originalPaths.size()); }
+      if (query.absoluteFilePaths) { result.absoluteFilePaths.emplace().reserve(originalPaths.size()); }
       std::size_t remaining = 1024 * 1024;
+      std::size_t remainingAbsolute = 1024 * 1024;
       const auto displayPath = [](const std::filesystem::path& path) {
         std::error_code error;
         // Java resolves an existing file's parent while preserving its leaf spelling.
@@ -669,17 +670,25 @@ std::expected<TorrentDetails, Error> queryTorrent(const storage::ProfileLease& l
         if (error) { return path; }
         return preserveLeaf ? resolved / path.filename() : resolved;
       };
-      const auto canonicalRoot = geometry->multifile ? displayPath(location) : std::filesystem::path{};
+      const auto canonicalRoot = query.fileNames && geometry->multifile ? displayPath(location) : std::filesystem::path{};
       for (std::size_t index = 0; index < originalPaths.size(); ++index) {
         const auto target = pathFromUtf8(links->byIndex[index] ? links->byIndex[index]->target : originalPaths[index]);
         require(target.is_absolute() && !target.filename().empty(), "Saved file target is unavailable", ErrorCode::InvalidFormat);
-        const auto relative = geometry->multifile ? displayPath(target).lexically_relative(canonicalRoot) : std::filesystem::path{};
-        const bool relativeToDownload = !relative.empty() && *relative.begin() != "..";
-        const auto path = geometry->multifile ? (relativeToDownload ? relative : target) : target.filename();
-        auto name = relativeToDownload && relative == "." ? std::string{} : pathToUtf8(path);
-        require(name.size() <= remaining, "The selected file names exceed the RPC reply bound", ErrorCode::InvalidFormat);
-        remaining -= name.size();
-        names.push_back(std::move(name));
+        if (result.rpcFileNames) {
+          const auto relative = geometry->multifile ? displayPath(target).lexically_relative(canonicalRoot) : std::filesystem::path{};
+          const bool relativeToDownload = !relative.empty() && *relative.begin() != "..";
+          const auto path = geometry->multifile ? (relativeToDownload ? relative : target) : target.filename();
+          auto name = relativeToDownload && relative == "." ? std::string{} : pathToUtf8(path);
+          require(name.size() <= remaining, "The selected file names exceed the RPC reply bound", ErrorCode::InvalidFormat);
+          remaining -= name.size();
+          result.rpcFileNames->push_back(std::move(name));
+        }
+        if (result.absoluteFilePaths) {
+          auto absolute = pathToUtf8(target);
+          require(absolute.size() <= remainingAbsolute, "The selected file paths exceed the RPC reply bound", ErrorCode::InvalidFormat);
+          remainingAbsolute -= absolute.size();
+          result.absoluteFilePaths->push_back(std::move(absolute));
+        }
       }
     }
     if (query.rateLimits) {
@@ -738,6 +747,25 @@ std::expected<TorrentDetails, Error> queryTorrent(const storage::ProfileLease& l
     if (query.storedTrackers && !cachedTrackers.unavailable) {
       result.storedTrackers = storage::projectTorrentTrackers(source, true, cachedTrackers.groupList, cachedTrackers.primary);
       result.storedTrackerSetsComplete = cachedTrackers.groupList;
+      auto& seeds = result.rpcWebSeeds.emplace();
+      for (const auto& entry : info->web_seeds()) { seeds.urls.push_back(entry.url); }
+      const auto* sources = effectiveAttributes ? effectiveAttributes->find("peersources") : nullptr;
+      if (sources && sources->type == Node::Type::List) {
+        result.rpcIncoming.enabled = std::ranges::any_of(sources->children, [](const auto& value) {
+          return value.type == Node::Type::Bytes && value.bytes == "Incoming";
+        });
+      } else if (!sources) {
+        const auto settings = storage::ConfigFile::load(lease, "biglybt.config");
+        const auto* enabled = settings ? settings->document().find("Peer Source Selection Default.Incoming") : nullptr;
+        result.rpcIncoming.enabled = (settings || settings.error().code == ErrorCode::Missing) &&
+            (!enabled || (enabled->type == Node::Type::Integer && enabled->integer != 0));
+      }
+      const auto* denied = effectiveAttributes ? effectiveAttributes->find("peersourcesdenied") : nullptr;
+      if (denied && denied->type == Node::Type::List && std::ranges::any_of(denied->children, [](const auto& value) {
+        return value.type == Node::Type::Bytes && value.bytes == "Incoming";
+      })) {
+        result.rpcIncoming.enabled = false;
+      }
     }
     return result;
   }

@@ -21,7 +21,7 @@ void refreshDormantListener() {
 }
 using DormantRequest=detail::DormantSeedDemand::Request;
 using DormantTransport=detail::DormantSeedDemand::Transport;
-std::optional<std::string> configuredTrackerScope(const std::string& targetScope,const std::string& configuration){
+static std::optional<std::string> configuredTrackerScope(const std::string& targetScope,const std::string& configuration){
   const auto digest=detail::originalTrackerUrlDigest(targetScope+configuration);
   if(!digest){return std::nullopt;}
   constexpr char hex[]="0123456789abcdef";
@@ -59,6 +59,7 @@ std::set<std::string> stoppedPublishUnavailable;
 struct StoppedPublishObservation {
   LibraryTrackerResponse view;
   std::string responseKey;
+  std::optional<core::QueueTrackerScrapeStatistics> statistics{};
 };
 std::vector<StoppedPublishObservation> stoppedPublishViews;
 struct DormantTrackerReceipt {
@@ -112,6 +113,11 @@ bool libraryUdpRegularMode()const noexcept {
   return network&&network->mode==NetworkMode::Normal&&network->udpTrackers&&network->proxy.kind==NetworkProxyKind::None;
 }
 bool libraryRegularTrackerMode()const noexcept {return libraryHttpRegularMode()||libraryUdpRegularMode();}
+bool dormantSeedWatchAvailable() const noexcept {
+  return !registered && !tagRateProblem && session && queuePolicy && queuePolicy->lightSeedingEnabled &&
+      queuePolicy->reservedLightSeedSlots > 0 && network && network->proxy.kind == NetworkProxyKind::None &&
+      network->context == NetworkPolicyContext::ExistingLibraryPublic && libraryRegularTrackerMode();
+}
 // Current normal admissions are borrowed for metadata authentication only.
 // Their actual ring is the sole LT terminal producer; no status sampling or
 // hidden handle is introduced by this regular HTTP consumer.
@@ -174,6 +180,39 @@ std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularTrac
   if(libraryUdpRegularMode()){auto tiers=regularTierTargets(inventory,onlyHash);if(!tiers){return tiers;}result.insert(result.end(),std::make_move_iterator(tiers->begin()),std::make_move_iterator(tiers->end()));}
   return result;
 }
+
+std::expected<bool, storage::Error> dormantIncomingReady(
+    const storage::ProfileLease& lease, const core::TorrentHash& hash) {
+  if (!watchingPrivateSeeds || !dormantSeedDemand || !dormantSeedWatchAvailable() ||
+      hash.bytes().size() != 20 || !libraryUdpUnadmitted(hash) || mainlineScrapes.revoked(hash) ||
+      !dormantSeedDemand->watches(discoveryHash(hash)) || !mainlineLease || !lease.sharesOwnership(*mainlineLease) ||
+      !networkBinding || !networkBindingCurrent(*networkBinding)) { return false; }
+
+  const auto& binding = networkBinding->effective;
+  if ((!binding.incomingTcp && !binding.incomingUtp) || !session->listen_port() || session->is_paused()) {
+    return false;
+  }
+
+  // The targeted read revalidates the saved queue entry and tracker authority
+  // before reporting the watch, including changes since it was installed.
+  const auto targets = regularTrackerTargets(nullptr, &hash);
+  if (!targets) { return std::unexpected(targets.error()); }
+  const auto hasRoute = [&](std::string_view url) {
+    if (url.starts_with("udp://")) {
+      return libraryUdpRegularMode() && detail::libraryUdpRoute(binding, url, true) &&
+          detail::libraryUdpConfiguration(lease, &binding);
+    }
+    if (!libraryHttpRegularMode()) { return false; }
+    const auto route = detail::libraryHttpRoute(binding, url);
+    return route && detail::libraryHttpConfiguration(lease, route->scrape.scheme() == "https", nullptr, &binding);
+  };
+  return std::ranges::any_of(*targets, [&](const auto& target) {
+    if (target.hash != hash || target.admission || !target.dormantPrivateSeed) { return false; }
+    if (target.configuredTrackers.empty()) { return hasRoute(target.configuredTracker); }
+    return std::ranges::any_of(target.configuredTrackers, [&](const auto& member) { return hasRoute(member.url); });
+  });
+}
+
 bool libraryHttpAdmissionCurrent(const SavedMainlineScrapeTarget& target)const noexcept{
   if(!target.admission){return libraryUdpUnadmitted(target.hash);}
   const auto found=managed.find(target.hash.hex());if(found==managed.end()){return false;}const auto& value=*found->second;

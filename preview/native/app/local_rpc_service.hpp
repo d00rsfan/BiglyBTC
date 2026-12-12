@@ -2,6 +2,7 @@
 #pragma once
 
 #include "library_model.hpp"
+#include "local_rpc_lifecycle.hpp"
 #include "local_session.hpp"
 #include "managed_download.hpp"
 #include "managed_file_details.hpp"
@@ -9,15 +10,36 @@
 #include "profile.hpp"
 #include "rpc_http.hpp"
 #include "rpc_identity_store.hpp"
+#include "biglybtc/saved_download_tag_edits.hpp"
 
 #include <QEventLoop>
 #include <QSet>
 #include <array>
 #include <memory>
+#include <span>
+
+namespace biglybtc::pairing { class LocalTunnel; }
+namespace biglybtc::search { struct SavedSubscriptionSelector; struct SubscriptionResultEdit; }
 
 namespace biglybtc::app {
 
 inline constexpr std::size_t MaximumRpcLocalErrorBytes = 32768;
+QString localRpcResultAge(qint64 elapsedMillis);
+QString localRpcResultSize(QStringView formatted);
+
+struct RpcTorrentAddRequest {
+  QByteArray metainfo;
+  QString directory;
+  std::vector<std::size_t> wanted, unwanted, high, low;
+  bool stopped = false, sequential = false, pauseAfterImport = false;
+};
+
+struct RpcTorrentAddReceipt {
+  QString hash, name;
+  std::optional<qint64> id;
+  bool duplicate = false;
+  QString warning;
+};
 
 class LocalRpcService final {
 public:
@@ -37,7 +59,8 @@ public:
   using TorrentCommand = std::function<std::expected<void, storage::Error>(ui::DownloadTargets)>;
   using RateChanges = std::array<std::optional<int>, 2>;
   using SetTorrentRates = std::function<std::expected<void, storage::Error>(ui::DownloadTargets, const RateChanges&)>;
-  using ControlDownloads = std::function<std::expected<void, storage::Error>(ui::DownloadTargets, core::DownloadAction)>;
+  using ControlDownloads = std::function<std::expected<void, storage::Error>(
+      ui::DownloadTargets, core::DownloadAction, bool all)>;
   using AllocateIdentity = std::function<std::expected<qint64, storage::Error>(
       ui::Target, const std::string&, storage::RpcIdentityMember)>;
   using TorrentMetadata = std::function<std::optional<engine::CurrentTorrentDetails>(
@@ -54,12 +77,35 @@ public:
 
   using StoppedPublishedScrapeFailed = std::function<std::optional<bool>(const core::TorrentHash&)>;
   using TorrentActivity = std::function<std::optional<engine::RpcPayloadActivity>(const core::TorrentHash&, std::uint64_t)>;
+  using SubscriptionEdits = std::function<std::expected<void, storage::Error>(
+      const search::SavedSubscriptionSelector&, std::span<const search::SubscriptionResultEdit>)>;
+  struct TagEdit {
+    std::optional<qint32> id;
+    std::optional<QString> name, group;
+    std::optional<std::array<int, 3>> colour;
+    std::optional<core::SavedTagConstraint> constraint;
+    bool add = false, publicTag = false;
+  };
+  struct TagEditResult {
+    qint32 id;
+    bool canBePublic, publicTag, autoAdd, autoRemove;
+  };
+  using EditTag = std::function<std::expected<TagEditResult, storage::Error>(const TagEdit&)>;
+  using Search = std::function<std::expected<QJsonObject, storage::Error>(const plugins::rpc::Call&)>;
+  using AddTorrent = std::function<std::expected<RpcTorrentAddReceipt, storage::Error>(
+      const RpcTorrentAddRequest&, const std::string&)>;
+  using Lifecycle = LocalRpcLifecycle::Request;
+  using ManualTagConfig = std::function<std::shared_ptr<const core::Document>()>;
   LocalRpcService(const storage::ProfileLease&, std::string originalPluginDirectory, Library, CurrentStatistics,
       CumulativeStatistics,
       AuthorizeWrite, TorrentMetadata, ManagedDownloads, PeerActivity, ControlDownloads, TorrentCommand, TorrentCommand,
-      TorrentCommand, SetTorrentRates, AllocateIdentity, StoppedPublishedScrapeFailed = {}, TorrentPeers = {}, TorrentActivity = {});
+      TorrentCommand, SetTorrentRates, AllocateIdentity, StoppedPublishedScrapeFailed = {}, TorrentPeers = {}, TorrentActivity = {},
+      std::filesystem::path profile = {}, quint64 profileSession = 0, SubscriptionEdits = {}, EditTag = {},
+      Search = {}, AddTorrent = {}, Lifecycle = {}, ManualTagConfig = {});
+  ~LocalRpcService();
   bool start(quint16, plugins::rpc::HttpCredentials);
   void poll();
+  void rejectLifecycleRequest() noexcept { lifecycle_.reject(); }
   std::optional<qint64> captureRemovedTorrentId(const core::TorrentHash&, std::stop_token) const noexcept;
   void noteRemovedTorrent(qint64 id) noexcept;
   quint16 port() const { return listener_.port(); }
@@ -68,7 +114,16 @@ private:
   plugins::rpc::DispatchResult dispatch(const plugins::rpc::Call&);
   plugins::rpc::DispatchResult sessionStatistics(const plugins::rpc::Call&) const;
   plugins::rpc::DispatchResult sessionSettings(const plugins::rpc::Call&) const;
+  plugins::rpc::DispatchResult subscriptions(const plugins::rpc::Call&) const;
+  plugins::rpc::DispatchResult setSubscriptionResults(const plugins::rpc::Call&) const;
+  plugins::rpc::DispatchResult editTag(const plugins::rpc::Call&) const;
+  plugins::rpc::DispatchResult addTorrent(const plugins::rpc::Call&) const;
+  plugins::rpc::DispatchResult lifecycle(const plugins::rpc::Call&);
+  plugins::rpc::DispatchResult configuration(const plugins::rpc::Call&) const;
+  plugins::rpc::DispatchResult writeConfiguration(const plugins::rpc::Call&) const;
   plugins::rpc::DispatchResult writeSessionSettings(const plugins::rpc::Call&) const;
+  plugins::rpc::DispatchResult pairingSettings(const plugins::rpc::Call&);
+  plugins::rpc::PairedReply pairingRequest(QByteArrayView method, QByteArrayView target, QByteArrayView body);
   plugins::rpc::DispatchResult controlTorrents(const plugins::rpc::Call&, core::DownloadAction);
   plugins::rpc::DispatchResult applyTorrentCommand(const plugins::rpc::Call&,
       const TorrentCommand&, QString archivedFailure, qsizetype arguments = 1);
@@ -78,6 +133,8 @@ private:
 
   const storage::ProfileLease& lease_;
   std::string originalPluginDirectory_;
+  std::filesystem::path profile_;
+  quint64 profileSession_;
   Library library_;
   CurrentStatistics currentStatistics_;
   CumulativeStatistics cumulativeStatistics_;
@@ -94,7 +151,14 @@ private:
   StoppedPublishedScrapeFailed stoppedPublishedScrapeFailed_;
   TorrentPeers torrentPeers_;
   TorrentActivity torrentActivity_;
+  SubscriptionEdits subscriptionEdits_;
+  EditTag editTag_;
+  Search search_;
+  AddTorrent addTorrent_;
+  LocalRpcLifecycle lifecycle_;
+  ManualTagConfig manualTagConfig_;
   QEventLoop loop_;
+  std::unique_ptr<pairing::LocalTunnel> pairingTunnel_;
   plugins::rpc::LocalRpcHttpServer listener_;
   quint64 revision_ = 0;
   QMap<QString, qint64> persistedIds_;

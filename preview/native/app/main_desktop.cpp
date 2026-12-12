@@ -1,4 +1,5 @@
 #include <QPointer>
+#include "headless_rpc.hpp"
 #include "library_window.hpp"
 #include "local_media_controls.hpp"
 #include "local_rpc_controls.hpp"
@@ -22,6 +23,7 @@
 #include <QFile>
 #include <QIcon>
 #include <QMessageBox>
+#include <QProcess>
 #include <QStandardPaths>
 
 #include <algorithm>
@@ -96,11 +98,21 @@ int main(int argc, char** argv) {
   constexpr bool packagedDesktop = false;
 #endif
   const bool defaultProfile = packagedDesktop && argc == 1;
+  const auto mode = argc >= 2 ? std::string_view(argv[1]) : std::string_view{};
+  using biglybtc::app::HeadlessMode;
+  std::optional<HeadlessMode> headless;
+  if (mode == "--headless-rpc") { headless = HeadlessMode::Xmwebui; }
+  if (mode == "--headless-simple-api") { headless = HeadlessMode::SimpleApi; }
+  if (mode == "--console") { headless = HeadlessMode::Console; }
   const bool normal = defaultProfile || (argc >= 2 && std::string_view(argv[1]) == "--profile");
   const bool local = argc >= 2 && std::string_view(argv[1]) == "--experimental-local";
-  if ((!normal && !local) || (normal && !defaultProfile && argc < 3) || (local && argc < 4)) {
+  if ((!normal && !local && !headless) || (normal && !defaultProfile && argc < 3) ||
+      (local && argc < 4) || (headless && argc != 3)) {
     std::cerr << "Usage: BiglyBTC --profile ABSOLUTE_PROFILE [--country-db ABSOLUTE_DIRECTORY] [--media-lan INTERFACE=IPV4] [--media-ffmpeg ABSOLUTE_PATH=SHA256] [--media-info ABSOLUTE_PATH=SHA256] [--i2p-router I2CP_PORT | --private-i2p I2CP_PORT]\n"
-                 "       BiglyBTC --experimental-local GENERATED_PROFILE OWNED_PEER_PORT [--country-db ABSOLUTE_DIRECTORY] [--media-lan INTERFACE=IPV4] [--media-ffmpeg ABSOLUTE_PATH=SHA256] [--media-info ABSOLUTE_PATH=SHA256] [--private-i2p I2CP_PORT]\n";
+                 "       BiglyBTC --experimental-local GENERATED_PROFILE OWNED_PEER_PORT [--country-db ABSOLUTE_DIRECTORY] [--media-lan INTERFACE=IPV4] [--media-ffmpeg ABSOLUTE_PATH=SHA256] [--media-info ABSOLUTE_PATH=SHA256] [--private-i2p I2CP_PORT]\n"
+                 "       BiglyBTC --headless-rpc ABSOLUTE_PROFILE\n"
+                 "       BiglyBTC --headless-simple-api ABSOLUTE_PROFILE\n"
+                 "       BiglyBTC --console ABSOLUTE_PROFILE\n";
     return 2;
   }
   auto profile = [&] {
@@ -140,9 +152,14 @@ int main(int argc, char** argv) {
           .arg(QFile::decodeName(profile.c_str())));
 #endif
     } else {
-      reportStartupFailure(QObject::tr("Use an existing absolute profile directory without symbolic links"));
+      const auto message = QObject::tr("Use an existing absolute profile directory without symbolic links");
+      if (headless) { std::cerr << message.toUtf8().constData() << '\n'; }
+      else { reportStartupFailure(message); }
     }
     return 2;
+  }
+  if (headless) {
+    return biglybtc::app::runHeadless(argc, argv, normalized, *headless);
   }
   unsigned int port = 0;
   if (local) {
@@ -540,6 +557,13 @@ int main(int argc, char** argv) {
     QObject::connect(&bridge, &Bridge::azureusStatisticsReady, &window, &Window::setAzureusStatistics);
     QObject::connect(&bridge, &Bridge::liveSpeedManagerReady, &window, &Window::setLiveSpeedManager);
     QObject::connect(&window, &Window::markRequested, &bridge, &Bridge::markStatistics);
+    quint64 rpcLifecycleSession = 0;
+    bool rpcRestartRequested = false;
+    bool restartAfterClose = false;
+    QObject::connect(&bridge, &Bridge::localRpcLifecycleRequested, &window, [&](quint64 session, bool restart) {
+      if (window.requestLocalRpcClose(session)) { rpcLifecycleSession = session; rpcRestartRequested = restart; }
+      else { bridge.rejectLocalRpcLifecycle(session); }
+    });
     QObject::connect(&window, &Window::sessionCloseRequested, &bridge, [&] {
       if (!bridge.closeSession()) {
         window.retrySessionClose();
@@ -547,17 +571,27 @@ int main(int argc, char** argv) {
       }
     });
     QObject::connect(&bridge,&Bridge::sessionCloseWarning,&window,[&](QString failure){QMessageBox::warning(&window,QObject::tr("Some torrent progress was not saved"),failure);});
-    QObject::connect(&bridge, &Bridge::sessionClosed, &window, [&](quint64, bool, bool) {
+    QObject::connect(&bridge, &Bridge::sessionClosed, &window, [&](quint64 session, bool joined, bool released) {
+      restartAfterClose = rpcRestartRequested && rpcLifecycleSession == session && joined && released;
       window.completeSessionClose();
     });
-    QObject::connect(&bridge, &Bridge::sessionCloseFailed, &window, &Window::retrySessionClose);
+    QObject::connect(&bridge, &Bridge::sessionCloseFailed, &window, [&] {
+      if (rpcLifecycleSession) { bridge.rejectLocalRpcLifecycle(rpcLifecycleSession); }
+      rpcLifecycleSession = 0;
+      rpcRestartRequested = false;
+      window.retrySessionClose();
+    });
     QObject::connect(&bridge,&Bridge::recoveryCloseOffered,&window,&Window::offerRecoveryClose);
     QObject::connect(&window,&Window::sessionCloseWithoutCheckpointRequested,&bridge,[&](quint64 session){
       if(!bridge.closeSessionWithoutCheckpoint(session)){window.retrySessionClose();}
     });
     QObject::connect(&bridge,&Bridge::sessionClosedWithoutCheckpoint,&window,[&](quint64,bool,bool){window.completeSessionClose();});
     window.show();
-    return application.exec();
+    const auto exitCode = application.exec();
+    if (exitCode || !restartAfterClose) { return exitCode; }
+    if (QProcess::startDetached(QCoreApplication::applicationFilePath(), QCoreApplication::arguments().mid(1))) { return 0; }
+    reportStartupFailure(QObject::tr("Could not restart BiglyBTC."));
+    return 1;
   } catch (const std::exception& error) {
     reportStartupFailure(QString::fromLocal8Bit(error.what()));
     return 1;

@@ -42,6 +42,7 @@ struct SavedMainlineScrapeTarget {
   bool dormantPrivateSeed=false;
   bool completePrivateSeedResume=false;
   bool publishedStopped=false; // Publish supplies a stopped scrape only.
+  bool pluginPeerSource=true;
 };
 // Resolve a member only from a freshly authenticated complete URL inventory.
 std::optional<SavedMainlineScrapeTarget> selectConfiguredMainlineTracker(
@@ -99,12 +100,14 @@ public:
   std::optional<SavedMainlineScrapeTarget> due(std::int64_t now) const;
   bool started(const core::TorrentHash&,std::string_view scope,std::uint64_t round,std::int64_t wall);
   void completed(std::uint64_t,const std::optional<MainlineDhtScrape>&,
-      const std::optional<SavedMainlineScrapeTarget>& fresh,std::int64_t now,std::uint32_t random);
+      const std::optional<SavedMainlineScrapeTarget>& fresh,std::int64_t now,std::uint32_t random,
+      std::int64_t completedWallMillis=0);
   void revoke(const core::TorrentHash&) noexcept;
   bool revoked(const core::TorrentHash&)const noexcept;
   void settled(const core::TorrentHash&); // Explicit freshly authenticated saved-command success.
   void unavailable() noexcept {rows_.clear();} // Failed read never clears tombstones.
   std::vector<MainlineScrapeEstimate> estimates() const;
+  std::optional<MainlineScrapeEstimate> retainedEstimate(const core::TorrentHash&,std::uint64_t admission) const;
   std::vector<MainlineScrapeEstimate> queuedTrackerlessEstimates(std::int64_t wallMillis) const;
   std::optional<MainlineScrapeEstimate> queuedTrackerlessEstimate(const core::TorrentHash&,
       std::int64_t wallMillis) const;

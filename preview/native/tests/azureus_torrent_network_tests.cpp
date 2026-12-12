@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "general_chat_service.hpp"
 #include "persistent_session.hpp"
+#include "managed_file_details.hpp"
 #include "azureus_contacts.hpp"
 #include "original_torrent_identity_lt.hpp"
 #include "subscription_seed_owner.hpp"
@@ -574,6 +575,10 @@ private slots:
   std::set<unsigned> avoided;for(const auto* node:seeds){avoided.insert(node->endpoint().port%(v6?8:5));}Client a(true,v6,crypto,avoided);a.open();QTRY_VERIFY_WITH_TIMEOUT(a.ready(),15000);a.network(seeds);
   for(auto* node:seeds){if(!node->actor){continue;}QVERIFY(node->actor->attachKnownPeer({v6?QHostAddress::LocalHostIPv6:QHostAddress::LocalHost,a.port},55,std::chrono::steady_clock::now()+15s));static_cast<void>(node->actor->integrateKnownRouting(5s));}
   QTRY_VERIFY_WITH_TIMEOUT((a.pump(),seed.has(a.key(),a.port)),20000);if(bigly){QTRY_VERIFY_WITH_TIMEOUT((a.pump(),bigly->has(a.key(),a.port)),20000);}
+  const auto ownLookup=engine::queryCurrentTorrent(*a.engine,*a.lease,*a.hash,{.storedTrackers=true});
+  QVERIFY2(ownLookup,ownLookup?"":ownLookup.error().message.c_str());
+  QVERIFY(ownLookup->details.rpcAzureusDht);
+  QCOMPARE(ownLookup->details.rpcAzureusDht->peers,0);
   avoided.insert(a.port%(v6?8:5));Client b(false,v6,crypto,avoided);QVERIFY(a.hash==b.hash);b.open();QTRY_VERIFY_WITH_TIMEOUT(b.ready(),15000);b.network(seeds);
   for(auto* node:seeds){if(!node->actor){continue;}QVERIFY(node->actor->attachKnownPeer({v6?QHostAddress::LocalHostIPv6:QHostAddress::LocalHost,b.port},55,std::chrono::steady_clock::now()+15s));static_cast<void>(node->actor->integrateKnownRouting(5s));}
   QTRY_VERIFY_WITH_TIMEOUT((a.pump(),b.complete()),30000);QCOMPARE(read(b.payload+"/generated.bin"),b.body.toStdString());QVERIFY(b.chats->snapshot()->torrentDht.discoveredPeers>0);QTRY_VERIFY_WITH_TIMEOUT((b.pump(),b.chats->snapshot()->torrentDht.deliveredPeers>0),3000);
@@ -585,6 +590,59 @@ private slots:
   QTRY_VERIFY_WITH_TIMEOUT((a.pump(),!seed.has(a.key(),a.port)),15000);
   const auto profile=a.profile;a.close();b.close();a.lease.reset();b.lease.reset();auto held=storage::ProfileLease::acquire(profile.toStdString());QVERIFY(held); // All worker aliases released before the next client.
  }
+ void queuedDecentralisedTorrentScrapesWithoutPublishing(){
+  Seed seed(0,false);
+  std::array<Seed*,1> seeds{&seed};
+  Client publisher(true,false,false,{unsigned(seed.endpoint().port%5)});
+  publisher.open();
+  QTRY_VERIFY_WITH_TIMEOUT(publisher.ready(),15000);
+  publisher.network(seeds);
+  QVERIFY(seed.actor->attachKnownPeer({QHostAddress::LocalHost,publisher.port},55,std::chrono::steady_clock::now()+15s));
+  static_cast<void>(seed.actor->integrateKnownRouting(5s));
+  QTRY_VERIFY_WITH_TIMEOUT((publisher.pump(),seed.has(publisher.key(),publisher.port)),20000);
+
+  Client queued(false,false,false,{unsigned(seed.endpoint().port%5),unsigned(publisher.port%5)});
+  auto torrent=core::Document::parse(read(queued.state));
+  QVERIFY(torrent&&torrent->replaceValue("announce","12:dht://public"));
+  write(queued.state,torrent->serialize());
+  const auto inventoryPath=queued.profile+"/downloads.config";
+  auto inventory=core::Document::parse(read(inventoryPath));
+  const auto* rows=inventory?inventory->find("downloads"):nullptr;
+  QVERIFY(rows&&rows->children.size()==1);
+  auto row=core::Document::parse(core::encodeValue(rows->children.front()).value_or(""));
+  QVERIFY(row&&row->replaceValue("state","i75e")&&row->replaceValue("forceStart","i0e"));
+  QVERIFY(inventory->replaceValue("downloads","l"+row->serialize()+"e"));
+  write(inventoryPath,inventory->serialize());
+  const auto saved=read(inventoryPath);
+  const auto payload=read(queued.payload+"/generated.bin");
+  queued.open(false);
+  queued.network(seeds);
+  QVERIFY(seed.actor->attachKnownPeer({QHostAddress::LocalHost,queued.port},55,std::chrono::steady_clock::now()+15s));
+  static_cast<void>(seed.actor->integrateKnownRouting(5s));
+  const auto lookup=[&]() -> std::optional<engine::RpcAzureusDht>{
+   queued.pump();
+   auto source=engine::queryCurrentTorrent(*queued.engine,*queued.lease,*queued.hash,{.storedTrackers=true});
+   return source?source->details.rpcAzureusDht:std::nullopt;
+  };
+  std::optional<engine::RpcAzureusDht> observation;
+  QTRY_VERIFY_WITH_TIMEOUT((observation=lookup(),observation&&observation->seeders==1),20000);
+  QCOMPARE(observation->leechers,0);
+  QCOMPARE(observation->peers,-1);
+  QCOMPARE(observation->completedSeconds,std::int64_t{0});
+  QVERIFY(observation->nextSeconds>QDateTime::currentSecsSinceEpoch());
+  QVERIFY(queued.engine->managedDownloads().empty());
+  QVERIFY(!seed.has(queued.key(),queued.port));
+  QCOMPARE(queued.chats->snapshot()->torrentDht.publications,std::uint64_t{0});
+  QCOMPARE(queued.chats->snapshot()->torrentDht.deliveredPeers,std::uint64_t{0});
+  QCOMPARE(read(inventoryPath),saved);
+  QCOMPARE(read(queued.payload+"/generated.bin"),payload);
+  QVERIFY(row->replaceValue("state","i70e"));
+  QVERIFY(inventory->replaceValue("downloads","l"+row->serialize()+"e"));
+  write(inventoryPath,inventory->serialize());
+  QTRY_VERIFY_WITH_TIMEOUT(!lookup(),5000);
+  QVERIFY(!seed.has(queued.key(),queued.port));
+ }
+
  void frequencyAndSizeDiversificationDiscoverAndPublish_data(){QTest::addColumn<int>("type");QTest::newRow("Frequency")<<2;QTest::newRow("Size")<<3;}
  void frequencyAndSizeDiversificationDiscoverAndPublish(){
   QFETCH(int,type);ShardedDht sharded;sharded.type=type;Seed seed(0,false);seed.fixtureEndpoint=sharded.endpoint();Client receiver(false,false,false,{});receiver.open();QTRY_VERIFY_WITH_TIMEOUT(receiver.ready(),15000);Client publisher(true,false,false,{unsigned(receiver.port%5)});publisher.open();QTRY_VERIFY_WITH_TIMEOUT(publisher.ready(),15000);QCOMPARE(*receiver.hash,*publisher.hash);
@@ -632,9 +690,13 @@ private slots:
   QVERIFY(attach(receiver.port));
   static_cast<void>(seed.actor->integrateKnownRouting(5s));
   std::vector<engine::AzureusPeerBatch> found;
+  bool collectedPeers = false;
   const auto collect = [&] {
-   if (found.empty()) { found = receiver.chats->takeTorrentPeers(); }
-   return !found.empty();
+   if (!collectedPeers) {
+    found = receiver.chats->takeTorrentPeers();
+    collectedPeers = std::ranges::any_of(found, [](const auto& batch) { return !batch.peers.empty(); });
+   }
+   return collectedPeers;
   };
   QTRY_VERIFY_WITH_TIMEOUT(collect(), 15000);
   const auto delivered = receiver.engine->acceptAzureusPeers(found);
@@ -646,6 +708,23 @@ private slots:
    QCOMPARE(read(receiver.payload + "/generated.bin"), receiver.body.toStdString());
   } else {
    QVERIFY(!receiver.complete());
+   const auto observed = [&] {
+    receiver.pump();
+    const auto details=engine::queryCurrentTorrent(*receiver.engine,*receiver.lease,*receiver.hash,
+        {.storedTrackers=true,.trackerStats=true});
+    return details?details->details.rpcAzureusDht:std::nullopt;
+   };
+   QTRY_VERIFY_WITH_TIMEOUT(([&]{
+    const auto lookup=observed();
+    return lookup&&lookup->seeders==1&&lookup->leechers==0&&lookup->peers==1&&
+        lookup->completedSeconds>0&&lookup->nextSeconds>=lookup->completedSeconds;
+   }()),5000);
+   QVERIFY(attributes->replaceValue("peersourcesdenied","l3:DHTe"));
+   QVERIFY(torrent->replaceValue("attributes",attributes->serialize()));
+   write(receiver.state,torrent->serialize());
+   const auto denied=engine::queryCurrentTorrent(*receiver.engine,*receiver.lease,*receiver.hash,{.storedTrackers=true});
+   QVERIFY2(denied,denied?"":denied.error().message.c_str());
+   QVERIFY(!denied->details.rpcAzureusDht);
   }
  }
 

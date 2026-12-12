@@ -1,5 +1,24 @@
 // Inside the existing serialized Host. Idle polls own all service/provider IO.
   std::unique_ptr<search::SavedMetasearchService> metasearch;
+  struct RpcSearch {
+    struct Engine {
+      QString uid, error;
+      std::deque<QJsonObject> rows;
+      bool complete = false;
+    };
+    QString sid;
+    std::uint64_t nonce = 0;
+    std::vector<Engine> engines;
+    std::chrono::steady_clock::time_point deadline;
+    std::weak_ptr<char> pendingStart, pendingReply;
+    bool started = true, complete = false, delivered = false;
+  };
+  std::shared_ptr<RpcSearch> rpcSearch;
+  void closeRpcSearch() noexcept {
+    if (!rpcSearch) { return; }
+    if (!rpcSearch->complete && metasearch) { metasearch->discardSearch(); }
+    rpcSearch.reset();
+  }
   std::optional<rss_detail::Catalog> metasearchCatalogSource;
   std::vector<search::MetasearchCatalogRow> metasearchCatalogRows;
   quint64 metasearchCatalogGeneration=0,metasearchLastRequest=0,metasearchSequence=0;

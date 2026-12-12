@@ -13,10 +13,13 @@
 #include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
+#include <QNetworkProxy>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSignalSpy>
 #include <QTableView>
 #include <QTableWidget>
+#include <QTcpSocket>
 #include <QUdpSocket>
 #include <QtTest>
 using namespace biglybtc;
@@ -25,9 +28,10 @@ namespace f=metasearch_fixture;namespace w=rss_fixture;namespace s=search;
 QByteArray metadata(){return f::dictionary({{"future",w::b("opaque-metainfo")},{"info",f::dictionary({{"length",f::integer(1)},{"name",w::b("Owned search")},{"piece length",f::integer(16384)},{"pieces",w::b(QByteArray(20,'x'))}})}});}
 QByteArray response(const std::string& direct){QJsonArray rows;rows.push_back(QJsonObject{{"title",QStringLiteral("Owned μ <b>literal</b>")},{"size","1024"},{"seeds","7"},{"peers","2"},{"download",QString::fromStdString(direct)}});rows.push_back(QJsonObject{{"title","Visible magnet"},{"seeds","99"},{"download","magnet:?xt=urn:btih:0123456789012345678901234567890123456789"}});return QJsonDocument(QJsonObject{{"rows",rows}}).toJson(QJsonDocument::Compact);}
 quint16 port(){for(unsigned n=0;n<16;++n){w::Server reservation;const auto p=reservation.serverPort();QUdpSocket udp;if(udp.bind(QHostAddress::LocalHost,p,QAbstractSocket::DontShareAddress)){udp.close();reservation.close();return p;}}throw std::runtime_error("Cannot reserve independent Normal Host TCP/UDP endpoint");}
-void prepare(f::Profile& area){
+void prepare(f::Profile& area, bool enableRpc = false){
  const auto peer=port();auto config=storage::ConfigFile::load(*area.lease,"biglybt.config");w::require(bool(config),"Actual private settings missing");
  for(const auto* name:{"Download History Enabled","TCP.Listen.Port.Enable","peercontrol.udp.public.enable","Plugin.DHT.dht.enabled","Plugin.mldht.enable","PluginInfo.mldht.enabled","Peer Source Selection Default.DHT","Peer Source Selection Default.PeerExchange","Peer Source Selection Default.Tracker","Plugin.UPnP.upnp.enable","Plugin.UPnP.natpmp.enable","IPV6 Enable Support"}){w::require(bool(config->document().replaceValue(name,"i0e")),"Cannot isolate private saved settings");}
+ if(enableRpc){w::require(bool(config->document().replaceValue("TCP.Listen.Port.Enable","i1e")),"Cannot enable the private RPC fixture owner");}
  for(const auto* name:{"TCP.Listen.Port","UDP.Listen.Port","UDP.NonData.Listen.Port"}){w::require(bool(config->document().replaceValue(name,f::integer(peer).toStdString())),"Cannot set private listener port");}
  const auto payload=area.root.filePath("payload");w::require(QDir().mkpath(payload),"Cannot create actual destination");
  w::require(bool(config->document().replaceValue("Bind IP","9:127.0.0.1"))&&bool(config->document().replaceValue("Enforce Bind IP","i1e"))&&bool(config->document().replaceValue("Default save path",w::b(payload.toUtf8()).toStdString()))&&bool(config->save(*area.lease)),"Cannot save private bind/destination");
@@ -47,10 +51,158 @@ bool downloadTerminal(const QSignalSpy& packets){const auto p=download(packets);
 QString diagnostic(const QSignalSpy& packets){const auto p=last(packets);return p?QString("state=%1 rows=%2 message=%3").arg(static_cast<int>(p->state)).arg(p->rows.size()).arg(p->message.left(512)):QString("no packets");}
 void submit(ui::LibraryWindow& window){auto* page=window.metasearchPage();w::require(page,"Actual search page missing");page->findChild<QLineEdit*>("metasearch-query")->setText(QStringLiteral("linux μ"));page->findChild<QPushButton*>("metasearch-submit")->click();}
 int directRow(QTableWidget& table){for(int row=0;row<table.rowCount();++row){if(table.item(row,0)->text().startsWith("Owned")){return row;}}return -1;}
+
+QByteArray rpcExchange(quint16 port, const QByteArray& request) {
+  QTcpSocket socket;
+  socket.setProxy(QNetworkProxy::NoProxy);
+  socket.connectToHost(QHostAddress::LocalHost, port);
+  w::require(QTest::qWaitFor([&] { return socket.state() == QAbstractSocket::ConnectedState; }, 4000), "Connect to the local RPC listener");
+  w::require(socket.write(request) == request.size(), "Send the local search request");
+  QByteArray bytes;
+  w::require(QTest::qWaitFor([&] {
+    bytes += socket.readAll();
+    return socket.state() == QAbstractSocket::UnconnectedState;
+  }, 5000), "Receive the local search reply");
+  return bytes;
+}
 }
 class MetasearchBridgeTests final:public QObject {
  Q_OBJECT
 private slots:
+ void searchRpcDrainsEachEngineInBothFormatsAndCancelsOutstandingWork() {
+  w::Server first, second;
+  second.holdReply = true;
+  const QString hash = QStringLiteral("CI2FM6ASGRLHQERUKZ4BENBWPAJDIVTY");
+  const QJsonObject row{{"title", QStringLiteral("Owned μ")}, {"size", "1024"}, {"seeds", "7"},
+      {"peers", "2"}, {"hash", hash}, {"date", "2026-01-01T03:04:05Z"}, {"rank", "0.5"}};
+  auto duplicate = row;
+  duplicate.insert("title", "Duplicate hash");
+  first.body = QJsonDocument(QJsonObject{{"rows", QJsonArray{row, duplicate}}}).toJson(QJsonDocument::Compact);
+  second.body = QByteArrayLiteral("{\"rows\":[{\"title\":\"Second engine result\"}]}");
+  f::Profile area(first.url("/search?q=%s"));
+  auto saved = core::Document::parse(f::engine(first.url("/search?q=%s")).toStdString());
+  QVERIFY(saved && saved->find("web.maps"));
+  auto maps = core::encodeValue(*saved->find("web.maps"));
+  QVERIFY(maps && !maps->empty());
+  maps->pop_back();
+  *maps += (f::mapping("hash", 200) + f::mapping("date", 2) + f::mapping("rank", 201) + 'e').toStdString();
+  QVERIFY(saved->replaceValue("web.maps", *maps));
+  area.setRows(QByteArray::fromStdString(saved->serialize()) + f::engine(second.url("/search?q=%s"), 8, "secondary-json"));
+  prepare(area, true);
+  const auto inventory = f::bytes(area.path + "/downloads.config");
+  std::atomic<int> queries{0};
+  app::SessionBridge bridge(nullptr, {}, {}, {}, {}, {}, {}, {}, {}, {}, factory(area, queries));
+  QSignalSpy ready(&bridge, &app::SessionBridge::snapshotReady), endpoints(&bridge, &app::SessionBridge::localRpcReady),
+      closed(&bridge, &app::SessionBridge::sessionClosed);
+  QVERIFY(bridge.openNormal(area.path.toStdString()));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !ready.isEmpty(), 10000);
+  QVERIFY(bridge.startLocalRpc(0, "generated-user", "generated-token"));
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && endpoints.size() == 1, 10000);
+  const auto rpcPort = static_cast<quint16>(endpoints.last()[1].toUInt());
+  QVERIFY(rpcPort);
+  const QByteArray auth = "Authorization: Basic " + QByteArray("generated-user:generated-token").toBase64() + "\r\n";
+  QByteArray session;
+  const auto wire = [&](const QByteArray& body, bool authorized = true) {
+    return rpcExchange(rpcPort, "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(rpcPort) +
+        "\r\n" + (authorized ? auth : QByteArray{}) + session + "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+  };
+  const auto challenge = wire({});
+  constexpr QByteArrayView sessionHeader("\r\nx-transmission-session-id: ");
+  const auto startHeader = challenge.toLower().indexOf(sessionHeader);
+  QVERIFY(startHeader >= 0);
+  const auto startValue = startHeader + sessionHeader.size();
+  const auto token = challenge.mid(startValue, challenge.indexOf("\r\n", startValue) - startValue);
+  QVERIFY(!token.isEmpty());
+  session = "X-Transmission-Session-Id: " + token + "\r\n";
+  const auto rpc = [&](QString method, const QJsonObject& args, bool modern = false) {
+    QJsonObject call{{"method", method}};
+    if (modern) { call.insert("jsonrpc", "2.0"); call.insert("id", 20); }
+    call.insert(modern ? "params" : "arguments", args);
+    const auto response = wire(QJsonDocument(call).toJson(QJsonDocument::Compact));
+    return QJsonDocument::fromJson(response.mid(response.indexOf("\r\n\r\n") + 4)).object();
+  };
+  QVERIFY(wire(R"({"method":"vuze-search-start","arguments":{"expression":"denied"}})", false).startsWith("HTTP/1.1 401"));
+  const auto begin = rpc("vuze-search-start", {{"expression", QStringLiteral("linux μ")}});
+  QCOMPARE(begin.value("result"), QJsonValue("success"));
+  const auto opened = begin.value("arguments").toObject();
+  const auto sid = opened.value("sid").toString();
+  QVERIFY(QRegularExpression(QStringLiteral("^[A-Z2-7]{26}$")).match(sid).hasMatch());
+  auto engines = opened.value("engines").toArray();
+  QCOMPARE(engines.size(), 2);
+  const auto primary = engines.first().toObject();
+  QCOMPARE(primary.value("id"), QJsonValue("owned-json"));
+  QCOMPARE(primary.value("type"), QJsonValue("json"));
+  QCOMPARE(primary.value("selected"), QJsonValue("manual"));
+  QCOMPARE(primary.value("source"), QJsonValue("local"));
+  QTRY_VERIFY_WITH_TIMEOUT(!second.requests.isEmpty(), 10000);
+  QCOMPARE(queries.load(), 2);
+  QCOMPARE(first.requests.size(), 1);
+  QVERIFY(first.requests.first().startsWith("GET /search?q=linux+%CE%BC "));
+  const QJsonObject select{{"sid", sid}};
+  const auto partial = rpc("vuze_search_get_results", select, true).value("result").toObject();
+  QCOMPARE(partial.value("complete"), QJsonValue(false));
+  QCOMPARE(partial.value("sid"), QJsonValue(sid));
+  const auto entries = partial.value("engines").toArray();
+  QCOMPARE(entries.size(), 2);
+  const auto finished = entries.first().toObject();
+  QCOMPARE(finished.value("complete"), QJsonValue(true));
+  const auto results = finished.value("results").toArray();
+  QCOMPARE(results.size(), 1);
+  const auto hit = results.first().toObject();
+  QCOMPARE(hit.value("n"), row.value("title"));
+  QCOMPARE(hit.value("lb"), QJsonValue("1024"));
+  QCOMPARE(hit.value("s"), QJsonValue("7"));
+  QCOMPARE(hit.value("p"), QJsonValue("2"));
+  QCOMPARE(hit.value("h"), QJsonValue(hash));
+  QCOMPARE(hit.value("ts"), QJsonValue("1767236645000"));
+  QCOMPARE(hit.value("l"), QJsonValue("1.0 kB"));
+  QCOMPARE(hit.value("r"), QJsonValue("0.5"));
+  const auto repeated = rpc("vuze-search-get-results", select).value("arguments").toObject();
+  QVERIFY(!repeated.value("engines").toArray().first().toObject().contains("results"));
+  second.release();
+  QJsonObject lastReply;
+  const auto readFinal = [&] {
+    if (!lastReply.value("complete").toBool()) {
+      lastReply = rpc("vuze-search-get-results", select).value("arguments").toObject();
+    }
+    return lastReply.value("complete").toBool();
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(readFinal(), 10000);
+  QCOMPARE(lastReply.value("engines").toArray().last().toObject().value("results").toArray().first().toObject().value("n"),
+      QJsonValue("Second engine result"));
+  QVERIFY(rpc("vuze_search_get_results", select, true).contains("error"));
+
+  first.holdReply = true;
+  const auto next = rpc("vuze_search_start", {{"expression", "cancel me"}}, true).value("result").toObject().value("sid");
+  QVERIFY(next.isString() && next.toString() != sid);
+  QTRY_COMPARE_WITH_TIMEOUT(first.requests.size(), 2, 10000);
+  const QJsonObject cancel{{"sid", next}};
+  QCOMPARE(rpc("vuze_search_cancel", cancel, true).value("result").toObject().value("complete"), QJsonValue(true));
+  QVERIFY(rpc("vuze_search_get_results", cancel, true).contains("error"));
+  QCOMPARE(second.requests.size(), 1);
+  first.release();
+  second.rawReply = "HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  const auto fresh = rpc("vuze_search_start", {{"expression", "one engine fails"}}, true).value("result").toObject().value("sid");
+  QVERIFY(fresh.isString());
+  const QJsonObject failedSearch{{"sid", fresh}};
+  bool obtainedFirst = false;
+  lastReply = {};
+  const auto finishWithFailure = [&] {
+    if (lastReply.value("complete").toBool()) { return true; }
+    lastReply = rpc("vuze_search_get_results", failedSearch, true).value("result").toObject();
+    const auto perEngine = lastReply.value("engines").toArray();
+    if (!perEngine.isEmpty()) { obtainedFirst |= !perEngine.first().toObject().value("results").toArray().isEmpty(); }
+    return lastReply.value("complete") == QJsonValue(true);
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(finishWithFailure(), 10000);
+  QVERIFY(obtainedFirst);
+  QVERIFY(lastReply.value("engines").toArray().last().toObject().value("error").isString());
+  QCOMPARE(f::bytes(area.path + "/downloads.config"), inventory);
+  QCOMPARE(f::bytes(area.path + "/metasearch.config"), area.primary);
+  QVERIFY(bridge.closeSession());
+  QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+ }
+
  void i2pResultIsReviewedAndSavedStoppedOnI2p() {
   w::Server proxy;
   proxy.body=response("i2p:http://results.i2p/owned.torrent");

@@ -57,6 +57,10 @@ QueueOriginalScrapeResponse QueueOriginalTrackerResponse::response()const noexce
   if(!known_){return {};}
   return sourceQueueOriginalScrapeResponse(visible_?std::optional{current_}:std::nullopt);
 }
+std::optional<QueueTrackerScrapeStatistics> QueueOriginalTrackerResponse::settledScrapeStatistics() const noexcept {
+  if (!known_ || !visible_ || backup_ || lastChronologicalScrapeNanos_ <= 0) { return {}; }
+  return QueueTrackerScrapeStatistics{nextRegular_, downloaded_, error_};
+}
 bool QueueOriginalTrackerResponse::eligible(std::int64_t now)const noexcept {
   return known_&&regular_&&!pending_&&now>=0&&now<nextRegular_
       &&sourceQueueQueuedScrapeEligible(response(),ownStart_);
@@ -156,6 +160,7 @@ void QueueOriginalTrackerResponse::observe(const QueueTrackerTerminal& value) no
   const auto downloaded=(value.present&4)?trackerInt(value.downloaded):-1;
   if(scrape){
     if(seeds<0||peers<0||downloaded< -1){error_=true;visible_=true;return;}
+    if(downloaded>=0){downloaded_=downloaded;}
     current_={seeds,peers,value.requestStartedWallMillis};error_=false;visible_=true;known_=true;
   }else if(value.present&&seeds>=0&&peers>=0){
     current_={seeds,peers,value.observedWallMillis};error_=false;visible_=true;known_=true;

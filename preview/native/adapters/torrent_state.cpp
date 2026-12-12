@@ -343,7 +343,8 @@ std::expected<void,Error> CheckpointBatch::save(const ProfileLease& lease,std::s
 
 std::expected<void, Error> TorrentStateFile::replaceSection(std::string_view key, std::string encoded) {
   if (!prepared_) { return error(ErrorCode::Conflict, "State ownership must be prepared before editing"); }
-  if (key != "resume" && key != "attributes" && key != "azureus_properties" && key != "azureus_private_properties") {
+  if (key != "resume" && key != "attributes" && key != "tracker_cache" &&
+      key != "azureus_properties" && key != "azureus_private_properties") {
     return error(ErrorCode::Unsupported, "Only state sections can be edited; torrent info remains immutable");
   }
   if (encoded.empty() || encoded.front() != 'd' || !document_.replaceValue(key, std::move(encoded))) {

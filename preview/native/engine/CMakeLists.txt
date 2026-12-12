@@ -155,6 +155,31 @@ check_cxx_source_compiles("#include <libtorrent/torrent_handle.hpp>
 auto volatile activity = &libtorrent::biglybtc_status_with_payload_clock_v3;
 int main() { return activity == nullptr; }
 " BIGLYBTC_HAS_RPC_PAYLOAD_CLOCK_SDK)
+unset(BIGLYBTC_HAS_PEX_OBSERVATION_SDK CACHE)
+check_cxx_source_compiles("#include <libtorrent/torrent_handle.hpp>
+#ifdef TORRENT_DISABLE_EXTENSIONS
+#error The PEX observer requires libtorrent extensions
+#endif
+int main() { return libtorrent::torrent_handle{}.get_biglybtc_pex_observation_v2(0).valid ? 0 : 1; }
+" BIGLYBTC_HAS_PEX_OBSERVATION_SDK)
+unset(BIGLYBTC_HAS_MAINLINE_PEERS_SDK CACHE)
+check_cxx_source_compiles("#include <libtorrent/session_handle.hpp>
+#include <libtorrent/biglybtc_mainline_peers.hpp>
+#if TORRENT_BIGLYBTC_MAINLINE_PEERS_ABI != 1 || defined(TORRENT_DISABLE_DHT)
+#error The Mainline observer requires the matching DHT SDK
+#endif
+auto volatile observe = &libtorrent::session_handle::biglybtc_observe_mainline_peers;
+int main() { return observe == nullptr; }
+" BIGLYBTC_HAS_MAINLINE_PEERS_SDK)
+unset(BIGLYBTC_HAS_MAINLINE_SWARM_SDK CACHE)
+check_cxx_source_compiles("#include <libtorrent/session_handle.hpp>
+#include <libtorrent/biglybtc_mainline_swarm.hpp>
+#if TORRENT_BIGLYBTC_MAINLINE_SWARM_ABI != 1 || defined(TORRENT_DISABLE_DHT)
+#error The Mainline swarm observer requires the matching DHT SDK
+#endif
+auto volatile observe = &libtorrent::session_handle::biglybtc_observe_mainline_swarm;
+int main() { return observe == nullptr; }
+" BIGLYBTC_HAS_MAINLINE_SWARM_SDK)
 unset(CMAKE_REQUIRED_LIBRARIES)
 if(BIGLYBTC_HAS_I2P_DISCOVERY_SDK)
   target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_I2P_DISCOVERY_ABI_V1=1)
@@ -178,6 +203,16 @@ endif()
 
 if(BIGLYBTC_HAS_RPC_PAYLOAD_CLOCK_SDK)
   target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK=1)
+endif()
+
+if(BIGLYBTC_HAS_PEX_OBSERVATION_SDK)
+  target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_PEX_OBSERVATION_SDK=1)
+endif()
+if(BIGLYBTC_HAS_MAINLINE_PEERS_SDK)
+  target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_MAINLINE_PEERS_SDK=1)
+endif()
+if(BIGLYBTC_HAS_MAINLINE_PEERS_SDK AND BIGLYBTC_HAS_MAINLINE_SWARM_SDK)
+  target_compile_definitions(biglybtc_local_engine PUBLIC BIGLYBTC_MAINLINE_SWARM_SDK=1)
 endif()
 
 # Shared owning HTTP values only. Socket/route/source authority stays in its owner.

@@ -1,17 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "local_rpc_service.hpp"
+#include "local_tunnel.hpp"
 #include "biglybtc/queue_observations.hpp"
 #include "biglybtc/saved_dnd.hpp"
+#include "biglybtc/saved_download_tag_edits.hpp"
 
 #include "application_settings.hpp"
+#include "manual_tag_policy.hpp"
 #include "network_policy.hpp"
+#include "original_tag_names.hpp"
+#include "subscription_download_values.hpp"
+#include "subscription_store_internal.hpp"
+#include "subscription_values.hpp"
+#include "torrent_state.hpp"
 #include <biglybtc/queue_policy.hpp>
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDeadlineTimer>
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QRegularExpression>
 #include <QSet>
+#include <QStorageInfo>
+#include <QUrl>
 #include <QVariant>
 #include <libtorrent/peer_info.hpp>
 #include <algorithm>
@@ -23,9 +36,30 @@
 #include <ranges>
 
 namespace biglybtc::app {
+QString localRpcResultAge(qint64 elapsedMillis) {
+  constexpr std::array units{
+      std::pair{31536000000LL, u" yr"}, std::pair{2678400000LL, u" mo"},
+      std::pair{604800000LL, u" wk"}, std::pair{86400000LL, u" day"}, std::pair{3600000LL, u" hr"}};
+  for (const auto& [unit, suffix] : units) {
+    if (elapsedMillis > unit) { return QString::number(elapsedMillis / unit) + QStringView(suffix); }
+  }
+  return QStringLiteral("< 1 h");
+}
+QString localRpcResultSize(QStringView formatted) {
+  QString display;
+  int digits = 0;
+  for (const auto character : formatted) {
+    if (character.isDigit()) {
+      if (++digits <= 3) { display += character; }
+    } else if (character != u'.' || digits < 3) { display += character; }
+  }
+  return display;
+}
+
 namespace {
 namespace rpc = plugins::rpc;
 constexpr char startStopped[] = "Default Start Torrents Stopped";
+constexpr char autoPauseStopped[] = "Default Start Torrents Stopped Auto Pause";
 
 std::unexpected<rpc::Failure> permission() {
   return std::unexpected(rpc::Failure{rpc::Failure::Kind::Permission, {}, {}});
@@ -33,6 +67,88 @@ std::unexpected<rpc::Failure> permission() {
 
 std::unexpected<rpc::Failure> failure(QString message) {
   return std::unexpected(rpc::Failure{rpc::Failure::Kind::Textual, std::move(message), {}});
+}
+
+std::optional<QSet<QString>> optionalFieldList(QJsonValue value) {
+  if (value.isUndefined() || value.isNull()) { return QSet<QString>{}; }
+  if (!value.isArray() || value.toArray().size() > 64) { return {}; }
+  QSet<QString> fields;
+  for (const auto& field : value.toArray()) {
+    if (!field.isString()) { return {}; }
+    fields.insert(field.toString());
+  }
+  return fields;
+}
+
+struct SubscriptionCatalog {
+  search::SubscriptionIndex index;
+  std::uint64_t revision;
+};
+
+std::optional<SubscriptionCatalog> subscriptionCatalog(const storage::ProfileLease& lease) {
+  const auto access = lease.sourceAccess();
+  if (!access || !access->observationsAllowed()) { return {}; }
+  const auto source = storage::ConfigFile::load(lease, "subscriptions.config");
+  if (!source) {
+    if (source.error().code == storage::ErrorCode::Missing) { return SubscriptionCatalog{{}, access->revision()}; }
+    return {};
+  }
+  auto catalog = search::parseSubscriptionIndex(source->document().originalBytes());
+  if (!catalog) { return {}; }
+  return SubscriptionCatalog{std::move(*catalog), access->revision()};
+}
+
+QString catalogSubscriptionId(const search::SubscriptionSavedRow& row) {
+  if (!row.selected.version || row.issue == search::SubscriptionValueError::Ambiguous ||
+      row.issue == search::SubscriptionValueError::Malformed) { return {}; }
+  return search::subscriptionId(row.selected.shortId);
+}
+
+QJsonObject subscriptionResult(const search::SubscriptionResultValue& stored, const QSet<QString>& fields, qint64 now) {
+  auto result = QJsonDocument::fromJson(QByteArray::fromStdString(stored.json)).object();
+  result.insert(QStringLiteral("subs_is_read"), stored.read);
+  result.insert(QStringLiteral("subs_id"), search::subscriptionId(stored.key));
+  bool valid = false;
+  const auto stamp = result.value(QStringLiteral("ts")).toString().toLongLong(&valid);
+  if (valid && stamp > 0) { result.insert(QStringLiteral("d"), localRpcResultAge(now - stamp)); }
+  if (const auto length = result.value(QStringLiteral("l")); length.isString()) {
+    result.insert(QStringLiteral("l"), localRpcResultSize(length.toString()));
+  }
+  if (fields.isEmpty()) { return result; }
+  QJsonObject filtered;
+  for (const auto& name : fields) {
+    const auto value = result.value(name);
+    if (!value.isUndefined()) { filtered.insert(name, value); }
+  }
+  return filtered;
+}
+
+QJsonObject freeSpace(const rpc::Call& call) {
+  const auto requested = call.arguments.value(QStringLiteral("path"));
+  if (!requested.isString()) { return {}; }
+  const auto path = requested.toString();
+  auto candidate = QDir::fromNativeSeparators(path);
+  qint64 available = 0;
+  if (candidate.size() <= 32768 && !candidate.contains(QChar::Null)
+#ifdef Q_OS_WIN
+      && !candidate.startsWith(u"//")
+#endif
+  ) {
+    while (!candidate.isEmpty()) {
+      const QFileInfo file(candidate);
+      if (file.exists()) {
+        const QStorageInfo volume(file.filePath());
+        if (volume.isValid() && volume.isReady()) { available = std::max<qint64>(0, volume.bytesAvailable()); }
+        break;
+      }
+      const auto parent = file.path();
+      if (parent == candidate || (parent == u"." && !candidate.contains(u'/'))) { break; }
+      candidate = parent;
+    }
+  }
+  QJsonObject result{{QStringLiteral("path"), path}, {QStringLiteral("size-bytes"), available}};
+  if (call.jsonrpc2) { result.insert(QStringLiteral("size_bytes"), available); }
+  return result;
 }
 
 constexpr std::array metadataNames{
@@ -146,6 +262,7 @@ struct Fields {
   bool size = false;
   bool status = false;
   bool trackers = false;
+  bool trackerStats = false;
   bool peers = false;
   bool error = false;
   bool errorString = false;
@@ -172,6 +289,7 @@ struct Fields {
   bool recheckProgress = false;
   bool seedRatioLimit = false;
   bool seedRatioMode = false;
+  bool tagUids = false;
   QSet<QString> metadata;
   QSet<QString> transfers;
   QSet<QString> rateLimits;
@@ -191,6 +309,7 @@ std::optional<Fields> fields(const rpc::Call& call) {
     else if (name == (call.jsonrpc2 ? u"total_size" : u"totalSize")) { selection.size = true; }
     else if (name == u"status") { selection.status = true; }
     else if (name == u"trackers") { selection.trackers = true; }
+    else if (name == (call.jsonrpc2 ? u"tracker_stats" : u"trackerStats")) { selection.trackerStats = true; }
     else if (name == u"peers") { selection.peers = true; }
     else if (name == (call.jsonrpc2 ? u"desired_available" : u"desiredAvailable")) { selection.desiredAvailable = true; }
     else if (name == u"files") { selection.files = true; }
@@ -217,6 +336,7 @@ std::optional<Fields> fields(const rpc::Call& call) {
     else if (name == (call.jsonrpc2 ? u"recheck_progress" : u"recheckProgress")) { selection.recheckProgress = true; }
     else if (name == (call.jsonrpc2 ? u"seed_ratio_limit" : u"seedRatioLimit")) { selection.seedRatioLimit = true; }
     else if (name == (call.jsonrpc2 ? u"seed_ratio_mode" : u"seedRatioMode")) { selection.seedRatioMode = true; }
+    else if (name == u"tag-uids" || (call.jsonrpc2 && name == u"tag_uids")) { selection.tagUids = true; }
     else if (std::ranges::any_of(metadataNames, [&](const auto& pair) {
       return name == fieldName(pair, call.jsonrpc2);
     })) { selection.metadata.insert(name); }
@@ -247,11 +367,52 @@ void addPeerCounts(QJsonObject& target, const QSet<QString>& fields, bool rpc2,
   }
 }
 
-bool appendTracker(QJsonArray& rows, const QJsonValue& name, std::size_t& remainingBytes) {
-  const auto size = name.toString().size();
-  if (size > static_cast<qsizetype>(core::MaximumIntakeTrackerUrlBytes)) { return false; }
-  QJsonObject row{{QStringLiteral("id"), static_cast<int>(rows.size()) + 1},
+struct TrackerRowStatistics {
+  QString host;
+  QString result;
+  int state = 0;
+  std::int64_t peers = -1;
+  int seeders = -1, leechers = -1, downloaded = -1;
+  std::int64_t completedSeconds = 0, nextSeconds = 0;
+};
+
+// Optional sources come and go independently of the configured tracker tiers.
+enum class TrackerRowId : int { Position, HttpSeeds = 256, AzureusDht, MainlineDht, Incoming, Pex, PeerCache, Lan };
+static_assert(core::MaximumIntakeTrackerTiers + 1 < static_cast<std::size_t>(TrackerRowId::HttpSeeds));
+
+bool appendTracker(QJsonArray& rows, const QJsonValue& name, std::size_t& remainingBytes,
+    const TrackerRowStatistics* stats = nullptr, bool jsonrpc2 = false,
+    TrackerRowId source = TrackerRowId::Position) {
+  const int id = source == TrackerRowId::Position ? static_cast<int>(rows.size()) + 1 : static_cast<int>(source);
+  QJsonObject row{{QStringLiteral("id"), id},
       {QStringLiteral("announce"), name}, {QStringLiteral("scrape"), name}, {QStringLiteral("tier"), 0}};
+  if (stats) {
+    const auto add = [&](const char16_t* legacy, const char16_t* current, QJsonValue value) {
+      row.insert(QString::fromUtf16(jsonrpc2 ? current : legacy), std::move(value));
+    };
+    row.insert(QStringLiteral("host"), stats->host);
+    add(u"announceState", u"announce_state", stats->state);
+    add(u"scrapeState", u"scrape_state", stats->state);
+    add(u"downloadCount", u"download_count", stats->downloaded);
+    add(u"seederCount", u"seeder_count", stats->seeders);
+    add(u"leecherCount", u"leecher_count", stats->leechers);
+    add(u"hasAnnounced", u"has_announced", true);
+    add(u"hasScraped", u"has_scraped", false);
+    add(u"isBackup", u"is_backup", false);
+    add(u"lastAnnouncePeerCount", u"last_announce_peer_count", static_cast<qint64>(stats->peers));
+    add(u"lastAnnounceResult", u"last_announce_result", stats->result);
+    add(u"lastScrapeResult", u"last_scrape_result", stats->result);
+    add(u"lastAnnounceStartTime", u"last_announce_start_time", 0);
+    add(u"lastScrapeStartTime", u"last_scrape_start_time", 0);
+    add(u"lastAnnounceSucceeded", u"last_announce_succeeded", stats->peers >= 0);
+    add(u"lastScrapeSucceeded", u"last_scrape_succeeded", stats->peers >= 0);
+    add(u"lastAnnounceTimedOut", u"last_announce_timed_out", false);
+    add(u"lastScrapeTimedOut", u"last_scrape_timed_out", false);
+    add(u"lastAnnounceTime", u"last_announce_time", static_cast<qint64>(stats->completedSeconds));
+    add(u"lastScrapeTime", u"last_scrape_time", 0);
+    add(u"nextAnnounceTime", u"next_announce_time", static_cast<qint64>(stats->nextSeconds));
+    add(u"nextScrapeTime", u"next_scrape_time", 0);
+  }
   const auto cost = static_cast<std::size_t>(QJsonDocument(row).toJson(QJsonDocument::Compact).size()) + 1;
   if (cost > remainingBytes) { return false; }
   remainingBytes -= cost;
@@ -259,27 +420,76 @@ bool appendTracker(QJsonArray& rows, const QJsonValue& name, std::size_t& remain
   return true;
 }
 
-std::optional<QJsonArray> trackerRows(const core::TorrentIntakeTrackerFields& fields,
-    const std::map<std::string, std::int64_t, std::less<>>& terminals,
-    bool completeSets, bool helperActive, std::size_t& remainingBytes) {
+std::optional<QJsonArray> trackerRows(const engine::TorrentDetails& details,
+    std::size_t& remainingBytes, bool stats = false, bool jsonrpc2 = false) {
+  const auto& fields = *details.storedTrackers;
+  const auto& terminals = *details.trackerTerminals;
   QJsonArray rows;
   const auto primary = QString::fromStdString(fields.announce);
   bool primaryInList = false;
-  const auto append = [&](const QString& name) {
-    return name.isEmpty() || name.startsWith(u"dht:", Qt::CaseInsensitive) || appendTracker(rows, name, remainingBytes);
-  };
-  const auto display = [&](const auto& group) {
+  const auto append = [&](const auto& group) {
     auto newest = std::int64_t{0};
     auto name = group.front();
+    std::optional<engine::RpcTrackerScrape> stopped;
     for (const auto& url : group) {
-      const auto result = terminals.find(engine::existingTrackerRuntimeUrl(url));
-      if (result != terminals.end() && result->second > newest) {
-        newest = result->second;
+      const auto runtimeUrl = engine::existingTrackerRuntimeUrl(url);
+      const auto result = terminals.find(runtimeUrl);
+      if (result != terminals.end() && result->second.completedNanos > newest) {
+        newest = result->second.completedNanos;
         name = url;
       }
+      if (!details.trackerHelperActive && stats) {
+        const auto found = details.stoppedTrackerScrapes.find(runtimeUrl);
+        if (found != details.stoppedTrackerScrapes.end()) {
+          const auto& scrape = found->second;
+          auto& aggregate = stopped ? *stopped : stopped.emplace();
+          aggregate.seeders = std::max(aggregate.seeders, scrape.seeders);
+          aggregate.leechers = std::max(aggregate.leechers, scrape.leechers);
+          aggregate.downloaded = std::max(aggregate.downloaded, scrape.downloaded);
+          aggregate.completedSeconds = std::max(aggregate.completedSeconds, scrape.completedSeconds);
+          if (scrape.nextSeconds && (!aggregate.nextSeconds || scrape.nextSeconds < aggregate.nextSeconds)) {
+            aggregate.nextSeconds = scrape.nextSeconds;
+          }
+          aggregate.failed = scrape.failed;
+        }
+      }
     }
-    if (helperActive) { name = name.substr(0, name.find('?')); }
-    return QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()));
+    const auto found = terminals.find(engine::existingTrackerRuntimeUrl(name));
+    const auto* sample = found == terminals.end() ? nullptr : &found->second;
+    if (details.trackerHelperActive) { name = name.substr(0, name.find('?')); }
+    const auto display = QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()));
+    if (display.isEmpty() || display.startsWith(u"dht:", Qt::CaseInsensitive)) { return true; }
+    if (display.size() > static_cast<qsizetype>(core::MaximumIntakeTrackerUrlBytes)) { return false; }
+    if (!stats) { return appendTracker(rows, display, remainingBytes); }
+
+    TrackerRowStatistics row;
+    row.host = QUrl(display).host();
+    if (row.host.contains(u':')) { row.host = u'[' + row.host + u']'; }
+    if (sample) {
+      row.state = 2;
+      if (sample->completedNanos) {
+        if (!sample->succeeded || sample->completedSeconds <= 0 || !sample->result) { return false; }
+        row.state = *sample->succeeded ? 1 : 0;
+        row.result = *sample->succeeded ? QStringLiteral("OK") : QString::fromStdString(*sample->result);
+        if (row.result.isEmpty()) { row.result = QStringLiteral("Offline"); }
+      }
+      row.peers = sample->peers;
+      row.seeders = sample->seeders;
+      row.leechers = sample->leechers;
+      row.downloaded = sample->downloaded;
+      row.completedSeconds = sample->completedSeconds;
+      row.nextSeconds = sample->nextSeconds;
+    } else if (stopped) {
+      row.result = stopped->failed
+          ? QCoreApplication::translate("LocalRpcService", "Scrape Error")
+          : QCoreApplication::translate("LocalRpcService", "Scrape OK");
+      row.seeders = stopped->seeders;
+      row.leechers = stopped->leechers;
+      row.downloaded = stopped->downloaded;
+      row.completedSeconds = stopped->completedSeconds;
+      row.nextSeconds = stopped->nextSeconds;
+    }
+    return appendTracker(rows, display, remainingBytes, &row, jsonrpc2);
   };
   for (const auto& group : fields.tiers) {
     if (group.empty()) { continue; }
@@ -287,9 +497,120 @@ std::optional<QJsonArray> trackerRows(const core::TorrentIntakeTrackerFields& fi
       return primary.compare(QString::fromStdString(url), Qt::CaseInsensitive) == 0;
     });
     if (!QString::fromStdString(group.front()).startsWith(u"dht:", Qt::CaseInsensitive) &&
-        !append(display(group))) { return {}; }
+        !append(group)) { return {}; }
   }
-  if ((!completeSets || fields.tiers.empty()) && !primaryInList && !append(display(std::array{fields.announce}))) { return {}; }
+  if ((!details.storedTrackerSetsComplete || fields.tiers.empty()) && !primaryInList &&
+      !append(std::array{fields.announce})) { return {}; }
+  {
+    TrackerRowStatistics row;
+    row.host = QCoreApplication::translate("LocalRpcService", "Peer cache");
+    if (const auto& cache = details.rpcTrackerPeerCache) {
+      row.host = QCoreApplication::translate("LocalRpcService", "Peer cache: used=%1").arg(cache->used);
+      if (cache->enabled) {
+        row.state = 1;
+        row.peers = cache->size;
+      }
+    }
+    if (!appendTracker(rows, row.host, remainingBytes, stats ? &row : nullptr, jsonrpc2,
+        TrackerRowId::PeerCache)) { return {}; }
+  }
+  if (const auto& seeds = details.rpcWebSeeds) {
+    QStringList names;
+    for (const auto& text : seeds->urls) {
+      const QUrl url(QString::fromStdString(text), QUrl::StrictMode);
+      if (url.isValid() && !url.host().isEmpty() && (url.scheme() == u"http" || url.scheme() == u"https")) {
+        names.push_back(url.toString(QUrl::RemoveUserInfo | QUrl::RemoveQuery | QUrl::RemoveFragment));
+      }
+    }
+    TrackerRowStatistics row;
+    row.host = QCoreApplication::translate("LocalRpcService", "HTTP Seeds");
+    if (seeds->running && !names.isEmpty()) {
+      row.state = 1;
+      row.seeders = static_cast<int>(names.size());
+    }
+    if (!appendTracker(rows, names.join(QStringLiteral(", ")), remainingBytes, stats ? &row : nullptr,
+        jsonrpc2, TrackerRowId::HttpSeeds)) {
+      return {};
+    }
+  }
+  if (const auto& dht = details.rpcAzureusDht) {
+    TrackerRowStatistics row;
+    row.host = QCoreApplication::translate("LocalRpcService", "DHT");
+    row.state = dht->peers >= 0 ? 1 : 0;
+    row.seeders = dht->seeders;
+    row.leechers = dht->leechers;
+    row.peers = dht->peers;
+    row.completedSeconds = dht->completedSeconds;
+    row.nextSeconds = dht->nextSeconds >= QDateTime::currentSecsSinceEpoch() ? dht->nextSeconds : 0;
+    const auto name = QCoreApplication::translate("LocalRpcService", "DHT: Running");
+    if (!appendTracker(rows, name, remainingBytes, stats ? &row : nullptr, jsonrpc2, TrackerRowId::AzureusDht)) {
+      return {};
+    }
+  }
+  if (const auto& lan = details.rpcLanTracker) {
+    TrackerRowStatistics row;
+    row.host = QCoreApplication::translate("LocalRpcService", "LAN");
+    row.state = lan->running ? 1 : 0;
+    row.peers = lan->peers;
+    row.seeders = lan->seeders;
+    row.leechers = lan->leechers;
+    row.nextSeconds = lan->nextSeconds >= QDateTime::currentSecsSinceEpoch() ? lan->nextSeconds : 0;
+    if (details.privateTorrent) { row.result = QCoreApplication::translate("LocalRpcService", "Private"); }
+    const auto name = QCoreApplication::translate("LocalRpcService", "%1 local clients discovered").arg(lan->instances);
+    if (!appendTracker(rows, name, remainingBytes, stats ? &row : nullptr, jsonrpc2, TrackerRowId::Lan)) { return {}; }
+  }
+  if (const auto& scrape = details.rpcMainlineScrape) {
+    TrackerRowStatistics row;
+    row.host = QCoreApplication::translate("LocalRpcService", "Plugin");
+    row.state = scrape->running ? 1 : 0;
+    row.seeders = scrape->seeders;
+    row.leechers = scrape->leechers;
+    row.peers = scrape->peers;
+    row.completedSeconds = scrape->completedSeconds;
+    row.nextSeconds = scrape->nextSeconds;
+    auto name = QStringLiteral("mlDHT %1/%2").arg(row.seeders).arg(row.leechers);
+    if (row.peers >= 0) { name += QStringLiteral("/%1").arg(row.peers); }
+    if (!appendTracker(rows, name, remainingBytes, stats ? &row : nullptr, jsonrpc2, TrackerRowId::MainlineDht)) {
+      return {};
+    }
+  }
+  {
+    const auto& pex = details.rpcPex;
+    TrackerRowStatistics row;
+    row.host = QCoreApplication::translate("LocalRpcService", "PEX");
+    QString name;
+    if (pex.running) {
+      row.state = pex.enabled ? 1 : 0;
+      if (pex.enabled && pex.counts) { row.peers = pex.counts->selected; }
+      if (details.privateTorrent) { row.result = QCoreApplication::translate("LocalRpcService", "Private"); }
+      const auto count = [&](int engine::RpcPexCounts::* field) {
+        return pex.counts ? QString::number((*pex.counts).*field) : QStringLiteral("?");
+      };
+      name = QCoreApplication::translate("LocalRpcService", "Connected to %1 peers (pending: pex=%2, other=%3)")
+          .arg(count(&engine::RpcPexCounts::connected), count(&engine::RpcPexCounts::pending),
+              count(&engine::RpcPexCounts::other));
+    }
+    if (!appendTracker(rows, name, remainingBytes, stats ? &row : nullptr, jsonrpc2, TrackerRowId::Pex)) {
+      return {};
+    }
+  }
+  const auto& incoming=details.rpcIncoming;
+  TrackerRowStatistics row;
+  row.host=QCoreApplication::translate("LocalRpcService", "Incoming");
+  row.state=incoming.running || incoming.awaitingActivation ? 1 : 0;
+  QString name;
+  if (incoming.running) {
+    // BiglyBT includes TCP and its legacy UDP protocol here. uTP has its own count.
+    row.peers=incoming.tcp.value_or(-1);
+    const auto count=[](const auto& value) {
+      return value?QString::number(static_cast<qint64>(*value)):QStringLiteral("?");
+    };
+    name=QCoreApplication::translate("LocalRpcService", "Current: TCP=%1, UDP=%2; Total ever=%3")
+        .arg(count(incoming.tcp),count(incoming.utp)+QStringLiteral("/0"),count(incoming.total));
+  }
+  if (!appendTracker(rows, name, remainingBytes, stats ? &row : nullptr, jsonrpc2, TrackerRowId::Incoming)) {
+    return {};
+  }
   return rows;
 }
 
@@ -465,6 +786,175 @@ std::int32_t javaStringHash(QStringView value) {
   return std::bit_cast<std::int32_t>(hash);
 }
 
+std::int32_t javaLongHash(qint64 value) {
+  const auto bits = static_cast<std::uint64_t>(value);
+  return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(bits ^ (bits >> 32)));
+}
+
+using ManualRpcTags = QMap<qint64, const ui::TagChip*>;
+
+ManualRpcTags manualRpcTags(const ui::TagStripPresentation& source) {
+  ManualRpcTags rows;
+  if (source) {
+    for (const auto& chip : source->chips) {
+      if (chip.kind == ui::TagChipKind::Manual && chip.tagId) {
+        rows.insert((qint64{3} << 32) | *chip.tagId, &chip);
+      }
+    }
+  }
+  return rows;
+}
+
+const core::Node* manualTagRecord(const core::Document* source, qint32 id) {
+  const auto* manual = source ? source->find("3") : nullptr;
+  return manual ? manual->find(std::to_string(id)) : nullptr;
+}
+
+QJsonObject manualTagConstraint(const core::Node* record) {
+  const auto* config = record ? record->find("c") : nullptr;
+  const auto* property = config ? config->find("pp.constraint") : nullptr;
+  if (!property || property->type != core::Node::Type::List || property->children.empty()) { return {}; }
+  const auto& expression = property->children.front();
+  if (expression.type != core::Node::Type::Bytes || expression.bytes.empty()) { return {}; }
+  const auto* mode = property->children.size() > 1 ? &property->children[1] : nullptr;
+  const auto* enabled = config->find("pp.enabled.constraint");
+  return {{QStringLiteral("text"), QString::fromUtf8(expression.bytes)},
+      {QStringLiteral("mode"), mode && mode->type == core::Node::Type::Bytes ?
+          QString::fromUtf8(mode->bytes) : QStringLiteral("am=0;")},
+      {QStringLiteral("enabled"), !enabled || enabled->type != core::Node::Type::Integer || enabled->integer == 1}};
+}
+
+qint64 manualTagInteger(const core::Node* config, std::string_view key, qint64 fallback) {
+  const auto* value = config ? config->find(key) : nullptr;
+  return value && value->type == core::Node::Type::Integer ? value->integer : fallback;
+}
+
+QJsonObject manualTagFileLocations(const core::Node* config) {
+  struct Location {
+    std::string_view pathKey, flagsKey;
+    QStringView name;
+  };
+  constexpr std::array locations{
+      Location{"fl.init", "fl.init.o", u"initial-save-folder"},
+      Location{"fl.comp", "fl.comp.o", u"move-on-complete"},
+      Location{"fl.copy", "fl.copy.o", u"copy-on-complete"},
+      Location{"fl.rem", "fl.rem.o", u"move-on-remove"}};
+  QJsonObject result;
+  for (const auto& location : locations) {
+    const auto* value = config ? config->find(location.pathKey) : nullptr;
+    if (!value || value->type != core::Node::Type::Bytes || value->bytes.find('\0') != std::string_view::npos) { continue; }
+    const auto path = QString::fromUtf8(value->bytes);
+    const auto absolute = path.isEmpty() ? QDir::currentPath() : QFileInfo(path).absoluteFilePath();
+    result.insert(location.name.toString(), QDir::toNativeSeparators(absolute));
+    result.insert(location.name.toString() + QStringLiteral("-flags"), manualTagInteger(config, location.flagsKey, 1));
+  }
+  return result;
+}
+
+QJsonObject manualTagLimit(const core::Node* config) {
+  const auto value = [&](std::string_view key) {
+    return std::bit_cast<qint32>(static_cast<quint32>(manualTagInteger(config, key, 0)));
+  };
+  const auto maximum = value("max.t");
+  if (maximum < 0) { return {}; }
+  return {{QStringLiteral("max-taggables"), maximum}, {QStringLiteral("removal-strategy"), value("max.t.r")},
+      {QStringLiteral("ordering"), value("max.t.o")}};
+}
+
+QJsonObject manualTagRow(const ui::TagChip& chip, qint64 uid, const QSet<QString>& fields,
+    const core::Node* record = nullptr, std::optional<bool> publicDefault = {}) {
+  const auto colour = chip.colour.value_or(core::ManualTagDefaultRgb);
+  QString rgb = QStringLiteral("#");
+  for (const auto component : colour) { rgb += QStringLiteral("%1").arg(component, 2, 16, u'0'); }
+  QJsonObject row;
+  const auto add = [&](QString name, QJsonValue value) {
+    if (fields.isEmpty() || fields.contains(name)) { row.insert(std::move(name), std::move(value)); }
+  };
+  add(QStringLiteral("uid"), uid);
+  add(QStringLiteral("id"), *chip.tagId);
+  add(QStringLiteral("name"), chip.name);
+  add(QStringLiteral("type"), 3);
+  add(QStringLiteral("type-name"), ui::originalTagDisplayName(QStringLiteral("tag.type.man")));
+  add(QStringLiteral("visible"), chip.visible);
+  add(QStringLiteral("color"), rgb);
+  add(QStringLiteral("group"), chip.group ? QJsonValue(*chip.group) : QJsonValue(QJsonValue::Null));
+  if (chip.membershipKnown) { add(QStringLiteral("count"), chip.hashes.size()); }
+  if (fields.isEmpty() || fields.contains(QStringLiteral("constraint"))) {
+    const auto constraint = manualTagConstraint(record);
+    if (!constraint.isEmpty()) { row.insert(QStringLiteral("constraint"), constraint); }
+  }
+  const auto* config = record ? record->find("c") : nullptr;
+  if (fields.isEmpty() || fields.contains(QStringLiteral("file-location"))) {
+    add(QStringLiteral("file-location"), manualTagFileLocations(config));
+  }
+  if (fields.isEmpty() || fields.contains(QStringLiteral("limit"))) {
+    add(QStringLiteral("limit"), manualTagLimit(config));
+  }
+  if (record && (fields.isEmpty() || fields.contains(QStringLiteral("auto_add")) ||
+      fields.contains(QStringLiteral("auto_remove")) || fields.contains(QStringLiteral("canBePublic")) ||
+      fields.contains(QStringLiteral("public")))) {
+    const auto policy = classifyManualTagMembership(*record);
+    if (!policy.malformed) {
+      const auto* allowed = config ? config->find("canpub") : nullptr;
+      const auto* saved = config ? config->find("pub") : nullptr;
+      const bool automatic = policy.autoAdd || policy.autoRemove;
+      add(QStringLiteral("auto_add"), policy.autoAdd);
+      add(QStringLiteral("auto_remove"), policy.autoRemove);
+      add(QStringLiteral("canBePublic"), !automatic &&
+          (!allowed || allowed->type != core::Node::Type::Integer || allowed->integer == 1));
+      if (automatic) { add(QStringLiteral("public"), false); }
+      else if (saved && saved->type == core::Node::Type::Integer) { add(QStringLiteral("public"), saved->integer == 1); }
+      else if (publicDefault) { add(QStringLiteral("public"), *publicDefault); }
+    }
+  }
+  return row;
+}
+
+rpc::DispatchResult listTags(const rpc::Call& call, const ui::Presentation& source, const core::Document* tagsSource,
+    const storage::ProfileLease& lease) {
+  if (!source || !source->tagStrip) { return failure(QStringLiteral("Current library tags are unavailable.")); }
+  const auto fields = optionalFieldList(call.arguments.value(QStringLiteral("fields")));
+  if (!fields) { return failure(QStringLiteral("Tag fields must be a list of strings.")); }
+  std::optional<bool> publicDefault;
+  if (tagsSource && (fields->isEmpty() || fields->contains(QStringLiteral("public")))) {
+    const auto settings = storage::ConfigFile::load(lease, "biglybt.config", storage::ApplicationSettingsLimits);
+    if (settings && settings->recoverySource() == storage::RecoverySource::Primary) {
+      const auto* flag = settings->document().find("tag.manager.pub.default");
+      publicDefault = !flag || flag->type != core::Node::Type::Integer || static_cast<std::uint32_t>(flag->integer) != 0;
+    }
+  }
+  QJsonArray tags;
+  std::uint64_t hash = 0;
+  auto budget = call.resultByteBudget.value_or(1024 * 1024);
+  const auto manual = manualRpcTags(source->tagStrip);
+  for (auto tag = manual.cbegin(); tag != manual.cend(); ++tag) {
+    auto row = manualTagRow(**tag, tag.key(), *fields, manualTagRecord(tagsSource, *(*tag)->tagId), publicDefault);
+
+    // Match xmwebui's hash for the selected TreeMap fields. Only uid is a Java Long.
+    std::uint64_t rowHash = 0;
+    for (auto field = row.constBegin(); field != row.constEnd(); ++field) {
+      rowHash = rowHash * 31 + static_cast<std::uint64_t>(javaStringHash(field.key()));
+      const auto value = field.value();
+      std::int32_t code;
+      if (value.isString()) { code = javaStringHash(value.toString()); }
+      else if (value.isBool()) { code = value.toBool() ? 1231 : 1237; }
+      else if (value.isDouble()) { code = javaLongHash(value.toInteger()); }
+      else { continue; } // The original LinkedHashMap values are skipped by the Java hash.
+      rowHash = rowHash * 31 + static_cast<std::uint64_t>(code);
+    }
+    hash = hash * 31 + rowHash;
+    budget -= QJsonDocument(row).toJson(QJsonDocument::Compact).size() + 1;
+    if (budget < 0) { return failure(QStringLiteral("The requested tag list exceeds the RPC reply limit.")); }
+    tags.push_back(std::move(row));
+  }
+  const auto hashCode = QString::number(hash, 16);
+  QJsonObject result{{QStringLiteral("tags-hc"), hashCode}};
+  if (call.arguments.value(QStringLiteral("tags-hc")) != hashCode) {
+    result.insert(QStringLiteral("tags"), tags);
+  }
+  return result;
+}
+
 QString fileRowHash(const QJsonObject& row) {
   std::uint64_t hash = 0;
   for (const auto& key : row.keys()) {
@@ -474,10 +964,7 @@ QString fileRowHash(const QJsonObject& row) {
     if (field.isString()) { value = javaStringHash(field.toString()); }
     else if (field.isBool()) { value = field.toBool() ? 1231 : 1237; }
     else if (key == u"index") { value = field.toInt(); }
-    else {
-      const auto number = static_cast<std::uint64_t>(field.toInteger());
-      value = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(number ^ (number >> 32)));
-    }
+    else { value = javaLongHash(field.toInteger()); }
     hash = hash * 31 + static_cast<std::uint64_t>(value);
   }
   const bool negative = std::bit_cast<std::int64_t>(hash) < 0;
@@ -773,8 +1260,11 @@ LocalRpcService::LocalRpcService(const storage::ProfileLease& lease, std::string
     ControlDownloads controlDownloads, TorrentCommand recheckDownloads,
     TorrentCommand removeDownloads, TorrentCommand reannounceDownloads,
     SetTorrentRates setTorrentRates, AllocateIdentity allocateIdentity,
-    StoppedPublishedScrapeFailed stoppedPublishedScrapeFailed, TorrentPeers torrentPeers, TorrentActivity torrentActivity)
-    : lease_(lease), originalPluginDirectory_(std::move(originalPluginDirectory)), library_(std::move(library)),
+    StoppedPublishedScrapeFailed stoppedPublishedScrapeFailed, TorrentPeers torrentPeers, TorrentActivity torrentActivity,
+    std::filesystem::path profile, quint64 profileSession, SubscriptionEdits subscriptionEdits, EditTag editTag,
+    Search search, AddTorrent addTorrent, Lifecycle lifecycle, ManualTagConfig manualTagConfig)
+    : lease_(lease), originalPluginDirectory_(std::move(originalPluginDirectory)), profile_(std::move(profile)),
+      profileSession_(profileSession), library_(std::move(library)),
       currentStatistics_(std::move(statistics)), cumulativeStatistics_(std::move(cumulative)),
       authorizeWrite_(std::move(authorizeWrite)), metadata_(std::move(metadata)),
       managedDownloads_(std::move(managedDownloads)), peerActivity_(std::move(peerActivity)),
@@ -782,11 +1272,19 @@ LocalRpcService::LocalRpcService(const storage::ProfileLease& lease, std::string
       recheckDownloads_(std::move(recheckDownloads)), removeDownloads_(std::move(removeDownloads)),
       reannounceDownloads_(std::move(reannounceDownloads)),
       setTorrentRates_(std::move(setTorrentRates)), allocateIdentity_(std::move(allocateIdentity)),
-      stoppedPublishedScrapeFailed_(std::move(stoppedPublishedScrapeFailed)), torrentPeers_(std::move(torrentPeers)), torrentActivity_(std::move(torrentActivity)) {}
+      stoppedPublishedScrapeFailed_(std::move(stoppedPublishedScrapeFailed)), torrentPeers_(std::move(torrentPeers)),
+      torrentActivity_(std::move(torrentActivity)), subscriptionEdits_(std::move(subscriptionEdits)),
+      editTag_(std::move(editTag)), search_(std::move(search)), addTorrent_(std::move(addTorrent)),
+      lifecycle_(std::move(lifecycle)), manualTagConfig_(std::move(manualTagConfig)) {}
+
+LocalRpcService::~LocalRpcService() = default;
 
 bool LocalRpcService::start(quint16 port, rpc::HttpCredentials credentials) {
   return lease_.valid() && library_ && listener_.start(port, std::move(credentials),
-      [this](const rpc::Call& call) { return dispatch(call); });
+      [this](const rpc::Call& call) { return dispatch(call); },
+      [this](QByteArrayView method, QByteArrayView target, QByteArrayView body) {
+        return pairingRequest(method, target, body);
+      });
 }
 
 void LocalRpcService::poll() {
@@ -892,10 +1390,37 @@ rpc::DispatchResult LocalRpcService::sessionSettings(const rpc::Call& call) cons
     return failure(QStringLiteral("The original session settings are unavailable."));
   }
   auto values = savedSessionFields(original->document());
+  QJsonArray supported{QStringLiteral("method:tags-get-list"), QStringLiteral("method:subscription-get"),
+      QStringLiteral("method:config-get")};
+  if (torrentPeers_) { supported.push_back(QStringLiteral("field:torrent-get:peer-fields")); }
+  if (managedDownloads_) { supported.push_back(QStringLiteral("field:torrent-get:eta")); }
+  if (search_) {
+    supported.push_back(QStringLiteral("method:vuze-search-start"));
+    supported.push_back(QStringLiteral("method:vuze-search-get-results"));
+    supported.push_back(QStringLiteral("method:vuze-search-cancel"));
+  }
+  if (authorizeWrite_ && authorizeWrite_(*original)) {
+    supported.push_back(QStringLiteral("method:config-set"));
+    supported.push_back(QStringLiteral("method:config-set:null-resets"));
+    if (lifecycle_) { supported.push_back(QStringLiteral("method:vuze-lifecycle")); }
+    if (editTag_) {
+      supported.push_back(QStringLiteral("method:tags-add"));
+      supported.push_back(QStringLiteral("method:tags-set"));
+    }
+    if (subscriptionEdits_) { supported.push_back(QStringLiteral("method:subscription-set")); }
+    if (addTorrent_) { supported.push_back(QStringLiteral("torrent-add:torrent-duplicate")); }
+  }
+  values.insert(QStringLiteral("rpc-supports"), supported);
   auto version = QCoreApplication::applicationVersion();
   if (version.isEmpty()) { version = QStringLiteral("Source"); }
-  // The JSON-RPC 2 browser compatibility field includes the hexadecimal revision.
-  if (call.jsonrpc2) { version += QStringLiteral(" (a)"); }
+  if (call.jsonrpc2) {
+    // The JSON-RPC 2 dialect uses semantic protocol versioning and a separate app revision.
+    values.insert(QStringLiteral("rpc-version-semver"), QStringLiteral("6.0.0"));
+    version += QStringLiteral(" (a)");
+  } else {
+    values.insert(QStringLiteral("rpc-version"), 17);
+    values.insert(QStringLiteral("rpc-version-minimum"), 6);
+  }
   values.insert(QStringLiteral("version"), version);
   QJsonObject selected;
   if (requested.isUndefined()) {
@@ -932,20 +1457,51 @@ rpc::DispatchResult LocalRpcService::writeSessionSettings(const rpc::Call& call)
   if (!access) { return permission(); }
   auto file = authorizedSettings();
   if (!file) { return permission(); }
-  const auto key = call.jsonrpc2 ? QStringLiteral("start_added_torrents") : QStringLiteral("start-added-torrents");
-  const auto value = call.arguments.value(key);
-  if (call.arguments.size() != 1 || !value.isBool()) {
-    return failure(QStringLiteral("Supply the supported start-added-torrents boolean setting."));
+  const auto startKey = call.jsonrpc2 ? QStringLiteral("start_added_torrents") : QStringLiteral("start-added-torrents");
+  const auto directoryKey = call.jsonrpc2 ? QStringLiteral("download_dir") : QStringLiteral("download-dir");
+  const auto start = call.arguments.value(startKey);
+  const auto directory = call.arguments.value(directoryKey);
+  const auto count = !start.isUndefined() + !directory.isUndefined();
+  if (!count || call.arguments.size() != count || (!start.isUndefined() && !start.isBool()) ||
+      (!directory.isUndefined() && !directory.isString())) {
+    return failure(QStringLiteral("Supply the supported start-added-torrents and download-dir settings."));
   }
-  const auto prior = originalInteger(file->document(), startStopped, 0);
-  if (!prior) { return failure(QStringLiteral("The original start-added-torrents setting is unavailable.")); }
-  const bool stopped = !value.toBool();
-  if ((*prior != 0) == stopped) { return QJsonObject{}; }
-  if (!file->document().replaceValue(startStopped, stopped ? "i1e" : "i0e") || !file->save(lease_)) {
-    return failure(QStringLiteral("The original start-added-torrents setting could not be saved."));
+  auto& document = file->document();
+  bool changed = false;
+  if (start.isBool()) {
+    const auto prior = originalInteger(document, startStopped, 0);
+    if (!prior) { return failure(QStringLiteral("The original start-added-torrents setting is unavailable.")); }
+    const bool stopped = !start.toBool();
+    if ((*prior != 0) != stopped) {
+      if (!document.replaceValue(startStopped, stopped ? "i1e" : "i0e")) {
+        return failure(QStringLiteral("The original start-added-torrents setting could not be prepared."));
+      }
+      changed = true;
+    }
+  }
+  if (directory.isString()) {
+    const auto path = directory.toString();
+    const auto bytes = path.toUtf8();
+    if (bytes.size() > 4096 || bytes.contains('\0') || QString::fromUtf8(bytes) != path ||
+        (!path.isEmpty() && !QDir::isAbsolutePath(path))) {
+      return failure(QStringLiteral("The download directory must be an absolute path or empty."));
+    }
+    constexpr std::string_view setting = "Default save path";
+    const auto* prior = document.find(setting);
+    if (!prior || prior->type != core::Node::Type::Bytes || QByteArrayView(prior->bytes) != bytes) {
+      if (!document.replaceValue(setting, std::to_string(bytes.size()) + ':' + bytes.toStdString())) {
+        return failure(QStringLiteral("The original download directory could not be prepared."));
+      }
+      changed = true;
+    }
+  }
+  if (changed && !file->save(lease_)) {
+    return failure(QStringLiteral("The original session settings could not be saved."));
   }
   return QJsonObject{};
 }
+
+#include "local_rpc_config.inc"
 
 std::expected<void, storage::Error> LocalRpcService::refreshInventory(quint64 revision, bool force) {
   if (!force && revision_ == revision) { return {}; }
@@ -987,6 +1543,22 @@ std::expected<void, storage::Error> LocalRpcService::refreshInventory(quint64 re
 
 rpc::DispatchResult LocalRpcService::controlTorrents(const rpc::Call& call, core::DownloadAction action) {
   if (!controlDownloads_) { return permission(); }
+  if (call.method == u"torrent-start-all" || call.method == u"torrent-stop-all") {
+    if (!authorizedSettings()) { return permission(); }
+    const auto current = library_();
+    if (!current || !current->revision || current->items.size() > 256) {
+      return failure(QStringLiteral("The current local RPC inventory is unavailable."));
+    }
+    ui::DownloadTargets targets;
+    for (const auto& torrent : current->items) {
+      if (torrent.actionMask & ui::downloadActionBit(action)) { targets.push_back({torrent.hash, current->revision}); }
+    }
+    if (!targets.empty()) {
+      const auto applied = controlDownloads_(std::move(targets), action, true);
+      if (!applied) { return failure(QString::fromStdString(applied.error().message).left(512)); }
+    }
+    return QJsonObject{};
+  }
   QString archivedFailure;
   if (call.method.startsWith(u"queue-move-")) {
     archivedFailure = QStringLiteral("Restore the selected archived torrent before moving it.");
@@ -994,7 +1566,7 @@ rpc::DispatchResult LocalRpcService::controlTorrents(const rpc::Call& call, core
     archivedFailure = QStringLiteral("Restore the selected archived torrent before starting it.");
   }
   return applyTorrentCommand(call, [this, action](ui::DownloadTargets targets) {
-    return controlDownloads_(std::move(targets), action);
+    return controlDownloads_(std::move(targets), action, false);
   }, std::move(archivedFailure));
 }
 
@@ -1067,7 +1639,420 @@ rpc::DispatchResult LocalRpcService::setTorrentRateLimits(const rpc::Call& call)
   }, {}, arguments);
 }
 
+rpc::DispatchResult LocalRpcService::subscriptions(const rpc::Call& call) const {
+  const auto fields = optionalFieldList(call.arguments.value(QStringLiteral("fields")));
+  if (!fields) { return failure(QStringLiteral("Subscription fields must be a list of strings.")); }
+  const auto byTorrent = call.arguments.value(QStringLiteral("torrent-ids"));
+  const bool associatedOnly = !byTorrent.isNull() && !byTorrent.isUndefined();
+  const bool wantsResults = fields->contains(QStringLiteral("results"));
+  const bool wantsCount = fields->isEmpty() || fields->contains(QStringLiteral("resultsCount"));
+  const auto resultFields = wantsResults ? optionalFieldList(call.arguments.value(QStringLiteral("results-fields")))
+      : std::optional{QSet<QString>{}};
+  if (!resultFields) { return failure(QStringLiteral("Subscription result fields must be a list of strings.")); }
+
+  QJsonObject rows;
+  const auto selection = associatedOnly ? QJsonValue{} : call.arguments.value(QStringLiteral("ids"));
+  const auto ids = selection.isString() ? QJsonArray{selection} : selection.toArray();
+  if (ids.size() > 256) { return failure(QStringLiteral("Too many subscription IDs.")); }
+  for (const auto& entry : ids) {
+    if (!entry.isString() || entry.toString().size() > 128) {
+      return failure(QStringLiteral("Invalid subscription ID."));
+    }
+    rows.insert(entry.toString(), QJsonObject{});
+  }
+
+  const auto catalog = subscriptionCatalog(lease_);
+  if (!catalog) { return failure(QStringLiteral("Subscription data is unavailable.")); }
+  if (catalog->index.rows.empty()) { return QJsonObject{{QStringLiteral("subscriptions"), rows}}; }
+  const auto& stored = catalog->index.source->find("subs")->children;
+  QMap<QString, qint64> linked;
+  bool hideSearchTemplates = true;
+  if (associatedOnly) {
+    const bool recent = byTorrent == QStringLiteral("recently-active") || byTorrent == QStringLiteral("recently_active");
+    const auto selected = select(recent ? QJsonValue{} : byTorrent);
+    if (!selected) { return failure(QStringLiteral("Invalid subscription torrent IDs.")); }
+    const auto current = library_();
+    if (!current || !current->revision) { return failure(QStringLiteral("The current torrent inventory is unavailable.")); }
+    auto profile = storage::readRpcProfileSnapshot(lease_, originalPluginDirectory_);
+    const auto state = storage::TorrentStateStore::open(lease_);
+    if (!profile || !state) { return failure(QStringLiteral("The saved torrent subscription links are unavailable.")); }
+    clearAmbiguousIds(profile->identities);
+    QSet<QString> eligible;
+    for (const auto& torrent : current->items) { eligible.insert(torrent.hash); }
+    QSet<QString> selectedHashes;
+    for (const auto& hash : selected->hashes) { selectedHashes.insert(hash.toUpper()); }
+    QSet<QString> catalogIds;
+    for (const auto& row : catalog->index.rows) { catalogIds.insert(catalogSubscriptionId(row)); }
+    unsigned visited = 0;
+    for (const auto& identity : profile->identities) {
+      if (identity.archived || identity.metadataDownload || !identity.hash || !identity.id ||
+          (profile->hideLowNoise && identity.lowNoise.value_or(true))) { continue; }
+      const auto hash = QString::fromStdString(identity.hash->hex());
+      if (!eligible.contains(hash) || (!selected->all && !selectedHashes.contains(hash) && !selected->ids.contains(*identity.id))) { continue; }
+      if (++visited > 256) { return failure(QStringLiteral("Too many selected torrent subscription links.")); }
+      const auto row = state->loadAttributes(lease_, *identity.hash);
+      if (!row) { continue; }
+      const auto* attributes = row->document().find("attributes");
+      const auto* association = attributes ? attributes->find(search::detail::SubscriptionDownloadMapAttribute) : nullptr;
+      const auto* members = association ? association->find("s") : nullptr;
+      if (!members || members->type != core::Node::Type::List || members->children.size() > 4096) { continue; }
+      for (const auto& member : members->children) {
+        if (member.type != core::Node::Type::Bytes) { continue; }
+        const auto id = search::subscriptionId(member.bytes);
+        if (!id.isEmpty() && catalogIds.contains(id)) {
+          linked.insert(id, std::max(linked.value(id), static_cast<qint64>(*identity.id)));
+        }
+      }
+    }
+    if (const auto config = storage::ConfigFile::load(lease_, "biglybt.config")) {
+      const auto* hide = config->document().find("subscriptions.config.hide_search_templates");
+      if (hide && hide->type == core::Node::Type::Integer) { hideSearchTemplates = hide->integer != 0; }
+    }
+  }
+  const bool subscribedOnly = call.arguments.value(QStringLiteral("subscribed-only")).toBool(true);
+  auto budget = call.resultByteBudget.value_or(1024 * 1024);
+  std::size_t historyFiles = 0;
+  std::size_t historyInput = 0;
+  const auto now = QDateTime::currentMSecsSinceEpoch();
+  for (const auto& saved : catalog->index.rows) {
+    const auto id = catalogSubscriptionId(saved);
+    if (id.isEmpty()) { continue; }
+    if (associatedOnly) {
+      if (!linked.contains(id) || (hideSearchTemplates && saved.searchTemplate)) { continue; }
+      if (!saved.subscribed) {
+        const auto source = search::SavedSubscriptionSourceSnapshot::read(lease_, profile_, profileSession_, saved.selected);
+        if (!source) { continue; }
+        static const QRegularExpression developmentHost(QStringLiteral(R"(\Aazdev[0-9]+\.azureus\.com\z)"));
+        const auto host = QUrl(QString::fromStdString(source->description().literalGetUrl)).host();
+        if (developmentHost.match(host).hasMatch()) { continue; }
+      }
+    } else if (ids.isEmpty() ? subscribedOnly && !saved.subscribed : !rows.contains(id)) { continue; }
+    const auto& record = stored[saved.selected.sourceIndex];
+    QJsonObject row;
+    const auto add = [&](QString name, QJsonValue value) {
+      if (fields->isEmpty() || fields->contains(name)) { row.insert(std::move(name), std::move(value)); }
+    };
+    const auto integer = [&](std::string_view key) -> std::optional<qint64> {
+      const auto* value = record.find(key);
+      return value && value->type == core::Node::Type::Integer ? std::optional<qint64>{value->integer} : std::nullopt;
+    };
+    add(QStringLiteral("name"), saved.name);
+    add(QStringLiteral("subscribed"), saved.subscribed);
+    add(QStringLiteral("anonymous"), saved.anonymous);
+    add(QStringLiteral("isSearchTemplate"), saved.searchTemplate);
+    add(QStringLiteral("newResultsCount"), static_cast<qint64>(saved.unreadCount));
+    add(QStringLiteral("autoDownlaod"), saved.autoDownload);
+    add(QStringLiteral("tagUID"), integer("tag").value_or(-1));
+    if (associatedOnly) { row.insert(QStringLiteral("torrentID"), linked.value(id)); }
+    if (saved.category) { add(QStringLiteral("category"), QString::fromStdString(*saved.category)); }
+    if (const auto added = integer("add_time")) { add(QStringLiteral("addedDate"), *added); }
+    if (const auto popularity = integer("pop")) { add(QStringLiteral("popularity"), *popularity); }
+    if (const auto publicFlag = integer("is_public")) { add(QStringLiteral("public"), *publicFlag == 1); }
+    if (const auto version = integer("hupv"); version && *version <= std::numeric_limits<int>::max()) {
+      add(QStringLiteral("highestVersion"), std::max<qint64>(saved.selected.version, *version));
+    }
+    const auto* associations = record.find("assoc");
+    if (!associations || associations->type == core::Node::Type::List) {
+      add(QStringLiteral("associationCount"), associations ? static_cast<qint64>(associations->children.size()) : 0);
+    }
+    QJsonArray results;
+    if (wantsResults || wantsCount) {
+      if (++historyFiles > 128) { return failure(QStringLiteral("Too many subscription histories for one reply.")); }
+      const auto history = search::detail::readSubscriptionHistory(lease_, profile_, saved.selected);
+      if (!history) {
+        if (wantsResults || !fields->isEmpty()) { return failure(QStringLiteral("Subscription result history is unavailable.")); }
+      } else {
+        historyInput += history->source->originalBytes().size();
+        if (historyInput > 16 * 1024 * 1024) { return failure(QStringLiteral("Subscription histories exceed the RPC read limit.")); }
+        qint64 count = 0;
+        for (const auto& item : history->rows) {
+          if (item.deleted) { continue; }
+          ++count;
+          if (!wantsResults) { continue; }
+          auto projection = subscriptionResult(item, *resultFields, now);
+          budget -= QJsonDocument(projection).toJson(QJsonDocument::Compact).size() + 1;
+          if (budget < 0) { return failure(QStringLiteral("The subscription results exceed the RPC reply limit.")); }
+          results.push_back(std::move(projection));
+        }
+        add(QStringLiteral("resultsCount"), count);
+      }
+    }
+    budget -= id.size() + QJsonDocument(row).toJson(QJsonDocument::Compact).size() + 17;
+    if (budget < 0) { return failure(QStringLiteral("The requested subscriptions exceed the RPC reply limit.")); }
+    if (wantsResults) { row.insert(QStringLiteral("results"), results); }
+    rows.insert(id, row);
+  }
+  if ((associatedOnly || historyFiles) && lease_.sourceRevision() != catalog->revision) {
+    const auto current = subscriptionCatalog(lease_);
+    if (!current || !current->index.source ||
+        current->index.source->originalBytes() != catalog->index.source->originalBytes()) {
+      return failure(QStringLiteral("Subscriptions changed while reading the saved links or history."));
+    }
+  }
+  return QJsonObject{{QStringLiteral("subscriptions"), rows}};
+}
+
+rpc::DispatchResult LocalRpcService::setSubscriptionResults(const rpc::Call& call) const {
+  if (!subscriptionEdits_ || !authorizedSettings()) { return permission(); }
+  const auto selection = call.arguments.value(QStringLiteral("ids"));
+  if (!selection.isObject() || selection.toObject().size() > 32) {
+    return failure(QStringLiteral("Supply a map of subscription IDs and result changes."));
+  }
+  QMap<QString, QMap<QString, bool>> requested;
+  const auto ids = selection.toObject();
+  for (auto subscription = ids.constBegin(); subscription != ids.constEnd(); ++subscription) {
+    const auto fields = subscription.value().toObject();
+    const auto results = fields.value(QStringLiteral("results"));
+    if (subscription.key().size() > 128 || fields.size() != 1 || !results.isObject() || results.toObject().size() > 256) {
+      return failure(QStringLiteral("The supported subscription change sets result read status."));
+    }
+    const auto commands = results.toObject();
+    auto& changes = requested[subscription.key()];
+    for (auto entry = commands.constBegin(); entry != commands.constEnd(); ++entry) {
+      const auto fields = entry.value().toObject();
+      const auto read = fields.value(QStringLiteral("subs_is_read"));
+      if (entry.key().size() > 128 || fields.size() != 1 || !read.isBool()) {
+        return failure(QStringLiteral("Supply a boolean read status for each result."));
+      }
+      changes.insert(entry.key(), read.toBool());
+    }
+  }
+
+  const auto catalog = subscriptionCatalog(lease_);
+  if (!catalog) { return failure(QStringLiteral("Subscription data is unavailable.")); }
+  QMap<QString, const search::SubscriptionSavedRow*> byId;
+  for (const auto& row : catalog->index.rows) {
+    const auto id = catalogSubscriptionId(row);
+    if (!id.isEmpty()) { byId.insert(id, &row); }
+  }
+  QJsonObject response;
+  for (auto target = requested.cbegin(); target != requested.cend(); ++target) {
+    const auto* row = byId.value(target.key());
+    if (!row) { response.insert(target.key(), QStringLiteral("Error: Not Found")); continue; }
+    if (target->isEmpty()) { continue; }
+    const auto history = search::detail::readSubscriptionHistory(lease_, profile_, row->selected);
+    if (!history) { response.insert(target.key(), QStringLiteral("Error: Result history is unavailable")); continue; }
+    std::vector<search::SubscriptionResultEdit> edits;
+    for (const auto& result : history->rows) {
+      if (result.deleted) { continue; }
+      const auto command = target->constFind(search::subscriptionId(result.key));
+      if (command != target->cend()) {
+        edits.push_back({result.key, *command ? search::SubscriptionResultAction::MarkRead : search::SubscriptionResultAction::MarkUnread});
+      }
+    }
+    if (edits.empty()) { continue; }
+    const auto saved = subscriptionEdits_(row->selected, edits);
+    if (!saved) {
+      response.insert(target.key(), QStringLiteral("Error: ") + QString::fromStdString(saved.error().message).left(500));
+      continue;
+    }
+    auto refresh = call;
+    refresh.arguments = {{QStringLiteral("ids"), target.key()}};
+    const auto refreshed = subscriptions(refresh);
+    if (refreshed && *refreshed) {
+      const auto subscriptions = (**refreshed).value(QStringLiteral("subscriptions")).toObject();
+      response.insert(target.key(), subscriptions.value(target.key()));
+    } else { response.insert(target.key(), QStringLiteral("Changes saved. Refresh subscription history.")); }
+  }
+  return response;
+}
+
+rpc::DispatchResult LocalRpcService::editTag(const rpc::Call& call) const {
+  if (!editTag_ || !authorizedSettings()) { return permission(); }
+  TagEdit edit;
+  edit.add = call.method == u"tags-add";
+  const auto name = call.arguments.value(QStringLiteral("name"));
+  const auto group = call.arguments.value(QStringLiteral("group"));
+  const auto publicTag = call.arguments.value(QStringLiteral("public"));
+  const auto validText = [](const QJsonValue& field) {
+    if (field.isUndefined() || field.isNull()) { return true; }
+    if (!field.isString()) { return false; }
+    const auto value = field.toString();
+    const auto encoded = value.toUtf8();
+    return encoded.size() <= 4096 && QString::fromUtf8(encoded) == value;
+  };
+  if (!validText(name) || !validText(group) || (!publicTag.isUndefined() && !publicTag.isBool())) {
+    return failure(QStringLiteral("Invalid tag name, group or public flag."));
+  }
+  if (name.isString()) { edit.name = name.toString(); }
+  if (group.isString()) { edit.group = group.toString(); }
+  edit.publicTag = publicTag.toBool();
+
+  const auto uid = call.arguments.value(QStringLiteral("uid"));
+  if (!uid.isUndefined() && uid.toInteger(-2) != -1) {
+    const auto value = uid.toInteger(-2);
+    if (value < 0 || (value >> 32) != 3 || (value & 0xffffffff) > std::numeric_limits<qint32>::max()) {
+      return failure(QStringLiteral("Invalid Tag UID"));
+    }
+    edit.id = static_cast<qint32>(value & 0xffffffff);
+  }
+  if (!edit.id && (!edit.name || edit.name->isEmpty())) { return failure(QStringLiteral("name or uid missing")); }
+
+  const auto colour = call.arguments.value(QStringLiteral("color"));
+  if (!colour.isUndefined() && !colour.isNull()) {
+    const auto hex = colour.toString();
+    static const QRegularExpression htmlColour(QStringLiteral("^#[0-9a-fA-F]{1,8}\\z"));
+    if (!htmlColour.match(hex).hasMatch()) { return failure(QStringLiteral("Invalid tag colour.")); }
+    auto value = QStringView(hex).sliced(1).toUInt(nullptr, 16);
+    // Preserve xmwebui's channel extraction for its short HTML colour form.
+    if (hex.size() == 4) { edit.colour = std::array{int((value >> 8 & 15) << 4), int((value >> 8 & 4) << 4), int((value & 15) << 4)}; }
+    else {
+      if (hex.size() == 9) { value >>= 8; }
+      edit.colour = std::array{int(value >> 16 & 255), int(value >> 8 & 255), int(value & 255)};
+    }
+  }
+  const auto constraint = call.arguments.value(QStringLiteral("constraint"));
+  if (!constraint.isUndefined() && !constraint.isNull() && !constraint.isObject()) {
+    return failure(QStringLiteral("Supply a map of tag constraint fields."));
+  }
+  if (const auto fields = constraint.toObject(); !fields.isEmpty()) {
+    const auto expression = fields.value(QStringLiteral("text"));
+    const auto mode = fields.value(QStringLiteral("mode"));
+    const auto enabled = fields.value(QStringLiteral("enabled"));
+    if (!validText(expression) || !validText(mode) || (!enabled.isUndefined() && !enabled.isBool())) {
+      return failure(QStringLiteral("Invalid tag constraint text, mode or enabled flag."));
+    }
+    edit.constraint = core::SavedTagConstraint{
+        expression.toString().toStdString(), mode.toString(QStringLiteral("am=0;")).toStdString(), enabled.toBool(true)};
+  }
+
+  const auto saved = editTag_(edit);
+  if (!saved) { return failure(QString::fromStdString(saved.error().message)); }
+  const qint64 tagUid = (qint64{3} << 32) | saved->id;
+  QJsonObject row{{QStringLiteral("uid"), tagUid}, {QStringLiteral("id"), saved->id}};
+  const auto tagConfig = manualTagConfig_ ? manualTagConfig_() : nullptr;
+  const auto* record = manualTagRecord(tagConfig.get(), saved->id);
+  if (const auto source = library_(); source && source->tagStrip) {
+    const auto tags = manualRpcTags(source->tagStrip);
+    if (const auto tag = tags.constFind(tagUid); tag != tags.cend()) {
+      row = manualTagRow(**tag, tagUid, {}, record);
+    }
+  }
+  if (row.size() == 2) {
+    const auto property = manualTagConstraint(record);
+    if (!property.isEmpty()) { row.insert(QStringLiteral("constraint"), property); }
+    const auto* config = record ? record->find("c") : nullptr;
+    row.insert(QStringLiteral("file-location"), manualTagFileLocations(config));
+    row.insert(QStringLiteral("limit"), manualTagLimit(config));
+  }
+  row.insert(QStringLiteral("canBePublic"), saved->canBePublic);
+  row.insert(QStringLiteral("public"), saved->publicTag);
+  row.insert(QStringLiteral("auto_add"), saved->autoAdd);
+  row.insert(QStringLiteral("auto_remove"), saved->autoRemove);
+  return row;
+}
+
+rpc::DispatchResult LocalRpcService::addTorrent(const rpc::Call& call) const {
+  if (!addTorrent_) { return permission(); }
+  const auto settings = authorizedSettings();
+  if (!settings) { return permission(); }
+  const auto metainfo = call.arguments.value(QStringLiteral("metainfo"));
+  if (!metainfo.isString() || metainfo.toString().size() > 1024 * 1024) {
+    return failure(QStringLiteral("Supply base64 torrent metainfo."));
+  }
+  const auto decoded = QByteArray::fromBase64Encoding(metainfo.toString().toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+  if (!decoded || decoded.decoded.isEmpty()) { return failure(QStringLiteral("Torrent metainfo is invalid base64.")); }
+  if ((call.arguments.contains(QStringLiteral("vuze_category")) && !call.arguments.value(QStringLiteral("vuze_category")).toString().isEmpty()) ||
+      (call.arguments.contains(QStringLiteral("vuze_tags")) && !call.arguments.value(QStringLiteral("vuze_tags")).toArray().isEmpty())) {
+    return failure(QStringLiteral("The selected category or tags cannot be applied during RPC intake."));
+  }
+
+  const auto argument = [&](QString name) {
+    auto value = call.arguments.value(name);
+    if (call.jsonrpc2 && value.isUndefined()) { value = call.arguments.value(name.replace(u'-', u'_')); }
+    return value;
+  };
+  const auto directory = argument(QStringLiteral("download-dir"));
+  const auto paused = argument(QStringLiteral("paused"));
+  const auto sequential = argument(QStringLiteral("sequential"));
+  if ((!directory.isUndefined() && !directory.isString()) || (!paused.isUndefined() && !paused.isBool()) ||
+      (!sequential.isUndefined() && !sequential.isBool())) { return failure(QStringLiteral("Invalid torrent intake options.")); }
+  const auto defaultStopped = originalInteger(settings->document(), startStopped, 0);
+  const auto autoPause = originalInteger(settings->document(), autoPauseStopped, 0);
+  if (!defaultStopped || !autoPause) { return failure(QStringLiteral("The saved torrent start settings are invalid.")); }
+  RpcTorrentAddRequest request;
+  request.metainfo = decoded.decoded;
+  request.stopped = paused.toBool() || *defaultStopped != 0;
+  request.sequential = sequential.toBool();
+  request.pauseAfterImport = request.stopped && *autoPause != 0;
+  if (directory.isString()) { request.directory = directory.toString(); }
+  else if (const auto* saved = settings->document().find("Default save path"); saved && saved->type == core::Node::Type::Bytes) {
+    const auto bytes = QByteArrayView(saved->bytes.data(), static_cast<qsizetype>(saved->bytes.size()));
+    request.directory = QString::fromUtf8(bytes);
+    if (request.directory.toUtf8() != bytes) { return failure(QStringLiteral("The saved download directory is invalid.")); }
+  }
+  const auto pathBytes = request.directory.toUtf8();
+  if (pathBytes.size() > 4096 || pathBytes.contains('\0') || QString::fromUtf8(pathBytes) != request.directory) {
+    return failure(QStringLiteral("The download directory is invalid."));
+  }
+  const auto fileIndices = [&](QString name, std::vector<std::size_t>& out) {
+    const auto value = argument(std::move(name));
+    if (value.isUndefined()) { return true; }
+    if (!value.isArray()) { return false; }
+    const auto rows = value.toArray();
+    if (rows.size() > 100000) { return false; }
+    out.reserve(static_cast<std::size_t>(rows.size()));
+    for (const auto& row : rows) {
+      const auto index = row.toInteger(-1);
+      if (index < 0 || index >= 100000) { return false; }
+      out.push_back(static_cast<std::size_t>(index));
+    }
+    return true;
+  };
+  std::vector<std::size_t> normal;
+  if (!fileIndices(QStringLiteral("files-wanted"), request.wanted) || !fileIndices(QStringLiteral("files-unwanted"), request.unwanted) ||
+      !fileIndices(QStringLiteral("priority-high"), request.high) || !fileIndices(QStringLiteral("priority-low"), request.low) ||
+      !fileIndices(QStringLiteral("priority-normal"), normal)) { return failure(QStringLiteral("Invalid torrent file index list.")); }
+
+  const auto receipt = addTorrent_(request, originalPluginDirectory_);
+  if (!receipt) { return failure(QString::fromStdString(receipt.error().message).left(512)); }
+  QJsonObject torrent{{QStringLiteral("name"), receipt->name}, {QStringLiteral("hashString"), receipt->hash}};
+  if (receipt->id) { torrent.insert(QStringLiteral("id"), *receipt->id); }
+  if (!receipt->warning.isEmpty()) { torrent.insert(QStringLiteral("warning"), receipt->warning); }
+  if (call.jsonrpc2) { torrent.insert(QStringLiteral("hash_string"), receipt->hash); }
+  QJsonObject response{{receipt->duplicate ? QStringLiteral("torrent-duplicate") : QStringLiteral("torrent-added"), torrent}};
+  if (call.jsonrpc2) { response.insert(receipt->duplicate ? QStringLiteral("torrent_duplicate") : QStringLiteral("torrent_added"), torrent); }
+  return response;
+}
+
+rpc::DispatchResult LocalRpcService::lifecycle(const rpc::Call& call) {
+  if (!lifecycle_ || !authorizedSettings()) { return permission(); }
+  const auto command = call.arguments.value(QStringLiteral("cmd")).toString();
+  if (command == u"status") { return QJsonObject{{QStringLiteral("state"), lifecycle_.state()}}; }
+  const bool restart = command == u"restart";
+  if (!restart && command != u"close") {
+    if (command.isEmpty()) { return failure(QStringLiteral("cmd missing")); }
+    return failure(QStringLiteral("Unsupported lifecycle command: %1").arg(command.left(128)));
+  }
+  if (auto accepted = lifecycle_.prepare(restart)) {
+    if (call.replyCommit) { *call.replyCommit = std::move(accepted); }
+    else { accepted(); }
+  }
+  return QJsonObject{};
+}
+
 rpc::DispatchResult LocalRpcService::dispatch(const rpc::Call& call) {
+  if (call.method == u"config-get") { return configuration(call); }
+  if (call.method == u"config-set") { return writeConfiguration(call); }
+  if (call.method == u"vuze-lifecycle") { return lifecycle(call); }
+  if (call.method == u"vuze-pairing") { return pairingSettings(call); }
+  if (call.method == u"tags-get-list") {
+    const auto tagConfig = manualTagConfig_ ? manualTagConfig_() : nullptr;
+    return listTags(call, library_(), tagConfig.get(), lease_);
+  }
+  if (call.method == u"tags-add" || call.method == u"tags-set") { return editTag(call); }
+  if (call.method == u"subscription-get") { return subscriptions(call); }
+  if (call.method == u"subscription-set") { return setSubscriptionResults(call); }
+  if (call.method == u"vuze-search-start" || call.method == u"vuze-search-get-results" || call.method == u"vuze-search-cancel") {
+    if (!search_) { return failure(QStringLiteral("Saved search is unavailable.")); }
+    const auto result = search_(call);
+    if (!result) { return failure(QString::fromStdString(result.error().message)); }
+    return *result;
+  }
+  if (call.method == u"free-space") { return freeSpace(call); }
+  if (call.method == u"torrent-start-all") { return controlTorrents(call, core::DownloadAction::Start); }
+  if (call.method == u"torrent-stop-all") { return controlTorrents(call, core::DownloadAction::Stop); }
+  if (call.method == u"torrent-add") { return addTorrent(call); }
   if (call.method == u"session-set") { return writeSessionSettings(call); }
   if (call.method == u"torrent-stop") { return controlTorrents(call, core::DownloadAction::Stop); }
   if (call.method == u"torrent-start") { return controlTorrents(call, core::DownloadAction::Start); }
@@ -1157,6 +2142,7 @@ rpc::DispatchResult LocalRpcService::dispatch(const rpc::Call& call) {
   const auto corruptName = call.jsonrpc2 ? QStringLiteral("corrupt_ever") : QStringLiteral("corruptEver");
   const auto startedName = call.jsonrpc2 ? QStringLiteral("start_date") : QStringLiteral("startDate");
   const auto activityName = call.jsonrpc2 ? QStringLiteral("activity_date") : QStringLiteral("activityDate");
+  const auto trackerStatsName = call.jsonrpc2 ? QStringLiteral("tracker_stats") : QStringLiteral("trackerStats");
   const auto relativeActivityName = call.jsonrpc2 ? QStringLiteral("activity_date_relative") : QStringLiteral("activityDateRelative");
   const bool wantsActivity = requested->activity || requested->activityRelative;
   const auto recheckName = call.jsonrpc2 ? QStringLiteral("recheck_progress") : QStringLiteral("recheckProgress");
@@ -1239,6 +2225,8 @@ rpc::DispatchResult LocalRpcService::dispatch(const rpc::Call& call) {
   std::size_t remainingPeerRows = 1024;
   std::size_t remainingPeerVisits = 20000;
   QJsonValue sessionSeedRatio = QJsonValue::Undefined;
+  const auto tags = requested->tagUids ? manualRpcTags(current->tagStrip) : ManualRpcTags{};
+  const auto tagUidsName = call.jsonrpc2 ? QStringLiteral("tag_uids") : QStringLiteral("tag-uids");
   std::vector<std::pair<qint64, QJsonObject>> rows;
   for (const auto& torrent : current->items) {
     if (hiddenInventory_.contains(torrent.hash)) { continue; }
@@ -1250,6 +2238,16 @@ rpc::DispatchResult LocalRpcService::dispatch(const rpc::Call& call) {
       return failure(QStringLiteral("A selected torrent size is unavailable."));
     }
     auto item = torrentFields(*requested, call.jsonrpc2, id, torrent.hash, torrent.name, torrent.bytes.value_or(0));
+    if (requested->tagUids && current->tagStrip) {
+      QJsonArray uids;
+      for (auto tag = tags.cbegin(); tag != tags.cend(); ++tag) {
+        if ((*tag)->membershipKnown && (*tag)->hashes.contains(torrent.hash)) { uids.push_back(tag.key()); }
+      }
+      if (!chargeDetailBytes(QJsonDocument(uids).toJson(QJsonDocument::Compact).size())) {
+        return failure(QStringLiteral("The requested torrent tags exceed the RPC reply limit."));
+      }
+      item.insert(tagUidsName, uids);
+    }
     if (requested->haveUnchecked) { item.insert(haveUncheckedName, 0); }
     if (requested->finished) { item.insert(finishedName, false); }
     if (requested->status) {
@@ -1491,7 +2489,7 @@ rpc::DispatchResult LocalRpcService::dispatch(const rpc::Call& call) {
     const bool needRestoredCompletion = requested->uploadRatio && !observed &&
         torrent.restoredTransfer && torrent.restoredTransfer->pendingSeedCredit;
     if (requested->directory || wantsFileState || sampleDesiredAvailability || wantsLimits || !requested->metadata.isEmpty() ||
-        needRestoredCompletion || requested->trackers || requested->files || failedBytes != 0 ||
+        needRestoredCompletion || requested->trackers || requested->trackerStats || requested->files || failedBytes != 0 ||
         (requested->size && savedMetadataDownload)) {
       const auto identity = core::TorrentHash::parse(QByteArray::fromHex(torrent.hash.toLatin1()).toStdString());
       if (observed && (sampleDesiredAvailability || requested->haveValid || (wantsPieceSamples && !savedMetadataDownload))) {
@@ -1507,13 +2505,14 @@ rpc::DispatchResult LocalRpcService::dispatch(const rpc::Call& call) {
           .verifiedWantedPieces = requested->haveValid && observed,
           .rateLimits = wantsLimits,
           .restoredCompletion = needRestoredCompletion,
-          .storedTrackers = requested->trackers,
+          .storedTrackers = requested->trackers || requested->trackerStats,
           .fileNames = requested->files && fileListSelection->name,
           .fileRowsLimit = wantsFileRows ? std::optional{remainingFileCensus} : std::nullopt,
           .fileMetadata = wantsFileRows || savedMetadataDownload || wantsProgress || !requested->metadata.isEmpty(),
           .fileWanted = wantsFileWanted || (requested->files && selectedFiles.stats.wanted),
           .metadataFileProgress = requested->haveValid,
-          .desiredAvailable = sampleDesiredAvailability};
+          .desiredAvailable = sampleDesiredAvailability,
+          .trackerStats = requested->trackerStats};
       const auto currentDetails = identity && metadata_ ? metadata_(*identity, query) : std::nullopt;
       if (!currentDetails) { return failure(QStringLiteral("The selected torrent's current metadata is unavailable.")); }
       const auto* details = &currentDetails->details;
@@ -1534,10 +2533,17 @@ rpc::DispatchResult LocalRpcService::dispatch(const rpc::Call& call) {
         if (currentDetails->admission != torrent.providerAdmission || !details->storedTrackers || !details->trackerTerminals) {
           return failure(QStringLiteral("The selected torrent's tracker metadata is unavailable."));
         }
-        const auto trackers = trackerRows(*details->storedTrackers, *details->trackerTerminals,
-            details->storedTrackerSetsComplete, details->trackerHelperActive, remainingTrackerBytes);
+        const auto trackers = trackerRows(*details, remainingTrackerBytes);
         if (!trackers) { return failure(QStringLiteral("The selected tracker list exceeds the RPC reply bound.")); }
         item.insert(QStringLiteral("trackers"), *trackers);
+      }
+      if (requested->trackerStats) {
+        if (currentDetails->admission != torrent.providerAdmission || !details->storedTrackers || !details->trackerTerminals) {
+          return failure(QStringLiteral("The selected torrent's tracker statistics are unavailable."));
+        }
+        const auto stats = trackerRows(*details, remainingTrackerBytes, true, call.jsonrpc2);
+        if (!stats) { return failure(QStringLiteral("The selected tracker statistics are unavailable or exceed the RPC reply bound.")); }
+        item.insert(trackerStatsName, *stats);
       }
       if (needRestoredCompletion) { restoredComplete = details->restoredCompletion; }
       if ((wantsFileState || sampleDesiredAvailability || wantsLimits || requested->files) && currentDetails->admission != torrent.providerAdmission) {
@@ -1690,10 +2696,12 @@ rpc::DispatchResult LocalRpcService::dispatch(const rpc::Call& call) {
     const auto name = archive.name ? QJsonValue(QString::fromStdString(*archive.name)) :
         QJsonValue(table ? QJsonValue::Null : QJsonValue::Undefined);
     auto item = torrentFields(*requested, call.jsonrpc2, id, hash, name, archive.size);
+    if (requested->trackerStats) { item.insert(trackerStatsName, QJsonArray{}); }
     if (requested->trackers) {
       QJsonArray trackers;
       const auto name = archive.tracker ? QJsonValue(QString::fromStdString(*archive.tracker)) : QJsonValue(QJsonValue::Null);
-      if (call.jsonrpc2 && !appendTracker(trackers, name, remainingTrackerBytes)) {
+      if (call.jsonrpc2 && (name.toString().size() > static_cast<qsizetype>(core::MaximumIntakeTrackerUrlBytes) ||
+          !appendTracker(trackers, name, remainingTrackerBytes))) {
         return failure(QStringLiteral("The selected tracker list exceeds the RPC reply bound."));
       }
       item.insert(QStringLiteral("trackers"), trackers);
@@ -1838,7 +2846,7 @@ rpc::DispatchResult LocalRpcService::dispatch(const rpc::Call& call) {
     for (std::size_t i = 0; i < pendingRemovalCount_; ++i) { removed.push_back(pendingRemovals_[i].id); }
     result.insert(QStringLiteral("removed"), removed);
   }
-  if ((recent || requested->files || requested->peers) && call.resultByteBudget &&
+  if ((recent || requested->files || requested->peers || requested->trackerStats) && call.resultByteBudget &&
       QJsonDocument(result).toJson(QJsonDocument::Compact).size() > *call.resultByteBudget) {
     return failure(QStringLiteral("The changed rows exceed the RPC reply bound."));
   }

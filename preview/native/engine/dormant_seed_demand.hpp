@@ -40,6 +40,11 @@ public:
     candidates_.swap(next);
   }
 
+  bool watches(const libtorrent::sha1_hash& hash) {
+    std::scoped_lock lock(mutex_);
+    return candidates_.contains(hash);
+  }
+
   std::vector<libtorrent::sha1_hash> awaitingTracker() {
     const auto now = Clock::now();
     std::scoped_lock lock(mutex_);
