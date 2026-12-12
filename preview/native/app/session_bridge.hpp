@@ -7,6 +7,7 @@
 #include "native_plugin_update_status.hpp"
 #include <QByteArrayView>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QUrl>
 #include "media_renderer_presentation.hpp"
 #include "activity_centre.hpp"
@@ -54,6 +55,7 @@
 #include "live_speed_manager_presentation.hpp"
 
 #include <QObject>
+#include <QSet>
 
 #include <filesystem>
 #include <functional>
@@ -63,23 +65,26 @@
 #include <stop_token>
 #include <mutex>
 #include <map>
+#include <span>
 
 class QTimer;
 
 namespace biglybtc::engine { struct ApplicationPeerObservation; struct TrackerAnnounceObservation; struct TrackerAnnounceObservations; }
 namespace biglybtc::media { struct MediaDeviceIdentity; struct FfmpegJob; }
-namespace biglybtc::search {class MetasearchHttpFetch; class MetasearchMetainfoFetch; class SavedMetasearchService; class SavedMetasearchResultHandle; struct SavedSubscriptionResultSelector; class RssHttpFetch; class SavedSubscriptionService; class SubscriptionMetainfoFetch; }
+namespace biglybtc::search {class MetasearchHttpFetch; class MetasearchMetainfoFetch; class SavedMetasearchService; class SavedMetasearchResultHandle; struct SavedSubscriptionResultSelector; struct SavedSubscriptionSelector; struct SubscriptionResultEdit; class RssHttpFetch; class SavedSubscriptionService; class SubscriptionMetainfoFetch; }
 namespace biglybtc::sharing {class SavedShareHandle;}
 namespace biglybtc::services::related_content {struct TagScanSelection;}
 namespace biglybtc::storage { class ConfigFile; class ProfileLease; class CountryProvider; class SchedulerService; }
 
 namespace biglybtc::ui {class LibraryWindow;}
-namespace biglybtc::plugins::rpc { struct HttpCredentials; }
+namespace biglybtc::plugins::rpc { struct Call; struct HttpCredentials; }
 
 namespace biglybtc::storage { enum class RpcIdentityMember; }
 
 namespace biglybtc::app {
 
+struct RpcTorrentAddRequest;
+struct RpcTorrentAddReceipt;
 class OwnedAzureusService;
 struct NativePluginUpdateChannel;
 class NetworkIdentityController;class GeneralChatController;class SwarmDiscoveryController;
@@ -99,7 +104,8 @@ public:
   ~SessionBridge() override;
   void connectChats(biglybtc::ui::LibraryWindow*);
   bool open(std::filesystem::path profile, unsigned short ownedPeerPort);
-  bool openNormal(std::filesystem::path profile);
+  enum class StartupListener { None, Xmwebui, SimpleApi };
+  bool openNormal(std::filesystem::path profile, StartupListener listener = StartupListener::None);
   void setPeersActive(bool active);
   void setTorrentDetailInterest(ui::TorrentDetailInterest);
   bool torrentOptions(ui::TorrentOptionsCommand);
@@ -201,7 +207,9 @@ public:
   void cancelMediaAnalysis(quint64 request);
   bool startLocalRpc(quint16 port, QByteArrayView user, QByteArrayView password);
   bool startSavedLocalRpc(std::string pluginDirectory);
+  bool startSavedSimpleApi();
   bool stopLocalRpc();
+  void rejectLocalRpcLifecycle(quint64 session);
   void cancel();
   bool closeSession();
   bool closeSessionWithoutCheckpoint(quint64 session);
@@ -285,6 +293,7 @@ signals:
   void mediaAnalysisReady(quint64 request, QString title, QJsonArray tracks, bool sampled, QString failure);
   void mediaAnalysisCancelled(quint64 request);
   void localRpcReady(quint64 session, quint16 port);
+  void localRpcLifecycleRequested(quint64 session, bool restart);
   void sessionClosed(quint64 session, bool joined, bool storageReleased);
   void sessionCloseWarning(QString failure);
   void sessionCloseFailed();
@@ -351,6 +360,9 @@ private:
   void deliverCountries(ui::CountryStatisticsPresentation);
   void closeFailed(QString);
   search::SavedSubscriptionService& ensureSubscriptions();
+  std::expected<void, storage::Error> changeLocalSubscriptionResults(
+      const search::SavedSubscriptionSelector&, std::span<const search::SubscriptionResultEdit>);
+  std::expected<void, storage::Error> markLocalSubscriptionResultsRead(QStringView, const QSet<QString>&);
   void pollSubscriptions();
   void enqueueAutomaticSubscriptions(const std::vector<search::SavedSubscriptionResultSelector>&);
   void pollAutomaticSubscriptionQueue();
@@ -381,6 +393,8 @@ private:
   void closeWorkerRss();
   void pollRssFetch();
   search::SavedMetasearchService& ensureMetasearch();
+  std::expected<QJsonObject, storage::Error> searchLocalRpc(const plugins::rpc::Call&);
+  void pollRpcMetasearch();
   void pollMetasearch();
   void pollMetasearchDownload();
   void stopMetasearchReceiver()noexcept;
@@ -417,7 +431,7 @@ private:
     bool failed;
   };
   DownloadCommandResult applyDownloadAction(const ui::DownloadTargets&, core::DownloadAction, std::stop_token);
-  std::expected<void, storage::Error> controlLocalRpcDownloads(ui::DownloadTargets, core::DownloadAction);
+  std::expected<void, storage::Error> controlLocalRpcDownloads(ui::DownloadTargets, core::DownloadAction, bool all);
   std::expected<void, storage::Error> moveLocalRpcQueue(const ui::DownloadTargets&, core::DownloadAction);
   std::expected<void, storage::Error> recheckLocalRpcDownloads(ui::DownloadTargets);
   std::expected<void, storage::Error> removeLocalRpcDownload(ui::DownloadTargets);
@@ -434,9 +448,12 @@ private:
       const engine::TrackerAnnounceObservation* trackerRemovalReceipt=nullptr);
   std::expected<qint64, storage::Error> allocateLocalRpcIdentity(
       const ui::Target&, const std::string&, storage::RpcIdentityMember);
+  std::expected<RpcTorrentAddReceipt, storage::Error> addLocalRpcTorrent(
+      const RpcTorrentAddRequest&, const std::string& originalPluginDirectory);
   void openLocalRpc(quint16 port, plugins::rpc::HttpCredentials, std::string originalPluginDirectory,
       std::function<bool(const storage::ConfigFile&)> authorizeWrite = {});
   void finishLocalRpc(quint64 session, quint16 port);
+  void requestLocalRpcLifecycle(quint64 session, bool restart);
   void refreshLocalServiceMonitor();
   void scheduleEmbeddedMediaCleanup();
   void releaseStoppedEmbeddedMedia();

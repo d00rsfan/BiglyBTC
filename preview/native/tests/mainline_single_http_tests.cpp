@@ -1,5 +1,6 @@
 #include "library_http_policy.hpp"
 #include "managed_storage.hpp"
+#include "managed_file_details.hpp"
 #include "managed_tracker_responses.hpp"
 #include "persistent_runtime_guard.hpp"
 #include "queued_mainline_scrape.hpp"
@@ -489,6 +490,21 @@ private slots:
       QTRY_VERIFY_WITH_TIMEOUT(stoppedView(), 22000);
       const auto view = (*owner)->stoppedPublishedTrackerResponse(*fixture.hash).value();
       QVERIFY(view->response.content);
+      const auto details = engine::queryCurrentTorrent(**owner, *lease, *fixture.hash,
+          {.storedTrackers = true, .trackerStats = true});
+      QVERIFY(details);
+      QCOMPARE(details->admission, std::uint64_t{0});
+      const auto& scrapes = details->details.stoppedTrackerScrapes;
+      QCOMPARE(scrapes.size(), std::size_t{1});
+      const auto found = scrapes.find(engine::existingTrackerRuntimeUrl(url));
+      QVERIFY(found != scrapes.end());
+      const auto& receipt = found->second;
+      QCOMPARE(receipt.seeders, view->response.content->seeds);
+      QCOMPARE(receipt.leechers, view->response.content->peers);
+      QCOMPARE(receipt.failed, scenario == 9);
+      QVERIFY(receipt.completedSeconds > 0);
+      QVERIFY(receipt.nextSeconds > receipt.completedSeconds);
+      if (scenario == 0) { QCOMPARE(receipt.downloaded, 9); }
       if (scenario == 9) {
         QCOMPARE(view->response.type, core::QueueOriginalScrapeType::Error);
         QVERIFY(inventoryBefore.unchanged());
@@ -523,6 +539,9 @@ private slots:
       test::write(trackerFile, "d8:torrentslee");
       const auto removed = (*owner)->stoppedPublishedTrackerResponse(*fixture.hash);
       QVERIFY(removed && !*removed);
+      const auto revoked = engine::queryCurrentTorrent(**owner, *lease, *fixture.hash,
+          {.storedTrackers = true, .trackerStats = true});
+      QVERIFY(revoked && revoked->details.stoppedTrackerScrapes.empty());
     }
     QCOMPARE(alternate.connections, 0);
     QVERIFY(primary.failure.isEmpty() && udp.failure.isEmpty());
@@ -1055,8 +1074,41 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(!pump()||tracker.requests==1,25000);QVERIFY2(failure.isEmpty(),qPrintable(failure));QCOMPARE(dht.scrapes(),0);QVERIFY(owner->mainlineScrapeEstimates().empty());tracker.release();
     QTRY_VERIFY_WITH_TIMEOUT(!pump()||!owner->mainlineScrapeEstimates().empty(),150000);QVERIFY2(failure.isEmpty(),qPrintable(failure));QVERIFY(elapsed.elapsed()>=99999);QCOMPARE(tracker.requests,1);
     const auto estimates=owner->mainlineScrapeEstimates();QCOMPARE(estimates.size(),std::size_t{1});QCOMPARE(estimates[0].hash,*saved.hash);QCOMPARE(estimates[0].counts.responses,std::size_t{1});QCOMPARE(estimates[0].counts.seeds,1);QCOMPARE(estimates[0].counts.peers,1);QCOMPARE(dht.scrapes(),1);
+    const auto details=engine::queryCurrentTorrent(*owner,*lease,*saved.hash,
+        {.storedTrackers=true,.trackerStats=true});
+    QVERIFY2(details,details?"":details.error().message.c_str());
+    QVERIFY(details->details.rpcMainlineScrape);
+    const auto& rpc=*details->details.rpcMainlineScrape;
+    QCOMPARE(rpc.seeders,1);
+    QCOMPARE(rpc.leechers,1);
+    QVERIFY(!rpc.running);
+    QVERIFY(rpc.completedSeconds>0);
+    QCOMPARE(rpc.completedSeconds,estimates[0].completedWallMillis/1000);
+    QCOMPARE(dht.scrapes(),1);
+    QCOMPARE(tracker.requests,1);
     const auto current=owner->mainlineDiscovery();QCOMPARE(current.lookups,std::uint64_t{0});QCOMPARE(current.announces,std::uint64_t{0});QCOMPARE(current.deliveredPeers,std::uint64_t{0});QVERIFY(!peer.hasPendingConnections());
     QVERIFY(inventory.unchanged());QVERIFY(state.unchanged());QVERIFY(statistics.unchanged());QVERIFY(tables.unchanged());QVERIFY(original.unchanged());
+    auto trackerSettings=core::Document::parse("de");
+    QVERIFY(trackerSettings&&trackerSettings->replaceValue("Tracker Client Scrape Single Only","i1e"));
+    const auto trackerSettingsPath=saved.profile+"/biglybt.config";
+    QVERIFY(!QFile::exists(trackerSettingsPath));
+    test::write(trackerSettingsPath,QByteArray::fromStdString(trackerSettings->serialize()));
+    const auto differentTransport=engine::queryCurrentTorrent(*owner,*lease,*saved.hash,{.storedTrackers=true});
+    QVERIFY2(differentTransport,differentTransport?"":differentTransport.error().message.c_str());
+    QVERIFY(!differentTransport->details.rpcMainlineScrape);
+    QCOMPARE(tracker.requests,1);
+    QVERIFY(QFile::remove(trackerSettingsPath));
+    const auto attrBytes=core::encodeValue(*metadata->find("attributes"));
+    QVERIFY(attrBytes);
+    auto changed=core::Document::parse(*attrBytes);
+    QVERIFY(changed&&changed->replaceValue("peersourcesdenied","l3:DHTe"));
+    QVERIFY(metadata->replaceValue("attributes",changed->serialize()));
+    test::write(saved.stateFile,QByteArray::fromStdString(metadata->serialize()));
+    const auto denied=engine::queryCurrentTorrent(*owner,*lease,*saved.hash,{.storedTrackers=true});
+    QVERIFY2(denied,denied?"":denied.error().message.c_str());
+    QVERIFY(!denied->details.rpcMainlineScrape);
+    QCOMPARE(dht.scrapes(),1);
+    test::write(saved.stateFile,state.bytes);
     const auto closed=owner->close(std::chrono::steady_clock::now()+10s);QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased&&!closed.checkpointFailure);QVERIFY(watch.untouched());watch.stop();QCOMPARE(test::read(saved.payload+"/sample.bin"),payload);QVERIFY(saved.intact(false));
   }
   void savedTrackerTiersBindAllUrlsAndPreservePrimaryFallbackAndRawIdentity(){

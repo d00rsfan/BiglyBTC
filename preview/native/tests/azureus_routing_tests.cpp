@@ -153,6 +153,56 @@ private slots:
   void contactOnlyControllerCannotCompleteThroughValueResults(){
     control::LookupController controller;control::LookupOptions options;options.kind=control::LookupKind::Node;options.localId=contact({QHostAddress(QStringLiteral("127.61.0.1")),31000}).id;options.target=options.localId;const std::array seed{control::AdmittedContact{contact({QHostAddress(QStringLiteral("127.62.0.1")),31001}),true}};QVERIFY(controller.start(1,1,options,seed,0));auto intents=controller.takeIntents(1);QVERIFY(intents&&intents->size()==1);QVERIFY(controller.sent(intents->front().node,1,2));const auto wrong=controller.values(intents->front().node,{},false,1,3);QVERIFY(!wrong);QCOMPARE(wrong.error(),control::LookupError::Unsupported);QCOMPARE(controller.snapshot()->active,std::size_t{1});QVERIFY(controller.contacts(intents->front().node,{},false,4));auto result=controller.snapshot();QVERIFY(result&&control::validLookupSnapshot(*result));QCOMPARE(result->state,control::LookupState::Complete);QVERIFY(result->results.empty());
   }
+  void torrentValueBudgetClipsParallelReplies_data() {
+    QTest::addColumn<int>("flags");
+    QTest::addColumn<int>("maximum");
+    QTest::newRow("passive-download-scrape") << 1 << 8;
+    QTest::newRow("active-seed-lookup") << 2 << 30;
+  }
+  void torrentValueBudgetClipsParallelReplies() {
+    QFETCH(int, flags);
+    QFETCH(int, maximum);
+    control::LookupOptions options;
+    options.localId = contact({QHostAddress(QStringLiteral("127.61.0.1")), 31000}).id;
+    options.target = options.localId;
+    options.flags = static_cast<std::uint8_t>(flags);
+    options.maximumValues = static_cast<std::size_t>(maximum);
+    options.valueBudget = control::LookupValueBudget::TorrentPeers;
+    const std::array seeds{
+        control::AdmittedContact{contact({QHostAddress(QStringLiteral("127.62.0.1")), 31001}), true},
+        control::AdmittedContact{contact({QHostAddress(QStringLiteral("127.62.0.2")), 31002}), true},
+        control::AdmittedContact{contact({QHostAddress(QStringLiteral("127.62.0.3")), 31003}), true}};
+    control::LookupController lookup;
+    QVERIFY(lookup.start(1, 1, options, seeds, 0));
+    const auto intents = lookup.takeIntents(1);
+    QVERIFY(intents);
+    QCOMPARE(intents->size(), seeds.size());
+    for (const auto& intent : *intents) {
+      QCOMPARE(intent.maximumValues, static_cast<std::uint8_t>(maximum));
+      QVERIFY(lookup.sent(intent.node, intent.node, 2));
+    }
+    for (std::size_t index = 0; index < 2; ++index) {
+      const auto& queried = (*intents)[index];
+      std::vector<control::Value> values;
+      for (int peer = 0; peer <= maximum / 2; ++peer) {
+        control::Value value;
+        value.originator = queried.contact;
+        value.bytes = std::to_string(peer);
+        values.push_back(std::move(value));
+      }
+      QVERIFY(lookup.values(queried.node, values, false, 1, 3));
+    }
+    const auto cancellations = lookup.cancellationIntents();
+    QVERIFY(cancellations);
+    QCOMPARE(cancellations->size(), std::size_t{1});
+    QCOMPARE(cancellations->front().node, intents->back().node);
+    QVERIFY(lookup.finish(intents->back().node, control::LookupNodeState::Cancelled, 4));
+    const auto result = lookup.snapshot();
+    QVERIFY(result && control::validLookupSnapshot(*result));
+    QCOMPARE(result->state, control::LookupState::Complete);
+    QCOMPARE(result->stop, std::optional{control::LookupStop::ValueLimit});
+    QCOMPARE(result->results.size(), options.maximumValues);
+  }
 };
 QTEST_GUILESS_MAIN(AzureusRoutingTests)
 #include "azureus_routing_tests.moc"

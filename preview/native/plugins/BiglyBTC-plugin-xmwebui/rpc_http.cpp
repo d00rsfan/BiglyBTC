@@ -32,7 +32,9 @@ using namespace std::chrono_literals;
 constexpr std::size_t maxHeader = 8192;
 constexpr std::size_t maxBody = 256 * 1024;
 constexpr qsizetype maxReply = 1024 * 1024;
-constexpr auto activeConnections = 8;
+// The bundled page loads styles and scripts in parallel while the browser
+// negotiates Basic authentication and opens speculative loopback connections.
+constexpr auto activeConnections = 16;
 constexpr auto sessionHeader = "X-Transmission-Session-Id";
 using Request = http::request<http::string_body>;
 
@@ -155,7 +157,7 @@ Reply routeWeb(const Request& request, std::string_view path) {
 }
 
 Reply routeRpc(const Request& request, quint16 port, QByteArrayView session, const HttpCredentials& credentials,
-    const Dispatcher& dispatcher) {
+    const Dispatcher& dispatcher, const PairingHandler& pairingHandler) {
   using Result = http::status;
   if (!exactLocalAuthority(request, port) || request.count(sessionHeader) > 1 || request.count(http::field::cookie) > 1 ||
       request.count(http::field::content_length) > 1) {
@@ -163,12 +165,13 @@ Reply routeRpc(const Request& request, quint16 port, QByteArrayView session, con
   }
   if (!authorized(request, credentials)) { return {Result::unauthorized}; }
   const auto target = request.target();
+  const bool pairing = pairingHandler && std::string_view(target.data(), target.size()).starts_with("/pairing/tunnel/");
   // The original remote.js uses ./transmission/rpc relative to the web page.
-  if (target != "/transmission/rpc" && target != "/transmission/web/transmission/rpc" && target != "/rpc") {
+  if (!pairing && target != "/transmission/rpc" && target != "/transmission/web/transmission/rpc" && target != "/rpc") {
     const auto path = std::string_view(target.data(), target.size());
     return routeWeb(request, path.substr(0, path.find('?')));
   }
-  if (request.method() != http::verb::post) { return {Result::method_not_allowed}; }
+  if (!pairing && request.method() != http::verb::post) { return {Result::method_not_allowed}; }
   if (!localRpcRequestOrigin(request, port)) { return {Result::forbidden}; }
   if (request.chunked() || request.count(http::field::content_encoding) != 0 || request.count(http::field::expect) != 0) {
     return {Result::unsupported_media_type};
@@ -176,10 +179,21 @@ Reply routeRpc(const Request& request, quint16 port, QByteArrayView session, con
   const auto path = QString::fromLatin1(target);
   const auto headers = sessionHeaders(request);
   const auto expected = QString::fromLatin1(session);
-  const auto valid = sessionValid(path, headers, true, expected);
+  const auto valid = sessionValid(pairing ? QStringLiteral("/transmission/rpc") : path, headers, !pairing, expected);
   if (!valid) { return {Result::bad_request}; }
   if (!*valid) {
     return {.code = Result::conflict, .data = "You_didn_t_set_the_X-Transmission-Session-Id", .session = true};
+  }
+  if (pairing) {
+    const auto method = request.method_string();
+    try {
+      auto response = pairingHandler(QByteArrayView(method.data(), method.size()),
+          QByteArrayView(target.data(), target.size()), QByteArrayView(request.body()));
+      if (response.body.size() >= maxReply) { return {Result::internal_server_error}; }
+      return {.code = static_cast<Result>(response.status), .data = std::move(response.body),
+          .contentType = response.encrypted ? "application/octet-stream" : "application/json; charset=UTF-8",
+          .session = true, .commit = std::move(response.commit)};
+    } catch (...) { return {Result::internal_server_error}; }
   }
   if (request.body().empty()) {
     const auto validHeader = sessionValid(path, headers, false, expected);
@@ -202,6 +216,24 @@ Reply routeRpc(const Request& request, quint16 port, QByteArrayView session, con
   } catch (...) {
     return {Result::internal_server_error};
   }
+}
+
+Reply routeLocalGet(const Request& request, quint16 port, const LocalGetHandler& handler) {
+  using Result = http::status;
+  if (!exactLocalAuthority(request, port) || request.chunked() || !request.body().empty() ||
+      request.count(http::field::content_length) > 1 || request.count(http::field::expect)) {
+    return {Result::bad_request};
+  }
+  if (!localRpcRequestOrigin(request, port)) { return {Result::forbidden}; }
+  if (request.method() != http::verb::get) { return {.code = Result::method_not_allowed, .allow = "GET"}; }
+  try {
+    const auto target = request.target();
+    auto reply = handler(QByteArrayView(target.data(), static_cast<qsizetype>(target.size())));
+    if (reply.body.size() >= maxReply) { return {Result::internal_server_error}; }
+    return {.code = static_cast<Result>(reply.status), .data = std::move(reply.body),
+        .contentType = reply.json ? "application/json; charset=UTF-8" : "text/plain; charset=UTF-8",
+        .commit = std::move(reply.commit)};
+  } catch (...) { return {Result::internal_server_error}; }
 }
 } // namespace
 
@@ -283,8 +315,10 @@ public:
       QMetaObject::invokeMethod(this, [this] {
         if (responded_) { return; }
         QPointer<Connection> guard(this);
+        const auto get = server_.get_;
         const auto dispatch = server_.dispatch_;
-        auto reply = routeRpc(parser_.get(), server_.port(), server_.session_, server_.credentials_, dispatch);
+        auto reply = get ? routeLocalGet(parser_.get(), server_.port(), get) :
+            routeRpc(parser_.get(), server_.port(), server_.session_, server_.credentials_, dispatch, server_.pairing_);
         if (guard && !responded_) { answer(std::move(reply)); }
       }, Qt::QueuedConnection);
     }
@@ -362,7 +396,7 @@ LocalRpcHttpServer::LocalRpcHttpServer(QObject* parent) : QObject(parent), liste
 
 LocalRpcHttpServer::~LocalRpcHttpServer() { stop(); }
 
-bool LocalRpcHttpServer::start(quint16 port, HttpCredentials credentials, Dispatcher dispatch) {
+bool LocalRpcHttpServer::start(quint16 port, HttpCredentials credentials, Dispatcher dispatch, PairingHandler pairing) {
   if (QThread::currentThread() != thread() || !QAbstractEventDispatcher::instance() || listener_.isListening() ||
       !credentials.valid() || !dispatch || !listener_.listen(QHostAddress::LocalHost, port)) {
     return false;
@@ -370,7 +404,17 @@ bool LocalRpcHttpServer::start(quint16 port, HttpCredentials credentials, Dispat
   initialiseXmwebuiAssets();
   credentials_ = std::move(credentials);
   dispatch_ = std::move(dispatch);
+  pairing_ = std::move(pairing);
   session_ = QUuid::createUuid().toString(QUuid::WithoutBraces).toLatin1();
+  return true;
+}
+
+bool LocalRpcHttpServer::startLocalGet(quint16 port, LocalGetHandler handler) {
+  if (QThread::currentThread() != thread() || !QAbstractEventDispatcher::instance() || listener_.isListening() ||
+      !handler || !listener_.listen(QHostAddress::LocalHost, port)) {
+    return false;
+  }
+  get_ = std::move(handler);
   return true;
 }
 
@@ -380,6 +424,8 @@ void LocalRpcHttpServer::stop() {
   while (listener_.hasPendingConnections()) { delete listener_.nextPendingConnection(); }
   credentials_ = {};
   dispatch_ = {};
+  pairing_ = {};
+  get_ = {};
   session_.clear();
 }
 

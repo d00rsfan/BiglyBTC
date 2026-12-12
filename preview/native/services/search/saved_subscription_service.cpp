@@ -109,9 +109,45 @@ std::expected<void,S> SavedSubscriptionService::beginCheck(const storage::Profil
   }
   impl_->source.emplace(std::move(*source));impl_->stop=std::move(stopped);impl_->fetch=std::move(fetch);impl_->receiver=std::make_unique<Impl::Callback>(receiver,[weak=std::weak_ptr<std::stop_source>(impl_->stop)]{if(const auto stop=weak.lock()){stop->request_stop();}});return {};
 }catch(const std::bad_alloc&){impl_->retire();return std::unexpected(S::Memory);}}
-std::expected<void,S> SavedSubscriptionService::changeResultState(const storage::ProfileLease& caller,std::uint64_t session,SavedSubscriptionSelector selected,const std::vector<std::string>& keys,SubscriptionResultAction action,std::vector<SavedSubscriptionResultSelector>* hints){
-  if(hints){hints->clear();}auto valid=impl_->guard(caller,session);if(!valid){return valid;}if(impl_->mode!=SubscriptionServiceMode::Normal){return std::unexpected(S::Unsupported);}if(impl_->fetch){return std::unexpected(S::Busy);}auto source=readSnapshot(caller,session,selected);if(!source){return std::unexpected(sourceError(source.error()));}auto value=source->prepareState(keys,action==SubscriptionResultAction::MarkRead,action==SubscriptionResultAction::Delete,wallNow());if(!value){return std::unexpected(sourceError(value.error()));}
-  std::vector<SavedSubscriptionResultSelector> ready;if(action==SubscriptionResultAction::MarkUnread){auto values=candidates(*source,*value,&keys);if(!values){return std::unexpected(values.error());}ready=std::move(*values);}auto saved=source->publish(caller,session,*value);if(!saved){return std::unexpected(S::PendingWrite);}if(hints){*hints=std::move(ready);}return {};
+std::expected<void,S> SavedSubscriptionService::changeResultState(const storage::ProfileLease& caller,
+    std::uint64_t session,SavedSubscriptionSelector selected,const std::vector<std::string>& keys,
+    SubscriptionResultAction action,std::vector<SavedSubscriptionResultSelector>* hints) {
+  if (hints) { hints->clear(); }
+  if (keys.size() > 256) { return std::unexpected(S::Unsupported); }
+  try {
+    std::vector<SubscriptionResultEdit> edits;
+    edits.reserve(keys.size());
+    for (const auto& key : keys) { edits.push_back({key, action}); }
+    return changeResultStates(caller, session, std::move(selected), edits, hints);
+  } catch (const std::bad_alloc&) { return std::unexpected(S::Memory); }
+}
+
+std::expected<void,S> SavedSubscriptionService::changeResultStates(const storage::ProfileLease& caller,
+    std::uint64_t session,SavedSubscriptionSelector selected,std::span<const SubscriptionResultEdit> edits,
+    std::vector<SavedSubscriptionResultSelector>* hints) {
+  if (hints) { hints->clear(); }
+  if (auto valid = impl_->guard(caller, session); !valid) { return valid; }
+  if (impl_->mode != SubscriptionServiceMode::Normal) { return std::unexpected(S::Unsupported); }
+  if (impl_->fetch) { return std::unexpected(S::Busy); }
+  try {
+    auto source = readSnapshot(caller, session, selected);
+    if (!source) { return std::unexpected(sourceError(source.error())); }
+    const auto committed = source->prepareState(edits, wallNow());
+    if (!committed) { return std::unexpected(sourceError(committed.error())); }
+    std::vector<std::string> unread;
+    for (const auto& edit : edits) {
+      if (edit.action == SubscriptionResultAction::MarkUnread) { unread.push_back(edit.key); }
+    }
+    std::vector<SavedSubscriptionResultSelector> ready;
+    if (!unread.empty()) {
+      auto candidatesForUnread = candidates(*source, *committed, &unread);
+      if (!candidatesForUnread) { return std::unexpected(candidatesForUnread.error()); }
+      ready = std::move(*candidatesForUnread);
+    }
+    if (!source->publish(caller, session, *committed)) { return std::unexpected(S::PendingWrite); }
+    if (hints) { *hints = std::move(ready); }
+    return {};
+  } catch (const std::bad_alloc&) { return std::unexpected(S::Memory); }
 }
 std::expected<std::optional<SubscriptionCheckOutcome>,S> SavedSubscriptionService::poll(const storage::ProfileLease& caller,std::uint64_t session){try{
   auto valid=impl_->guard(caller,session);if(!valid){return std::unexpected(valid.error());}

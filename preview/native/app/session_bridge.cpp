@@ -51,6 +51,7 @@
 #include "media_content_server.hpp"
 #include "local_media_identity.hpp"
 #include "local_rpc_service.hpp"
+#include "local_simple_api.hpp"
 #include "queue_positions.hpp"
 #include "local_rss_publisher.hpp"
 #include "rpc_identity_store.hpp"
@@ -1200,18 +1201,21 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
   std::vector<EmbeddedSource> embeddedMedia;
   std::unique_ptr<media::TorrentMediaInfo> mediaInfo;
   std::unique_ptr<LocalRpcService> localRpc;
+  std::unique_ptr<LocalSimpleApi> simpleApi;
   std::unique_ptr<LocalRssPublisher> localRss;
   QString rssPublisherIssue;
   quint16 rssFailedPort=0;
   std::chrono::steady_clock::time_point rssBindRetryAt{};
 
   void closeLocalRpc() noexcept {
+    closeRpcSearch();
     localRpc.reset();
     if (engine) { engine->setLocalRpcEtaSampling(false); }
   }
 
   void closeLocalServices() {
     localRss.reset();
+    simpleApi.reset();
     closeLocalRpc();
     mediaInfo.reset();
     embeddedMedia.clear();
@@ -1247,7 +1251,9 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
   std::optional<core::SourceRateValues> latestSourceRates{};
   quint64 overallSequence = 0;
   std::chrono::steady_clock::time_point lastOverallPublication{};
-  ui::TagStripPresentation tagStripCache;std::string tagStripTagsBytes,tagStripCategoryBytes;std::set<std::string> tagStripHashes;quint64 tagStripRevision=0,lastTagChipAssignment=0;
+  ui::TagStripPresentation tagStripCache;
+  std::shared_ptr<const core::Document> tagStripTagSource;
+  std::string tagStripCategoryBytes;std::set<std::string> tagStripHashes;quint64 tagStripRevision=0,lastTagChipAssignment=0;
 #include "tag_strip_host.inc"
   quint64 revision = 0;
   quint64 engineOperation = 0;
@@ -2633,6 +2639,7 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
         }, Qt::QueuedConnection);
       }
       if (host_->localRpc) { host_->localRpc->poll(); }
+      else if (host_->simpleApi) { host_->simpleApi->poll(); }
       if (host_->mediaRenderers) {
         if (auto catalogue = host_->mediaRenderers->takeCatalogue()) {
           postMediaRenderers(host_->columnLayoutSession, std::move(catalogue));
@@ -2715,7 +2722,7 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
         }
         if (subscriptionReady&&!fileRecovery&&!host_->recoveryDrainStarted) { pollSubscriptionUpgrade(); }
         if(!subscriptionReady||fileRecovery||host_->recoveryDrainStarted){host_->clearTrackerRemovalReceipts();}
-        take(subscriptionReady);pollRssFetch();pollMetasearch();pollMetasearchDownload();if(!host_->metasearchProviderActive()){pollAutomaticSubscriptionQueue();if(!host_->subscriptionAcquisition){pollSubscriptions();}}
+        pollRpcMetasearch();take(subscriptionReady);pollRssFetch();pollMetasearch();pollMetasearchDownload();if(!host_->metasearchProviderActive()){pollAutomaticSubscriptionQueue();if(!host_->subscriptionAcquisition){pollSubscriptions();}}
         if(host_->recoveryDrainStarted){throw Failure{{storage::ErrorCode::Busy,"Explicit close without checkpoint is incomplete; retained owners may remain live"}};}
         if(fileRecovery){
           // Poll may complete metadata imports or write retirement checkpoints.
@@ -3095,13 +3102,18 @@ bool SessionBridge::open(std::filesystem::path profile, unsigned short ownedPeer
     publishAzureus(); // Posted after the profile identity; independent of the torrent engine.
   });
 }
-bool SessionBridge::openNormal(std::filesystem::path profile) {
-  return dispatch([this, profile = std::move(profile)](std::stop_token stop) {
+bool SessionBridge::openNormal(std::filesystem::path profile, StartupListener listener) {
+  return dispatch([this, profile = std::move(profile), listener](std::stop_token stop) {
     if (host_) { throw Failure{{storage::ErrorCode::Conflict, "A profile is already open"}}; }
     const auto openingStarted=std::chrono::steady_clock::now();
     const auto openingStage=[this](QString message){QMetaObject::invokeMethod(this,[this,message=std::move(message)]{if(busy_){emit messageReady(message);}},Qt::QueuedConnection);};
     openingStage(tr("Opening library — checking saved state…"));
     auto lease = take(storage::ProfileLease::acquire(profile));
+    if (listener == StartupListener::Xmwebui) {
+      static_cast<void>(take(storage::readSavedRpcListener(lease, "xmwebui")));
+    } else if (listener == StartupListener::SimpleApi) {
+      take(LocalSimpleApi::checkSettings(lease));
+    }
     const auto acquisition=recoverSubscriptionAcquisitionBeforeHost(lease,profile);
     if(!acquisition||*acquisition){
       host_=std::make_unique<Host>(profile,0,std::move(lease),reserveColumnLayoutSession());
@@ -4675,6 +4687,7 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
 #include "subscriptions_bridge.inc"
 #include "subscription_discovery_bridge.inc"
 #include "metasearch_bridge.inc"
+#include "local_rpc_search.inc"
 #include "metasearch_magnet_bridge.inc"
 #include "publication_bridge.inc"
 #include "recheck_bridge.inc"
@@ -5094,6 +5107,87 @@ bool SessionBridge::startSavedLocalRpc(std::string pluginDirectory) {
   }, false);
 }
 
+bool SessionBridge::startSavedSimpleApi() {
+  if (profileClosed_) { return false; }
+  return dispatch([this](std::stop_token) {
+    if (!host_ || !host_->engine || !host_->lastSnapshot || host_->fileRecoveryRequired ||
+        host_->localRpc || host_->simpleApi) {
+      throw Failure{{storage::ErrorCode::Conflict, "A current profile without an existing local listener is required"}};
+    }
+    auto service = std::make_unique<LocalSimpleApi>(host_->lease,
+        [owner = host_.get()] { return owner->lastSnapshot; },
+        [owner = host_.get()](const core::TorrentHash& hash) -> std::expected<engine::TorrentDetails, storage::Error> {
+          if (!owner->engine || owner->fileRecoveryRequired || owner->recoveryDrainStarted) {
+            return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "The current torrent owner is unavailable"});
+          }
+          auto details = engine::queryCurrentTorrent(*owner->engine, owner->lease, hash,
+              {.fileStatistics = true, .fileRowsLimit = 4096, .absoluteFilePaths = true});
+          if (!details) { return std::unexpected(details.error()); }
+          return std::move(details->details);
+        }, [this](QStringView id, const QSet<QString>& results) {
+          return markLocalSubscriptionResultsRead(id, results);
+        }, [this, session = host_->columnLayoutSession](bool restart) {
+          requestLocalRpcLifecycle(session, restart);
+        });
+    const auto endpoint = take(service->start());
+    host_->simpleApi = std::move(service);
+    finishLocalRpc(host_->columnLayoutSession, endpoint);
+  }, false);
+}
+
+std::expected<void, storage::Error> SessionBridge::changeLocalSubscriptionResults(
+    const search::SavedSubscriptionSelector& selected, std::span<const search::SubscriptionResultEdit> edits) {
+  using Code = storage::ErrorCode;
+  if (!host_ || !host_->rssFetchAllowed()) {
+    return std::unexpected(storage::Error{Code::Unsupported, "The current profile allows subscription reads only"});
+  }
+  if (const auto ready = storage::requireNoPendingSubscriptionAcquisition(host_->lease); !ready) { return ready; }
+  try {
+    auto& service = ensureSubscriptions();
+    std::vector<search::SavedSubscriptionResultSelector> candidates;
+    const auto applied = service.changeResultStates(host_->lease, host_->columnLayoutSession, selected, edits, &candidates);
+    if (!applied) {
+      return std::unexpected(storage::Error{Code::Conflict, subscription_bridge_detail::failure(applied.error()).toStdString()});
+    }
+    try { enqueueAutomaticSubscriptions(candidates); }
+    catch (...) { qWarning("Could not queue automatic acquisition after saving subscription results"); }
+    return {};
+  } catch (const Failure& error) { return std::unexpected(error.error); }
+}
+
+std::expected<void, storage::Error> SessionBridge::markLocalSubscriptionResultsRead(
+    QStringView id, const QSet<QString>& results) {
+  using Code = storage::ErrorCode;
+  if (!host_ || !host_->rssFetchAllowed()) {
+    return std::unexpected(storage::Error{Code::Unsupported, "The current profile allows subscription reads only"});
+  }
+  try {
+    auto& service = ensureSubscriptions();
+    const auto session = host_->columnLayoutSession;
+    const auto catalog = service.catalog(host_->lease, session);
+    if (!catalog) { return std::unexpected(storage::Error{Code::Conflict, "The subscription catalog is unavailable"}); }
+    const auto selected = std::ranges::find_if(*catalog, [&](const auto& row) {
+      return row.selected.version > 0 && search::subscriptionId(row.selected.shortId) == id;
+    });
+    if (selected == catalog->end()) {
+      return std::unexpected(storage::Error{Code::Missing, "The subscription was not found"});
+    }
+    if (selected->issue) { return std::unexpected(storage::Error{Code::Conflict, "The subscription is unavailable"}); }
+    if (results.empty()) { return {}; }
+    const auto history = service.results(host_->lease, session, selected->selected);
+    if (!history) { return std::unexpected(storage::Error{Code::Conflict, "The saved result history is unavailable"}); }
+    std::vector<search::SubscriptionResultEdit> edits;
+    edits.reserve(static_cast<std::size_t>(results.size()));
+    for (const auto& row : history->rows) {
+      if (!row.deleted && !row.read && results.contains(search::subscriptionId(row.key))) {
+        edits.push_back({row.key, search::SubscriptionResultAction::MarkRead});
+      }
+    }
+    if (edits.empty()) { return {}; }
+    return changeLocalSubscriptionResults(selected->selected, edits);
+  } catch (const Failure& error) { return std::unexpected(error.error); }
+}
+
 namespace {
 core::PeerNumericEndpoint numericPeerEndpoint(const QHostAddress& address) {
   core::PeerNumericEndpoint endpoint;
@@ -5114,7 +5208,7 @@ core::PeerNumericEndpoint numericPeerEndpoint(const QHostAddress& address) {
 void SessionBridge::openLocalRpc(quint16 port, plugins::rpc::HttpCredentials credentials,
     std::string originalPluginDirectory, std::function<bool(const storage::ConfigFile&)> authorizeWrite) {
   using Code = storage::ErrorCode;
-  if (!host_ || !host_->engine || !host_->lastSnapshot || host_->fileRecoveryRequired || host_->localRpc) {
+  if (!host_ || !host_->engine || !host_->lastSnapshot || host_->fileRecoveryRequired || host_->localRpc || host_->simpleApi) {
     throw Failure{{Code::Conflict, "A current profile without an existing local RPC listener is required"}};
   }
   auto rpc = std::make_unique<LocalRpcService>(host_->lease, std::move(originalPluginDirectory),
@@ -5159,8 +5253,8 @@ void SessionBridge::openLocalRpc(quint16 port, plugins::rpc::HttpCredentials cre
         const auto activity = owner->engine->inspectPeerTransferActivity(hash, admission, remainingConnections);
         if (!activity) { return std::nullopt; }
         return *activity;
-      }, [this](ui::DownloadTargets targets, core::DownloadAction action) {
-        return controlLocalRpcDownloads(std::move(targets), action);
+      }, [this](ui::DownloadTargets targets, core::DownloadAction action, bool all) {
+        return controlLocalRpcDownloads(std::move(targets), action, all);
       },
       [this](ui::DownloadTargets targets) { return recheckLocalRpcDownloads(std::move(targets)); },
       [this](ui::DownloadTargets targets) { return removeLocalRpcDownload(std::move(targets)); },
@@ -5225,6 +5319,138 @@ void SessionBridge::openLocalRpc(quint16 port, plugins::rpc::HttpCredentials cre
         if (!owner->engine || owner->fileRecoveryRequired || owner->recoveryDrainStarted) { return {}; }
         const auto sample = owner->engine->inspectRpcPayloadActivity(hash, admission);
         return sample ? std::optional{*sample} : std::nullopt;
+      }, host_->profile, host_->columnLayoutSession, [this](const search::SavedSubscriptionSelector& selected,
+          std::span<const search::SubscriptionResultEdit> edits) {
+        return changeLocalSubscriptionResults(selected, edits);
+      }, [this](const LocalRpcService::TagEdit& edit) -> std::expected<LocalRpcService::TagEditResult, storage::Error> {
+        if (!host_ || !host_->normalNetwork || host_->manualTagEnded || host_->replacementReviewOnly ||
+            host_->fileRecoveryRequired || host_->recoveryDrainStarted || guardedLibraryRecovery(host_->lease)) {
+          return std::unexpected(storage::Error{Code::Unsupported, "The current profile allows tag reads only"});
+        }
+        auto& host = *host_;
+        if (!host.tagManagerAtOpen || !host.tagManagerAtOpen->enabled()) {
+          return std::unexpected(storage::Error{Code::Unsupported, "TagManager isn't enabled"});
+        }
+        if (const auto ready = storage::requireNoPendingSubscriptionAcquisition(host.lease); !ready) {
+          return std::unexpected(ready.error());
+        }
+        try {
+          if (!host.manualTagStore) { host.reloadManualTags({}); }
+          const auto* saved = host.manualTagSnapshot.tags();
+          if (!saved || !host.manualTagSnapshot.writable() || host.manualTagRevision == std::numeric_limits<quint64>::max()) {
+            return std::unexpected(storage::Error{Code::Conflict, "Reload the current manual tag source before editing"});
+          }
+          const core::SavedDownloadTag* selected = nullptr;
+          for (const auto& row : saved->tags) {
+            if (!row.id) { continue; }
+            if (edit.id ? row.id != edit.id : !row.rawName ||
+                ui::originalTagDisplayName(text(*row.rawName)) != *edit.name) { continue; }
+            if (row.duplicateId || selected) {
+              return std::unexpected(storage::Error{Code::Conflict, "The tag selection is ambiguous"});
+            }
+            selected = &row;
+          }
+          const auto group = edit.group ? std::optional{edit.group->toStdString()} : std::nullopt;
+          std::vector<core::SavedTagEdit> edits;
+          LocalRpcService::TagEditResult result{0, true, edit.publicTag, false, false};
+          if (!selected) {
+            if (!edit.add || !edit.name || edit.name->isEmpty()) {
+              return std::unexpected(storage::Error{Code::Missing, "The selected tag doesn't exist"});
+            }
+            edits.emplace_back(core::SavedTagCreate{
+                edit.name->toStdString(), {}, {}, edit.publicTag, group, edit.colour, edit.constraint});
+          } else {
+            result.id = *selected->id;
+            const auto* record = saved->source->find("3")->find(selected->idKey);
+            const auto policy = classifyManualTagMembership(*record);
+            const auto* config = record->find("c");
+            const auto* allowed = config ? config->find("canpub") : nullptr;
+            const auto* previous = config ? config->find("pub") : nullptr;
+            if (policy.malformed || (allowed && allowed->type != core::Node::Type::Integer) ||
+                (previous && previous->type != core::Node::Type::Integer)) {
+              return std::unexpected(storage::Error{Code::InvalidFormat, "The selected tag settings are malformed"});
+            }
+            result.autoAdd = policy.autoAdd;
+            result.autoRemove = policy.autoRemove;
+            result.canBePublic = !policy.autoAdd && !policy.autoRemove && (!allowed || allowed->integer == 1);
+            if (edit.name) { edits.emplace_back(core::SavedTagRename{result.id, edit.name->toStdString()}); }
+            if (result.canBePublic) { edits.emplace_back(core::SavedTagSetPublic{result.id, edit.publicTag}); }
+            else if (policy.autoAdd || policy.autoRemove) { result.publicTag = false; }
+            else if (previous) { result.publicTag = previous->integer == 1; }
+            else {
+              const auto settings = storage::ConfigFile::load(host.lease, "biglybt.config");
+              const auto* flag = settings ? settings->document().find("tag.manager.pub.default") : nullptr;
+              result.publicTag = !flag || flag->type != core::Node::Type::Integer || flag->integer == 1;
+            }
+            edits.emplace_back(core::SavedTagSetGroup{result.id, group});
+            if (edit.colour) { edits.emplace_back(core::SavedTagSetColour{result.id, edit.colour}); }
+            if (edit.constraint) {
+              const auto nonempty = [](std::string_view value) {
+                return std::ranges::any_of(value, [](unsigned char byte) { return byte > 0x20; });
+              };
+              const auto* property = config ? config->find("pp.constraint") : nullptr;
+              const bool alreadyConstrained = property && property->type == core::Node::Type::List &&
+                  !property->children.empty() && property->children.front().type == core::Node::Type::Bytes &&
+                  nonempty(property->children.front().bytes);
+              if (!alreadyConstrained && nonempty(edit.constraint->expression) &&
+                  std::ranges::any_of(selected->uniqueHashes, [&](const auto& hash) {
+                    return host.currentHashes.contains(hash.hex());
+                  })) {
+                return std::unexpected(storage::Error{Code::Conflict,
+                    "Adding a first constraint to a populated tag requires confirmation in the Tags view"});
+              }
+              edits.emplace_back(core::SavedTagSetConstraint{result.id, edit.constraint->expression,
+                  edit.constraint->options, edit.constraint->enabled});
+            }
+          }
+          auto holder = std::make_shared<storage::ManualTagSnapshot>();
+          auto committed = take(host.publishTagChange([&] {
+            return host.manualTagStore->applySequence(host.manualTagSnapshot, edits, {});
+          }));
+          if (committed.createdId) { result.id = *committed.createdId; }
+          if (edit.constraint) {
+            const auto* tags = committed.snapshot.tags();
+            const auto* type = tags ? tags->source->find("3") : nullptr;
+            const auto* record = type ? type->find(std::to_string(result.id)) : nullptr;
+            if (record) {
+              const auto policy = classifyManualTagMembership(*record);
+              const auto* config = record->find("c");
+              const auto* allowed = config ? config->find("canpub") : nullptr;
+              const auto* publicTag = config ? config->find("pub") : nullptr;
+              result.autoAdd = policy.autoAdd;
+              result.autoRemove = policy.autoRemove;
+              result.canBePublic = !policy.autoAdd && !policy.autoRemove && (!allowed || allowed->integer == 1);
+              if (policy.autoAdd || policy.autoRemove) { result.publicTag = false; }
+              else if (publicTag) { result.publicTag = publicTag->integer == 1; }
+              else {
+                const auto settings = storage::ConfigFile::load(host.lease, "biglybt.config");
+                const auto* flag = settings ? settings->document().find("tag.manager.pub.default") : nullptr;
+                result.publicTag = !flag || flag->type != core::Node::Type::Integer || flag->integer == 1;
+              }
+            }
+          }
+          if (committed.changed) {
+            ++host.manualTagRevision;
+            host.acceptManualTagSnapshot(std::move(committed.snapshot), holder);
+            try {
+              const auto snapshot = host.query({});
+              const auto session = host.columnLayoutSession;
+              publishManualTags();
+              QMetaObject::invokeMethod(this, [this, snapshot, session] {
+                if (!profileClosed_ && session == publishedColumnLayoutSession_) { emit snapshotReady(snapshot); }
+              }, Qt::QueuedConnection);
+            } catch (...) { qWarning("Could not refresh the library after saving tag settings"); }
+          }
+          return result;
+        } catch (const Failure& error) { return std::unexpected(error.error); }
+      }, [this](const plugins::rpc::Call& call) {
+        return searchLocalRpc(call);
+      }, [this](const RpcTorrentAddRequest& request, const std::string& directory) {
+        return addLocalRpcTorrent(request, directory);
+      }, [this, session = host_->columnLayoutSession](bool restart) {
+        requestLocalRpcLifecycle(session, restart);
+      }, [owner = host_.get()] {
+        return owner->tagStripTagSource;
       });
   if (!rpc->start(port, std::move(credentials))) {
     throw Failure{{Code::Io, "Cannot start the local RPC server"}};
@@ -5233,6 +5459,8 @@ void SessionBridge::openLocalRpc(quint16 port, plugins::rpc::HttpCredentials cre
   host_->localRpc = std::move(rpc);
   finishLocalRpc(host_->columnLayoutSession, endpoint);
 }
+
+#include "local_rpc_torrent_add.inc"
 
 std::expected<qint64, storage::Error> SessionBridge::allocateLocalRpcIdentity(
     const ui::Target& target, const std::string& originalDirectory, storage::RpcIdentityMember member) {
@@ -5310,7 +5538,7 @@ std::expected<void, storage::Error> SessionBridge::moveLocalRpcQueue(
 }
 
 std::expected<void, storage::Error> SessionBridge::controlLocalRpcDownloads(
-    ui::DownloadTargets targets, core::DownloadAction action) {
+    ui::DownloadTargets targets, core::DownloadAction action, bool all) {
   using Action = core::DownloadAction;
   switch (action) {
     case Action::MoveTop:
@@ -5333,7 +5561,12 @@ std::expected<void, storage::Error> SessionBridge::controlLocalRpcDownloads(
     for (const auto& target : targets) {
       host_->accepts(target);
       const auto hash = identity(target);
-      if (host_->route(hash) != Host::Route::Public || host_->pendingTargets.contains(hash.hex())) {
+      const bool pending = host_->pendingTargets.contains(hash.hex());
+      if (all && pending) {
+        actionable.push_back(target);
+        continue;
+      }
+      if (!all && (host_->route(hash) != Host::Route::Public || pending)) {
         return std::unexpected(storage::Error{Code::Unsupported, "Select current ordinary Public downloads"});
       }
       const auto rows = std::ranges::count_if(saved.items, [&](const auto& row) { return row.saved.hash == hash; });
@@ -5343,6 +5576,10 @@ std::expected<void, storage::Error> SessionBridge::controlLocalRpcDownloads(
       const auto original = std::ranges::find_if(saved.items, [&](const auto& value) { return value.saved.hash == hash; });
       const bool paused = std::ranges::any_of(saved.pauses, [&](const auto& pause) { return pause.hash == hash; });
       const auto live = std::ranges::find_if(managed, [&](const auto& value) { return value.hash == hash && value.retained; });
+      if (all && starting && (original->saved.startup != core::StartupState::Stopped || original->saved.restoredError ||
+          paused || original->saved.forceStart || (live != managed.end() && (live->forceStart || live->failure)))) {
+        continue;
+      }
       if ((starting && (paused || original->saved.forceStart ||
           (live != managed.end() && (live->forceStart || live->failure)))) ||
           (forcing && live != managed.end() && live->failure)) {
@@ -5382,6 +5619,23 @@ std::expected<void, storage::Error> SessionBridge::controlLocalRpcDownloads(
   } catch (const Failure& error) {
     return std::unexpected(error.error);
   }
+}
+
+void SessionBridge::requestLocalRpcLifecycle(quint64 session, bool restart) {
+  QMetaObject::invokeMethod(this, [this, session, restart] {
+    if (!profileClosed_ && session == publishedColumnLayoutSession_) { emit localRpcLifecycleRequested(session, restart); }
+  }, Qt::QueuedConnection);
+}
+
+void SessionBridge::rejectLocalRpcLifecycle(quint64 session) {
+  if (!session || profileClosed_ || session != publishedColumnLayoutSession_) { return; }
+  (void)worker_.submit([this, session](std::stop_token stop) -> core::WorkResult {
+    if (!stop.stop_requested() && host_ && host_->columnLayoutSession == session) {
+      if (host_->localRpc) { host_->localRpc->rejectLifecycleRequest(); }
+      else if (host_->simpleApi) { host_->simpleApi->rejectLifecycleRequest(); }
+    }
+    return {};
+  });
 }
 
 bool SessionBridge::stopLocalRpc() {

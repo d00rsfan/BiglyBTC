@@ -45,6 +45,7 @@ public:
       const storage::ProfileLease&,std::uint64_t,MetasearchResultKey,std::stop_token downloadReceiver);
   bool active()const noexcept;
   void cancel()noexcept; // Worker only; GUI uses its shared receiver token.
+  void discardSearch()noexcept; // Worker only; joins fetch work and drops retained results.
   std::expected<void,MetasearchServiceError> close();
 private:
   struct Impl;explicit SavedMetasearchService(std::unique_ptr<Impl>);

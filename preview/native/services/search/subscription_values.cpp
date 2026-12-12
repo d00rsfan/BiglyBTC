@@ -175,6 +175,23 @@ std::int64_t publication(const RssDocument& doc, const RssResult& row) {
 }
 } // namespace
 
+QString subscriptionId(std::string_view shortId) {
+  if (shortId.size() != 10) { return {}; }
+  constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  QByteArray encoded;
+  encoded.reserve(16);
+  unsigned buffer = 0, bits = 0;
+  for (const unsigned char byte : shortId) {
+    buffer = (buffer << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      encoded += alphabet[(buffer >> bits) & 31];
+    }
+  }
+  return QString::fromLatin1(encoded);
+}
+
 std::expected<SubscriptionIndex,V> parseSubscriptionIndex(std::string raw,SubscriptionIndexPurpose purpose){try{
   auto source=document(std::move(raw));if(!source){return std::unexpected(source.error());}const auto* list=(*source)->find("subs");if(!list||list->type!=core::Node::Type::List){return std::unexpected(V::Malformed);}if(list->children.size()>4096){return std::unexpected(V::Limit);}SubscriptionIndex out;out.source=*source;std::map<std::string,std::size_t> ids;
   for(std::size_t i=0;i<list->children.size();++i){const auto& node=list->children[i];SubscriptionSavedRow row;row.selected.sourceIndex=i;const auto pk=bytes(node,"public_key"),name=bytes(node,"name");const auto* singleton=node.find("sin_details");const auto singletonKey=singleton?bytes(*singleton,"key",2048):std::nullopt;
@@ -273,8 +290,57 @@ std::expected<SubscriptionHistoryCommit,V> reconcileSubscriptionResults(const Su
   return commitValues(index,selected,prior,rows,now,newest,now,automaticSupported);
 }catch(const std::bad_alloc&){return std::unexpected(V::Memory);}}
 
-std::expected<SubscriptionHistoryCommit,V> changeSubscriptionResultState(const SubscriptionIndex& index,std::size_t selected,const SubscriptionResults& prior,const std::vector<std::string>& keys,bool read,bool deleted,std::int64_t now){try{
-  if(selected>=index.rows.size()||index.rows[selected].issue||keys.empty()||keys.size()>256||now<0){return std::unexpected(V::Unsupported);}std::set<std::string> exact(keys.begin(),keys.end());if(exact.size()!=keys.size()){return std::unexpected(V::Ambiguous);}auto rows=prior.rows;bool changed=false;
-  for(auto& row:rows){if(!exact.erase(row.key)){continue;}if(!read&&!deleted&&index.markLibraryRead){auto json=Json::parse(row.json);if(!json){return std::unexpected(json.error());}const auto hash=json->value.value("h");if(hash.isString()&&!hash.toString().isEmpty()){return std::unexpected(V::Unsupported);}}if(row.deleted&&!deleted){return std::unexpected(V::Unsupported);}if((deleted&&row.deleted)||(!deleted&&row.read==read)){continue;}changed=true;auto value=deleted?tombstone(row.encoded,now/86400000):replace(row.encoded,{{"read",bi(read?1:0)}});if(!value){return std::unexpected(value.error());}row.encoded=std::move(*value);if(deleted){row.deleted=true;row.deletedLastSeenDay=now/86400000;row.json.clear();}else{row.read=read;}}if(!exact.empty()){return std::unexpected(V::Ambiguous);}if(!changed){return SubscriptionHistoryCommit{prior.source->originalBytes(),index.source->originalBytes(),0};}return commitValues(index,selected,prior,rows,std::nullopt,0,now);
-}catch(const std::bad_alloc&){return std::unexpected(V::Memory);}}
+std::expected<SubscriptionHistoryCommit,V> changeSubscriptionResultStates(const SubscriptionIndex& index,
+    std::size_t selected,const SubscriptionResults& prior,std::span<const SubscriptionResultEdit> edits,std::int64_t now) {
+  if (selected >= index.rows.size() || index.rows[selected].issue || edits.empty() || edits.size() > 256 || now < 0) {
+    return std::unexpected(V::Unsupported);
+  }
+  try {
+    std::map<std::string_view, SubscriptionResultAction> exact;
+    for (const auto& edit : edits) {
+      if (!exact.emplace(edit.key, edit.action).second) { return std::unexpected(V::Ambiguous); }
+    }
+    auto rows = prior.rows;
+    bool changed = false;
+    for (auto& row : rows) {
+      const auto action = exact.extract(row.key);
+      if (action.empty()) { continue; }
+      const bool read = action.mapped() == SubscriptionResultAction::MarkRead;
+      const bool deleted = action.mapped() == SubscriptionResultAction::Delete;
+      if (!read && !deleted && index.markLibraryRead) {
+        const auto json = Json::parse(row.json);
+        if (!json) { return std::unexpected(json.error()); }
+        const auto hash = json->value.value("h");
+        if (hash.isString() && !hash.toString().isEmpty()) { return std::unexpected(V::Unsupported); }
+      }
+      if (row.deleted && !deleted) { return std::unexpected(V::Unsupported); }
+      if ((deleted && row.deleted) || (!deleted && row.read == read)) { continue; }
+      auto value = deleted ? tombstone(row.encoded, now / 86400000) : replace(row.encoded, {{"read", bi(read ? 1 : 0)}});
+      if (!value) { return std::unexpected(value.error()); }
+      changed = true;
+      row.encoded = std::move(*value);
+      if (deleted) {
+        row.deleted = true;
+        row.deletedLastSeenDay = now / 86400000;
+        row.json.clear();
+      } else { row.read = read; }
+    }
+    if (!exact.empty()) { return std::unexpected(V::Ambiguous); }
+    if (!changed) { return SubscriptionHistoryCommit{prior.source->originalBytes(), index.source->originalBytes(), 0}; }
+    return commitValues(index, selected, prior, rows, std::nullopt, 0, now);
+  } catch (const std::bad_alloc&) { return std::unexpected(V::Memory); }
+}
+
+std::expected<SubscriptionHistoryCommit,V> changeSubscriptionResultState(const SubscriptionIndex& index,
+    std::size_t selected,const SubscriptionResults& prior,const std::vector<std::string>& keys,bool read,bool deleted,std::int64_t now) {
+  if (keys.size() > 256) { return std::unexpected(V::Unsupported); }
+  try {
+    auto action = read ? SubscriptionResultAction::MarkRead : SubscriptionResultAction::MarkUnread;
+    if (deleted) { action = SubscriptionResultAction::Delete; }
+    std::vector<SubscriptionResultEdit> edits;
+    edits.reserve(keys.size());
+    for (const auto& key : keys) { edits.push_back({key, action}); }
+    return changeSubscriptionResultStates(index, selected, prior, edits, now);
+  } catch (const std::bad_alloc&) { return std::unexpected(V::Memory); }
+}
 } // namespace biglybtc::search

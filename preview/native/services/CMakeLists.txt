@@ -1,5 +1,23 @@
 find_package(Qt6 ${BIGLYBTC_QT_REQUIREMENT} REQUIRED COMPONENTS Core Network GLOBAL)
-find_package(OpenSSL 3.5.5 EXACT REQUIRED COMPONENTS Crypto)
+
+add_library(biglybtc_lan_tracker STATIC
+  lan_tracker/lan_tracker_message.cpp lan_tracker/lan_tracker_rounds.cpp lan_tracker/lan_tracker_transport.cpp)
+target_include_directories(biglybtc_lan_tracker PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/lan_tracker")
+target_link_libraries(biglybtc_lan_tracker PUBLIC Qt6::Network PRIVATE BiglyBTC::Core)
+target_compile_features(biglybtc_lan_tracker PUBLIC cxx_std_23)
+target_compile_options(biglybtc_lan_tracker PRIVATE ${BIGLYBTC_WARNINGS})
+target_link_libraries(biglybtc_local_engine PRIVATE biglybtc_lan_tracker)
+target_compile_definitions(biglybtc_local_engine PRIVATE BIGLYBTC_LAN_TRACKER=1)
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+
+add_library(biglybtc_pairing_srp STATIC pairing/srp_verifier.cpp)
+target_include_directories(biglybtc_pairing_srp PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/pairing")
+target_link_libraries(biglybtc_pairing_srp PRIVATE OpenSSL::Crypto)
+target_compile_features(biglybtc_pairing_srp PUBLIC cxx_std_23)
+target_compile_options(biglybtc_pairing_srp PRIVATE ${BIGLYBTC_WARNINGS})
+add_library(biglybtc_pairing_tunnel STATIC pairing/local_tunnel.cpp)
+target_link_libraries(biglybtc_pairing_tunnel PUBLIC biglybtc_pairing_srp Qt6::Core PRIVATE OpenSSL::Crypto)
+target_compile_options(biglybtc_pairing_tunnel PRIVATE ${BIGLYBTC_WARNINGS})
 
 add_library(biglybtc_java_properties STATIC java_properties.cpp)
 target_include_directories(biglybtc_java_properties PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -229,7 +247,6 @@ if(BIGLYBTC_TOR_CONTROL)
 endif()
 
 # Append to preview/native/services/CMakeLists.txt; pure, inactive codec only.
-find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 add_library(biglybtc_i2p_datagram STATIC i2p_datagram/datagram.cpp)
 target_include_directories(biglybtc_i2p_datagram PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/i2p_datagram")
 target_link_libraries(biglybtc_i2p_datagram PRIVATE OpenSSL::Crypto)

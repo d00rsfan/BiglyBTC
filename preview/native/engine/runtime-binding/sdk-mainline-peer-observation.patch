@@ -1,0 +1,129 @@
+--- a/include/libtorrent/aux_/session_impl.hpp
++++ b/include/libtorrent/aux_/session_impl.hpp
+@@ -114,6 +114,8 @@
+ 
+ namespace libtorrent {
+ 
++	struct BiglybtcMainlinePeerRequest;
++
+ TORRENT_VERSION_NAMESPACE_3
+ 	struct plugin;
+ TORRENT_VERSION_NAMESPACE_3_END
+@@ -547,6 +549,7 @@
+ 					, std::int64_t&, std::string const&)> cb
+ 				, std::string salt = std::string());
+ 
++			void biglybtc_observe_mainline_peers(BiglybtcMainlinePeerRequest const&);
+ 			void dht_get_peers(sha1_hash const& info_hash);
+ 			void dht_announce(sha1_hash const& info_hash, int port = 0, dht::announce_flags_t flags = {});
+ 
+--- /dev/null
++++ b/include/libtorrent/biglybtc_mainline_peers.hpp
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#ifndef TORRENT_BIGLYBTC_MAINLINE_PEERS_HPP_INCLUDED
++#define TORRENT_BIGLYBTC_MAINLINE_PEERS_HPP_INCLUDED
++
++#include "libtorrent/sha1_hash.hpp"
++#include "libtorrent/socket.hpp"
++
++#include <memory>
++#include <vector>
++
++#define TORRENT_BIGLYBTC_MAINLINE_PEERS_ABI 1
++
++namespace libtorrent {
++
++struct BiglybtcMainlinePeerObserver
++{
++	virtual ~BiglybtcMainlinePeerObserver() = default;
++
++	// Called on the session thread for peer-bearing results from this traversal.
++	virtual void on_peers(std::vector<tcp::endpoint> const&) noexcept = 0;
++};
++
++struct BiglybtcMainlinePeerRequest
++{
++	sha1_hash hash;
++	int port = 0; // Zero requests lookups only.
++	std::shared_ptr<BiglybtcMainlinePeerObserver> observer;
++};
++
++}
++
++#endif
+--- a/include/libtorrent/session_handle.hpp
++++ b/include/libtorrent/session_handle.hpp
+@@ -72,6 +72,8 @@
+ 
+ namespace libtorrent {
+ 
++	struct BiglybtcMainlinePeerRequest;
++
+ 	struct torrent;
+ 
+ #if TORRENT_ABI_VERSION == 1
+@@ -545,6 +547,7 @@
+ 		// by libtorrent.
+ 		//
+ 		// For possible flags, see announce_flags_t.
++		void biglybtc_observe_mainline_peers(BiglybtcMainlinePeerRequest const&);
+ 		void dht_get_peers(sha1_hash const& info_hash);
+ 		void dht_announce(sha1_hash const& info_hash, int port = 0, dht::announce_flags_t flags = {});
+ 
+--- a/src/session_handle.cpp
++++ b/src/session_handle.cpp
+@@ -35,6 +35,7 @@
+ 
+ #include "libtorrent/session_handle.hpp"
+ #include "libtorrent/aux_/session_impl.hpp"
++#include "libtorrent/biglybtc_mainline_peers.hpp"
+ #include "libtorrent/aux_/session_call.hpp"
+ #include "libtorrent/aux_/throw.hpp"
+ #include "libtorrent/aux_/path.hpp"
+@@ -720,6 +721,15 @@
+ #endif
+ 	}
+ 
++	void session_handle::biglybtc_observe_mainline_peers(BiglybtcMainlinePeerRequest const& request)
++	{
++#ifndef TORRENT_DISABLE_DHT
++		async_call(&session_impl::biglybtc_observe_mainline_peers, request);
++#else
++		TORRENT_UNUSED(request);
++#endif
++	}
++
+ 	void session_handle::dht_get_peers(sha1_hash const& info_hash)
+ 	{
+ #ifndef TORRENT_DISABLE_DHT
+--- a/src/session_impl.cpp
++++ b/src/session_impl.cpp
+@@ -85,6 +85,7 @@
+ #include "libtorrent/ip_filter.hpp"
+ #include "libtorrent/socket.hpp"
+ #include "libtorrent/aux_/session_impl.hpp"
++#include "libtorrent/biglybtc_mainline_peers.hpp"
+ #include "biglybtc_tag_gate.hpp"
+ #include "libtorrent/biglybtc_tag_gate.hpp"
+ #ifndef TORRENT_DISABLE_DHT
+@@ -6408,6 +6409,19 @@
+ 			, std::bind(&put_mutable_callback, _1, std::move(cb)), salt);
+ 	}
+ 
++	void session_impl::biglybtc_observe_mainline_peers(BiglybtcMainlinePeerRequest const& request)
++	{
++		if (!m_dht || !request.observer || request.port < 0 || request.port > 65535) return;
++		auto observe = [observer = request.observer](std::vector<tcp::endpoint> const& peers)
++		{
++			observer->on_peers(peers);
++		};
++		if (request.port == 0)
++			m_dht->get_peers(request.hash, std::move(observe));
++		else
++			m_dht->announce(request.hash, request.port, {}, std::move(observe));
++	}
++
+ 	void session_impl::dht_get_peers(sha1_hash const& info_hash)
+ 	{
+ 		if (!m_dht) return;

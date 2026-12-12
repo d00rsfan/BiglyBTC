@@ -1,5 +1,9 @@
 #include "profile_prepared_tag_attachment.hpp"
 #include <libtorrent/pex_flags.hpp>
+#include "tracker_peer_cache.hpp"
+#ifdef BIGLYBTC_LAN_TRACKER
+#include "lan_tracker_transport.hpp"
+#endif
 #ifdef BIGLYBTC_RPC_PAYLOAD_CLOCK_SDK
 #include <libtorrent/aux_/biglybtc_payload_activity.hpp>
 #endif
@@ -165,7 +169,45 @@ bool subtract(const core::EngineCounters& value, const core::EngineCounters& bas
 } // namespace
 
 #if !defined(TORRENT_DISABLE_EXTENSIONS)
-namespace { class RecheckPeerGate final:public lt::torrent_plugin {
+namespace {
+struct IncomingConnectionCount {
+  std::atomic<std::int64_t> total{0};
+  std::atomic<bool> lost{false};
+};
+
+class IncomingPeerHandshake final : public lt::peer_plugin {
+public:
+  explicit IncomingPeerHandshake(std::shared_ptr<IncomingConnectionCount> count) : count_(std::move(count)) {}
+private:
+  bool on_handshake(lt::span<char const>) noexcept override {
+    const auto total = count_->total.load(std::memory_order_relaxed);
+    if (total == std::numeric_limits<std::int64_t>::max()) {
+      count_->lost.store(true, std::memory_order_release);
+    } else {
+      count_->total.store(total + 1, std::memory_order_release);
+    }
+    return false; // This observer has no work after the initial handshake.
+  }
+  std::shared_ptr<IncomingConnectionCount> count_;
+};
+
+class IncomingConnections final : public lt::torrent_plugin {
+public:
+  explicit IncomingConnections(std::shared_ptr<IncomingConnectionCount> count) : count_(std::move(count)) {}
+private:
+  std::shared_ptr<lt::peer_plugin> new_connection(const lt::peer_connection_handle& peer) noexcept override {
+    try {
+      if (peer.is_outgoing()) { return {}; }
+      return std::make_shared<IncomingPeerHandshake>(count_);
+    } catch (...) {
+      count_->lost.store(true, std::memory_order_release);
+      return {};
+    }
+  }
+  std::shared_ptr<IncomingConnectionCount> count_;
+};
+
+class RecheckPeerGate final:public lt::torrent_plugin {
   std::shared_ptr<lt::peer_plugin> new_connection(const lt::peer_connection_handle& connection) override {
     auto peer=connection;peer.disconnect(lt::error_code(lt::errors::torrent_paused),lt::operation_t::bittorrent);return {};
   }
@@ -201,6 +243,14 @@ struct PersistentSession::Impl {
     bool mainlineTrackerHealthy=false;
     detail::ManagedTrackerHealth trackerHealth;
     Clock::time_point mainlineNext{};
+    struct MainlineAnnounce {
+      std::uint64_t request;
+      std::vector<lt::tcp::endpoint> peers;
+      std::int64_t completedMillis;
+      std::optional<services::mainline_scrape::Summary> swarm{};
+      std::int64_t swarmCompletedMillis = 0;
+    };
+    std::optional<MainlineAnnounce> mainlineAnnounce;
     bool observedSeeding = false, selectedForQueue = false;
     std::optional<DormantSeed> retiringSeed;
     bool policyHeld = false, completedTransition = false, completionHandled = false;
@@ -267,6 +317,19 @@ struct PersistentSession::Impl {
 #endif
     std::pair<std::int64_t, std::int64_t> payloadActivityTotals;
     std::optional<core::QueueSwarm> swarm;
+#ifndef TORRENT_DISABLE_EXTENSIONS
+    std::shared_ptr<IncomingConnectionCount> incomingConnections;
+    std::shared_ptr<detail::TrackerPeerCache> trackerPeerCache;
+    detail::TrackerCacheFailures trackerCacheFailures;
+    bool trackerCachePeersEnabled = false;
+#endif
+    std::optional<RpcAzureusDht> rpcAzureusDht;
+    std::weak_ptr<std::atomic<bool>> rpcAzureusTicket;
+#ifdef BIGLYBTC_LAN_TRACKER
+    std::string lanLookup;
+    struct LanCounts { int seeders, leechers, peers; bool seeding; };
+    std::optional<LanCounts> lanCounts;
+#endif
     int connectedLeechers = 0;
     core::QueueObservedFacts queueSource;
     std::unique_ptr<core::QueueSendRateSmoothing> sendSmoothing;
@@ -300,13 +363,22 @@ struct PersistentSession::Impl {
     ~Managed(){if(mixedLifetime){mixedLifetime->attached=false;mixedLifetime->retained=false;}}
   };
   std::map<std::string, std::unique_ptr<Managed>> managed;
+#ifdef BIGLYBTC_LAN_TRACKER
+  std::unique_ptr<lan::TrackerTransport> lanTracker;
+  Clock::time_point lanNextOpen{};
+  int lanInstances = 0;
+#endif
   std::map<std::string,AzureusTorrentTarget> azureusTickets;
+  std::map<std::string,RpcAzureusDht> azureusScrapes;
+  std::vector<AzureusSavedScrape> azureusScrapeCandidates;
+  Clock::time_point azureusScrapeRefresh{};
+  std::uint64_t azureusScrapeSequence=0;
   std::uint64_t azureusSubscriptionSequence=0;
   bool azureusEnabled=false,azureusOwned=false;
   std::mt19937 azureusSelection{std::random_device{}()};
   std::unique_ptr<AzureusTorrentSources> azureusSources;
-  void revokeAzureus(const core::TorrentHash& hash)noexcept{const auto at=azureusTickets.find(hash.hex());if(at!=azureusTickets.end()){if(at->second.live){at->second.live->store(false);}azureusTickets.erase(at);}}
-  void revokeAllAzureus()noexcept{for(auto& [key,value]:azureusTickets){(void)key;if(value.live){value.live->store(false);}}azureusTickets.clear();}
+  void revokeAzureus(const core::TorrentHash& hash)noexcept{const auto key=hash.hex();const auto at=azureusTickets.find(key);if(at!=azureusTickets.end()){if(at->second.live){at->second.live->store(false);}azureusTickets.erase(at);}azureusScrapes.erase(key);}
+  void revokeAllAzureus()noexcept{for(auto& [key,value]:azureusTickets){(void)key;if(value.live){value.live->store(false);}}azureusTickets.clear();azureusScrapes.clear();azureusScrapeCandidates.clear();azureusScrapeRefresh={};}
 
   std::map<lt::torrent_handle, Managed*> managedByHandle;
   const storage::ProfileLease* managedLease = nullptr; // Same bound lease, owned by Host.
@@ -788,10 +860,23 @@ struct PersistentSession::Impl {
         const bool retiringAnnouncer=dispatched->event==lt::event_t::stopped;
         if(retiringAnnouncer&&!value.manualPaused&&!value.stop){value.trackerHealth.loseRpcOutcome();}
         observeTracker(*dispatched,TrackerOutcome::Announcing,{},-1,{},!retiringAnnouncer);
+#ifndef TORRENT_DISABLE_EXTENSIONS
+        if (value.trackerPeerCache) {
+          if (retiringAnnouncer) {
+            value.trackerCacheFailures.reset();
+          } else if (!value.manualPaused && !value.stop && !value.removing) {
+            value.trackerCacheFailures.sent(dispatched->tracker_url(), dispatched->local_endpoint, Clock::now());
+          }
+        }
+#endif
       }
       if(const auto* replied=lt::alert_cast<lt::tracker_reply_alert>(alert)){
         recordSdkTrackerRemovalOutcome(value,{},*replied,alertsCollectedSdkNanos);
         logTracker(*replied,"reply");observeTracker(*replied,TrackerOutcome::Reply,{},replied->num_peers);
+#ifndef TORRENT_DISABLE_EXTENSIONS
+        static_cast<void>(value.trackerCacheFailures.finished(replied->tracker_url(), replied->local_endpoint,
+            false, Clock::now()));
+#endif
       }
       // A scrape reply can veto removal even when the SDK did not supply both counts.
       if(const auto* scraped=lt::alert_cast<lt::scrape_reply_alert>(alert)){
@@ -829,6 +914,24 @@ struct PersistentSession::Impl {
         }
         observeTracker(*failed,failed->error==lt::errors::announce_skipped?TrackerOutcome::Skipped:TrackerOutcome::Error,
             std::move(reason),-1,std::move(reportedFailure));
+#ifndef TORRENT_DISABLE_EXTENSIONS
+        if (value.trackerPeerCache && value.trackerCachePeersEnabled &&
+            value.trackerCacheFailures.finished(tracker, failed->local_endpoint,
+                failed->error != lt::errors::announce_skipped, Clock::now())) {
+          if (networkBinding && networkBindingCurrent(*networkBinding) &&
+              !value.manualPaused && !value.policyHeld && !value.stop && !value.removing &&
+              !value.status.failure && (value.status.phase == ManagedPhase::Downloading ||
+                  value.status.phase == ManagedPhase::Seeding)) {
+            try {
+              const auto wanted = session->get_settings().get_int(lt::settings_pack::num_want);
+              if (wanted > 0) {
+                constexpr int maximum = detail::TrackerPeerCache::OfflineBatch;
+                value.trackerPeerCache->supply(value.handle, std::min(maximum, std::min(wanted, maximum) * 4));
+              }
+            } catch (...) {}
+          }
+        }
+#endif
       }
       if(const auto* dispatched=lt::alert_cast<lt::tracker_announce_alert>(alert);dispatched&&value.trackerResponse&&!value.trackerResponse->sole()){
         auto& ring=*value.trackerResponse;
@@ -938,6 +1041,7 @@ struct PersistentSession::Impl {
     // destruction, and no joined tail is relabeled as a final counter sample.
     retireMainlinePorts();
     closeMainline();
+    closeLan();
     mainlineStatus.state=MainlineDiscoveryStatus::State::Closed;
     for(auto& [key,member]:managed){(void)key;if(member->mixedLifetime){member->mixedLifetime->attached=false;member->mixedLifetime->retained=false;}}
     if(mixedTransport){mixedTransport->retire();mixedTransport.reset();}
@@ -1007,6 +1111,7 @@ struct PersistentSession::Impl {
     detail::require(bindingHealthy(), "Explicit network binding was lost", storage::ErrorCode::Io);
   }
   #include "mainline_owner.inc"
+  #include "lan_tracker_owner.inc"
 
   void ensureSession() {
     detail::require(bindingHealthy(), "Explicit network binding was lost", storage::ErrorCode::Io);
@@ -1420,6 +1525,8 @@ struct PersistentSession::Impl {
   void requestStop(Managed& value) {
     value.status.superSeeding.reset();
     value.status.stalled.reset();
+    value.mainlineAnnounce.reset();
+    value.mainlineNext = {};
     cancelMerge(value);
     cancelVerifiedFileReads(value);
     clearFileChannelWindow(value);
@@ -1926,6 +2033,13 @@ struct PersistentSession::Impl {
             savedActivity->receivedIdleSeconds.reset();
             savedActivity->sentIdleSeconds.reset();
           }
+          std::optional<std::string> savedTrackerCache;
+#ifndef TORRENT_DISABLE_EXTENSIONS
+          if (value.trackerPeerCache && value.trackerCachePeersEnabled) {
+            try { savedTrackerCache = value.trackerPeerCache->checkpoint(value.storage.savedPublicTrackerPeerCache()); }
+            catch (...) {}
+          }
+#endif
           auto saved = publishTarget(value.status.hash,[&](){return value.storage.checkpoint(*managedLease, value.verified, value.status.complete,
               value.status.received, value.status.sent, value.secondsDownloading, value.secondsSeeding,
               value.idleCheckpoint&&value.idleCheckpoint->second==value.status.sent
@@ -1934,7 +2048,7 @@ struct PersistentSession::Impl {
               value.historyCompletionMillis?std::optional<detail::ManagedHistoryCompletionEvent>{detail::ManagedHistoryCompletionEvent{*value.historyCompletionMillis,value.historyEventComplete,value.historySawIncomplete}}:std::nullopt,value.checkedAlert&&value.status.checked&&value.storage.purpose()==detail::ManagedStoragePurpose::Download&&network&&network->mode==NetworkMode::Normal&&network->context==NetworkPolicyContext::ExistingLibraryPublic,
               !value.checkedAlert&&!value.resumeRejected&&!value.observedHashFailure&&!value.status.failure
                   &&network&&network->mode==NetworkMode::Normal&&network->context==NetworkPolicyContext::ExistingLibraryPublic,
-              batched?&inventoryBatch:nullptr, value.tagState.lastActiveMillis(), savedActivity);});
+              batched?&inventoryBatch:nullptr, value.tagState.lastActiveMillis(), savedActivity, std::move(savedTrackerCache));});
           if(closingAdmission){closePreparation+=Clock::now()-started;}
           if (!saved) { value.status.failure = saved.error(); }
           else if(batched){staged.push_back(&value);}
@@ -2316,6 +2430,7 @@ PersistentSession::~PersistentSession() {
   impl_->sink = {}; impl_->operationSink = {};
   impl_->retireMainlinePorts();
   impl_->closeMainline();
+  impl_->closeLan();
   for(auto& [key,magnet]:impl_->magnets){(void)key;if(magnet->pendingLifetime){magnet->pendingLifetime->attached=false;magnet->pendingLifetime->retained=false;}}
   for(auto& [key,member]:impl_->managed){(void)key;if(member->mixedLifetime){member->mixedLifetime->attached=false;member->mixedLifetime->retained=false;}}
   if(impl_->mixedTransport){impl_->mixedTransport->retire();impl_->mixedTransport.reset();}
@@ -2921,6 +3036,19 @@ std::expected<void, storage::Error> PersistentSession::startManagedImpl(
       }
     }
     auto value = mixedPrepared?std::move(mixedPrepared):std::make_unique<Impl::Managed>(++impl_->operation,std::move(*preparedStorage),options.hash);
+    if (const auto current = impl_->azureusTickets.find(options.hash.hex());
+        current != impl_->azureusTickets.end() && current->second.scrapeOnly) {
+      impl_->revokeAzureus(options.hash);
+    }
+#ifdef BIGLYBTC_LAN_TRACKER
+    try {
+      if (!intent && !recheck && !allocating && !options.mixedNetworks && options.hash.bytes().size() == 20 &&
+          impl_->network->mode == NetworkMode::Normal && value->storage.permitsLanDiscovery(impl_->network->pluginPeers)) {
+        const auto bytes = options.hash.bytes();
+        value->lanLookup = lt::hasher(reinterpret_cast<const char*>(bytes.data()), 20).final().to_string();
+      }
+    } catch (...) { value->lanLookup.clear(); }
+#endif
     if(allocating){
       value->allocationIntent=allocation;value->status.allocationMode=options.allocationMode;value->status.phase=ManagedPhase::Allocating;value->status.retained=true;
       const auto progress=value->storage.allocationProgress();value->status.allocationBytes=progress.completedBytes;value->status.allocationTotalBytes=progress.totalBytes;
@@ -3032,6 +3160,44 @@ std::expected<void, storage::Error> PersistentSession::startManagedImpl(
           impl_->libraryRegularTrackerMode()?&detail::libraryHttpAnnounceScrapeDeadline:nullptr,impl_->trackerResponseApi);
     }
     detail::attachPeerPayloadObserver(parameters, impl_->peerPayloadLedger, impl_->operation);
+#ifndef TORRENT_DISABLE_EXTENSIONS
+    if (!intent && !recheck && !options.mixedNetworks && !parameters.ti->priv() &&
+        !parameters.trackers.empty() && impl_->network->mode == NetworkMode::Normal &&
+        impl_->network->context == NetworkPolicyContext::ExistingLibraryPublic) {
+      try {
+        int limit = detail::TrackerPeerCache::DefaultLimit;
+        const auto settings = storage::ConfigFile::load(lease, "biglybt.config");
+        if (settings) {
+          const auto* enabled = settings->document().find("File.save.peers.enable");
+          const auto* maximum = settings->document().find("File.save.peers.max");
+          if (maximum) {
+            limit = maximum->type != core::Node::Type::Integer ? 0 :
+                (maximum->integer > 0 ? static_cast<int>(std::min<std::int64_t>(
+                    maximum->integer, detail::TrackerPeerCache::MaximumLimit)) : detail::TrackerPeerCache::MaximumLimit);
+          }
+          if (enabled && (enabled->type != core::Node::Type::Integer || enabled->integer != 1)) { limit = 0; }
+        } else if (settings.error().code != storage::ErrorCode::Missing) { limit = 0; }
+        value->trackerCachePeersEnabled = impl_->network->trackerPeers;
+#ifdef BIGLYBTC_TRACKER_PEER_SOURCE_SDK
+        value->trackerCachePeersEnabled = !(parameters.flags & lt::torrent_flags::biglybtc_disable_tracker_peers);
+#endif
+        auto cache = std::make_shared<detail::TrackerPeerCache>(limit, impl_->network->ipv6);
+        cache->restore(value->storage.savedPublicTrackerPeerCache());
+        if (!parameters.ti->info_hashes().has_v2() &&
+            !impl_->network->ipv6 && impl_->network->proxy.kind == NetworkProxyKind::None) {
+          value->trackerCacheFailures.configure(parameters.trackers);
+        }
+        parameters.extensions.push_back([cache](const lt::torrent_handle&, lt::client_data_t) { return cache; });
+        value->trackerPeerCache = std::move(cache);
+      } catch (...) {}
+    }
+    try {
+      auto count = std::make_shared<IncomingConnectionCount>();
+      auto observer = std::make_shared<IncomingConnections>(count);
+      parameters.extensions.push_back([observer](const lt::torrent_handle&, lt::client_data_t) { return observer; });
+      value->incomingConnections = std::move(count);
+    } catch (...) { } // Optional read-side observation cannot fail transfer admission.
+#endif
     if(!recheck&&value->storage.mainlinePolicy().discover){value->mainlinePort=impl_->attachMainlinePort(parameters,value->status.admission,
         value->storage.identity().originalKey,value->storage.identity().selected==storage::OriginalSelectedHash::V1?1u:2u);}
     parameters.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
@@ -3116,9 +3282,19 @@ std::expected<void, storage::Error> PersistentSession::pauseManaged(const core::
   }
   auto& value = *found->second;
   if(value.status.recheck||value.status.verificationHeld){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Verification is held; cancel or wait for actual completion"});}
-  if(paused){impl_->cancelMerge(value);impl_->clearFileChannelWindow(value);}
+  if(paused){
+    value.mainlineAnnounce.reset();
+    value.mainlineNext = {};
+    impl_->cancelMerge(value);impl_->clearFileChannelWindow(value);
+  }
   if(value.manualPaused!=paused){value.trackerHealth.restartRpcAnnouncer(
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
+#ifndef TORRENT_DISABLE_EXTENSIONS
+  if (value.trackerPeerCache && value.manualPaused != paused) {
+    value.trackerCacheFailures.reset();
+    if (!paused) { value.trackerPeerCache->resetUsage(); }
+  }
+#endif
   impl_->revokeAzureus(hash);value.manualPaused = paused;impl_->externalSnapshotValid=false;
   if(impl_->externalQueue){
     if(paused){impl_->forgetTrackerDhtAuthority(hash);if(value.mainlinePort){value.mainlinePort->advertised.store(0,std::memory_order_release);}}
@@ -3239,6 +3415,9 @@ std::expected<void, storage::Error> PersistentSession::updateLibraryHostAnnounce
   }
   value.trackerHealth.setRpcTrackerUrls(parameters.trackers,
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#ifndef TORRENT_DISABLE_EXTENSIONS
+  value.trackerCacheFailures.clear();
+#endif
   value.handle.replace_trackers(selected);
   value.status.trackerConfigured = true;
   return {};
@@ -4404,10 +4583,7 @@ void PersistentSession::watchDormantSeedDemand(std::span<const core::TorrentHash
     impl_->watchingPrivateSeeds=false;
     impl_->refreshDormantListener();
   };
-  const bool available=managedAvailable()&&!impl_->call&&!impl_->closingAdmission&&!impl_->tagRateProblem
-      &&impl_->session&&impl_->queuePolicy&&impl_->queuePolicy->lightSeedingEnabled
-      &&impl_->queuePolicy->reservedLightSeedSlots>0&&impl_->network&&impl_->network->proxy.kind==NetworkProxyKind::None
-      &&impl_->network->context==NetworkPolicyContext::ExistingLibraryPublic&&impl_->libraryRegularTrackerMode();
+  const bool available=managedAvailable()&&!impl_->call&&!impl_->closingAdmission&&impl_->dormantSeedWatchAvailable();
   if(!available||hashes.empty()){
     withdraw();
     return;
@@ -4615,7 +4791,20 @@ std::expected<std::optional<LibraryTrackerResponse>, storage::Error> PersistentS
         nullptr, &impl_->networkBinding->effective);
     if (!config) { return std::unexpected(config.error()); }
   }
-  return std::optional{stopped->view};
+  auto result = stopped->view;
+  if (stopped->statistics && result.response.content) {
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+    const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto& stats = *stopped->statistics;
+    const auto next = now >= 0 && wall >= 0 && stats.nextRegularMillis >= now
+        ? wall / 1000 + (stats.nextRegularMillis - now) / 1000 : 0;
+    const auto& counts = *result.response.content;
+    result.stoppedTrackerScrape.emplace(existingTrackerRuntimeUrl(target->configuredTracker),
+        RpcTrackerScrape{result.observedWallMillis / 1000, next, counts.seeds, counts.peers,
+            stats.downloaded, stats.failed});
+  }
+  return std::optional{std::move(result)};
 }
 
 std::optional<LibraryTrackerResponse> PersistentSession::publishedTrackerResponse(const core::TorrentHash& hash) const {
@@ -4736,6 +4925,7 @@ std::expected<void, AccountingError> PersistentSession::poll() {
       }
     }
     impl_->advanceMainline();
+    impl_->advanceLan();
     if (impl_->transferError || impl_->removalLost) {
       impl_->counterError(AccountingError::Engine);
       impl_->joinPoisoned();
@@ -4775,6 +4965,7 @@ CloseWithoutCheckpointReceipt PersistentSession::closeWithoutCheckpoint(Clock::t
   // Stop optional actors WITHOUT their persistence paths. No fresh source
   // observation, authentication callback, metadata import or queue evaluation.
   impl_->retireMainlinePorts();impl_->closeMainline();impl_->mainlineStatus.state=MainlineDiscoveryStatus::State::Closed;
+  impl_->closeLan();
   impl_->libraryHttp.close();impl_->libraryUdp.cancel();
   for(auto& [key,m]:impl_->managed){(void)key;if(m->mixedLifetime){m->mixedLifetime->attached=false;m->mixedLifetime->retained=false;}}
   for(auto& [key,m]:impl_->magnets){(void)key;if(m->pendingLifetime){m->pendingLifetime->authorized=false;m->pendingLifetime->retiring=true;m->pendingLifetime->retained=false;}}
@@ -4831,6 +5022,7 @@ CloseReceipt PersistentSession::close(Clock::time_point deadline,CloseProgressSi
   if (impl_->closed) { return {impl_->retirement.value_or(RetirementReceipt{}), true}; }
   impl_->call = true;
   impl_->closingAdmission = true;
+  impl_->closeLan(true);
   impl_->stopPayloadReaders();
   impl_->phase = AccountingState::Closing;
   impl_->magnetCompletionHook={};impl_->magnetCompletionLease.reset();
@@ -5004,7 +5196,7 @@ std::vector<AzureusTorrentTarget> PersistentSession::azureusTorrentTargets(){
   if(value.handle.torrent_file()->priv()){continue;}
   if(out.size()==MaximumAzureusTorrentTargets){break;}
   const bool seed=value.status.phase==ManagedPhase::Seeding;auto at=impl_->azureusTickets.find(key);
-  if(at!=impl_->azureusTickets.end()&&(at->second.subscriptionSeed||at->second.admission!=value.status.admission||at->second.seeding!=seed||at->second.tcpPort!=tcp||at->second.udpPort!=udp)){impl_->revokeAzureus(value.status.hash);at=impl_->azureusTickets.end();}
+  if(at!=impl_->azureusTickets.end()&&(at->second.scrapeOnly||at->second.subscriptionSeed||at->second.admission!=value.status.admission||at->second.seeding!=seed||at->second.tcpPort!=tcp||at->second.udpPort!=udp)){impl_->revokeAzureus(value.status.hash);at=impl_->azureusTickets.end();}
   if(at==impl_->azureusTickets.end()){
    AzureusTorrentTarget target{value.status.hash,value.storage.identity().full,value.status.admission,static_cast<std::uint16_t>(tcp),static_cast<std::uint16_t>(udp),seed,impl_->network->requireEncryption,value.status.trackerState==2,{},0,std::make_shared<std::atomic<bool>>(true)};
    target.selection=impl_->azureusSelection();
@@ -5015,6 +5207,34 @@ std::vector<AzureusTorrentTarget> PersistentSession::azureusTorrentTargets(){
    if(scrape.kind==core::QueueScrapeTerminalKind::Reply&&scrape.seeds>=0&&scrape.peers>=0){at->second.swarmSize=static_cast<std::uint32_t>(static_cast<std::uint64_t>(scrape.seeds)+scrape.peers);if(at->second.scrapeSequence!=scrape.sequence){at->second.scrapeSequence=scrape.sequence;at->second.selection=impl_->azureusSelection();}}
   }
   out.push_back(at->second);current.insert(key);
+ }
+ if(impl_->azureusSources&&Clock::now()>=impl_->azureusScrapeRefresh){
+   impl_->azureusScrapeRefresh=Clock::now()+2s;
+   auto candidates=impl_->azureusSources->savedScrapes();
+   if(candidates){impl_->azureusScrapeCandidates=std::move(*candidates);}
+   else{impl_->azureusScrapeCandidates.clear();}
+ }
+ for(const auto& row:impl_->azureusScrapeCandidates){
+   if(out.size()==MaximumAzureusTorrentTargets){break;}
+   const auto key=row.hash.hex();
+   if(current.contains(key)||impl_->magnets.contains(key)){continue;}
+   const auto active=impl_->managed.find(key);
+   if(active!=impl_->managed.end()&&active->second->status.retained&&
+       !active->second->manualPaused&&active->second->status.phase!=ManagedPhase::Queued){continue;}
+   auto at=impl_->azureusTickets.find(key);
+   if(at!=impl_->azureusTickets.end()&&
+       (!at->second.scrapeOnly||at->second.full!=row.full||!at->second.live->load())){
+     impl_->revokeAzureus(row.hash);
+     at=impl_->azureusTickets.end();
+   }
+   if(at==impl_->azureusTickets.end()){
+     if(impl_->azureusScrapeSequence==UINT64_MAX){break;}
+     AzureusTorrentTarget target{.hash=row.hash,.full=row.full,.admission=++impl_->azureusScrapeSequence,
+         .swarmSize={},.live=std::make_shared<std::atomic<bool>>(true),.scrapeOnly=true};
+     at=impl_->azureusTickets.emplace(key,std::move(target)).first;
+   }
+   out.push_back(at->second);
+   current.insert(key);
  }
  if(publicSubscriptionSeedsAvailable()) {
   for(const auto& candidate:impl_->subscriptionSeeds.candidates()) {
@@ -5041,7 +5261,7 @@ std::vector<AzureusTorrentTarget> PersistentSession::azureusTorrentTargets(){
    current.insert(key);
   }
  }
- for(auto at=impl_->azureusTickets.begin();at!=impl_->azureusTickets.end();){if(!current.contains(at->first)){at->second.live->store(false);at=impl_->azureusTickets.erase(at);}else{++at;}}
+ for(auto at=impl_->azureusTickets.begin();at!=impl_->azureusTickets.end();){if(!current.contains(at->first)){at->second.live->store(false);impl_->azureusScrapes.erase(at->first);at=impl_->azureusTickets.erase(at);}else{++at;}}
  return out;
 }
 std::vector<SwarmMergeSearchTarget> PersistentSession::swarmMergeSearches(std::span<const AzureusTorrentTarget> targets){
@@ -5055,7 +5275,7 @@ std::vector<SwarmMergeSearchTarget> PersistentSession::swarmMergeSearches(std::s
          ||impl_->lastStatistics->rates->payloadReceived>=limit.bytesPerSecond-5*1024);
  for(const auto& target:targets){
   const auto active=impl_->managed.find(target.hash.hex());
-  if(active==impl_->managed.end()||!target.live||!target.live->load()||target.seeding){continue;}
+  if(active==impl_->managed.end()||!target.live||!target.live->load()||target.seeding||target.scrapeOnly){continue;}
   auto& download=*active->second;
   if(download.status.admission!=target.admission){continue;}
   auto& search=download.swarmMergeSearch;
@@ -5090,10 +5310,38 @@ std::vector<SwarmMergeSearchTarget> PersistentSession::swarmMergeSearches(std::s
 }
 std::expected<std::size_t,storage::Error> PersistentSession::acceptAzureusPeers(std::span<const AzureusPeerBatch> batches){
  const auto targets=azureusTorrentTargets();std::size_t accepted=0;if(batches.size()>MaximumAzureusTorrentTargets){return std::unexpected(storage::Error{storage::ErrorCode::Unsupported,"Azureus peer mailbox bound exceeded"});}
- auto access=impl_->managedLease?impl_->managedLease->sourceAccess():std::expected<storage::ProfileSourceAccess,storage::Error>{std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Azureus admission has no held source"})};if(!access){return std::unexpected(access.error());}
+ std::optional<storage::ProfileSourceAccess> access;
  for(const auto& batch:batches){const auto at=std::ranges::find_if(targets,[&](const auto& target){return !target.subscriptionSeed&&target.hash==batch.hash&&target.admission==batch.admission&&target.live==batch.live&&target.live&&target.live->load();});if(at==targets.end()||batch.peers.size()>MaximumAzureusPeerHints){continue;}
+  if(!impl_->azureusSources){continue;}
+  if(at->scrapeOnly){
+    const auto& result=batch.lookup;
+    if(result&&batch.peers.empty()&&result->peers==-1&&result->completedSeconds==0&&result->nextSeconds>0&&
+        ((result->seeders==-1&&result->leechers==-1)||(result->seeders>=0&&result->leechers>=0&&
+          static_cast<std::int64_t>(result->seeders)+result->leechers<=MaximumAzureusScrapePeers))){
+      const auto allowed=impl_->azureusSources->check(*at);
+      if(allowed&&*allowed){impl_->azureusScrapes.insert_or_assign(batch.hash.hex(),*result);}
+    }
+    continue;
+  }
+  if(!access){
+    if(!impl_->managedLease){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Azureus admission has no held source"});}
+    auto sourceAccess=impl_->managedLease->sourceAccess();if(!sourceAccess){return std::unexpected(sourceAccess.error());}
+    access.emplace(std::move(*sourceAccess));
+  }
   const auto entry=impl_->managed.find(batch.hash.hex());if(entry==impl_->managed.end()){continue;}
-  if(!impl_->azureusSources){continue;}const auto permitted=impl_->azureusSources->checkPeerDelivery(*at);if(!permitted||!*permitted){continue;}
+  if(const auto& observed=batch.lookup;observed&&observed->seeders>=0&&observed->leechers>=0
+      &&static_cast<std::int64_t>(observed->seeders)+observed->leechers<=static_cast<std::int64_t>(MaximumAzureusPeerHints)
+      &&observed->peers==(at->seeding?observed->leechers:observed->seeders+observed->leechers)
+      &&observed->completedSeconds>0&&
+      (observed->nextSeconds==0||observed->nextSeconds>=observed->completedSeconds)){
+   const auto permitted=impl_->azureusSources->check(*at);
+   if(permitted&&*permitted){
+    entry->second->rpcAzureusDht=observed;
+    entry->second->rpcAzureusTicket=at->live;
+   }
+  }
+  if(batch.peers.empty()){continue;}
+  const auto permitted=impl_->azureusSources->checkPeerDelivery(*at);if(!permitted||!*permitted){continue;}
   for(const auto& peer:batch.peers){if(!peer.tcp.port||(peer.tcp.length!=4&&peer.tcp.length!=16)||(peer.tcp.length==16&&!impl_->network->ipv6)){continue;}
    libtorrent::address address;
    if(peer.tcp.length==4){libtorrent::address_v4::bytes_type bytes{};std::copy_n(peer.tcp.address.begin(),4,bytes.begin());address=libtorrent::address_v4(bytes);}else{libtorrent::address_v6::bytes_type bytes{};std::copy_n(peer.tcp.address.begin(),16,bytes.begin());address=libtorrent::address_v6(bytes);}

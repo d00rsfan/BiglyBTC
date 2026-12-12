@@ -108,8 +108,10 @@ std::expected<std::string,E> expandMetasearchQuery(std::string_view format,std::
 }catch(const Failure& e){return std::unexpected(e.error);}catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
 std::expected<MetasearchCatalog,E> readMetasearchCatalog(std::string bytes){try{
   auto inventory=core::readSavedSearchEngines(bytes);require(bool(inventory),E::Malformed);MetasearchCatalog out;out.source=inventory->source;std::set<std::string_view> rootKeys;for(std::size_t n=0;n<out.source->root().children.size();n+=2){require(rootKeys.insert(out.source->root().children[n].bytes).second,E::Malformed);}const auto* list=out.source->find("engines");if(!list){return out;}require(list->type==N::Type::List,E::Malformed);
-  for(const auto& passive:inventory->engines){MetasearchCatalogRow row;row.selected={passive.sourceIndex,passive.id.value_or(0),passive.uid.value_or("")};row.name=passive.name.value_or("");row.type=passive.type;row.selectionState=passive.selected;
-    try{require(passive.id&&passive.uid&&!passive.uid->empty()&&passive.uid->size()<=256,E::Malformed);require(!passive.duplicateId&&!passive.duplicateUid,E::Ambiguous,"The saved engine identity is ambiguous");require(utf8(row.name),E::Malformed);row.recipe=recipe(list->children.at(passive.sourceIndex));}catch(const Failure& e){row.issue=e.error;row.diagnostic=e.reason;}out.rows.push_back(std::move(row));}
+  for(const auto& passive:inventory->engines){MetasearchCatalogRow row;row.selected={passive.sourceIndex,passive.id.value_or(0),passive.uid.value_or("")};row.name=passive.name.value_or("");row.type=passive.type;row.selectionState=passive.selected;row.origin=passive.origin;
+    try{require(passive.id&&passive.uid&&!passive.uid->empty()&&passive.uid->size()<=256,E::Malformed);require(!passive.duplicateId&&!passive.duplicateUid,E::Ambiguous,"The saved engine identity is ambiguous");require(utf8(row.name),E::Malformed);const auto& source=list->children.at(passive.sourceIndex);row.recipe=recipe(source);
+      const auto* icon=source.find("web.icon_url");if(icon&&icon->type==N::Type::Bytes&&icon->bytes.size()<=2048&&utf8(icon->bytes)){row.iconUrl=std::string(icon->bytes);}
+    }catch(const Failure& e){row.issue=e.error;row.diagnostic=e.reason;}out.rows.push_back(std::move(row));}
   return out;
 }catch(const Failure& e){return std::unexpected(e.error);}catch(const std::bad_alloc&){return std::unexpected(E::Memory);}}
 } // namespace biglybtc::search

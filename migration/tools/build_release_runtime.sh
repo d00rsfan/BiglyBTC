@@ -39,7 +39,8 @@ patch --batch --forward --fuzz=0 -p1 -d "$source" \
 binding="$repo/preview/native/engine/runtime-binding"
 python3 -B "$binding/verify_release_sdk.py" --source "$source" \
   --prepare-subscription-seed-source --prepare-tracker-peer-source \
-  --prepare-peer-transfer-source --prepare-tracker-failure-reason-source --prepare-bounded-peer-info-source --prepare-rpc-activity-source
+  --prepare-peer-transfer-source --prepare-tracker-failure-reason-source --prepare-bounded-peer-info-source \
+  --prepare-rpc-activity-source --prepare-pex-observation-source --prepare-mainline-peers-source --prepare-mainline-swarm-source
 if [[ $mode == --source-only ]]; then
   exit 0
 fi

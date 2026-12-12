@@ -19,7 +19,7 @@ enum class LookupKind {Value,Node};
 // A typed adapter scope, never source/endpoint admission by itself.
 enum class LookupAddressScope {OwnedLoopback,PublicNode,PublicValue};
 // Resource budget only; no contact/source/network admission is conferred.
-enum class LookupValueBudget {Bounded,DistributedDatabase};
+enum class LookupValueBudget {Bounded,DistributedDatabase,TorrentPeers};
 struct LookupOptions {
   NodeId target{},localId{};
   std::size_t parallelism=3,accuracy=20,maximumContacts=128,maximumValues=32;

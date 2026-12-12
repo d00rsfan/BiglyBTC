@@ -17,6 +17,8 @@ struct CurrentTorrentFileQuery {
   bool fileWanted = false;
   bool metadataFileProgress = false;
   bool desiredAvailable = false;
+  bool trackerStats = false;
+  bool absoluteFilePaths = false;
 };
 struct SelectedTorrentProgress {
   std::int64_t size;

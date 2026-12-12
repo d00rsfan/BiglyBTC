@@ -324,6 +324,9 @@ static std::expected<NetworkPolicy, NetworkPolicyError> readNetworkPolicyImpl(
         && c.boolean("Peer Source Selection Default.Incoming", true);
     p.outgoingUtp = udp;
     p.trackerPeers = c.boolean("Peer Source Selection Default.Tracker", true);
+    if (const auto* source = configuration ? configuration->find("Peer Source Selection Default.Plugin") : nullptr) {
+      p.pluginPeers = source->type == core::Node::Type::Integer && source->integer == 1;
+    }
     bool announce = p.trackerPeers;
 #ifdef BIGLYBTC_TRACKER_PEER_SOURCE_SDK
     announce = announce || (!mixedDefaults && p.context == NetworkPolicyContext::ExistingLibraryPublic);

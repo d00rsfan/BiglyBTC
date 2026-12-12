@@ -234,12 +234,21 @@ TransmissionRemote.prototype = {
             }
             var attempted = o['arguments'].fields;
             var retry = attempted.filter(function (field) {
-                var unavailable = (field === 'trackers' && /tracker (?:metadata is unavailable|list exceeds the RPC reply bound)/.test(detail)) ||
+                var unavailable = ((field === 'trackers' || field === 'trackerStats') &&
+                    /tracker (?:metadata is unavailable|list exceeds the RPC reply bound)/.test(detail)) ||
+                    (field === 'trackerStats' && /tracker statistics are unavailable/.test(detail)) ||
                     (field === 'errorString' && /(?:tracker|local) error text is unavailable/.test(detail)) ||
                     ((field === 'error' || field === 'errorString') && /(?:tracker|current) error observation is unavailable/.test(detail)) ||
                     (field === 'peers' && /peer details are unavailable|peer list exceeds the RPC reply bound/.test(detail)) ||
                     (/^(peersGettingFromUs|peersSendingToUs|webseedsSendingToUs)$/.test(field) && /peer transfer activity is unavailable/.test(detail)) ||
                     ((field === 'activityDate' || field === 'activityDateRelative') && /last payload activity is unavailable/.test(detail)) ||
+                    ((field === 'downloadedEver' || field === 'uploadedEver') && /transfer totals are unavailable/.test(detail)) ||
+                    (field === 'uploadRatio' && /share ratio is unavailable/.test(detail)) ||
+                    (field === 'corruptEver' && /corrupt payload count is unavailable/.test(detail)) ||
+                    (field === 'startDate' && /current start time is unavailable/.test(detail)) ||
+                    (/^(leftUntilDone|percentDone|sizeWhenDone|haveValid)$/.test(field) && /exact wanted-file progress is unavailable/.test(detail)) ||
+                    (field === 'haveValid' && /verified piece bytes are unavailable/.test(detail)) ||
+                    (field === 'desiredAvailable' && /available wanted pieces are unavailable/.test(detail)) ||
                     ((field === 'files' || field === 'fileStats') &&
                         /selected (?:archived )?file (?:census|statistics|list|names)|current (?:file observation|metadata) is unavailable|changed rows exceed the RPC reply bound/.test(detail));
                 if (unavailable) { omittedFields.push(field); }

@@ -215,8 +215,13 @@ function Inspector(controller) {
             //  downloaded_lb
             //
 
+            var downloadedKnown = torrents.every(function (torrent) {
+                return typeof torrent.getDownloadedEver() === 'number';
+            });
             if (torrents.length < 1) {
                 str = none;
+            } else if (!downloadedKnown) {
+                str = unknown;
             } else {
                 d = f = 0;
                 for (i = 0; t = torrents[i]; ++i) {
@@ -237,6 +242,10 @@ function Inspector(controller) {
 
             if (torrents.length < 1) {
                 str = none;
+            } else if (!torrents.every(function (torrent) {
+                return typeof torrent.getUploadedEver() === 'number';
+            })) {
+                str = unknown;
             } else {
                 d = u = 0;
                 if (torrents.length == 1) {
@@ -252,7 +261,7 @@ function Inspector(controller) {
                         u += t.getUploadedEver();
                     };
                 };
-                str = fmt.size(u) + ' (Ratio: ' + fmt.ratioString(Math.ratio(u, d)) + ')';
+                str = fmt.size(u) + ' (Ratio: ' + (downloadedKnown ? fmt.ratioString(Math.ratio(u, d)) : unknown) + ')';
             };
             setTextContent(e.uploaded_lb, str);
 

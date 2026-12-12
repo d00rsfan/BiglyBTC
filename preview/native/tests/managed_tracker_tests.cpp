@@ -1,5 +1,6 @@
 #include <libtorrent/alert_types.hpp>
 #include "managed_tracker_health.hpp"
+#include "tracker_peer_cache.hpp"
 #include "persistent_session.hpp"
 #include "network_policy.hpp"
 #include "owned_engine_fixture.hpp"
@@ -9,6 +10,7 @@
 #include <QUrlQuery>
 #include <QtTest>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -79,6 +81,32 @@ bool trackerReportedCounts(const engine::PersistentSession& owner) {
 class ManagedTrackerTests final:public QObject {
   Q_OBJECT
 private slots:
+#ifndef TORRENT_DISABLE_EXTENSIONS
+  void trackerCacheWaitsForEveryConfiguredTracker() {
+    using engine::detail::TrackerCacheFailures;
+    const std::array<std::string,2> trackers{"https://first.invalid/announce", "https://second.invalid/announce"};
+    const lt::tcp::endpoint local(lt::address_v4::loopback(), 34567);
+    const lt::tcp::endpoint alternate(lt::address_v4::loopback(), 34568);
+    const auto start=TrackerCacheFailures::Clock::time_point{}+1h;
+    TrackerCacheFailures cache;
+    cache.configure(trackers);
+    cache.sent(trackers[0],local,start);
+    QVERIFY(!cache.finished(trackers[0],local,true,start+16s));
+    cache.sent(trackers[1],local,start+16s);
+    QVERIFY(!cache.finished(trackers[1],local,false,start+17s));
+    cache.sent(trackers[1],local,start+18s);
+    QVERIFY(!cache.finished(trackers[1],alternate,true,start+19s));
+    QVERIFY(cache.finished(trackers[1],local,true,start+19s));
+    QVERIFY(!cache.finished(trackers[1],local,true,start+20s));
+    cache.reset();
+    cache.sent(trackers[0],local,start);
+    cache.sent(trackers[1],local,start);
+    QVERIFY(!cache.finished(trackers[0],local,true,start+2s));
+    QVERIFY(!cache.finished(trackers[1],local,true,start+3s));
+    cache.sent(trackers[1],alternate,start+20s);
+    QVERIFY(!cache.finished(trackers[1],alternate,true,start+21s));
+  }
+#endif
   void originalSuperSeedingRequiresACompleteTorrentAtAdmission_data(){
     QTest::addColumn<bool>("enabled");
     QTest::addColumn<bool>("complete");
@@ -308,6 +336,39 @@ private slots:
     multiple.observe(second, peer, 1, Outcome::Error, {}, -1, refused, 5);
     QVERIFY(!multiple.rpcError());
   }
+  void rpcTrackerTerminalsRetainPeerCountUntilTheNextReply() {
+    engine::detail::ManagedTrackerHealth health;
+    using Outcome = engine::detail::ManagedTrackerHealth::Outcome;
+    const lt::tcp::endpoint v4{lt::make_address("127.0.0.1"), 23001};
+    const lt::tcp::endpoint v6{lt::make_address("::1"), 23001};
+    const std::string url = "http://owned.invalid/announce";
+    health.setRpcTrackerUrls({url}, 1);
+    health.observe(url, v4, 1, Outcome::Announcing, {}, -1, {}, 2);
+    health.observe(url, v4, 1, Outcome::Reply, {}, 17, engine::RpcTrackerError{}, 3);
+    health.observe(url, v4, 1, Outcome::Announcing, {}, -1, {}, 4);
+    const auto current = health.rpcTrackerTerminals();
+    QVERIFY(current);
+    QCOMPARE(current->at(url).completedNanos, 3);
+    QCOMPARE(current->at(url).peers, 17);
+    QCOMPARE(current->at(url).succeeded, std::optional{true});
+    health.observe(url, v6, 1, Outcome::Announcing, {}, -1, {}, 2);
+    health.observe(url, v6, 1, Outcome::Reply, {}, 9, engine::RpcTrackerError{}, 3);
+    const auto tied = health.rpcTrackerTerminals();
+    QVERIFY(tied);
+    QCOMPARE(tied->at(url).completedNanos, 3);
+    QVERIFY(!tied->at(url).succeeded);
+    const engine::RpcTrackerError refused{2, "Failed (Tracker refusal)"};
+    health.observe(url, v4, 1, Outcome::Error, {}, -1, refused, 5);
+    const auto failed = health.rpcTrackerTerminals();
+    QVERIFY(failed);
+    QCOMPARE(failed->at(url).completedNanos, 5);
+    QCOMPARE(failed->at(url).peers, 17);
+    QCOMPARE(failed->at(url).succeeded, std::optional{false});
+    QCOMPARE(failed->at(url).result, refused.message);
+    health.setRpcTrackerUrls({"http://replacement.invalid/announce"}, 6);
+    const auto replaced = health.rpcTrackerTerminals();
+    QVERIFY(replaced && !replaced->contains(url));
+  }
   void http400PreservesActualBodyAndLimitsIt_data(){
     QTest::addColumn<bool>("large");QTest::newRow("body-with-controls")<<false;QTest::newRow("bounded-large-body")<<true;
   }
@@ -366,6 +427,8 @@ private slots:
         connect(socket,&QTcpSocket::readyRead,socket,[&,socket,pending]{
           *pending+=socket->readAll();
           if(!pending->contains("\r\n\r\n")){return;}
+          // Keep the independent scrape pending while testing the announce receipt.
+          if (!pending->startsWith("GET /announce?")) { return; }
           const auto status=httpError?QByteArray("401 Unauthorized"):QByteArray("200 OK");
           const auto& activeMessage=useLaterMessage?laterMessage:message;
           const auto body="d14:failure reason"+QByteArray::number(activeMessage.size())+':'+activeMessage+'e';
@@ -446,7 +509,8 @@ private slots:
       const auto paused = (*owner)->managedDownloads();
       QCOMPARE(paused.size(), std::size_t{1});
       QVERIFY(paused.front().manuallyPaused);
-      QCOMPARE(paused.front().rpcTrackerError, std::optional{engine::RpcTrackerError{}});
+      // A pending scrape can leave the paused tracker observation unavailable.
+      QVERIFY(!paused.front().rpcTrackerError || *paused.front().rpcTrackerError == engine::RpcTrackerError{});
       QVERIFY((*owner)->pauseManaged(*fixture.hash, false));
       const auto resumed = (*owner)->managedDownloads();
       QCOMPARE(resumed.size(), std::size_t{1});

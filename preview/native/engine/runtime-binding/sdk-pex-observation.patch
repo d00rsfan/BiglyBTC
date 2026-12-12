@@ -1,0 +1,309 @@
+--- a/include/libtorrent/bt_peer_connection.hpp
++++ b/include/libtorrent/bt_peer_connection.hpp
+@@ -200,6 +200,8 @@
+ 		{ m_ut_pex = std::move(ut_pex); }
+ 		bool was_introduced_by(tcp::endpoint const& ep) const
+ 		{ auto p = m_ut_pex.lock(); return p && p->was_introduced_by(ep); }
++		std::shared_ptr<ut_pex_peer_store const> biglybtc_pex_store() const
++		{ return m_ut_pex.lock(); }
+ #endif
+ 
+ 		bool support_extensions() const { return m_supports_extensions; }
+--- a/include/libtorrent/extensions/ut_pex.hpp
++++ b/include/libtorrent/extensions/ut_pex.hpp
+@@ -39,7 +39,10 @@
+ #ifndef TORRENT_DISABLE_EXTENSIONS
+ 
+ #include "libtorrent/config.hpp"
++#include "libtorrent/time.hpp"
+ 
++#include <cstdint>
++#include <list>
+ #include <memory>
+ 
+ namespace libtorrent {
+@@ -57,6 +60,21 @@
+ 	// This can either be passed in the add_torrent_params::extensions field, or
+ 	// via torrent_handle::add_extension().
+ 	TORRENT_EXPORT std::shared_ptr<torrent_plugin> create_ut_pex_plugin(torrent_handle const&, client_data_t);
++
++	namespace aux {
++		struct biglybtc_pex_tracking
++		{
++			std::int64_t selected = 0;
++			int cached_count = 0;
++			int selection_count = 0;
++			int selection_position = 0;
++			time_point started = clock_type::now();
++			time_point last_count = time_point::min();
++			time_point last_selection = time_point::min();
++		};
++
++		biglybtc_pex_tracking* biglybtc_pex_stats(std::list<std::shared_ptr<torrent_plugin>> const&);
++	}
+ }
+ 
+ #endif // TORRENT_DISABLE_EXTENSIONS
+--- a/include/libtorrent/peer_list.hpp
++++ b/include/libtorrent/peer_list.hpp
+@@ -191,6 +191,7 @@
+ 
+ 		int num_seeds() const { return int(m_num_seeds); }
+ 		int num_connect_candidates() const { return m_num_connect_candidates; }
++		int biglybtc_other_connect_candidates() const;
+ 
+ 		void erase_peer(torrent_peer* p, torrent_state* state);
+ 		void erase_peer(iterator i, torrent_state* state);
+--- a/include/libtorrent/torrent.hpp
++++ b/include/libtorrent/torrent.hpp
+@@ -802,6 +802,7 @@
+ 		void get_peer_info(std::vector<peer_info>* v);
+ 		biglybtc_peer_transfer_activity get_biglybtc_peer_transfer_activity(int limit);
+ 		biglybtc_bounded_peer_info get_biglybtc_bounded_peer_info(int limit, int visit_limit);
++		biglybtc_pex_observation get_biglybtc_pex_observation_v2(int visit_limit);
+ 		void get_download_queue(std::vector<partial_piece_info>* queue) const;
+ 		void post_download_queue();
+ 
+@@ -1320,6 +1321,8 @@
+ 		// member functions. Don't forget to also call peers_erased()
+ 		// on the erased member after the peer_list call
+ 		torrent_state get_peer_list_state();
++		torrent_peer* select_peer_candidate(torrent_state& state);
++		int biglybtc_pex_advertised(std::size_t remaining, int& connected) const;
+ 
+ 		void construct_storage();
+ 		void update_list(torrent_list_index_t list, bool in);
+--- a/include/libtorrent/torrent_handle.hpp
++++ b/include/libtorrent/torrent_handle.hpp
+@@ -242,6 +242,21 @@
+ 	{
+ 		std::vector<biglybtc_rpc_peer_info> peers;
+ 		int visited = 0;
++		bool valid = false;
++	};
++
++	struct biglybtc_pex_observation
++	{
++		// Connected BitTorrent peers and distinct advertisements from their current PEX stores.
++		int connected = 0;
++		int advertised = 0;
++		// Cached advertisement count less the consumed positions in the current selection cycle.
++		int pending = 0;
++		// Native connect candidates whose first source was a regular discovery.
++		int other_connect_candidates = 0;
++		// Native candidate selections first learned through PEX, including failed connection attempts.
++		std::int64_t selected = 0;
++		bool enabled = false;
+ 		bool valid = false;
+ 	};
+ 
+@@ -399,6 +414,9 @@
+ 		// No per-peer bitfields are copied.
+ 		biglybtc_bounded_peer_info get_biglybtc_bounded_peer_info(int limit, int visit_limit) const;
+ 
++		// Share one visit budget across connections, advertisement entries and the peer list.
++		biglybtc_pex_observation get_biglybtc_pex_observation_v2(int visit_limit) const;
++
+ 		// calculates ``distributed_copies``, ``distributed_full_copies`` and
+ 		// ``distributed_fraction``.
+ 		static constexpr status_flags_t query_distributed_copies = 0_bit;
+--- a/src/peer_list.cpp
++++ b/src/peer_list.cpp
+@@ -1224,6 +1224,19 @@
+ 		return p;
+ 	}
+ 
++	int peer_list::biglybtc_other_connect_candidates() const
++	{
++		TORRENT_ASSERT(is_single_thread());
++		int result = 0;
++		for (auto const* peer : m_peers)
++		{
++			auto const source = peer_source_flags_t(peer->biglybtc_initial_source);
++			if (source != peer_info::pex && source != peer_info::incoming && is_connect_candidate(*peer))
++				++result;
++		}
++		return result;
++	}
++
+ 	torrent_peer* peer_list::connect_one_peer(int session_time, torrent_state* state)
+ 	{
+ 		TORRENT_ASSERT(is_single_thread());
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -78,6 +78,7 @@
+ #include "libtorrent/peer.hpp"
+ #include "libtorrent/peer_connection.hpp"
+ #include "libtorrent/bt_peer_connection.hpp"
++#include "libtorrent/extensions/ut_pex.hpp"
+ #include "libtorrent/web_peer_connection.hpp"
+ #include "libtorrent/http_seed_connection.hpp"
+ #include "libtorrent/peer_connection_handle.hpp"
+@@ -4050,7 +4051,7 @@
+ 			--conns;
+ 			--m_connect_boost_counter;
+ 			torrent_state st = get_peer_list_state();
+-			torrent_peer* p = m_peer_list->connect_one_peer(m_ses.session_time(), &st);
++			torrent_peer* p = select_peer_candidate(st);
+ 			peers_erased(st.erased);
+ 			inc_stats_counter(counters::connection_attempt_loops, st.loop_counter);
+ 			if (p == nullptr)
+@@ -7687,6 +7688,63 @@
+ 		result.visited = static_cast<int>(m_connections.size());
+ 		result.valid = true;
+ 		return result;
++	}
++
++#ifndef TORRENT_DISABLE_EXTENSIONS
++	int torrent::biglybtc_pex_advertised(std::size_t remaining, int& connected) const
++	{
++		if (m_connections.size() > remaining) return -1;
++		remaining -= m_connections.size();
++		std::set<ut_pex_peer_store::peers4_t::value_type> ipv4;
++		std::set<ut_pex_peer_store::peers6_t::value_type> ipv6;
++		for (auto const peer : *this)
++		{
++			if (peer->type() != connection_type::bittorrent || peer->associated_torrent().expired()
++				|| peer->is_connecting() || peer->in_handshake() || peer->is_disconnecting()) continue;
++			++connected;
++			auto const store = static_cast<bt_peer_connection const&>(*peer).biglybtc_pex_store();
++			if (!store) continue;
++			if (store->m_peers.size() > remaining) return -1;
++			remaining -= store->m_peers.size();
++			if (store->m_peers6.size() > remaining) return -1;
++			remaining -= store->m_peers6.size();
++			ipv4.insert(store->m_peers.begin(), store->m_peers.end());
++			ipv6.insert(store->m_peers6.begin(), store->m_peers6.end());
++		}
++		return static_cast<int>(ipv4.size() + ipv6.size());
++	}
++#endif
++
++	biglybtc_pex_observation torrent::get_biglybtc_pex_observation_v2(int visit_limit)
++	{
++#ifndef TORRENT_DISABLE_EXTENSIONS
++		TORRENT_ASSERT(is_single_thread());
++		if (visit_limit < 0 || visit_limit > 20000) return {};
++		auto const listed = m_peer_list ? static_cast<std::size_t>(m_peer_list->num_peers()) : 0;
++		if (listed > static_cast<std::size_t>(visit_limit)) return {};
++
++		biglybtc_pex_observation result;
++		result.advertised = biglybtc_pex_advertised(static_cast<std::size_t>(visit_limit) - listed, result.connected);
++		if (result.advertised < 0) return {};
++		result.other_connect_candidates = m_peer_list ? m_peer_list->biglybtc_other_connect_candidates() : 0;
++		if (auto* stats = aux::biglybtc_pex_stats(m_extensions))
++		{
++			result.enabled = !(flags() & torrent_flags::disable_pex);
++			result.selected = stats->selected;
++			auto const now = clock_type::now();
++			if (stats->last_count == time_point::min() || now - stats->last_count >= seconds(10))
++			{
++				stats->cached_count = result.advertised;
++				stats->last_count = now;
++			}
++			result.pending = std::max(0, stats->cached_count - stats->selection_position);
++		}
++		result.valid = true;
++		return result;
++#else
++		(void) visit_limit;
++		return {};
++#endif
+ 	}
+ 
+ 	biglybtc_peer_transfer_activity torrent::get_biglybtc_peer_transfer_activity(int limit)
+@@ -11635,6 +11693,41 @@
+ 		return ret;
+ 	}
+ 
++	torrent_peer* torrent::select_peer_candidate(torrent_state& state)
++	{
++		auto* peer = m_peer_list->connect_one_peer(m_ses.session_time(), &state);
++#ifndef TORRENT_DISABLE_EXTENSIONS
++		if (peer && peer_source_flags_t(peer->biglybtc_initial_source) == peer_info::pex
++			&& !(flags() & torrent_flags::disable_pex))
++		{
++			if (auto* stats = aux::biglybtc_pex_stats(m_extensions))
++			{
++				if (stats->selected < (std::numeric_limits<std::int64_t>::max)()) ++stats->selected;
++				auto const now = clock_type::now();
++				auto const delay = now - stats->started <= seconds(120) ? seconds(10) : seconds(60);
++				if (stats->selection_position == stats->selection_count
++					&& (stats->last_selection == time_point::min() || now - stats->last_selection > delay))
++				{
++					int connected = 0;
++					auto const advertised = biglybtc_pex_advertised(20000, connected);
++					if (advertised >= 0)
++					{
++						stats->selection_count = advertised;
++						stats->selection_position = 0;
++					}
++					stats->last_selection = now;
++				}
++				if (stats->selection_position < stats->selection_count)
++				{
++					++stats->selection_position;
++					stats->last_selection = now;
++				}
++			}
++		}
++#endif
++		return peer;
++	}
++
+ 	bool torrent::try_connect_peer()
+ 	{
+ 		TORRENT_ASSERT(is_single_thread());
+@@ -11642,7 +11735,7 @@
+ 
+ 		torrent_state st = get_peer_list_state();
+ 		need_peer_list();
+-		torrent_peer* p = m_peer_list->connect_one_peer(m_ses.session_time(), &st);
++		torrent_peer* p = select_peer_candidate(st);
+ 		peers_erased(st.erased);
+ 		inc_stats_counter(counters::connection_attempt_loops, st.loop_counter);
+ 
+--- a/src/torrent_handle.cpp
++++ b/src/torrent_handle.cpp
+@@ -921,6 +921,12 @@
+ 	{
+ 		return sync_call_ret<biglybtc_bounded_peer_info>(
+ 			{}, &torrent::get_biglybtc_bounded_peer_info, limit, visit_limit);
++	}
++
++	biglybtc_pex_observation torrent_handle::get_biglybtc_pex_observation_v2(int visit_limit) const
++	{
++		return sync_call_ret<biglybtc_pex_observation>(
++			{}, &torrent::get_biglybtc_pex_observation_v2, visit_limit);
+ 	}
+ 
+ 	void torrent_handle::post_peer_info() const
+--- a/src/ut_pex.cpp
++++ b/src/ut_pex.cpp
+@@ -87,6 +87,8 @@
+ 
+ 		std::shared_ptr<peer_plugin> new_connection(
+ 			peer_connection_handle const& pc) override;
++
++		aux::biglybtc_pex_tracking biglybtc_stats;
+ 
+ 		std::vector<char>& get_ut_pex_msg()
+ 		{
+@@ -629,6 +631,17 @@
+ 
+ namespace libtorrent {
+ 
++	aux::biglybtc_pex_tracking* aux::biglybtc_pex_stats(
++		std::list<std::shared_ptr<torrent_plugin>> const& extensions)
++	{
++		for (auto const& extension : extensions)
++		{
++			if (auto* pex = dynamic_cast<ut_pex_plugin*>(extension.get()))
++				return &pex->biglybtc_stats;
++		}
++		return nullptr;
++	}
++
+ 	std::shared_ptr<torrent_plugin> create_ut_pex_plugin(torrent_handle const& th, client_data_t)
+ 	{
+ 		torrent* t = th.native_handle().get();

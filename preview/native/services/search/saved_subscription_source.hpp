@@ -2,6 +2,7 @@
 #pragma once
 #include "saved_rss_source.hpp"
 #include <optional>
+#include <span>
 
 namespace biglybtc::search {
 // Identity observed from the actual subscriptions.config list. shortId is the
@@ -26,6 +27,7 @@ namespace detail {struct SubscriptionAutomaticPolicyValues;}
 struct SubscriptionNumericFilter;
 struct SubscriptionLiteralFilter;
 struct SubscriptionHistoryCommit;
+struct SubscriptionResultEdit;
 struct SubscriptionSavedRow;
 struct SubscriptionResults;
 // Description only. The concrete transport itself reads this actual source;
@@ -76,7 +78,7 @@ private:
   std::expected<std::optional<QList<QSslCertificate>>,SavedRssSourceError> resultTrust(
       const storage::ProfileLease&,std::uint64_t)const;
   std::expected<SubscriptionHistoryCommit,SavedRssSourceError> prepareCheck(const RssDocument&,std::int64_t)const;
-  std::expected<SubscriptionHistoryCommit,SavedRssSourceError> prepareState(const std::vector<std::string>&,bool,bool,std::int64_t)const;
+  std::expected<SubscriptionHistoryCommit,SavedRssSourceError> prepareState(std::span<const SubscriptionResultEdit>,std::int64_t)const;
   std::expected<void,SavedRssSourceError> publish(
       const storage::ProfileLease&,std::uint64_t,const SubscriptionHistoryCommit&);
 };

@@ -939,7 +939,12 @@ std::expected<std::uint64_t,E> SavedSubscriptionSourceSnapshot::current(const st
   try{if(!impl_||impl_->worker!=std::this_thread::get_id()){return std::unexpected(E::WrongWorker);}if(session!=impl_->session||!caller.sharesOwnership(*impl_->lease)){return std::unexpected(E::Lease);}auto access=caller.sourceAccess();if(!access||!access->observationsAllowed()){return std::unexpected(E::SourceChanged);}auto stable=impl_->stable(caller);if(!stable){return std::unexpected(stable.error());}return access->revision();}catch(const std::bad_alloc&){return std::unexpected(E::Memory);}
 }
 std::expected<SubscriptionHistoryCommit,E> SavedSubscriptionSourceSnapshot::prepareCheck(const RssDocument& document,std::int64_t now)const{if(impl_->automaticPolicy&&document.channels.empty()){return std::unexpected(E::Unsupported);}auto value=reconcileSubscriptionResults(impl_->index,description().selected.sourceIndex,impl_->stored,document,description().engineId,now,impl_->numericFilter.get(),impl_->literalFilter.get(),impl_->automaticPolicy?std::optional{document.channels.back().declaredAutoDownload}:std::nullopt);if(!value){return std::unexpected(valueError(value.error()));}return std::move(*value);}
-std::expected<SubscriptionHistoryCommit,E> SavedSubscriptionSourceSnapshot::prepareState(const std::vector<std::string>& keys,bool read,bool deleted,std::int64_t now)const{auto value=changeSubscriptionResultState(impl_->index,description().selected.sourceIndex,impl_->stored,keys,read,deleted,now);if(!value){return std::unexpected(valueError(value.error()));}return std::move(*value);}
+std::expected<SubscriptionHistoryCommit,E> SavedSubscriptionSourceSnapshot::prepareState(
+    std::span<const SubscriptionResultEdit> edits,std::int64_t now) const {
+  auto value = changeSubscriptionResultStates(impl_->index, description().selected.sourceIndex, impl_->stored, edits, now);
+  if (!value) { return std::unexpected(valueError(value.error())); }
+  return std::move(*value);
+}
 
 std::expected<void,E> SavedSubscriptionSourceSnapshot::publish(const storage::ProfileLease& caller,std::uint64_t session,const SubscriptionHistoryCommit& value){
   try{

@@ -78,6 +78,7 @@ bool SessionBridge::metasearchCatalog(ui::MetasearchCatalogKey key){
   const bool accepted=dispatch([this,key](std::stop_token stop){
     auto p=std::make_shared<ui::MetasearchCatalogPacket>();p->key=key;
     try{checkpoint(stop);if(!host_||host_->columnLayoutSession!=key.session||key.request<=host_->metasearchLastRequest){throw Failure{{storage::ErrorCode::Conflict,"Stale search engine read"}};}
+      if(host_->rpcSearch&&!host_->rpcSearch->complete){throw Failure{{storage::ErrorCode::Busy,"A local RPC search is active"}};}
       closeWorkerMetasearch();host_->metasearchLastRequest=key.request;host_->metasearchCatalogGeneration=key.request;p->generation=key.request;
       auto raw=rss_detail::readCatalog(host_->lease);auto rows=ensureMetasearch().catalog(host_->lease,key.session);
       if(!rows){p->failure=metasearchFailure(rows.error());}
@@ -96,6 +97,7 @@ bool SessionBridge::metasearchQuery(ui::MetasearchQueryCommand command){
   const bool accepted=dispatch([this,command](std::stop_token stop){
     auto p=std::make_shared<ui::MetasearchPacket>();p->key=command.key;p->sequence=1;
     try{checkpoint(stop);if(!host_||host_->columnLayoutSession!=command.key.session||command.key.request<=host_->metasearchLastRequest){throw Failure{{storage::ErrorCode::Conflict,"Stale search request"}};}
+      if(host_->rpcSearch&&!host_->rpcSearch->complete){throw Failure{{storage::ErrorCode::Busy,"A local RPC search is active"}};}
       host_->metasearchLastRequest=command.key.request;host_->closeMetasearchDownload();
       if(!host_->rssFetchAllowed()||command.key.catalogGeneration!=host_->metasearchCatalogGeneration||!host_->metasearchCatalogCurrent()){throw Failure{{storage::ErrorCode::Conflict,"Saved search engine catalog changed"}};}
       if(host_->rssFetch||host_->subscriptionAcquisition||(host_->subscriptions&&host_->subscriptions->active())){throw Failure{{storage::ErrorCode::Busy,"Another saved-source operation is active"}};}

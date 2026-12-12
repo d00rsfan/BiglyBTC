@@ -57,6 +57,7 @@ struct NetworkPolicy {
   bool incomingUtp = false, outgoingUtp = false;
   bool httpTrackers = false, udpTrackers = false;
   bool trackerPeers = true;
+  bool pluginPeers = true;
   bool dht = false, pex = false, lsd = false, webSeeds = false;
   bool upnp = false, natpmp = false, ipv6 = false, requireEncryption = false;
   // Numeric addresses or original interface/family/index selectors. Empty

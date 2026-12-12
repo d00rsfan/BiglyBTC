@@ -95,11 +95,11 @@
     "style/transmission/vuze.css": "b93d25d5ae851944301fe428c4ec79d9af2eba107306b546df5646126dbadcd2"
   },
   "local_files_sha256": {
-    "javascript/inspector.js": "d283bdf67dbee7d4161a328490aec40616f0f636211c346369853403a86e9a15",
+    "javascript/inspector.js": "268430716d2bfe4bb3aeb25a002894032438df94e131b6a9d23000398456e351",
     "javascript/prefs-dialog.js": "5af2c7fe96da9a8de53f440768781eba565433096a2343cc95ef7dd59179f5cf",
-    "javascript/remote.js": "40b0c608af4ef5337dbbb57dbe73887ba1ba5304e5a41f61966a75279b92817a",
-    "javascript/torrent-row.js": "2650b3acd00614ed24554967e675deca62ca54c9db414cabc8786f7617dde744",
-    "javascript/torrent.js": "62b9fedf73633e38fa88890246a2efc7f98da39e96aff0e3e57e37647685a00d",
+    "javascript/remote.js": "2e7ffa0b329ebf614c7b0f0edb62cc52e0170e4cb3946ee7097ad296bbf18a2b",
+    "javascript/torrent-row.js": "28650f770a3ad2eed831a26843ceb2ade73cf220f918b7e5b5d9e9253f67fa95",
+    "javascript/torrent.js": "4007967b91c1fc11023202528acaa26ce84bf0b7d130ed0f4600ae5c44b53a6e",
     "javascript/transmission.js": "83c3a93af27395c19c804b5afb3f8bf7113b25dceb8549df7d577d31538527f4"
   }
 }

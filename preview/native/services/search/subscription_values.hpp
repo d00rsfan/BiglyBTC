@@ -3,6 +3,7 @@
 #include "saved_subscription_source.hpp"
 #include "subscription_download_values.hpp"
 #include <map>
+#include <span>
 
 namespace biglybtc::search {
 enum class SubscriptionValueError {Malformed,Ambiguous,Unsupported,Limit,Memory};
@@ -48,8 +49,14 @@ struct SubscriptionHistoryCommit {
   std::string results,configuration;
   std::int64_t scanMillis=0;
 };
+enum class SubscriptionResultAction {MarkRead,MarkUnread,Delete};
+struct SubscriptionResultEdit {
+  std::string key;
+  SubscriptionResultAction action;
+};
 // Pure bounded codecs/policy only; no profile, effect, authority or network.
 enum class SubscriptionIndexPurpose {Manual,AutomaticAcquisition};
+QString subscriptionId(std::string_view shortId);
 std::expected<SubscriptionIndex,SubscriptionValueError> parseSubscriptionIndex(std::string,
     SubscriptionIndexPurpose=SubscriptionIndexPurpose::Manual);
 std::expected<SubscriptionDefinition,SubscriptionValueError> parseSubscriptionDefinition(
@@ -63,6 +70,9 @@ std::expected<SubscriptionHistoryCommit,SubscriptionValueError> reconcileSubscri
 std::expected<SubscriptionHistoryCommit,SubscriptionValueError> changeSubscriptionResultState(
     const SubscriptionIndex&,std::size_t,const SubscriptionResults&,
     const std::vector<std::string>& exactKeys,bool read,bool deleted,std::int64_t nowMillis);
+std::expected<SubscriptionHistoryCommit,SubscriptionValueError> changeSubscriptionResultStates(
+    const SubscriptionIndex&,std::size_t,const SubscriptionResults&,
+    std::span<const SubscriptionResultEdit>,std::int64_t nowMillis);
 std::int64_t subscriptionNextScan(std::int64_t lastScan,std::int64_t overrideMinutes,
     std::int64_t intervalMinutes,std::int64_t configuredDefaultMinutes,std::int64_t nowMillis)noexcept;
 std::int64_t subscriptionRetryTime(std::int64_t failureMillis,unsigned consecutive)noexcept;

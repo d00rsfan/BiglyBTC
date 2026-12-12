@@ -504,7 +504,8 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
           &&unique(*data)&&valid&&valid->type==Node::Type::Integer&&valid->integer==1
           &&pieces&&pieces->type==Node::Type::Bytes&&pieces->bytes.size()==static_cast<std::size_t>(metadata.num_pieces())
           &&!pieces->bytes.empty()&&std::ranges::all_of(pieces->bytes,[](char value){return value==1;});
-      result.push_back({key,identity->full,std::move(*hashed),noSeeds,observation?observation->admission:0,std::move(responseKey),first,std::move(trackers),dormantPrivateSeed,completeResume,publishedStopped});
+      const bool pluginPeerSource=listIncludes(attrs->find("peersources"),"Plugin",true);
+      result.push_back({key,identity->full,std::move(*hashed),noSeeds,observation?observation->admission:0,std::move(responseKey),first,std::move(trackers),dormantPrivateSeed,completeResume,publishedStopped,pluginPeerSource});
     }
     if(cache){if(sourceStamp()!=currentSourceStamp){return error(Code::Conflict,"Saved tracker sources changed during background scan");}}
     else{auto current=storage::ConfigFile::load(lease,"downloads.config");
@@ -562,7 +563,8 @@ std::optional<SavedMainlineScrapeTarget> QueuedMainlineScrapes::activeTarget()co
   const auto row=rows_.find(activeKey_);return active_&&row!=rows_.end()&&row->second.target.scope==activeScope_?std::optional{row->second.target}:std::nullopt;
 }
 void QueuedMainlineScrapes::completed(std::uint64_t round,const std::optional<MainlineDhtScrape>& result,
-    const std::optional<SavedMainlineScrapeTarget>& fresh,std::int64_t now,std::uint32_t random){
+    const std::optional<SavedMainlineScrapeTarget>& fresh,std::int64_t now,std::uint32_t random,
+    std::int64_t completedWallMillis){
   if(!active_||*active_!=round){return;}
   const auto found=rows_.find(activeKey_);
   if(found!=rows_.end()){
@@ -573,7 +575,7 @@ void QueuedMainlineScrapes::completed(std::uint64_t round,const std::optional<Ma
         &&std::equal(fresh->hash.bytes().begin(),fresh->hash.bytes().end(),reinterpret_cast<const std::byte*>(result->hash.data()))
         &&result->dialect==services::mainline_scrape::Dialect::OriginalBFse
         &&(result->summary.seeds>0||result->summary.peers>0)){
-      row.value=MainlineScrapeEstimate{row.target.hash,row.target.scope,round,row.wall,result->summary};
+      row.value=MainlineScrapeEstimate{row.target.hash,row.target.scope,round,row.wall,result->summary,completedWallMillis};
     }else if(!fresh||fresh->scope!=activeScope_){row.value.reset();}
   }
   active_.reset();activeKey_.clear();activeScope_.clear();
@@ -596,6 +598,12 @@ void QueuedMainlineScrapes::settled(const core::TorrentHash& hash){
 }
 std::vector<MainlineScrapeEstimate> QueuedMainlineScrapes::estimates()const{
   std::vector<MainlineScrapeEstimate> result;for(const auto& [key,row]:rows_){(void)key;if(row.value){result.push_back(*row.value);}}return result;
+}
+std::optional<MainlineScrapeEstimate> QueuedMainlineScrapes::retainedEstimate(
+    const core::TorrentHash& hash,std::uint64_t admission)const{
+  const auto found=rows_.find(hash.hex());
+  if(found==rows_.end()||found->second.target.admission!=admission||revoked(hash)){return {};}
+  return found->second.value;
 }
 bool QueuedMainlineScrapes::Item::hasFreshTrackerlessEstimate(std::int64_t wallMillis) const noexcept {
   constexpr std::int64_t maximumAgeMillis=30*60*1000;

@@ -101,14 +101,17 @@ std::string nameValue(std::string_view name, const SavedTagLimits& limits) {
   require(name.size() <= limits.fieldBytes && name.size() <= limits.textBytes, SavedTagEditError::Limit);
   require(utf8(name), SavedTagEditError::InvalidName); std::string out; bytes(out, name, limits); return out;
 }
+std::string colourValue(const SavedTagRgb& colour, const SavedTagLimits& limits) {
+  const auto text = std::to_string(colour[0]) + ',' + std::to_string(colour[1]) + ',' + std::to_string(colour[2]);
+  return nameValue(text, limits);
+}
 std::string integer(std::int64_t value) { return "i" + std::to_string(value) + "e"; }
 const Node* configuration(const Node& record) {
   const auto* config = record.find("c");
   require(!config || config->type == Node::Type::Dictionary, SavedTagEditError::MalformedConfiguration); return config;
 }
-std::vector<Change> constraint(const Document& doc,const Node& record,
-    const SavedTagSetConstraint& action,const SavedTagLimits& limits) {
-  const auto* config=configuration(record);
+std::vector<Change> constraintEdits(const Document& doc, const Node* config,
+    std::string_view expression, std::string_view options, bool enabledValue, const SavedTagLimits& limits) {
   const auto* property=config?config->find("pp.constraint"):nullptr;
   const auto* enabled=config?config->find("pp.enabled.constraint"):nullptr;
   require(!property||property->type==Node::Type::List,SavedTagEditError::MalformedConfiguration);
@@ -117,23 +120,22 @@ std::vector<Change> constraint(const Document& doc,const Node& record,
   for(std::size_t i=0;i<std::min<std::size_t>(count,2);++i){
     require(property->children[i].type==Node::Type::Bytes,SavedTagEditError::MalformedConfiguration);
   }
-  for(const auto& value:{std::string_view(action.expression),std::string_view(action.options)}){
+  for(const auto value:{expression,options}){
     require(value.size()<=limits.fieldBytes&&value.size()<=limits.textBytes,SavedTagEditError::Limit);
     require(utf8(value),SavedTagEditError::InvalidConstraint);
   }
   const std::string_view oldExpression=count?property->children[0].bytes:std::string_view{};
   const std::string_view oldOptions=count>1?property->children[1].bytes:std::string_view{};
   std::vector<Change> changes;
-  if(oldExpression!=action.expression||oldOptions!=action.options){
-    std::string list;append(list,"l",limits);bytes(list,action.expression,limits);bytes(list,action.options,limits);
+  if(oldExpression!=expression||oldOptions!=options){
+    std::string list;append(list,"l",limits);bytes(list,expression,limits);bytes(list,options,limits);
     for(std::size_t i=2;i<count;++i){append(list,raw(doc,property->children[i]),limits);}
     append(list,"e",limits);changes.emplace_back("pp.constraint",std::move(list));
   }
-  if((enabled?enabled->integer==1:true)!=action.enabled){
-    changes.emplace_back("pp.enabled.constraint",integer(action.enabled?1:0));
+  if((enabled?enabled->integer==1:true)!=enabledValue){
+    changes.emplace_back("pp.enabled.constraint",integer(enabledValue?1:0));
   }
-  if(changes.empty()){return {};}
-  return {{"c",dictionary(doc,config,changes,limits)}};
+  return changes;
 }
 std::string memberId(const TorrentHash& hash) {
   const auto source = hash.bytes(); require(source.size() == 20 || source.size() == 32, SavedTagEditError::InvalidMember);
@@ -576,8 +578,21 @@ std::expected<SavedTagEditResult, SavedTagEditError> editSavedDownloadTags(
           require(!manual||ordinarySavedTagGroup(baseline,group),SavedTagEditError::UnsupportedGroupSettings);
           fields.emplace_back("c",dictionary(doc,nullptr,{
               {"gr",nameValue(group,limits)},{"pub",integer(1)},{"vis",integer(1)}},limits));
-        } else if (action.publicTag.has_value()) {
-          fields.emplace_back("c",dictionary(doc,nullptr,{{"pub",integer(*action.publicTag ? 1 : 0)}},limits));
+        } else {
+          std::vector<Change> config;
+          if (action.group) {
+            require(!manual || ordinarySavedTagGroup(baseline, std::optional<std::string_view>{*action.group}),
+                SavedTagEditError::UnsupportedGroupSettings);
+            config.emplace_back("gr", nameValue(*action.group, limits));
+          }
+          if (action.colour) { config.emplace_back("col.rgb", colourValue(*action.colour, limits)); }
+          if (action.publicTag) { config.emplace_back("pub", integer(*action.publicTag ? 1 : 0)); }
+          if (action.constraint) {
+            auto property = constraintEdits(doc, nullptr, action.constraint->expression,
+                action.constraint->options, action.constraint->enabled, limits);
+            config.insert(config.end(), std::make_move_iterator(property.begin()), std::make_move_iterator(property.end()));
+          }
+          if (!config.empty()) { fields.emplace_back("c", dictionary(doc, nullptr, config, limits)); }
         }
         fields.emplace_back("n",name);
         if (action.discovery) {
@@ -619,12 +634,19 @@ std::expected<SavedTagEditResult, SavedTagEditError> editSavedDownloadTags(
             const auto current=readSavedTagColour(*record);require(bool(current),SavedTagEditError::MalformedConfiguration);
             const auto* config=configuration(*record);const auto* old=config?config->find("col.rgb"):nullptr;
             std::optional<std::string> encoded;
-            if(action.colour){std::string text;for(const auto channel:*action.colour){if(!text.empty()){text+=',';}text+=std::to_string(channel);}encoded=nameValue(text,limits);}
+            if(action.colour){encoded=colourValue(*action.colour,limits);}
             const bool same=old?encoded&&raw(doc,*old)==*encoded:!encoded;
             // A null setter can inherit group gc even with no own key. Only
             // an explicit equal encoded value proves a no-event no-op alone.
             if(!same||!action.colour){require(ordinarySavedTagGroup(baseline,*record),SavedTagEditError::UnsupportedGroupSettings);}
             if(!same){changes.emplace_back("c",dictionary(doc,config,{{"col.rgb",std::move(encoded)}},limits));}
+          } else if constexpr (std::is_same_v<T, SavedTagSetPublic>) {
+            const auto* config = configuration(*record);
+            const auto* old = config ? config->find("pub") : nullptr;
+            require(!old || old->type == Node::Type::Integer, SavedTagEditError::MalformedConfiguration);
+            if (!old || (old->integer == 1) != action.publicTag) {
+              changes.emplace_back("c", dictionary(doc, config, {{"pub", integer(action.publicTag ? 1 : 0)}}, limits));
+            }
           } else if constexpr (std::is_same_v<T, SavedTagVisibility>) {
             const auto* config = configuration(*record); const auto* old = config ? config->find("vis") : nullptr;
             require(!old || old->type == Node::Type::Integer, SavedTagEditError::MalformedConfiguration);
@@ -687,7 +709,9 @@ std::expected<SavedTagEditResult, SavedTagEditError> editSavedDownloadTags(
             }
             if(!same){changes.emplace_back("c",dictionary(doc,config,{{"pp.trackers",std::move(encoded)}},limits));}
           } else if constexpr (std::is_same_v<T, SavedTagSetConstraint>) {
-            changes = constraint(doc,*record,action,limits);
+            const auto* config = configuration(*record);
+            const auto property = constraintEdits(doc, config, action.expression, action.options, action.enabled, limits);
+            if (!property.empty()) { changes.emplace_back("c", dictionary(doc, config, property, limits)); }
           }
           if constexpr(std::is_same_v<T,SavedTagSetRateLimit>){
             recordReplacement=changes.empty()?raw(doc,*record):orderedField(doc,record,"c",*changes.front().second,limits);

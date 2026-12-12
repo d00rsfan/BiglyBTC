@@ -39,6 +39,11 @@ struct SavedTagDiscoveryMember {
   TorrentHash hash;
   std::int64_t addedTimeSeconds;
 };
+using SavedTagRgb=std::array<std::int32_t,3>;
+struct SavedTagConstraint {
+  std::string expression, options;
+  bool enabled = true;
+};
 struct SavedTagCreate {
   std::string name;
   // Absent: exact original reload counter=max(0,id+1), then increment.
@@ -47,9 +52,13 @@ struct SavedTagCreate {
   std::optional<std::int32_t> counter;
   std::optional<SavedTagDiscoveryMember> discovery=std::nullopt;
   std::optional<bool> publicTag=std::nullopt;
+  std::optional<std::string> group=std::nullopt;
+  std::optional<SavedTagRgb> colour=std::nullopt;
+  std::optional<SavedTagConstraint> constraint=std::nullopt;
 };
 struct SavedTagRename { std::int32_t id; std::string name; };
 struct SavedTagRemove { std::int32_t id; };
+struct SavedTagSetPublic { std::int32_t id; bool publicTag; };
 // Original setter: null erases c/gr; empty is a distinct saved string.
 // Exact typed property setter: null removes pp.trackers; [] remains explicit.
 // Saves configuration only; actual property event/executor is separate.
@@ -57,7 +66,6 @@ struct SavedTagRemove { std::int32_t id; };
 struct SavedTagSetUntagged {std::int32_t id;std::optional<bool> enabled;};
 struct SavedTagSetTrackerNames {std::int32_t id;std::optional<std::vector<std::string>> names;};
 struct SavedTagSetGroup { std::int32_t id; std::optional<std::string> group; };
-using SavedTagRgb=std::array<std::int32_t,3>;
 // cb8 manual-download type default. Effective inheritance is not inferred here.
 inline constexpr SavedTagRgb ManualTagDefaultRgb{0,140,66};
 // Missing => null/default. Bounded ASCII Java int/split forms are decoded;
@@ -104,7 +112,7 @@ struct SavedTagSetInternalTrackerSelection {
 std::expected<std::optional<std::vector<std::string>>,SavedTagEditError>
 readSavedInternalTrackerSelection(const SavedDownloadTags&,std::int32_t id);
 using SavedTagEdit = std::variant<SavedTagCreate, SavedTagRename, SavedTagRemove,
-    SavedTagVisibility, SavedTagAddMember, SavedTagRemoveMember, SavedTagSetConstraint, SavedTagSetGroup, SavedTagSetColour, SavedTagMemberBatch, SavedTagSetTrackerNames, SavedTagSetUntagged, SavedTagSetAssignmentAction, SavedTagSetRateLimit, SavedTagRetireSubject, SavedTagObserveSwarm, SavedTagSetInternalTrackerSelection, SavedTagSetRssEnabled>;
+    SavedTagVisibility, SavedTagAddMember, SavedTagRemoveMember, SavedTagSetConstraint, SavedTagSetGroup, SavedTagSetColour, SavedTagMemberBatch, SavedTagSetTrackerNames, SavedTagSetUntagged, SavedTagSetAssignmentAction, SavedTagSetRateLimit, SavedTagRetireSubject, SavedTagObserveSwarm, SavedTagSetInternalTrackerSelection, SavedTagSetRssEnabled, SavedTagSetPublic>;
 struct SavedTagEditResult {
   SavedDownloadTags value;
   bool changed = false;

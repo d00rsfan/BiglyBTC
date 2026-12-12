@@ -136,5 +136,6 @@ std::expected<SavedMetasearchMagnetHandle,E> SavedMetasearchService::retainMagne
 }
 bool SavedMetasearchService::active()const noexcept{return impl_&&impl_->running;}
 void SavedMetasearchService::cancel()noexcept{if(impl_&&impl_->worker==std::this_thread::get_id()&&impl_->lifetime){impl_->lifetime->request_stop();}}
+void SavedMetasearchService::discardSearch()noexcept{if(impl_&&impl_->worker==std::this_thread::get_id()){impl_->invalidate();}}
 std::expected<void,E> SavedMetasearchService::close(){if(!impl_||impl_->closed){return {};}if(impl_->worker!=std::this_thread::get_id()){return std::unexpected(E::WrongWorker);}impl_->invalidate();impl_->closed=true;impl_->lease.reset();return {};}
 } // namespace biglybtc::search

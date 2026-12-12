@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "owned_engine_fixture.hpp"
+#ifdef BIGLYBTC_PEX_OBSERVATION_SDK
+#include "pex_reporter_fixture.hpp"
+#endif
 #include "versioned_verified_seeding_fixture.hpp"
 #include "existing_controls_fixture.hpp"
 #include "library_window.hpp"
@@ -14,6 +17,7 @@
 #include "rpc_identity_store.hpp"
 #include "library_commands.hpp"
 #include "session_bridge.hpp"
+#include "lan_tracker_message.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -21,12 +25,16 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QDateTime>
+#include <QDir>
+#include <QElapsedTimer>
 #include <QScopeGuard>
 #include <QTcpServer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkProxy>
+#include <QNetworkDatagram>
 #include <QPointer>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSignalSpy>
 #include <QTcpSocket>
@@ -41,6 +49,14 @@
 
 namespace {
 using namespace biglybtc;
+
+constexpr int HttpSeedTrackerId = 256;
+constexpr int AzureusDhtTrackerId = 257;
+constexpr int MainlineDhtTrackerId = 258;
+constexpr int IncomingTrackerId = 259;
+constexpr int PexTrackerId = 260;
+constexpr int PeerCacheTrackerId = 261;
+constexpr int LanTrackerId = 262;
 
 void saveId(test::OwnedEngineFixture& fixture, std::int64_t id) {
   const auto bytes = test::read(fixture.stateFile).toStdString();
@@ -376,6 +392,18 @@ private slots:
     const auto script = request("GET", "/transmission/web/javascript/common.js?v=owned");
     QVERIFY(script.startsWith("HTTP/1.1 200 ") && script.contains("Content-Type: text/javascript; charset=UTF-8\r\n"));
     QCOMPARE(digest(script), QByteArray("906dac76ae2237da567c80cf244f2c3343eb89216db76c907bfffcad0ffebe1a"));
+    std::array<QTcpSocket, 12> concurrent;
+    for (auto& socket : concurrent) { socket.connectToHost(QHostAddress::LocalHost, port); }
+    QTRY_VERIFY_WITH_TIMEOUT(std::ranges::all_of(concurrent, [](const auto& socket) {
+      return socket.state() == QAbstractSocket::ConnectedState;
+    }), 1500);
+    const auto asset = "GET /transmission/web/javascript/common.js HTTP/1.1\r\nHost: 127.0.0.1:" +
+        QByteArray::number(port) + "\r\n" + basic + "\r\n";
+    for (auto& socket : concurrent) { QCOMPARE(socket.write(asset), asset.size()); }
+    QTRY_VERIFY_WITH_TIMEOUT(std::ranges::all_of(concurrent, [](const auto& socket) {
+      return socket.state() == QAbstractSocket::UnconnectedState;
+    }), 2500);
+    for (auto& socket : concurrent) { QCOMPARE(digest(socket.readAll()), digest(script)); }
     const auto icon = request("GET", "/transmission/web/images/favicon.png");
     QVERIFY(icon.startsWith("HTTP/1.1 200 ") && icon.contains("Content-Type: image/png\r\n"));
     QCOMPARE(digest(icon), QByteArray("ac14c7c8fd539318b9630afbee737fbb5eae109afcd6b13e9756457dd69f2473"));
@@ -912,6 +940,1059 @@ private slots:
     qInfo("PASS actual selected payload progress excludes skipped files from both RPC dialects");
   }
 
+  void incomingTrackerCountsSurvivePeerDisconnect() {
+#ifdef TORRENT_DISABLE_EXTENSIONS
+    QSKIP("The selected SDK does not support the incoming handshake observer");
+#else
+    existing_controls_fixture::Profile fixture(false, false, false);
+    auto metadata=core::Document::parse(test::read(fixture.state).toStdString());
+    QVERIFY(metadata);
+    auto attributes=core::Document::parse(core::encodeValue(*metadata->find("attributes")).value());
+    QVERIFY(attributes&&attributes->replaceValue("Plugin.xmwebui.xmui.dl.id","i37e"));
+    QVERIFY(metadata->replaceValue("attributes",attributes->serialize()));
+    libtorrent::entry resume;
+    resume["data"]["valid"]=1;
+    resume["data"]["blocks"]=libtorrent::entry::dictionary_type{};
+    resume["data"]["resume data"]=std::string(static_cast<std::size_t>(fixture.original.size()/16384),'\1');
+    QVERIFY(metadata->replaceValue("resume",test::encoded(resume)));
+    test::write(fixture.state,QByteArray::fromStdString(metadata->serialize()));
+
+    const auto settingsPath=fixture.path+"/biglybt.config";
+    auto settings=core::Document::parse(test::read(settingsPath).toStdString());
+    QVERIFY(settings&&settings->replaceValue("TCP.Listen.Port.Enable","i1e"));
+    const auto* peerPort=settings->find("TCP.Listen.Port");
+    QVERIFY(peerPort&&peerPort->integer>0);
+    const auto listenerPort=static_cast<quint16>(peerPort->integer);
+    setListenerFields(*settings,reserveRpcPort(),false);
+    test::write(settingsPath,QByteArray::fromStdString(settings->serialize()));
+
+    app::SessionBridge bridge;
+    QSignalSpy snapshots(&bridge,&app::SessionBridge::snapshotReady);
+    QSignalSpy listening(&bridge,&app::SessionBridge::localRpcReady);
+    QSignalSpy closed(&bridge,&app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.openNormal(fixture.path.toStdString()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!snapshots.empty(),10000);
+    QVERIFY(bridge.startSavedLocalRpc("xmwebui"));
+    QTRY_COMPARE_WITH_TIMEOUT(listening.size(),1,10000);
+    const auto port=static_cast<quint16>(listening.first().at(1).toUInt());
+    const auto credentials="Authorization: Basic "+QByteArray("generated-user:generated-token").toBase64()+"\r\n";
+    const auto request=[&](const QByteArray& json,const QByteArray& session){
+      return "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1:"+QByteArray::number(port)+
+          "\r\n"+credentials+session+"Content-Length: "+QByteArray::number(json.size())+"\r\n\r\n"+json;
+    };
+    const auto id=sessionId(exchange(port,request({},{})));
+    QVERIFY(!id.isEmpty());
+    const auto send=[&](const QByteArray& json){
+      const auto reply=exchange(port,request(json,"X-Transmission-Session-Id: "+id+"\r\n"));
+      return QJsonDocument::fromJson(reply.mid(reply.indexOf("\r\n\r\n")+4)).object();
+    };
+    QJsonObject trackerResponse;
+    const auto row=[&]{
+      trackerResponse=send(R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackerStats","status"]}})");
+      const auto entries=trackerResponse.value("arguments").toObject().value("torrents").toArray();
+      return entries.isEmpty()?QJsonObject{}:entries.first().toObject().value("trackerStats").toArray().last().toObject();
+    };
+    const auto connected=[&]{
+      const auto response=send(R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["peersConnected"]}})");
+      const auto entries=response.value("arguments").toObject().value("torrents").toArray();
+      return entries.isEmpty()?-1:entries.first().toObject().value("peersConnected").toInt(-1);
+    };
+    const auto name=[](int total){
+#ifdef BIGLYBTC_BOUNDED_PEER_INFO_SDK
+      return QStringLiteral("Current: TCP=0, UDP=0/0; Total ever=%1").arg(total);
+#else
+      return QStringLiteral("Current: TCP=?, UDP=?/0; Total ever=%1").arg(total);
+#endif
+    };
+    QCOMPARE(row().value("announce"),QJsonValue(""));
+    // Peer accounting needs a running seed even when the ordinary seeding queue is idle.
+    QCOMPARE(send(R"({"method":"torrent-start-now","arguments":{"ids":[37]}})").value("result"),QJsonValue("success"));
+    QVERIFY2(QTest::qWaitFor([&]{return row().value("announce").toString()==name(0);},10000),
+        QJsonDocument(trackerResponse).toJson(QJsonDocument::Compact).constData());
+
+    QTcpSocket peer;
+    peer.setProxy(QNetworkProxy::NoProxy);
+    const auto hash=fixture.hash.bytes();
+    QByteArray handshake("\x13" "BitTorrent protocol",20);
+    handshake+=QByteArray(8,'\0');
+    handshake.append(reinterpret_cast<const char*>(hash.data()),static_cast<qsizetype>(hash.size()));
+    handshake+="-TC0001-IncomingTest";
+    QCOMPARE(handshake.size(),68);
+    auto unknownTorrent=handshake;
+    unknownTorrent.replace(28,20,QByteArray(20,'x'));
+    peer.connectToHost(QHostAddress::LocalHost,listenerPort);
+    QTRY_COMPARE_WITH_TIMEOUT(peer.state(),QAbstractSocket::ConnectedState,4000);
+    QCOMPARE(peer.write(unknownTorrent),qint64{68});
+    QTRY_COMPARE_WITH_TIMEOUT(peer.state(),QAbstractSocket::UnconnectedState,5000);
+    QCOMPARE(row().value("announce").toString(),name(0));
+    for (int total=1;total<=2;++total) {
+      peer.connectToHost(QHostAddress::LocalHost,listenerPort);
+      QTRY_COMPARE_WITH_TIMEOUT(peer.state(),QAbstractSocket::ConnectedState,4000);
+      QCOMPARE(peer.write(handshake),qint64{68});
+      QTRY_COMPARE_WITH_TIMEOUT(connected(),1,5000);
+      QTRY_COMPARE_WITH_TIMEOUT(row().value("announce").toString(),name(total),5000);
+      peer.abort();
+      QTRY_COMPARE_WITH_TIMEOUT(connected(),0,4000);
+      QCOMPARE(row().value("announce").toString(),name(total));
+    }
+    const auto reply=send(R"({"jsonrpc":"2.0","id":71,"method":"torrent_get","params":{"ids":[37],"fields":["trackers","tracker_stats"]}})");
+    const auto entries=reply.value("result").toObject().value("torrents").toArray();
+    QCOMPARE(entries.size(),1);
+    const auto result=entries.first().toObject();
+    const auto stats=result.value("tracker_stats").toArray().last().toObject();
+    const auto tracker=result.value("trackers").toArray().last().toObject();
+    QCOMPARE(stats.value("host"),QJsonValue("Incoming"));
+    QCOMPARE(stats.value("id"),tracker.value("id"));
+    QCOMPARE(stats.value("announce"),QJsonValue(name(2)));
+    QCOMPARE(stats.value("announce"),tracker.value("announce"));
+    QCOMPARE(stats.value("announce_state"),QJsonValue(1));
+#ifdef BIGLYBTC_BOUNDED_PEER_INFO_SDK
+    QCOMPARE(stats.value("last_announce_peer_count"),QJsonValue(0)); // Loopback is LAN.
+#endif
+    QCOMPARE(send(R"({"method":"torrent-stop","arguments":{"ids":[37]}})").value("result"),QJsonValue("success"));
+    QTRY_COMPARE_WITH_TIMEOUT(row().value("announceState"),QJsonValue(0),5000);
+    QCOMPARE(row().value("announce"),QJsonValue(""));
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,10000);
+#endif
+  }
+
+  void pexTrackerReportsLivePendingCountsInBothFormats() {
+#ifndef BIGLYBTC_PEX_OBSERVATION_SDK
+    QSKIP("The selected SDK does not expose PEX observations");
+#else
+    existing_controls_fixture::Profile fixture(false, false, false);
+    auto metadata = core::Document::parse(test::read(fixture.state).toStdString());
+    QVERIFY(metadata);
+    auto attributes = core::Document::parse(core::encodeValue(*metadata->find("attributes")).value());
+    QVERIFY(attributes && attributes->replaceValue("Plugin.xmwebui.xmui.dl.id", "i37e"));
+    QVERIFY(metadata->replaceValue("attributes", attributes->serialize()));
+    libtorrent::entry resume;
+    resume["data"]["valid"] = 1;
+    resume["data"]["blocks"] = libtorrent::entry::dictionary_type{};
+    resume["data"]["resume data"] = std::string(static_cast<std::size_t>(fixture.original.size() / 16384), '\1');
+    QVERIFY(metadata->replaceValue("resume", test::encoded(resume)));
+    test::write(fixture.state, QByteArray::fromStdString(metadata->serialize()));
+
+    const auto settingsPath = fixture.path + "/biglybt.config";
+    auto settings = core::Document::parse(test::read(settingsPath).toStdString());
+    QVERIFY(settings && settings->replaceValue("TCP.Listen.Port.Enable", "i1e") &&
+        settings->replaceValue("Peer Source Selection Default.PeerExchange", "i1e"));
+    const auto listenerPort = static_cast<quint16>(settings->find("TCP.Listen.Port")->integer);
+    setListenerFields(*settings, reserveRpcPort(), false);
+    test::write(settingsPath, QByteArray::fromStdString(settings->serialize()));
+
+    app::SessionBridge bridge;
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy listening(&bridge, &app::SessionBridge::localRpcReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.openNormal(fixture.path.toStdString()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !snapshots.empty(), 10000);
+    QVERIFY(bridge.startSavedLocalRpc("xmwebui"));
+    QTRY_COMPARE_WITH_TIMEOUT(listening.size(), 1, 10000);
+    const auto port = static_cast<quint16>(listening.first().at(1).toUInt());
+    const auto credentials = "Authorization: Basic " + QByteArray("generated-user:generated-token").toBase64() + "\r\n";
+    const auto request = [&](const QByteArray& body, const QByteArray& session = {}) {
+      return exchange(port, "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) +
+          "\r\n" + credentials + session + "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+    };
+    const auto token = sessionId(request({}));
+    QVERIFY(!token.isEmpty());
+    const auto call = [&](const QByteArray& body) {
+      const auto wire = request(body, "X-Transmission-Session-Id: " + token + "\r\n");
+      return QJsonDocument::fromJson(wire.mid(wire.indexOf("\r\n\r\n") + 4)).object();
+    };
+    const auto fields = [&](bool rpc2) {
+      const auto reply = call(rpc2
+          ? R"({"jsonrpc":"2.0","id":71,"method":"torrent_get","params":{"ids":[37],"fields":["trackers","tracker_stats"]}})"
+          : R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackers","trackerStats"]}})");
+      const auto torrents = reply.value(rpc2 ? "result" : "arguments").toObject().value("torrents").toArray();
+      return torrents.isEmpty() ? QJsonObject{} : torrents.first().toObject();
+    };
+    const auto pexRow = [](const QJsonArray& rows) {
+      for (const auto& value : rows) {
+        const auto row = value.toObject();
+        if (row.value("id") == QJsonValue(PexTrackerId)) { return row; }
+      }
+      return QJsonObject{};
+    };
+    const auto check = [&](const QString& name, int state, int selected) {
+      for (const bool rpc2 : {false, true}) {
+        const auto torrent = fields(rpc2);
+        const auto pex = pexRow(torrent.value(rpc2 ? "tracker_stats" : "trackerStats").toArray());
+        const auto tracker = pexRow(torrent.value("trackers").toArray());
+        QCOMPARE(pex.size(), 26);
+        QCOMPARE(pex.value("host"), QJsonValue("PEX"));
+        QCOMPARE(pex.value("announce"), QJsonValue(name));
+        QCOMPARE(pex.value("scrape"), QJsonValue(name));
+        QCOMPARE(tracker.value("announce"), pex.value("announce"));
+        QCOMPARE(tracker.value("scrape"), pex.value("scrape"));
+        QCOMPARE(pex.value(rpc2 ? "announce_state" : "announceState"), QJsonValue(state));
+        QCOMPARE(pex.value(rpc2 ? "last_announce_peer_count" : "lastAnnouncePeerCount"), QJsonValue(selected));
+        QCOMPARE(pex.value(rpc2 ? "last_announce_succeeded" : "lastAnnounceSucceeded"), QJsonValue(selected >= 0));
+      }
+    };
+    const auto legacyPex = [&] { return pexRow(fields(false).value("trackerStats").toArray()); };
+    check({}, 0, -1);
+    QCOMPARE(call(R"({"method":"torrent-start-now","arguments":{"ids":[37]}})").value("result"), QJsonValue("success"));
+    const auto empty = QStringLiteral("Connected to 0 peers (pending: pex=0, other=0)");
+    QTRY_COMPARE_WITH_TIMEOUT(legacyPex().value("announce").toString(), empty, 10000);
+
+    using namespace test::pex_fixture;
+    QTcpSocket reporter;
+    const auto hash = fixture.hash.bytes();
+    const QByteArray wireHash(reinterpret_cast<const char*>(hash.data()), static_cast<qsizetype>(hash.size()));
+    int pexId = 0;
+    try {
+      pexId = openReporter(reporter, listenerPort, wireHash, "-TC0001-PexReadProbe");
+    } catch (const std::runtime_error& error) {
+      QFAIL(error.what());
+    }
+    QTcpServer candidate;
+    QVERIFY(candidate.listen(QHostAddress(QStringLiteral("127.0.0.2")), 0));
+    const auto endpoint = [](const QHostAddress& ip, quint16 peerPort) {
+      QByteArray address(6, '\0');
+      qToBigEndian(ip.toIPv4Address(), address.data());
+      qToBigEndian(peerPort, address.data() + 4);
+      return address.toStdString();
+    };
+    // Reporting an existing connection contributes to the advertised count with no new attempt.
+    const auto existing = endpoint(reporter.localAddress(), reporter.localPort());
+    libtorrent::entry add;
+    add["added"] = existing;
+    add["added.f"] = std::string(1, '\0');
+    const auto advertise = extended(pexId, add);
+    QCOMPARE(reporter.write(advertise), advertise.size());
+    const auto pending = QStringLiteral("Connected to 1 peers (pending: pex=1, other=0)");
+    QVERIFY(QTest::qWaitFor([&] { return legacyPex().value("announce").toString() == pending; }, 13000));
+    check(pending, 1, 0);
+    QVERIFY(!candidate.hasPendingConnections());
+
+    add["dropped"] = existing;
+    add["added"] = endpoint(candidate.serverAddress(), candidate.serverPort());
+    const auto replace = extended(pexId, add);
+    QCOMPARE(reporter.write(replace), replace.size());
+    QTRY_VERIFY_WITH_TIMEOUT(candidate.hasPendingConnections(), 9000);
+    const auto consumed = QStringLiteral("Connected to 1 peers (pending: pex=0, other=0)");
+    QVERIFY(QTest::qWaitFor([&] { return legacyPex().value("announce").toString() == consumed; }, 4000));
+    check(consumed, 1, 1);
+
+    QCOMPARE(call(R"({"method":"torrent-stop","arguments":{"ids":[37]}})").value("result"), QJsonValue("success"));
+    QTRY_COMPARE_WITH_TIMEOUT(legacyPex().value("announce"), QJsonValue(""), 5000);
+    check({}, 0, -1);
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 10000);
+#endif
+  }
+
+  void trackerSourceIdsSurviveProviderChanges() {
+    test::OwnedEngineFixture fixture(false);
+    saveId(fixture, 37);
+    saveListener(fixture, false);
+    auto lease = storage::ProfileLease::acquire(fixture.native());
+    QVERIFY(lease && fixture.hash);
+    auto presentation = std::make_shared<ui::LibraryPresentation>();
+    presentation->revision = 1;
+    auto& torrent = presentation->items.emplace_back();
+    torrent.hash = QString::fromStdString(fixture.hash->hex());
+    engine::TorrentDetails details;
+    details.storedTrackers.emplace().announce = "http://127.0.0.1:1/announce";
+    details.trackerTerminals.emplace();
+    app::LocalRpcService rpc(*lease, "xmwebui", [&] { return presentation; }, {}, {}, {},
+        [&](const core::TorrentHash& hash, engine::CurrentTorrentFileQuery query)
+            -> std::optional<engine::CurrentTorrentDetails> {
+          if (hash != *fixture.hash || !query.storedTrackers) { return {}; }
+          return engine::CurrentTorrentDetails{details, torrent.providerAdmission};
+        }, {}, {}, {}, {}, {}, {}, {}, {});
+    auto credentials = plugins::rpc::HttpCredentials::fromBasic("generated-user", "generated-token");
+    QVERIFY(credentials && rpc.start(0, std::move(*credentials)));
+    const auto port = rpc.port();
+    const auto basic = "Authorization: Basic " + QByteArray("generated-user:generated-token").toBase64() + "\r\n";
+    const auto request = [&](const QByteArray& body, const QByteArray& session = {}) {
+      return exchange(port, "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) +
+          "\r\n" + basic + session + "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+    };
+    const auto token = sessionId(request({}));
+    QVERIFY(!token.isEmpty());
+    const auto session = "X-Transmission-Session-Id: " + token + "\r\n";
+
+    enum class IncomingState { Inactive, AwaitingActivation, Running };
+    enum class PexState { Stopped, Active, Disabled, Private, Unavailable };
+    struct Providers { bool webSeeds, azureus, mainline; IncomingState incoming; PexState pex; };
+    for (const auto [webSeeds, azureus, mainline, incoming, pex] : {
+        Providers{true, false, false, IncomingState::Inactive, PexState::Stopped},
+        Providers{true, true, true, IncomingState::Running, PexState::Active},
+        Providers{false, false, true, IncomingState::AwaitingActivation, PexState::Disabled},
+        Providers{false, true, false, IncomingState::Running, PexState::Private},
+        Providers{false, true, false, IncomingState::Inactive, PexState::Stopped},
+        Providers{true, false, false, IncomingState::Inactive, PexState::Unavailable}}) {
+      details.rpcWebSeeds.reset();
+      details.rpcAzureusDht.reset();
+      details.rpcMainlineScrape.reset();
+      const bool running = incoming == IncomingState::Running;
+      torrent.providerAdmission = running ? 41 : 0;
+      details.rpcIncoming = {.enabled = true, .running = running,
+          .awaitingActivation = incoming == IncomingState::AwaitingActivation,
+          .total = running ? std::optional<std::int64_t>{5} : std::nullopt,
+          .tcp = running ? std::optional{1} : std::nullopt, .utp = running ? std::optional{2} : std::nullopt};
+      const bool pexRunning = pex != PexState::Stopped;
+      const bool pexEnabled = pex == PexState::Active || pex == PexState::Unavailable;
+      details.privateTorrent = pex == PexState::Private;
+      details.rpcPex = {.running = pexRunning, .enabled = pexEnabled};
+      if (pexRunning && pex != PexState::Unavailable) {
+        details.rpcPex.counts = engine::RpcPexCounts{2, 4, 3, 11};
+      }
+      details.rpcTrackerPeerCache.reset();
+      QString cacheName = QStringLiteral("Peer cache");
+      if (pex == PexState::Active || pex == PexState::Disabled) {
+        details.rpcTrackerPeerCache = engine::RpcTrackerPeerCache{5, 3, pex == PexState::Active};
+        cacheName = QStringLiteral("Peer cache: used=5");
+      }
+      QJsonObject expected{{"127.0.0.1", 1}, {cacheName, PeerCacheTrackerId},
+          {"Incoming", IncomingTrackerId}, {"PEX", PexTrackerId}};
+      if (webSeeds) {
+        details.rpcWebSeeds = engine::RpcWebSeeds{{"http://127.0.0.1:1/seed"}, true};
+        expected.insert("HTTP Seeds", HttpSeedTrackerId);
+      }
+      if (azureus) {
+        details.rpcAzureusDht = engine::RpcAzureusDht{2, 3, running?5:-1, running?1700000000:0, 0};
+        expected.insert("DHT", AzureusDhtTrackerId);
+      }
+      if (mainline) {
+        details.rpcMainlineScrape = engine::RpcMainlineScrape{7, 11, 1700000001, running,
+            running ? 3 : -1, running ? 1700000900 : 0};
+        expected.insert("Plugin", MainlineDhtTrackerId);
+      }
+      for (const bool jsonrpc2 : {false, true}) {
+        const QByteArray body = jsonrpc2
+            ? R"({"jsonrpc":"2.0","id":88,"method":"torrent_get","params":{"ids":[37],"fields":["trackers","tracker_stats"]}})"
+            : R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackers","trackerStats"]}})";
+        const auto wire = request(body, session);
+        const auto response = QJsonDocument::fromJson(wire.mid(wire.indexOf("\r\n\r\n") + 4)).object();
+        const auto torrents = response.value(jsonrpc2 ? "result" : "arguments").toObject().value("torrents").toArray();
+        QVERIFY2(torrents.size() == 1, QJsonDocument(response).toJson(QJsonDocument::Compact).constData());
+        const auto torrentFields = torrents.first().toObject();
+        const auto stats = torrentFields.value(jsonrpc2 ? "tracker_stats" : "trackerStats").toArray();
+        const auto trackers = torrentFields.value("trackers").toArray();
+        QCOMPARE(stats.size(), expected.size());
+        QCOMPARE(trackers.size(), stats.size());
+        const auto incomingStats = stats.last().toObject();
+        QCOMPARE(incomingStats.value("host"), QJsonValue("Incoming"));
+        QCOMPARE(incomingStats.value(jsonrpc2 ? "announce_state" : "announceState"),
+            QJsonValue(incoming == IncomingState::Inactive ? 0 : 1));
+        QCOMPARE(incomingStats.value(jsonrpc2 ? "last_announce_peer_count" : "lastAnnouncePeerCount"),
+            QJsonValue(running ? 1 : -1));
+        const QJsonValue incomingName(running ? "Current: TCP=1, UDP=2/0; Total ever=5" : "");
+        QCOMPARE(incomingStats.value("announce"), incomingName);
+        QCOMPARE(trackers.last().toObject().value("announce"), incomingName);
+        const auto cacheStats = stats.at(1).toObject();
+        QCOMPARE(cacheStats.value("announce"), QJsonValue(cacheName));
+        QCOMPARE(cacheStats.value("scrape"), QJsonValue(cacheName));
+        QCOMPARE(cacheStats.value(jsonrpc2 ? "announce_state" : "announceState"),
+            QJsonValue(pex == PexState::Active ? 1 : 0));
+        QCOMPARE(cacheStats.value(jsonrpc2 ? "last_announce_peer_count" : "lastAnnouncePeerCount"),
+            QJsonValue(pex == PexState::Active ? 3 : -1));
+        const auto pexStats = stats.at(stats.size() - 2).toObject();
+        QCOMPARE(pexStats.value("host"), QJsonValue("PEX"));
+        QCOMPARE(pexStats.value(jsonrpc2 ? "announce_state" : "announceState"), QJsonValue(pexEnabled ? 1 : 0));
+        QCOMPARE(pexStats.value(jsonrpc2 ? "last_announce_peer_count" : "lastAnnouncePeerCount"),
+            QJsonValue(pex == PexState::Active ? 11 : -1));
+        QCOMPARE(pexStats.value(jsonrpc2 ? "last_announce_result" : "lastAnnounceResult"),
+            QJsonValue(pex == PexState::Private ? "Private" : ""));
+        const auto expectedPexName = !pexRunning ? "" : pex == PexState::Unavailable
+            ? "Connected to ? peers (pending: pex=?, other=?)" : "Connected to 2 peers (pending: pex=4, other=3)";
+        QCOMPARE(pexStats.value("announce"), QJsonValue(expectedPexName));
+        QJsonObject ids;
+        for (qsizetype i = 0; i < stats.size(); ++i) {
+          const auto row = stats.at(i).toObject();
+          QCOMPARE(row.value("id"), trackers.at(i).toObject().value("id"));
+          if (row.value("id") == QJsonValue(AzureusDhtTrackerId)) {
+            QCOMPARE(row.value("host"), QJsonValue("DHT"));
+            QCOMPARE(row.value(jsonrpc2 ? "announce_state" : "announceState"), QJsonValue(running ? 1 : 0));
+            QCOMPARE(row.value(jsonrpc2 ? "last_announce_peer_count" : "lastAnnouncePeerCount"),
+                QJsonValue(running ? 5 : -1));
+          }
+          if (row.value("id") == QJsonValue(MainlineDhtTrackerId)) {
+            QCOMPARE(row.value("announce"), QJsonValue(running ? "mlDHT 7/11/3" : "mlDHT 7/11"));
+            QCOMPARE(trackers.at(i).toObject().value("announce"), row.value("announce"));
+            QCOMPARE(row.value(jsonrpc2 ? "seeder_count" : "seederCount"), QJsonValue(7));
+            QCOMPARE(row.value(jsonrpc2 ? "leecher_count" : "leecherCount"), QJsonValue(11));
+            QCOMPARE(row.value(jsonrpc2 ? "announce_state" : "announceState"), QJsonValue(running ? 1 : 0));
+            QCOMPARE(row.value(jsonrpc2 ? "last_announce_peer_count" : "lastAnnouncePeerCount"),
+                QJsonValue(running ? 3 : -1));
+            QCOMPARE(row.value(jsonrpc2 ? "next_announce_time" : "nextAnnounceTime"), QJsonValue(running ? 1700000900 : 0));
+          }
+          ids.insert(row.value("host").toString(), row.value("id"));
+        }
+        QCOMPARE(ids, expected);
+      }
+    }
+  }
+
+  void pairingUsesFullModeAndOriginalCredentials() {
+    test::OwnedEngineFixture fixture(false);
+    saveListener(fixture, false);
+    const auto path = fixture.profile + "/biglybt.config";
+    auto settings = core::Document::parse(test::read(path).toStdString());
+    QVERIFY(settings && settings->replaceValue("pairing.accesscode", "5:OWNED"));
+    test::write(path, QByteArray::fromStdString(settings->serialize()));
+    const auto lease = storage::ProfileLease::acquire(fixture.native());
+    QVERIFY(lease);
+    bool full = true;
+    auto presentation = std::make_shared<ui::LibraryPresentation>();
+    presentation->revision = 1;
+    app::LocalRpcService rpc(*lease, "xmwebui", [&] { return presentation; }, {}, {},
+        [&](const storage::ConfigFile&) { return full; }, {}, {}, {}, {}, {}, {}, {}, {}, {});
+    auto credentials = plugins::rpc::HttpCredentials::fromBasic("generated-user", "generated-token");
+    QVERIFY(credentials && rpc.start(0, std::move(*credentials)));
+    const auto port = rpc.port();
+    const auto basic = "Authorization: Basic " + QByteArray("generated-user:generated-token").toBase64() + "\r\n";
+    const auto request = [&](const QByteArray& method, const QByteArray& target, const QByteArray& body,
+                             const QByteArray& session = {}, bool authorize = true) {
+      return exchange(port, method + ' ' + target + " HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) +
+          "\r\n" + (authorize ? basic : QByteArray{}) + session + "Content-Length: " +
+          QByteArray::number(body.size()) + "\r\n\r\n" + body);
+    };
+    const auto token = sessionId(request("POST", "/transmission/rpc", {}));
+    QVERIFY(!token.isEmpty());
+    const auto session = "X-Transmission-Session-Id: " + token + "\r\n";
+    const auto payload = [](const QByteArray& wire) { return wire.mid(wire.indexOf("\r\n\r\n") + 4); };
+    const auto call = [&](const QByteArray& body) { return request("POST", "/transmission/rpc", body, session); };
+    const auto result = [&](const QByteArray& wire, const char* key) {
+      return QJsonDocument::fromJson(payload(wire)).object().value(key);
+    };
+    const auto legacyStatus = R"({"method":"vuze-pairing","arguments":{"cmd":"status"}})";
+    const auto modernStatus = R"({"jsonrpc":"2.0","id":7,"method":"vuze_pairing","params":{"cmd":"status"}})";
+    QCOMPARE(result(call(legacyStatus), "arguments"),
+        QJsonValue(QJsonObject{{"enabled", false}, {"srp_enabled", false}, {"status", "Disabled"}}));
+    full = false;
+    QVERIFY(call(modernStatus).startsWith("HTTP/1.1 403"));
+    QVERIFY(call(R"({"method":"vuze-pairing","arguments":{"cmd":"set-enabled","enabled":true}})").startsWith("HTTP/1.1 403"));
+    full = true;
+    const QByteArray create = "/pairing/tunnel/create?ac=OWNED&sid=xmwebui";
+    QVERIFY(request("GET", create, {}, session, false).startsWith("HTTP/1.1 401"));
+    QVERIFY(request("GET", create, {}).startsWith("HTTP/1.1 409"));
+    QVERIFY(request("GET", create, {}, session).startsWith("HTTP/1.1 503"));
+    QCOMPARE(result(call(R"({"method":"vuze-pairing","arguments":{"cmd":"set-enabled","enabled":true}})"), "result"),
+        QJsonValue("success"));
+    QCOMPARE(result(call(R"({"method":"vuze-pairing","arguments":{"cmd":"set-srp-enabled","enabled":true}})"), "result"),
+        QJsonValue("Password required when enabling SRP"));
+    const QByteArray password = "generated pairing secret";
+    QCOMPARE(result(call(R"({"method":"vuze-pairing","arguments":{"cmd":"set-srp-enabled","enabled":true,"password":"generated pairing secret"}})"),
+        "result"), QJsonValue("success"));
+    const auto status = result(call(modernStatus), "result").toObject();
+    QCOMPARE(status.value("access_code"), QJsonValue("OWNED"));
+    QCOMPARE(status.value("srp_status"), QJsonValue("Local tunnel ready"));
+    const auto raw = test::read(path);
+    const auto after = core::Document::parse(raw.toStdString());
+    QVERIFY(after && after->find("Plugin.default.pairing.enable") && after->find("Plugin.default.pairing.enable")->integer == 1);
+    QVERIFY(after->find("Plugin.default.pairing.srp.enable") && after->find("Plugin.default.pairing.srp.enable")->integer == 1);
+    QVERIFY(after->find("core.crypto.srp.def.salt") && after->find("core.crypto.srp.def.salt")->bytes.size() == 16);
+    QVERIFY(after->find("core.crypto.srp.def.verifier") &&
+        !after->find("core.crypto.srp.def.verifier")->bytes.empty() &&
+        after->find("core.crypto.srp.def.verifier")->bytes.size() <= 385);
+    QVERIFY(!raw.contains(password));
+
+    QVERIFY(request("GET", "/pairing/tunnel/create?ac=WRONG&sid=xmwebui", {}, session).startsWith("HTTP/1.1 403"));
+    auto challenge = result(request("GET", create, {}, session), "result").toObject();
+    QVERIFY(challenge.contains("srp_salt") && challenge.contains("srp_b"));
+    const auto url = QUrl(challenge.value("url").toString());
+    QCOMPARE(url.host(), QStringLiteral("127.0.0.1"));
+    QCOMPARE(url.port(), int(port));
+    QVERIFY(url.path().startsWith(u"/pairing/tunnel/id/"));
+    const auto target = url.path().toLatin1();
+    QVERIFY(request("POST", target, QByteArray(32, '\x17'), session).startsWith("HTTP/1.1 403"));
+
+    const auto java = qEnvironmentVariable("BIGLYBTC_PAIRING_ORIGINAL_JAVA");
+    const auto classpath = qEnvironmentVariable("BIGLYBTC_PAIRING_ORIGINAL_CLASSPATH");
+    const auto modulus = qEnvironmentVariable("BIGLYBTC_PAIRING_ORIGINAL_MODULUS");
+    if (!java.isEmpty() && !classpath.isEmpty() && !modulus.isEmpty()) {
+      QProcess client;
+      client.start(java, {"-cp", classpath, "PairingTunnelClient", modulus, challenge.value("srp_salt").toString(),
+          challenge.value("srp_b").toString(), url.toString(), QString::fromLatin1(password)});
+      QVERIFY(client.waitForStarted(4000));
+      QByteArray messages;
+      QVERIFY(QTest::qWaitFor([&] { messages += client.readAllStandardOutput(); return messages.count('\n') >= 5; }, 6000));
+      const auto fields = messages.split('\n');
+      const auto activate = target + "?srp_a=" + fields[0].trimmed() + "&enc_iv=" + fields[1].trimmed() +
+          "&enc_data=" + fields[2].trimmed();
+      QCOMPARE(result(request("GET", activate, {}, session), "result").toObject().value("state"), QJsonValue("activated"));
+      QVERIFY(request("GET", activate, {}, session).startsWith("HTTP/1.1 403"));
+      for (const auto& encoded : {fields[3], fields[4]}) {
+        const auto reply = request("POST", target, QByteArray::fromHex(encoded.trimmed()), session);
+        QVERIFY(reply.startsWith("HTTP/1.1 200"));
+        QVERIFY(reply.toLower().contains("content-type: application/octet-stream"));
+        QVERIFY(client.write(payload(reply).toHex() + '\n') > 0);
+      }
+      QVERIFY(client.waitForFinished(6000) && client.exitCode() == 0);
+      const auto responses = client.readAllStandardOutput().split('\n');
+      QVERIFY(responses.size() >= 2);
+      QCOMPARE(QJsonDocument::fromJson(responses[0]).object().value("arguments").toObject().value("access_code"),
+          QJsonValue("OWNED"));
+      const auto modern = QJsonDocument::fromJson(responses[1]).object();
+      QCOMPARE(modern.value("id"), QJsonValue(24));
+      QCOMPARE(modern.value("result").toObject().value("srp_status"), QJsonValue("Local tunnel ready"));
+    }
+    QCOMPARE(result(call(R"({"jsonrpc":"2.0","id":9,"method":"vuze_pairing","params":{"cmd":"set-srp-enabled","enabled":false}})"),
+        "result"), QJsonValue(QJsonObject{}));
+    QVERIFY(request("POST", target, QByteArray(32, '\x17'), session).startsWith("HTTP/1.1 503"));
+  }
+
+  void diskSpaceAndGlobalTransferCommandsUseTheLocalHost() {
+    test::OwnedEngineFixture fixture(false);
+    saveListener(fixture, false);
+    auto lease = storage::ProfileLease::acquire(fixture.native());
+    QVERIFY(lease && fixture.hash);
+    auto presentation = std::make_shared<ui::LibraryPresentation>();
+    presentation->revision = 7;
+    auto& stopped = presentation->items.emplace_back();
+    stopped.hash = QString::fromStdString(fixture.hash->hex());
+    stopped.actionMask = ui::downloadActionBit(core::DownloadAction::Start);
+    auto& running = presentation->items.emplace_back();
+    running.hash = QString(40, u'A');
+    running.actionMask = ui::downloadActionBit(core::DownloadAction::Stop);
+    presentation->items.emplace_back().hash = QString(40, u'B');
+    bool full = true;
+    std::vector<core::DownloadAction> effects;
+    app::LocalRpcService rpc(*lease, "xmwebui", [&] { return presentation; }, {}, {},
+        [&](const storage::ConfigFile&) { return full; }, {}, {}, {},
+        [&](ui::DownloadTargets targets, core::DownloadAction action, bool all) -> std::expected<void, storage::Error> {
+          const auto& expected = presentation->items[action == core::DownloadAction::Start ? 0 : 1];
+          if (!all || targets.size() != 1 || targets.front() != ui::Target{expected.hash, 7}) {
+            return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Unexpected transfer targets"});
+          }
+          effects.push_back(action);
+          return {};
+        }, {}, {}, {}, {}, {});
+    auto credentials = plugins::rpc::HttpCredentials::fromBasic("generated-user", "generated-token");
+    QVERIFY(credentials && rpc.start(0, std::move(*credentials)));
+    const auto port = rpc.port();
+    const auto basic = "Authorization: Basic " + QByteArray("generated-user:generated-token").toBase64() + "\r\n";
+    const auto request = [&](const QByteArray& body, const QByteArray& session = {}) {
+      return exchange(port, "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) +
+          "\r\n" + basic + session + "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+    };
+    const auto token = sessionId(request({}));
+    QVERIFY(!token.isEmpty());
+    const auto session = "X-Transmission-Session-Id: " + token + "\r\n";
+    const auto submit = [&](const QJsonObject& object) {
+      return request(QJsonDocument(object).toJson(QJsonDocument::Compact), session);
+    };
+    const auto read = [](const QByteArray& wire) {
+      return QJsonDocument::fromJson(wire.mid(wire.indexOf("\r\n\r\n") + 4)).object();
+    };
+    const auto path = fixture.profile + "/not-created/another-directory";
+    full = false;
+    for (const bool rpc2 : {false, true}) {
+      const auto arguments = QJsonObject{{"path", path}};
+      const auto query = rpc2 ? QJsonObject{{"jsonrpc", "2.0"}, {"id", 3}, {"method", "free_space"}, {"params", arguments}}
+          : QJsonObject{{"method", "free-space"}, {"arguments", arguments}};
+      const auto fields = read(submit(query)).value(rpc2 ? "result" : "arguments").toObject();
+      QCOMPARE(fields.value("path"), QJsonValue(path));
+      QVERIFY(fields.value(rpc2 ? "size_bytes" : "size-bytes").toInteger(-1) >= 0);
+      if (rpc2) { QCOMPARE(fields.value("size_bytes"), fields.value("size-bytes")); }
+    }
+    QVERIFY(request(R"({"method":"torrent-start-all"})", session).startsWith("HTTP/1.1 403"));
+    QVERIFY(effects.empty());
+    full = true;
+    QCOMPARE(read(request(R"({"method":"torrent-start-all"})", session)).value("result"), QJsonValue("success"));
+    QCOMPARE(read(request(R"({"jsonrpc":"2.0","id":4,"method":"torrent_stop_all"})", session)).value("result"),
+        QJsonValue(QJsonObject{}));
+    QCOMPARE(effects, (std::vector{core::DownloadAction::Start, core::DownloadAction::Stop}));
+    QVERIFY(!QFileInfo::exists(path));
+  }
+
+  void subscriptionReadStatusUsesTheOwnedHistory_data() {
+    QTest::addColumn<bool>("viewOnly");
+    QTest::newRow("full") << false;
+    QTest::newRow("view") << true;
+  }
+
+  void subscriptionReadStatusUsesTheOwnedHistory() {
+    QFETCH(bool, viewOnly);
+    existing_controls_fixture::Profile fixture(false, false, false);
+    const auto signedFixture = test::read(QFINDTESTDATA("fixtures/subscription-rpc-edit.hex")).split('\n');
+    QVERIFY(signedFixture.size() >= 4 && signedFixture[0].size() == 16 && signedFixture[1].size() == 20);
+    const auto id = QString::fromLatin1(signedFixture[0]);
+    const auto stem = fixture.path + "/subs/" + QString::fromLatin1(signedFixture[1]);
+    QVERIFY(QDir().mkpath(fixture.path + "/subs"));
+    test::write(stem + ".biglybt", QByteArray::fromHex(signedFixture[3]));
+    test::write(fixture.path + "/subscriptions.config", QByteArray::fromHex(signedFixture[2]));
+    const auto settingsPath = fixture.path + "/biglybt.config";
+    auto settings = core::Document::parse(test::read(settingsPath).toStdString());
+    QVERIFY(settings && settings->replaceValue("TCP.Listen.Port.Enable", "i1e"));
+    setListenerFields(*settings, reserveRpcPort(), viewOnly);
+    test::write(settingsPath, QByteArray::fromStdString(settings->serialize()));
+
+    libtorrent::entry first, second, history;
+    first["key"] = "owned-res1";
+    first["read"] = 0;
+    first["result_json"] = R"({"n":"First result","opaque":"preserved"})";
+    second["key"] = "owned-res2";
+    second["read"] = 1;
+    second["result_json"] = R"({"n":"Second result"})";
+    history["results"] = libtorrent::entry::list_type{first, second};
+    const auto resultsPath = stem + ".results";
+    const auto before = QByteArray::fromStdString(test::encoded(history));
+    test::write(resultsPath, before);
+
+    app::SessionBridge bridge;
+    QSignalSpy ready(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy endpoints(&bridge, &app::SessionBridge::localRpcReady);
+    QSignalSpy messages(&bridge, &app::SessionBridge::messageReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.openNormal(fixture.path.toStdString()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !ready.isEmpty(), 10000);
+    QVERIFY(bridge.startSavedLocalRpc(viewOnly ? "generated-xmwebui" : "xmwebui"));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(), 10000);
+    QVERIFY2(endpoints.size() == 1, messages.isEmpty() ? "" : qPrintable(messages.last().first().toString()));
+    const auto port = static_cast<quint16>(endpoints.last().at(1).toUInt());
+    QVERIFY(port);
+    const auto basic = "Authorization: Basic " + QByteArray("generated-user:generated-token").toBase64() + "\r\n";
+    const auto request = [&](const QByteArray& json, const QByteArray& session = {}) {
+      return exchange(port, "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) + "\r\n" +
+          basic + session + "Content-Length: " + QByteArray::number(json.size()) + "\r\n\r\n" + json);
+    };
+    const auto token = sessionId(request({}));
+    QVERIFY(!token.isEmpty());
+    const auto session = "X-Transmission-Session-Id: " + token + "\r\n";
+    const auto send = [&](const QJsonObject& call) { return request(QJsonDocument(call).toJson(QJsonDocument::Compact), session); };
+    const auto response = [](const QByteArray& wire) {
+      return QJsonDocument::fromJson(wire.mid(wire.indexOf("\r\n\r\n") + 4)).object();
+    };
+    constexpr auto firstId = "N53W4ZLEFVZGK4ZR";
+    constexpr auto secondId = "N53W4ZLEFVZGK4ZS";
+    const auto changes = [&](bool firstRead) {
+      const QJsonObject edits{{firstId, QJsonObject{{"subs_is_read", firstRead}}},
+          {secondId, QJsonObject{{"subs_is_read", !firstRead}}}, {"missing-result", QJsonObject{{"subs_is_read", true}}}};
+      const QJsonObject resultChanges{{"results", edits}};
+      return QJsonObject{{"ids", QJsonObject{{id, resultChanges}, {"missing-subscription", resultChanges}}}};
+    };
+    if (!viewOnly) {
+      const QJsonObject invalid{{firstId, QJsonObject{{"subs_is_read", true}}},
+          {secondId, QJsonObject{{"subs_is_read", "false"}}}};
+      const QJsonObject arguments{{"ids", QJsonObject{{id, QJsonObject{{"results", invalid}}}}}};
+      const auto rejected = response(send(QJsonObject{{"method", "subscription-set"}, {"arguments", arguments}}));
+      QVERIFY(rejected.value("result").toString().contains("boolean read status"));
+      QCOMPARE(test::read(resultsPath), before);
+    }
+    const auto writeRequest = QJsonObject{{"jsonrpc", "2.0"}, {"id", 12}, {"method", "subscription_set"}, {"params", changes(true)}};
+    const auto wire = send(writeRequest);
+    if (viewOnly) {
+      QVERIFY(wire.startsWith("HTTP/1.1 403 "));
+      QCOMPARE(test::read(resultsPath), before);
+    } else {
+      const auto reply = response(wire);
+      QCOMPARE(reply.value("id"), QJsonValue(12));
+      const auto receipts = reply.value("result").toObject();
+      QCOMPARE(receipts.value("missing-subscription"), QJsonValue("Error: Not Found"));
+      const auto edited = receipts.value(id).toObject();
+      QVERIFY2(!edited.isEmpty(), QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
+      QCOMPARE(edited.value("resultsCount"), QJsonValue(2));
+      const auto query = QJsonObject{{"ids", id}, {"fields", QJsonArray{"results"}},
+          {"results-fields", QJsonArray{"subs_id", "subs_is_read", "opaque"}}};
+      const auto read = response(send(QJsonObject{{"method", "subscription-get"}, {"arguments", query}}));
+      const QJsonArray expected{QJsonObject{{"subs_id", firstId}, {"subs_is_read", true}, {"opaque", "preserved"}},
+          QJsonObject{{"subs_id", secondId}, {"subs_is_read", false}}};
+      QCOMPARE(read.value("arguments").toObject().value("subscriptions").toObject().value(id).toObject().value("results"),
+          QJsonValue(expected));
+      const auto restored = response(send(QJsonObject{{"method", "subscription-set"}, {"arguments", changes(false)}}));
+      QCOMPARE(restored.value("result"), QJsonValue("success"));
+      QCOMPARE(restored.value("arguments").toObject().value(id).toObject().value("resultsCount"), QJsonValue(2));
+      QCOMPARE(test::read(resultsPath), before);
+    }
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 20000);
+  }
+
+  void editManualTagsThroughTheOwnedSource_data() {
+    QTest::addColumn<bool>("viewOnly");
+    QTest::newRow("full") << false;
+    QTest::newRow("view") << true;
+  }
+
+  void editManualTagsThroughTheOwnedSource() {
+    QFETCH(bool, viewOnly);
+    existing_controls_fixture::Profile fixture(false, false, false);
+    const auto settingsPath = fixture.path + "/biglybt.config";
+    auto settings = core::Document::parse(test::read(settingsPath).toStdString());
+    QVERIFY(settings && settings->replaceValue("TCP.Listen.Port.Enable", "i1e") &&
+        settings->replaceValue("tag.manager.pub.default", "i0e"));
+    setListenerFields(*settings, reserveRpcPort(), viewOnly);
+    test::write(settingsPath, QByteArray::fromStdString(settings->serialize()));
+    libtorrent::entry original;
+    original["3"]["41"]["n"] = "Original";
+    original["3"]["41"]["c"]["future"] = "opaque";
+    QCOMPARE(fixture.hash.hex(), std::string("BEB71B77C480BDBE2BC6D05AFD4C30D3D4971898"));
+    original["3"]["41"]["o"] = libtorrent::entry::list_type{libtorrent::entry("X23RW56EQC634K6G2BNP2TBQ2PKJOGEY")};
+    original["3"]["c"]["I4"]["x"] = 1; // Original exclusive group named G.
+    const auto tagsPath = fixture.path + "/tag.config";
+    const auto before = QByteArray::fromStdString(test::encoded(original));
+    test::write(tagsPath, before);
+
+    app::SessionBridge bridge;
+    QSignalSpy ready(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy endpoints(&bridge, &app::SessionBridge::localRpcReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.openNormal(fixture.path.toStdString()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !ready.isEmpty(), 10000);
+    QVERIFY(bridge.startSavedLocalRpc(viewOnly ? "generated-xmwebui" : "xmwebui"));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && endpoints.size() == 1, 10000);
+    const auto port = static_cast<quint16>(endpoints.last().at(1).toUInt());
+    QVERIFY(port);
+    const auto basic = "Authorization: Basic " + QByteArray("generated-user:generated-token").toBase64() + "\r\n";
+    const auto request = [&](const QByteArray& json, const QByteArray& session = {}) {
+      return exchange(port, "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) + "\r\n" +
+          basic + session + "Content-Length: " + QByteArray::number(json.size()) + "\r\n\r\n" + json);
+    };
+    const auto token = sessionId(request({}));
+    QVERIFY(!token.isEmpty());
+    const auto session = "X-Transmission-Session-Id: " + token + "\r\n";
+    const auto rpc = [&](const QByteArray& json) {
+      const auto wire = request(json, session);
+      return QJsonDocument::fromJson(wire.mid(wire.indexOf("\r\n\r\n") + 4)).object();
+    };
+    const QByteArray policyFields = QByteArrayLiteral(
+        R"({"jsonrpc":"2.0","id":6,"method":"tags_get_list","params":)"
+        R"({"fields":["name","canBePublic","public","auto_add","auto_remove"]}})");
+    const auto initialPolicy = rpc(policyFields).value("result").toObject().value("tags").toArray();
+    const QJsonObject initialTag{{"name", "Original"}, {"canBePublic", true}, {"public", false},
+        {"auto_add", false}, {"auto_remove", false}};
+    QCOMPARE(initialPolicy, QJsonArray{initialTag});
+    const QByteArray create = QByteArrayLiteral(
+        R"({"method":"tags-add","arguments":{"name":"New β","group":"Work","color":"#aB3","public":true,)"
+        R"json("constraint":{"text":"isPrivate()","enabled":false}}})json");
+    const QByteArray update = R"({"jsonrpc":"2.0","id":2,"method":"tags_set","params":{"uid":12884901929,"name":"Updated","color":"#112233bb"}})";
+    const QByteArray enableConstraint = QByteArrayLiteral(
+        R"({"jsonrpc":"2.0","id":4,"method":"tags_set","params":{"uid":12884901931,"public":true,)"
+        R"json("constraint":{"text":"isPrivate()","mode":"am=1;","enabled":true}}})json");
+    if (viewOnly) {
+      QVERIFY(request(create, session).startsWith("HTTP/1.1 403 "));
+      QVERIFY(request(update, session).startsWith("HTTP/1.1 403 "));
+      QVERIFY(request(enableConstraint, session).startsWith("HTTP/1.1 403 "));
+      QCOMPARE(test::read(tagsPath), before);
+    } else {
+      const auto denied = rpc(R"({"method":"tags-set","arguments":{"uid":12884901929,"name":"Do not save","group":"G"}})");
+      QVERIFY(denied.value("result").toString() != QStringLiteral("success"));
+      QCOMPARE(test::read(tagsPath), before);
+      const auto needsConfirmation = rpc(
+          R"json({"method":"tags-set","arguments":{"uid":12884901929,"name":"Do not save","constraint":{"text":"isPrivate()"}}})json");
+      QVERIFY(needsConfirmation.value("result").toString().contains(QStringLiteral("requires confirmation")));
+      QCOMPARE(test::read(tagsPath), before);
+      const auto created = rpc(create);
+      QCOMPARE(created.value("result"), QJsonValue("success"));
+      const auto tag = created.value("arguments").toObject();
+      QCOMPARE(tag.value("id"), QJsonValue(43));
+      QCOMPARE(tag.value("name"), QJsonValue(QStringLiteral("New β")));
+      QCOMPARE(tag.value("group"), QJsonValue("Work"));
+      QCOMPARE(tag.value("color"), QJsonValue("#a00030"));
+      QCOMPARE(tag.value("public"), QJsonValue(true));
+      QCOMPARE(tag.value("count"), QJsonValue(0));
+      const QJsonObject inactive{{"text", "isPrivate()"}, {"mode", "am=0;"}, {"enabled", false}};
+      QCOMPARE(tag.value("constraint"), QJsonValue(inactive));
+      const auto repeated = rpc(create).value("arguments").toObject();
+      QCOMPARE(repeated.value("uid"), tag.value("uid"));
+      const auto updated = rpc(update);
+      QCOMPARE(updated.value("id"), QJsonValue(2));
+      const auto changed = updated.value("result").toObject();
+      QCOMPARE(changed.value("uid"), QJsonValue(qint64{12884901929}));
+      QCOMPARE(changed.value("name"), QJsonValue("Updated"));
+      QCOMPARE(changed.value("color"), QJsonValue("#112233"));
+      QCOMPARE(changed.value("public"), QJsonValue(false));
+      const QByteArray clear = R"({"jsonrpc":"2.0","id":3,"method":"tags_set","params":{"uid":12884901931}})";
+      const auto cleared = rpc(clear).value("result").toObject();
+      QCOMPARE(cleared.value("group"), QJsonValue(QJsonValue::Null));
+      QCOMPARE(cleared.value("color"), tag.value("color"));
+      const auto saved = core::Document::parse(test::read(tagsPath).toStdString());
+      QVERIFY(saved && saved->find("3") && saved->find("3")->find("41") && saved->find("3")->find("43"));
+      const auto* config = saved->find("3")->find("41")->find("c");
+      QVERIFY(config && config->find("future") && config->find("future")->bytes == "opaque");
+      const auto listed = rpc(R"({"method":"tags-get-list","arguments":{"fields":["name"]}})");
+      const QJsonArray rows{QJsonObject{{"name", "Updated"}}, QJsonObject{{"name", QStringLiteral("New β")}}};
+      QCOMPARE(listed.value("arguments").toObject().value("tags"), QJsonValue(rows));
+      const auto enabled = rpc(enableConstraint).value("result").toObject();
+      const QJsonObject active{{"text", "isPrivate()"}, {"mode", "am=1;"}, {"enabled", true}};
+      QCOMPARE(enabled.value("constraint"), QJsonValue(active));
+      QCOMPARE(enabled.value("auto_add"), QJsonValue(true));
+      QCOMPARE(enabled.value("auto_remove"), QJsonValue(false));
+      QCOMPARE(enabled.value("public"), QJsonValue(false));
+      const auto policy = rpc(policyFields).value("result").toObject().value("tags").toArray();
+      const QJsonObject automatedTag{{"name", QStringLiteral("New β")}, {"canBePublic", false}, {"public", false},
+          {"auto_add", true}, {"auto_remove", false}};
+      QVERIFY(policy.contains(automatedTag));
+      const auto constraints = rpc(R"({"method":"tags-get-list","arguments":{"fields":["constraint"]}})").value("arguments").toObject();
+      QCOMPARE(constraints.value("tags"), QJsonValue(QJsonArray{QJsonObject{}, QJsonObject{{"constraint", active}}}));
+      QCOMPARE(constraints.value("tags-hc"), QJsonValue("fffffffff4a715dd"));
+      const auto unchanged = rpc(
+          R"({"jsonrpc":"2.0","id":5,"method":"tags_get_list","params":{"fields":["constraint"],"tags-hc":"fffffffff4a715dd"}})");
+      QCOMPARE(unchanged.value("result"), QJsonValue(QJsonObject{{"tags-hc", "fffffffff4a715dd"}}));
+    }
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 20000);
+  }
+
+  void addMetainfoThroughTheOwnedProfile_data() {
+    QTest::addColumn<bool>("viewOnly");
+    QTest::newRow("full") << false;
+    QTest::newRow("view") << true;
+  }
+
+  void addMetainfoThroughTheOwnedProfile() {
+    QFETCH(bool, viewOnly);
+    existing_controls_fixture::Profile profile(false, false, false);
+    test::OwnedEngineFixture multi(true), single(false);
+    const auto meta = [](const auto& fixture) {
+      const auto source = core::Document::parse(test::read(fixture.stateFile).toStdString());
+      test::require(source && source->find("info"), "Find the generated original info dictionary");
+      const auto info = core::encodeValue(*source->find("info"));
+      test::require(info.has_value(), "Read the generated original info dictionary");
+      return QString::fromLatin1(QByteArray::fromStdString("d4:info" + *info + "e").toBase64());
+    };
+    const auto destination = profile.root.filePath(QStringLiteral("rpc-downloads"));
+    QVERIFY(QDir().mkpath(destination));
+    const auto settingsPath = profile.path + "/biglybt.config";
+    auto settings = core::Document::parse(test::read(settingsPath).toStdString());
+    QVERIFY(settings && settings->replaceValue("TCP.Listen.Port.Enable", "i1e") &&
+        settings->replaceValue("Default Start Torrents Stopped Auto Pause", "i1e") &&
+        settings->replaceValue("Default save path", existing_controls_fixture::b(destination.toUtf8().toStdString())));
+    setListenerFields(*settings, reserveRpcPort(), viewOnly);
+    test::write(settingsPath, QByteArray::fromStdString(settings->serialize()));
+    const auto inventoryPath = profile.path + QStringLiteral("/downloads.config");
+    const auto before = test::read(inventoryPath);
+
+    app::SessionBridge bridge;
+    QSignalSpy ready(&bridge, &app::SessionBridge::snapshotReady), endpoints(&bridge, &app::SessionBridge::localRpcReady),
+        closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.openNormal(profile.path.toStdString()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !ready.isEmpty(), 10000);
+    QVERIFY(bridge.startSavedLocalRpc(viewOnly ? "generated-xmwebui" : "xmwebui"));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && endpoints.size() == 1, 10000);
+    const auto port = static_cast<quint16>(endpoints.last().at(1).toUInt());
+    QVERIFY(port);
+    const auto basic = "Authorization: Basic " + QByteArray("generated-user:generated-token").toBase64() + "\r\n";
+    const auto request = [&](const QByteArray& json, const QByteArray& session = {}) {
+      return exchange(port, "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) + "\r\n" +
+          basic + session + "Content-Length: " + QByteArray::number(json.size()) + "\r\n\r\n" + json);
+    };
+    const auto token = sessionId(request({}));
+    QVERIFY(!token.isEmpty());
+    const auto session = "X-Transmission-Session-Id: " + token + "\r\n";
+    const auto rpc = [&](const QJsonObject& call) {
+      const auto wire = request(QJsonDocument(call).toJson(QJsonDocument::Compact), session);
+      return QJsonDocument::fromJson(wire.mid(wire.indexOf("\r\n\r\n") + 4)).object();
+    };
+    const QJsonObject arguments{{"metainfo", meta(multi)}, {"paused", true}, {"download-dir", destination},
+        {"files-unwanted", QJsonArray{1}}, {"priority-high", QJsonArray{0}}, {"sequential", true}};
+    const QJsonObject legacy{{"method", "torrent-add"}, {"arguments", arguments}};
+    const QJsonObject modern{{"jsonrpc", "2.0"}, {"id", 17}, {"method", "torrent_add"}, {"params", arguments}};
+    const auto features = rpc(QJsonObject{{"method", "session-get"}, {"arguments", QJsonObject{{"fields", QJsonArray{"rpc-supports"}}}}})
+        .value("arguments").toObject().value("rpc-supports").toArray();
+    const auto modernFeatures = rpc(QJsonObject{{"jsonrpc", "2.0"}, {"id", 16}, {"method", "session_get"},
+        {"params", QJsonObject{{"fields", QJsonArray{"rpc_supports"}}}}}).value("result").toObject().value("rpc_supports").toArray();
+    QCOMPARE(modernFeatures, features);
+    QVERIFY(features.contains(QJsonValue("method:vuze-search-start")) && features.contains(QJsonValue("method:subscription-get")));
+    QCOMPARE(features.contains(QJsonValue("method:tags-set")), !viewOnly);
+    QCOMPARE(features.contains(QJsonValue("torrent-add:torrent-duplicate")), !viewOnly);
+    const QString startPreference = QStringLiteral("Default Start Torrents Stopped");
+    const QString pausePreference = QStringLiteral("Default Start Torrents Stopped Auto Pause");
+    const QJsonObject requestedPreferences{{"parameters", QJsonArray{startPreference, pausePreference, "Plugin.xmwebui.Password"}},
+        {"sections", QJsonArray{"files", "torrents"}}};
+    const auto typed = rpc(QJsonObject{{"method", "config-get"}, {"arguments", requestedPreferences}}).value("arguments").toObject();
+    QCOMPARE(rpc(QJsonObject{{"jsonrpc", "2.0"}, {"id", 20}, {"method", "config_get"}, {"params", requestedPreferences}}).value("result"), QJsonValue(typed));
+    const auto parameters = typed.value("parameters").toObject();
+    QCOMPARE(parameters.size(), 2);
+    QCOMPARE(parameters.value(startPreference).toObject().value("type"), QJsonValue("Boolean"));
+    QCOMPARE(parameters.value(startPreference).toObject().value("val"), QJsonValue(false));
+    QCOMPARE(parameters.value(pausePreference).toObject().value("val"), QJsonValue(true));
+    QCOMPARE(typed.value("sections").toObject().value("torrents").toObject().value("parameters").toArray().size(), 2);
+    const QJsonObject resetPreferences{{"parameters", QJsonObject{{startPreference, QJsonValue(QJsonValue::Null)},
+        {pausePreference, "invalid"}, {"Plugin.xmwebui.Password", "disabled"}}}, {"section_id", "torrents"}};
+    const QJsonObject reset{{"jsonrpc", "2.0"}, {"id", 21}, {"method", "config_set"}, {"params", resetPreferences}};
+    const auto legacyDestination = destination + "/legacy-default";
+    const QJsonObject legacyDirectory{{"method", "session-set"}, {"arguments", QJsonObject{{"download-dir", legacyDestination}}}};
+    if (viewOnly) {
+      for (const auto& call : {legacy, modern, reset, legacyDirectory}) {
+        QVERIFY(request(QJsonDocument(call).toJson(QJsonDocument::Compact), session).startsWith("HTTP/1.1 403 "));
+      }
+      QCOMPARE(test::read(inventoryPath), before);
+    } else {
+      const auto invalid = rpc(QJsonObject{{"method", "torrent-add"}, {"arguments", QJsonObject{{"metainfo", "invalid ?"}}}});
+      QVERIFY(invalid.value("result").toString().contains("base64"));
+      QCOMPARE(test::read(inventoryPath), before);
+      const auto first = rpc(legacy);
+      QVERIFY2(first.value("result") == QJsonValue("success"), QJsonDocument(first).toJson(QJsonDocument::Compact).constData());
+      const auto added = first.value("arguments").toObject().value("torrent-added").toObject();
+      const auto id = added.value("id").toInteger(-1);
+      QVERIFY(id > 0);
+      QCOMPARE(added.value("name"), QJsonValue("bundle"));
+      QVERIFY(multi.hash);
+      const auto hash = QString::fromStdString(multi.hash->hex());
+      QCOMPARE(added.value("hashString"), QJsonValue(hash));
+      const auto after = test::read(inventoryPath);
+      const auto requestAgain = rpc(modern);
+      const auto receipt = requestAgain.value("result").toObject().value("torrent_duplicate").toObject();
+      QCOMPARE(receipt.value("id"), QJsonValue(id));
+      QCOMPARE(receipt.value("hash_string"), QJsonValue(hash));
+      QCOMPARE(test::read(inventoryPath), after);
+      const auto document = core::Document::parse(after.toStdString());
+      QVERIFY(document && document->find("downloads"));
+      const auto savedLibrary = core::readLibrary(*document);
+      QVERIFY(savedLibrary && std::ranges::any_of(savedLibrary->paused,
+          [&](const auto& pause) { return pause.hash == *multi.hash && !pause.forceStart; }));
+      const auto& downloads = document->find("downloads")->children;
+      QCOMPARE(downloads.size(), 2u);
+      const auto stored = std::ranges::find_if(downloads, [](const auto& row) {
+        const auto* name = row.find("save_file");
+        return name && name->bytes.ends_with("bundle");
+      });
+      QVERIFY(stored != downloads.end() && stored->find("state") && stored->find("state")->integer == 70);
+      const auto policies = compat::originalFilePolicy(*stored, 2);
+      QVERIFY(policies && policies->size() == 2);
+      QVERIFY(!policies->front().skipped && policies->front().priority == 1 && policies->back().skipped);
+      const auto state = core::Document::parse(test::read(profile.path + "/active/" + hash + ".dat").toStdString());
+      QVERIFY(state && state->find("attributes"));
+      const auto* flags = state->find("attributes")->find("flags");
+      QVERIFY(flags && (flags->integer & 0x2000) != 0);
+      QVERIFY(!QFileInfo::exists(destination + "/bundle"));
+
+      const QJsonObject secondCall{{"jsonrpc", "2.0"}, {"id", 18}, {"method", "torrent_add"}, {"params", QJsonObject{{"metainfo", meta(single)}}}};
+      const auto secondReply = rpc(secondCall);
+      const auto second = secondReply.value("result").toObject().value("torrent_added").toObject();
+      QVERIFY2(second.value("id").toInteger(-1) > id, QJsonDocument(secondReply).toJson(QJsonDocument::Compact).constData());
+      QVERIFY(single.hash);
+      const auto startedHash = QString::fromStdString(single.hash->hex());
+      const auto admitted = [&] {
+        const auto current = qvariant_cast<ui::Presentation>(ready.last().front());
+        if (!current) { return false; }
+        const auto item = std::ranges::find(current->items, startedHash, &ui::LibraryItem::hash);
+        return item != current->items.end() && item->providerAdmission != 0;
+      };
+      QTRY_VERIFY_WITH_TIMEOUT(admitted(), 10000);
+
+      const auto settingsBefore = test::read(settingsPath);
+      const QJsonObject relativePreferences{{"download-dir", "relative"}, {"start-added-torrents", false}};
+      const auto invalidPath = rpc(QJsonObject{{"method", "session-set"}, {"arguments", relativePreferences}});
+      QVERIFY(invalidPath.value("result").toString().contains("absolute path"));
+      QCOMPARE(test::read(settingsPath), settingsBefore);
+      QCOMPARE(rpc(legacyDirectory).value("result"), QJsonValue("success"));
+      const QJsonObject legacyQuery{{"fields", QJsonArray{"download-dir"}}};
+      QCOMPARE(rpc(QJsonObject{{"method", "session-get"}, {"arguments", legacyQuery}}).value("arguments").toObject().value("download-dir"),
+          QJsonValue(legacyDestination));
+      const auto nextDestination = destination + "/next-default";
+      QVERIFY(QDir().mkpath(nextDestination));
+      const QJsonObject modernPreferences{{"download_dir", nextDestination}, {"start_added_torrents", false}};
+      const auto prefs = rpc(QJsonObject{{"jsonrpc", "2.0"}, {"id", 31}, {"method", "session_set"}, {"params", modernPreferences}});
+      QCOMPARE(prefs.value("result"), QJsonValue(QJsonObject{}));
+      test::OwnedEngineFixture third(false, false, QByteArray(16384, 'f'), 0, false, {}, {}, QStringLiteral("default-stopped.bin"));
+      const QJsonObject thirdCall{{"method", "torrent-add"}, {"arguments", QJsonObject{{"metainfo", meta(third)}}}};
+      const auto thirdReply = rpc(thirdCall);
+      const auto stoppedId = thirdReply.value("arguments").toObject().value("torrent-added").toObject().value("id").toInteger(-1);
+      QVERIFY2(stoppedId > second.value("id").toInteger(), QJsonDocument(thirdReply).toJson(QJsonDocument::Compact).constData());
+      const QJsonObject selected{{"ids", QJsonArray{stoppedId}}, {"fields", QJsonArray{"status", "downloadDir"}}};
+      const auto stopped = rpc(QJsonObject{{"method", "torrent-get"}, {"arguments", selected}})
+          .value("arguments").toObject().value("torrents").toArray();
+      const QJsonArray stoppedRow{QJsonObject{{"status", 0}, {"status.biglybt", 70}, {"downloadDir", nextDestination}}};
+      QCOMPARE(stopped, stoppedRow);
+      const auto changes = rpc(reset).value("result").toObject();
+      QCOMPARE(changes.value("error").toObject().size(), 2);
+      const auto start = changes.value("success").toObject().value(startPreference).toObject();
+      QCOMPARE(start.value("set"), QJsonValue(false));
+      QCOMPARE(start.value("val"), QJsonValue(false));
+      const auto restored = core::Document::parse(test::read(settingsPath).toStdString());
+      QVERIFY(restored && !restored->find(startPreference.toStdString()) && restored->find(pausePreference.toStdString()));
+      const auto* password = restored->find("Plugin.xmwebui.Password");
+      QVERIFY(password && password->type == core::Node::Type::Bytes && password->bytes.size() == 20);
+    }
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 20000);
+  }
+
+  void rpcLifecycleUsesTheDesktopCloseHandshake_data() {
+    QTest::addColumn<bool>("viewOnly");
+    QTest::addColumn<bool>("restart");
+    QTest::newRow("legacy-close") << false << false;
+    QTest::newRow("modern-restart") << false << true;
+    QTest::newRow("view") << true << false;
+  }
+
+  void rpcLifecycleUsesTheDesktopCloseHandshake() {
+    QFETCH(bool, viewOnly);
+    QFETCH(bool, restart);
+    existing_controls_fixture::Profile profile(false, false, false);
+    const auto settingsPath = profile.path + "/biglybt.config";
+    auto settings = core::Document::parse(test::read(settingsPath).toStdString());
+    QVERIFY(settings && settings->replaceValue("TCP.Listen.Port.Enable", "i1e"));
+    setListenerFields(*settings, reserveRpcPort(), viewOnly);
+    test::write(settingsPath, QByteArray::fromStdString(settings->serialize()));
+
+    app::SessionBridge bridge;
+    ui::LibraryWindow window;
+    window.enableSessionCloseHandshake();
+    connect(&bridge, &app::SessionBridge::columnLayoutSessionReady, &window, &ui::LibraryWindow::beginColumnLayoutSession);
+    connect(&bridge, &app::SessionBridge::snapshotReady, &window, &ui::LibraryWindow::setPresentation);
+    connect(&bridge, &app::SessionBridge::busyChanged, &window, &ui::LibraryWindow::setBusy);
+    connect(&window, &ui::LibraryWindow::sessionCloseRequested, &bridge, [&] {
+      if (!bridge.closeSession()) { window.retrySessionClose(); }
+    });
+    connect(&bridge, &app::SessionBridge::sessionClosed, &window, &ui::LibraryWindow::completeSessionClose);
+    QSignalSpy ready(&bridge, &app::SessionBridge::snapshotReady), endpoints(&bridge, &app::SessionBridge::localRpcReady),
+        asked(&bridge, &app::SessionBridge::localRpcLifecycleRequested), closed(&bridge, &app::SessionBridge::sessionClosed);
+    bool allowClose = false, accepted = false;
+    connect(&bridge, &app::SessionBridge::localRpcLifecycleRequested, &window, [&](quint64 session, bool) {
+      accepted = allowClose && window.requestLocalRpcClose(session);
+      if (!accepted) { bridge.rejectLocalRpcLifecycle(session); }
+    });
+
+    QVERIFY(bridge.openNormal(profile.path.toStdString()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !ready.isEmpty(), 10000);
+    window.show();
+    QVERIFY(bridge.startSavedLocalRpc(viewOnly ? "generated-xmwebui" : "xmwebui"));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && endpoints.size() == 1, 10000);
+    const auto port = static_cast<quint16>(endpoints.last().at(1).toUInt());
+    QVERIFY(port);
+    const auto basic = "Authorization: Basic " + QByteArray("generated-user:generated-token").toBase64() + "\r\n";
+    const auto request = [&](const QByteArray& json, const QByteArray& session = {}) {
+      return exchange(port, "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) + "\r\n" +
+          basic + session + "Content-Length: " + QByteArray::number(json.size()) + "\r\n\r\n" + json);
+    };
+    const auto token = sessionId(request({}));
+    QVERIFY(!token.isEmpty());
+    const auto session = "X-Transmission-Session-Id: " + token + "\r\n";
+    const auto decoded = [](const QByteArray& wire) {
+      return QJsonDocument::fromJson(wire.mid(wire.indexOf("\r\n\r\n") + 4)).object();
+    };
+    const QByteArray status = R"({"method":"vuze-lifecycle","arguments":{"cmd":"status"}})";
+    const QByteArray close = R"({"method":"vuze-lifecycle","tag":7,"arguments":{"cmd":"close"}})";
+    const QByteArray restartCall = R"({"jsonrpc":"2.0","id":8,"method":"vuze_lifecycle","params":{"cmd":"restart"}})";
+    if (viewOnly) {
+      for (const auto& call : {status, close, restartCall}) { QVERIFY(request(call, session).startsWith("HTTP/1.1 403 ")); }
+      QVERIFY(asked.isEmpty() && closed.isEmpty());
+      QVERIFY(bridge.closeSession());
+    } else {
+      const auto state = [&] { return decoded(request(status, session)).value("arguments").toObject().value("state").toInt(); };
+      QCOMPARE(state(), 1);
+      QCOMPARE(decoded(request(close, session)).value("result"), QJsonValue("success"));
+      QTRY_COMPARE_WITH_TIMEOUT(asked.size(), 1, 5000);
+      QTRY_COMPARE_WITH_TIMEOUT(state(), 1, 5000);
+      QVERIFY(!accepted && closed.isEmpty());
+      allowClose = true;
+      const auto reply = decoded(request(restart ? restartCall : close, session));
+      if (restart) {
+        QCOMPARE(reply.value("id"), QJsonValue(8));
+        QCOMPARE(reply.value("result"), QJsonValue(QJsonObject{}));
+      } else {
+        QCOMPARE(reply.value("tag"), QJsonValue(7));
+        QCOMPARE(reply.value("result"), QJsonValue("success"));
+      }
+      QTRY_COMPARE_WITH_TIMEOUT(asked.size(), 2, 5000);
+      QCOMPARE(asked.last().at(1).toBool(), restart);
+      QVERIFY(accepted);
+    }
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 20000);
+    QVERIFY(closed.last().at(1).toBool() && closed.last().at(2).toBool());
+    QVERIFY(storage::ProfileLease::acquire(profile.path.toStdString()));
+  }
+
   void reportEffectiveChokeAfterAllowedFast_data() {
     QTest::addColumn<int>("completed");
     QTest::addColumn<bool>("offerCompleted");
@@ -1121,27 +2202,192 @@ private slots:
         !cached->identities.front().lowNoise && cached->primaryStateLoads == 0);
   }
 
+  void lanTrackerReportsMatchedPeersInBothFormats_data() {
+    QTest::addColumn<bool>("pluginAllowed");
+    QTest::newRow("public") << true;
+    QTest::newRow("plugin-source-disabled") << false;
+  }
+
+  void lanTrackerReportsMatchedPeersInBothFormats() {
+    QFETCH(bool, pluginAllowed);
+    using namespace biglybtc::lan;
+    const QHostAddress local(QStringLiteral("127.0.0.1"));
+    const QHostAddress remote(QStringLiteral("127.0.0.2"));
+    QUdpSocket lan;
+    lan.setProxy(QNetworkProxy::NoProxy);
+    QVERIFY(lan.bind(remote, 16680, QAbstractSocket::DontShareAddress));
+    QTcpServer peer;
+    peer.setProxy(QNetworkProxy::NoProxy);
+    QVERIFY(peer.listen(remote, 0));
+    const Instance discovered{"original-lan-peer", "BiglyBT", remote, remote, peer.serverPort(), 0, 0};
+
+    existing_controls_fixture::Profile fixture(true, false, false);
+    auto metadata = core::Document::parse(test::read(fixture.state).toStdString());
+    QVERIFY(metadata);
+    auto attributes = core::Document::parse(core::encodeValue(*metadata->find("attributes")).value());
+    QVERIFY(attributes && attributes->replaceValue("Plugin.xmwebui.xmui.dl.id", "i37e"));
+    QVERIFY(metadata->replaceValue("attributes", attributes->serialize()));
+    libtorrent::entry resume;
+    resume["data"]["valid"] = 1;
+    resume["data"]["blocks"] = libtorrent::entry::dictionary_type{};
+    std::string present(fixture.original.size() / 16384, '\1');
+    present.front() = '\0';
+    resume["data"]["resume data"] = present;
+    QVERIFY(metadata->replaceValue("resume", test::encoded(resume)));
+    test::write(fixture.state, QByteArray::fromStdString(metadata->serialize()));
+
+    const auto settingsPath = fixture.path + "/biglybt.config";
+    auto settings = core::Document::parse(test::read(settingsPath).toStdString());
+    QVERIFY(settings && settings->replaceValue("TCP.Listen.Port.Enable", "i1e") &&
+        settings->replaceValue("Plugin.azlocaltracker.Plugin.localtracker.autoadd", "9:127.0.0.2") &&
+        settings->replaceValue("Peer Source Selection Default.Plugin", pluginAllowed ? "i1e" : "i0e"));
+    setListenerFields(*settings, reserveRpcPort(), false);
+    test::write(settingsPath, QByteArray::fromStdString(settings->serialize()));
+
+    const auto originalHash = fixture.hash.bytes();
+    const auto lookup = QCryptographicHash::hash(
+        QByteArrayView(reinterpret_cast<const char*>(originalHash.data()), originalHash.size()),
+        QCryptographicHash::Sha1).toStdString();
+    int requests = 0;
+    connect(&lan, &QUdpSocket::readyRead, &lan, [&] {
+      while (lan.hasPendingDatagrams()) {
+        const auto packet = lan.receiveDatagram();
+        const auto payload = packet.data();
+        const auto message = decodeMessage(std::string_view(payload.constData(), payload.size()));
+        if (!message || packet.senderAddress() != local) { continue; }
+        std::optional<std::string> reply;
+        if (message->kind == MessageKind::Search) {
+          reply = encodeMessage({MessageKind::SearchReply, discovered, true,
+              message->request, message->origin.id});
+        } else if (message->kind == MessageKind::Track) {
+          ++requests;
+          if (message->subject != lookup || message->seed) { continue; }
+          reply = encodeMessage({MessageKind::TrackReply, discovered, true,
+              message->request, message->origin.id, true});
+        }
+        if (reply) {
+          const auto size = static_cast<qint64>(reply->size());
+          QCOMPARE(lan.writeDatagram(reply->data(), size, packet.senderAddress(), packet.senderPort()), size);
+          if (message->kind == MessageKind::Track) {
+            QCOMPARE(lan.writeDatagram(reply->data(), size, packet.senderAddress(), packet.senderPort()), size);
+          }
+        }
+      }
+    });
+
+    app::SessionBridge bridge;
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy listening(&bridge, &app::SessionBridge::localRpcReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.openNormal(fixture.path.toStdString()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !snapshots.empty(), 10000);
+    QVERIFY(bridge.startSavedLocalRpc("xmwebui"));
+    QTRY_COMPARE_WITH_TIMEOUT(listening.size(), 1, 10000);
+    const auto port = static_cast<quint16>(listening.first().at(1).toUInt());
+    const auto credentials = "Authorization: Basic " + QByteArray("generated-user:generated-token").toBase64() + "\r\n";
+    const auto request = [&](const QByteArray& body, const QByteArray& session = {}) {
+      return exchange(port, "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) +
+          "\r\n" + credentials + session + "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+    };
+    const auto token = sessionId(request({}));
+    QVERIFY(!token.isEmpty());
+    const auto call = [&](const QByteArray& body) {
+      const auto wire = request(body, "X-Transmission-Session-Id: " + token + "\r\n");
+      return QJsonDocument::fromJson(wire.mid(wire.indexOf("\r\n\r\n") + 4)).object();
+    };
+    const auto read = [&](bool rpc2) {
+      const auto reply = call(rpc2
+          ? R"({"jsonrpc":"2.0","id":72,"method":"torrent_get","params":{"ids":[37],"fields":["trackers","tracker_stats"]}})"
+          : R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackers","trackerStats"]}})");
+      const auto rows = reply.value(rpc2 ? "result" : "arguments").toObject().value("torrents").toArray();
+      return rows.isEmpty() ? QJsonObject{} : rows.first().toObject();
+    };
+    const auto lanRow = [](const QJsonArray& rows) {
+      for (const auto& value : rows) {
+        const auto row = value.toObject();
+        if (row.value("id") == QJsonValue(LanTrackerId)) { return row; }
+      }
+      return QJsonObject{};
+    };
+    const auto check = [&](bool running, int seeds) {
+      for (const bool rpc2 : {false, true}) {
+        const auto torrent = read(rpc2);
+        const auto row = lanRow(torrent.value(rpc2 ? "tracker_stats" : "trackerStats").toArray());
+        const auto tracker = lanRow(torrent.value("trackers").toArray());
+        QCOMPARE(row.value("host"), QJsonValue("LAN"));
+        QCOMPARE(row.value("announce"), QJsonValue("1 local clients discovered"));
+        QCOMPARE(tracker.value("announce"), row.value("announce"));
+        QCOMPARE(tracker.value("scrape"), row.value("scrape"));
+        QCOMPARE(row.value(rpc2 ? "announce_state" : "announceState"), QJsonValue(running ? 1 : 0));
+        QCOMPARE(row.value(rpc2 ? "seeder_count" : "seederCount"), QJsonValue(seeds));
+        QCOMPARE(row.value(rpc2 ? "leecher_count" : "leecherCount"), QJsonValue(running ? 0 : -1));
+        QCOMPARE(row.value(rpc2 ? "last_announce_peer_count" : "lastAnnouncePeerCount"), QJsonValue(seeds));
+        QCOMPARE(row.value(rpc2 ? "last_announce_time" : "lastAnnounceTime"), QJsonValue(0));
+        const auto next = row.value(rpc2 ? "next_announce_time" : "nextAnnounceTime").toInteger(-1);
+        if (running) {
+          const auto delay = next - QDateTime::currentSecsSinceEpoch();
+          QVERIFY(delay > 0 && delay <= 300);
+        } else { QCOMPARE(next, 0); }
+      }
+    };
+    QCOMPARE(call(R"({"method":"torrent-start-now","arguments":{"ids":[37]}})").value("result"), QJsonValue("success"));
+    if (pluginAllowed) {
+      QTRY_VERIFY_WITH_TIMEOUT(peer.hasPendingConnections(), 15000);
+      auto* connection = peer.nextPendingConnection();
+      QVERIFY(connection);
+      QByteArray handshake;
+      QVERIFY(QTest::qWaitFor([&] { handshake += connection->readAll(); return handshake.size() >= 68; }, 5000));
+      QCOMPARE(handshake.mid(28, 20), QByteArray(reinterpret_cast<const char*>(originalHash.data()), 20));
+      QCOMPARE(requests, 1);
+      check(true, 1);
+    } else {
+      QTRY_COMPARE_WITH_TIMEOUT(lanRow(read(false).value("trackerStats").toArray()).value("announce"),
+          QJsonValue("1 local clients discovered"), 10000);
+      check(false, -1);
+      QCOMPARE(requests, 0);
+      QVERIFY(!peer.hasPendingConnections());
+    }
+    QCOMPARE(call(R"({"method":"torrent-stop","arguments":{"ids":[37]}})").value("result"), QJsonValue("success"));
+    QTRY_COMPARE_WITH_TIMEOUT(lanRow(read(false).value("trackerStats").toArray()).value("announceState"),
+        QJsonValue(0), 10000);
+    check(false, -1);
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+  }
+
   void reannounceSelectedTorrent_data() {
     QTest::addColumn<bool>("lowNoise");
     QTest::addColumn<bool>("showLowNoise");
     QTest::addColumn<int>("secondReply");
-    QTest::newRow("public-with-stopped-private") << false << false << int(MalformedPeers);
-    QTest::newRow("low-noise-default-hidden") << true << false << int(MalformedPeers);
-    QTest::newRow("low-noise-explicitly-visible") << true << true << int(MalformedPeers);
-    QTest::newRow("tracker-refusal") << false << false << int(Refusal);
-    QTest::newRow("embedded-null-in-refusal") << false << false << int(EmbeddedNull);
-    QTest::newRow("long-tracker-reason") << false << false << int(LongReason);
-    QTest::newRow("oversized-tracker-reason") << false << false << int(OversizedReason);
-    QTest::newRow("oversized-tracker-body") << false << false << int(OversizedBody);
+    QTest::addColumn<bool>("savedPeerCache");
+    QTest::newRow("public-with-stopped-private") << false << false << int(MalformedPeers) << false;
+    QTest::newRow("low-noise-default-hidden") << true << false << int(MalformedPeers) << false;
+    QTest::newRow("low-noise-explicitly-visible") << true << true << int(MalformedPeers) << false;
+    QTest::newRow("tracker-refusal") << false << false << int(Refusal) << false;
+    QTest::newRow("embedded-null-in-refusal") << false << false << int(EmbeddedNull) << false;
+    QTest::newRow("long-tracker-reason") << false << false << int(LongReason) << false;
+    QTest::newRow("oversized-tracker-reason") << false << false << int(OversizedReason) << false;
+    QTest::newRow("oversized-tracker-body") << false << false << int(OversizedBody) << false;
+#ifndef TORRENT_DISABLE_EXTENSIONS
+    QTest::newRow("saved-peer-cache") << false << false << int(Refusal) << true;
+#endif
   }
 
   void reannounceSelectedTorrent() {
     QFETCH(bool, lowNoise);
     QFETCH(bool, showLowNoise);
     QFETCH(int, secondReply);
+    QFETCH(bool, savedPeerCache);
     QTcpServer tracker;
     tracker.setProxy(QNetworkProxy::NoProxy);
     QVERIFY(tracker.listen(QHostAddress::LocalHost, 0));
+    QTcpServer cachedPeer;
+    QTcpServer learnedPeer;
+    QElapsedTimer cacheStartup;
+    if (savedPeerCache) {
+      QVERIFY(cachedPeer.listen(QHostAddress(QStringLiteral("127.0.0.2")), 0));
+      QVERIFY(learnedPeer.listen(QHostAddress(QStringLiteral("127.0.0.3")), 0));
+    }
     const auto failureBody = [&]() -> QByteArray {
       switch (static_cast<TrackerReply>(secondReply)) {
       case MalformedPeers: return "d8:intervali3600e5:peersd1:ai1eee";
@@ -1168,9 +2414,17 @@ private slots:
         connect(socket, &QTcpSocket::readyRead, socket, [&, socket, input] {
           *input += socket->readAll();
           if (!input->contains("\r\n\r\n")) { return; }
+          if (input->startsWith("GET /seed")) { return; }
           const bool announceRequest = input->startsWith("GET /announce?");
           if (announceRequest) { ++announces; }
-          QByteArray body("d8:intervali3600e12:min intervali1e5:peers0:e");
+          QByteArray body("d8:completei7e10:downloadedi9e10:incompletei2e8:intervali3600e12:min intervali1e5:peers0:e");
+          if (savedPeerCache && announceRequest && announces == 1) {
+            QByteArray compact(6, '\0');
+            qToBigEndian(learnedPeer.serverAddress().toIPv4Address(), compact.data());
+            qToBigEndian(learnedPeer.serverPort(), compact.data() + 4);
+            body.chop(3);
+            body += "12:" + compact + compact + 'e';
+          }
           if (!lowNoise && announceRequest && announces == 2) { body = failureBody; }
           const auto sendReply = [connection = QPointer<QTcpSocket>(socket), body] {
             if (!connection) { return; }
@@ -1194,6 +2448,9 @@ private slots:
     auto state = core::Document::parse(original.mid(attributes->begin, attributes->end - attributes->begin).toStdString());
     const auto announceBase = "http://127.0.0.1:" + QByteArray::number(tracker.serverPort()) + "/announce";
     const auto url = announceBase + "?owned=token";
+    const auto seedBase = "http://127.0.0.1:" + QByteArray::number(tracker.serverPort()) + "/seed";
+    const auto httpSeed = seedBase + "-http";
+    const auto seedDisplay = QString::fromLatin1(seedBase + ", " + httpSeed);
     libtorrent::entry resume;
     resume["data"]["valid"] = 1;
     resume["data"]["blocks"] = libtorrent::entry::dictionary_type{};
@@ -1206,7 +2463,22 @@ private slots:
         state->replaceValue("flags", lowNoise ? "i16e" : "i0e") &&
         torrent->replaceValue("attributes", state->serialize()) &&
         torrent->replaceValue("resume", test::encoded(resume)) &&
+        torrent->replaceValue("url-list", existing_controls_fixture::b((seedBase + "?private=url").toStdString())) &&
+        torrent->replaceValue("httpseeds", "l" + existing_controls_fixture::b((httpSeed + "?private=http").toStdString()) + "e") &&
         torrent->replaceValue("announce", existing_controls_fixture::b(url.toStdString())));
+    if (savedPeerCache) {
+      libtorrent::entry peer;
+      peer["ip"] = cachedPeer.serverAddress().toString().toStdString();
+      peer["port"] = cachedPeer.serverPort();
+      peer["udpport"] = 12345;
+      libtorrent::entry skipped = peer;
+      skipped["src"] = "DHT";
+      skipped["port"] = 9;
+      libtorrent::entry cache;
+      cache["tracker_peers"] = libtorrent::entry::list_type{peer, peer, skipped};
+      cache["future"] = "opaque";
+      QVERIFY(torrent->replaceValue("tracker_cache", test::encoded(cache)));
+    }
     test::write(fixture.state, QByteArray::fromStdString(torrent->serialize()));
 
     const auto* info = torrent->find("info");
@@ -1286,10 +2558,33 @@ private slots:
       return QJsonDocument::fromJson(reply.mid(reply.indexOf("\r\n\r\n") + 4)).object()
           .value("arguments").toObject().value("torrents");
     };
-    const auto expectedTrackerList = [](const QByteArray& url) {
+    const auto expectedTrackerList = [&](const QByteArray& url, const QString& pexName, const QString& cacheName) {
       const auto name = QString::fromLatin1(url);
-      const QJsonArray trackers{QJsonObject{{"id", 1}, {"announce", name}, {"scrape", name}, {"tier", 0}}};
+      const QJsonArray trackers{QJsonObject{{"id", 1}, {"announce", name}, {"scrape", name}, {"tier", 0}},
+          QJsonObject{{"id", PeerCacheTrackerId}, {"announce", cacheName}, {"scrape", cacheName}, {"tier", 0}},
+          QJsonObject{{"id", HttpSeedTrackerId}, {"announce", seedDisplay}, {"scrape", seedDisplay}, {"tier", 0}},
+          QJsonObject{{"id", PexTrackerId}, {"announce", pexName}, {"scrape", pexName}, {"tier", 0}},
+          QJsonObject{{"id", IncomingTrackerId}, {"announce", ""}, {"scrape", ""}, {"tier", 0}}};
       return QJsonValue(QJsonArray{QJsonObject{{"trackers", trackers}}});
+    };
+    const auto verifyCache = [&](const QString& name, int state, int peers) {
+      for (bool rpc2 : {false, true}) {
+        const auto reply = exchange(port, wire(rpc2
+            ? R"({"jsonrpc":"2.0","id":86,"method":"torrent_get","params":{"ids":[37],"fields":["trackers","tracker_stats"]}})"
+            : R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackers","trackerStats"]}})", session));
+        const auto body = QJsonDocument::fromJson(reply.mid(reply.indexOf("\r\n\r\n") + 4)).object();
+        const auto rows = body.value(rpc2 ? "result" : "arguments").toObject().value("torrents").toArray();
+        QCOMPARE(rows.size(), 1);
+        const auto record = rows.first().toObject();
+        const auto stats = record.value(rpc2 ? "tracker_stats" : "trackerStats").toArray().at(1).toObject();
+        const auto tracker = record.value("trackers").toArray().at(1).toObject();
+        QCOMPARE(stats.value("id"), QJsonValue(PeerCacheTrackerId));
+        QCOMPARE(tracker.value("id"), stats.value("id"));
+        QCOMPARE(tracker.value("announce"), QJsonValue(name));
+        QCOMPARE(stats.value("host"), QJsonValue(name));
+        QCOMPARE(stats.value(rpc2 ? "announce_state" : "announceState"), QJsonValue(state));
+        QCOMPARE(stats.value(rpc2 ? "last_announce_peer_count" : "lastAnnouncePeerCount"), QJsonValue(peers));
+      }
     };
     if (lowNoise && !showLowNoise) {
       QCOMPARE(trackerList(), QJsonValue(QJsonArray{}));
@@ -1299,7 +2594,20 @@ private slots:
       QCOMPARE(body.value("arguments").toObject().value("torrents"), QJsonValue(QJsonArray{}));
     }
     if (!lowNoise) {
-      QCOMPARE(trackerList(), expectedTrackerList(url));
+      QCOMPARE(trackerList(), expectedTrackerList(url, {}, QStringLiteral("Peer cache")));
+      if (savedPeerCache) { verifyCache(QStringLiteral("Peer cache"), 0, -1); }
+      const auto stopped = exchange(port, wire(
+          R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackers","trackerStats"]}})", session));
+      const auto stoppedBody = QJsonDocument::fromJson(stopped.mid(stopped.indexOf("\r\n\r\n") + 4)).object();
+      const auto trackerFields = stoppedBody.value("arguments").toObject().value("torrents").toArray().first().toObject();
+      const auto stoppedStats = trackerFields.value("trackerStats").toArray();
+      QCOMPARE(stoppedStats.size(), 5);
+      const auto stoppedSeed = stoppedStats.at(2).toObject();
+      QCOMPARE(stoppedSeed.value("id"), trackerFields.value("trackers").toArray().at(2).toObject().value("id"));
+      QCOMPARE(stoppedSeed.value("announce"), QJsonValue(seedDisplay));
+      QCOMPARE(stoppedSeed.value("host"), QJsonValue("HTTP Seeds"));
+      QCOMPARE(stoppedSeed.value("announceState"), QJsonValue(0));
+      QCOMPARE(stoppedSeed.value("seederCount"), QJsonValue(-1));
       QCOMPARE(uploadRatio(), QJsonValue(QJsonArray{QJsonObject{{"uploadRatio", -1}}}));
       QCOMPARE(errorFields(), QJsonValue(QJsonArray{QJsonObject{{"error", 3}, {"errorString", QString::fromStdString(restoredError)}}}));
       const auto reply = exchange(port, wire(
@@ -1334,6 +2642,7 @@ private slots:
     };
     QTRY_VERIFY_WITH_TIMEOUT(downloading(), 10000);
     QTRY_COMPARE_WITH_TIMEOUT(announces, 1, 15000);
+    cacheStartup.start();
     if (!lowNoise) {
       const auto started = [&] {
         const auto response = exchange(port, wire(
@@ -1351,12 +2660,61 @@ private slots:
       }
       QVERIFY(firstAnnounceReply);
 #ifdef BIGLYBTC_TRACKER_OBSERVATION_SDK
-      QCOMPARE(trackerList(), expectedTrackerList(announceBase));
+#ifdef BIGLYBTC_PEX_OBSERVATION_SDK
+      const auto pexName = QStringLiteral("Connected to 0 peers (pending: pex=0, other=0)");
+#else
+      const auto pexName = QStringLiteral("Connected to ? peers (pending: pex=?, other=?)");
 #endif
+#ifndef TORRENT_DISABLE_EXTENSIONS
+      const auto cacheName = QStringLiteral("Peer cache: used=0");
+#else
+      const auto cacheName = QStringLiteral("Peer cache");
+#endif
+      QCOMPARE(trackerList(), expectedTrackerList(announceBase, pexName, cacheName));
+#endif
+      if (savedPeerCache) { verifyCache(QStringLiteral("Peer cache: used=0"), 1, 1); }
       firstAnnounceReply();
 #ifdef BIGLYBTC_TRACKER_OBSERVATION_SDK
-      QTRY_COMPARE_WITH_TIMEOUT(trackerList(), expectedTrackerList(announceBase), 10000);
+      QTRY_COMPARE_WITH_TIMEOUT(trackerList(), expectedTrackerList(announceBase, pexName, cacheName), 10000);
+      const auto activeTrackerStats = [&] {
+        const auto response = exchange(port, wire(
+            R"({"jsonrpc":"2.0","id":85,"method":"torrent_get","params":{"ids":[37],"fields":["tracker_stats"]}})",
+            session));
+        const auto body = QJsonDocument::fromJson(response.mid(response.indexOf("\r\n\r\n") + 4)).object();
+        const auto torrents = body.value("result").toObject().value("torrents").toArray();
+        return torrents.isEmpty() ? QJsonArray{} : torrents.first().toObject().value("tracker_stats").toArray();
+      };
+      QJsonObject stats;
+      const auto completedAnnounce = [&] {
+        const auto rows = activeTrackerStats();
+        stats = rows.isEmpty() ? QJsonObject{} : rows.first().toObject();
+        return stats.value("last_announce_succeeded") == QJsonValue(true) &&
+            stats.value("last_announce_time").toInteger() > 0;
+      };
+      QTRY_VERIFY_WITH_TIMEOUT(completedAnnounce(), 10000);
+      const auto activeStats = activeTrackerStats();
+      QCOMPARE(activeStats.size(), 5);
+      const auto activeSeeds = activeStats.at(2).toObject();
+      QCOMPARE(activeSeeds.value("id"), QJsonValue(HttpSeedTrackerId));
+      QCOMPARE(activeSeeds.value("announce"), QJsonValue(seedDisplay));
+      QCOMPARE(activeSeeds.value("announce_state"), QJsonValue(1));
+      QCOMPARE(activeSeeds.value("seeder_count"), QJsonValue(2));
+      QCOMPARE(stats.size(), 26);
+      QCOMPARE(stats.value("announce"), QJsonValue(QString::fromLatin1(announceBase)));
+      QCOMPARE(stats.value("id"), QJsonValue(1));
+      QCOMPARE(stats.value("announce_state"), QJsonValue(1));
+      QCOMPARE(stats.value("has_announced"), QJsonValue(true));
+      QCOMPARE(stats.value("last_announce_peer_count"), QJsonValue(savedPeerCache ? 2 : 0));
+      QCOMPARE(stats.value("last_announce_result"), QJsonValue("OK"));
+      QCOMPARE(stats.value("seeder_count"), QJsonValue(7));
+      QCOMPARE(stats.value("leecher_count"), QJsonValue(2));
+      QCOMPARE(stats.value("download_count"), QJsonValue(9));
+      QVERIFY(stats.value("next_announce_time").toInteger() > stats.value("last_announce_time").toInteger());
 #endif
+      if (savedPeerCache) {
+        QTRY_VERIFY_WITH_TIMEOUT(learnedPeer.hasPendingConnections(), 6000);
+        verifyCache(QStringLiteral("Peer cache: used=0"), 1, 2);
+      }
     }
     if (!lowNoise) {
       QCOMPARE(uploadRatio(), QJsonValue(QJsonArray{QJsonObject{{"uploadRatio", 1.0}}}));
@@ -1390,6 +2748,11 @@ private slots:
     }
     QCOMPARE(rpc(R"({"method":"torrent-reannounce","arguments":{"ids":[999]}})"), QJsonValue("success"));
     QCOMPARE(announces, 1);
+    if (savedPeerCache) {
+      const auto remaining = 15500 - cacheStartup.elapsed();
+      if (remaining > 0) { QTest::qWait(static_cast<int>(remaining)); }
+      QVERIFY(!cachedPeer.hasPendingConnections());
+    }
     QCOMPARE(rpc(R"({"method":"torrent-reannounce","arguments":{"ids":[38,37]}})"), QJsonValue("success"));
     if (lowNoise && !showLowNoise) {
       QTest::qWait(1600);
@@ -1415,9 +2778,34 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(errorReply().value("result").toString().contains("tracker error observation is unavailable"), 10000);
       }
     }
+    if (savedPeerCache) {
+      QTRY_VERIFY_WITH_TIMEOUT(cachedPeer.hasPendingConnections(), 6000);
+      verifyCache(QStringLiteral("Peer cache: used=2"), 1, 2);
+    }
     QVERIFY(bridge.closeSession());
     QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 20000);
     QCOMPARE(test::read(fixture.payload), payload);
+    if (savedPeerCache) {
+      const auto stateAfter = core::Document::parse(test::read(fixture.state).toStdString());
+      const auto* cache = stateAfter ? stateAfter->find("tracker_cache") : nullptr;
+      const auto* peers = cache ? cache->find("tracker_peers") : nullptr;
+      QVERIFY(cache && cache->find("future") && cache->find("future")->bytes == "opaque");
+      QVERIFY(peers && peers->type == core::Node::Type::List && peers->children.size() == 3);
+      const auto savedPeer = [&](int port) {
+        return std::ranges::find_if(peers->children, [&](const auto& entry) {
+          const auto* tcp = entry.find("port");
+          return tcp && tcp->integer == port;
+        });
+      };
+      const auto restored = savedPeer(cachedPeer.serverPort());
+      const auto learned = savedPeer(learnedPeer.serverPort());
+      const auto preserved = savedPeer(9);
+      QVERIFY(restored != peers->children.end() && restored->find("udpport") &&
+          restored->find("udpport")->integer == 12345);
+      QVERIFY(learned != peers->children.end() && learned->find("src") && learned->find("src")->bytes == "Tracker" &&
+          learned->find("ip") && learned->find("ip")->bytes == "127.0.0.3");
+      QVERIFY(preserved != peers->children.end() && preserved->find("src") && preserved->find("src")->bytes == "DHT");
+    }
     const auto savedAfter = core::Document::parse(test::read(downloadsPath).toStdString());
     const auto* rowsAfter = savedAfter ? savedAfter->find("downloads") : nullptr;
     QVERIFY(rowsAfter && rowsAfter->children.size() == 2);
@@ -1432,6 +2820,131 @@ private slots:
     QVERIFY(downloaded && uploaded);
     QCOMPARE(downloaded->integer, std::int64_t{49152});
     QCOMPARE(uploaded->integer, std::int64_t{49152});
+  }
+
+  void peerCacheWaitsForTheOtherTrackerToFail() {
+#ifndef TORRENT_DISABLE_EXTENSIONS
+    QTcpServer trackers;
+    QTcpServer cachedPeer;
+    trackers.setProxy(QNetworkProxy::NoProxy);
+    cachedPeer.setProxy(QNetworkProxy::NoProxy);
+    QVERIFY(trackers.listen(QHostAddress::LocalHost, 0));
+    QVERIFY(cachedPeer.listen(QHostAddress(QStringLiteral("127.0.0.2")), 0));
+    const auto base = "http://127.0.0.1:" + std::to_string(trackers.serverPort());
+    const auto primary = base + "/announce-primary";
+    const auto backup = base + "/announce-backup";
+    int primaryFailures = 0, backupReplies = 0, backupFailures = 0;
+    bool backupOnline = true;
+    connect(&trackers, &QTcpServer::newConnection, &trackers, [&] {
+      while (auto* socket = trackers.nextPendingConnection()) {
+        const auto request = std::make_shared<QByteArray>();
+        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        connect(socket, &QTcpSocket::readyRead, socket, [&, socket, request] {
+          *request += socket->readAll();
+          if (!request->contains("\r\n\r\n")) { return; }
+          const bool backupRequest = request->startsWith("GET /announce-backup?");
+          QByteArray response = "d14:failure reason16:Tracker offline!e";
+          if (request->startsWith("GET /announce-primary?")) { ++primaryFailures; }
+          if (backupRequest) {
+            if (backupOnline) {
+              ++backupReplies;
+              response = "d8:intervali3600e12:min intervali1e5:peers0:e";
+            } else { ++backupFailures; }
+          }
+          socket->write("HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(response.size()) +
+              "\r\nConnection: close\r\n\r\n" + response);
+          socket->disconnectFromHost();
+        });
+      }
+    });
+    existing_controls_fixture::Profile fixture(false, false, false);
+    auto payload = fixture.original;
+    payload.back() = static_cast<char>(payload.back() ^ 1);
+    test::write(fixture.payload, payload);
+    const auto encode = existing_controls_fixture::b;
+    auto torrent = core::Document::parse(test::read(fixture.state).toStdString());
+    QVERIFY(torrent && torrent->replaceValue("announce", encode(primary)) &&
+        torrent->replaceValue("announce-list", "ll" + encode(primary) + "el" + encode(backup) + "ee"));
+    auto attributes = core::Document::parse(core::encodeValue(*torrent->find("attributes")).value());
+    QVERIFY(attributes && attributes->replaceValue("peersources", "l7:Trackere") &&
+        attributes->replaceValue("Plugin.xmwebui.xmui.dl.id", "i37e") &&
+        torrent->replaceValue("attributes", attributes->serialize()));
+    libtorrent::entry peerCache;
+    libtorrent::entry peer;
+    peer["ip"] = "127.0.0.2";
+    peer["port"] = cachedPeer.serverPort();
+    peerCache["tracker_peers"] = libtorrent::entry::list_type{peer};
+    libtorrent::entry resume;
+    resume["data"]["valid"] = 1;
+    resume["data"]["blocks"] = libtorrent::entry::dictionary_type{};
+    resume["data"]["resume data"] = std::string("\1\1\1\0", 4);
+    QVERIFY(torrent->replaceValue("tracker_cache", test::encoded(peerCache)) &&
+        torrent->replaceValue("resume", test::encoded(resume)));
+    test::write(fixture.state, QByteArray::fromStdString(torrent->serialize()));
+
+    const auto configPath = fixture.path + "/biglybt.config";
+    auto config = core::Document::parse(test::read(configPath).toStdString());
+    QVERIFY(config && config->replaceValue("Peer Source Selection Default.Tracker", "i1e"));
+    const auto port = reserveRpcPort();
+    setListenerFields(*config, port, false);
+    test::write(configPath, QByteArray::fromStdString(config->serialize()));
+    app::SessionBridge bridge;
+    QSignalSpy ready(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy listening(&bridge, &app::SessionBridge::localRpcReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.openNormal(fixture.path.toStdString()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && ready.size() >= 1, 15000);
+    QVERIFY(bridge.startSavedLocalRpc("xmwebui"));
+    QTRY_COMPARE_WITH_TIMEOUT(listening.size(), 1, 10000);
+    QByteArray session;
+    const auto call = [&](const QByteArray& body) {
+      const auto request = "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) +
+          "\r\nAuthorization: Basic " + QByteArray("generated-user:generated-token").toBase64() +
+          "\r\n" + session + "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body;
+      return exchange(port, request);
+    };
+    const auto token = sessionId(call({}));
+    QVERIFY(!token.isEmpty());
+    session = "X-Transmission-Session-Id: " + token + "\r\n";
+    const auto result = [&](const QByteArray& request) {
+      const auto reply = call(request);
+      return QJsonDocument::fromJson(reply.mid(reply.indexOf("\r\n\r\n") + 4)).object();
+    };
+    const auto verifyCache = [&](bool used) {
+      for (bool modern : {false, true}) {
+        const auto reply = result(modern
+            ? R"({"jsonrpc":"2.0","id":1,"method":"torrent_get","params":{"ids":[37],"fields":["tracker_stats"]}})"
+            : R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackerStats"]}})");
+        const auto rows = reply.value(modern ? "result" : "arguments").toObject().value("torrents").toArray();
+        QCOMPARE(rows.size(), 1);
+        const auto stats = rows.first().toObject().value(modern ? "tracker_stats" : "trackerStats").toArray();
+        const auto cache = std::ranges::find_if(stats, [](const QJsonValue& row) {
+          return row.toObject().value("id").toInt() == PeerCacheTrackerId;
+        });
+        QVERIFY(cache != stats.end());
+        const auto fields = (*cache).toObject();
+        QCOMPARE(fields.value("host"), QJsonValue(used ? "Peer cache: used=1" : "Peer cache: used=0"));
+        QCOMPARE(fields.value(modern ? "last_announce_peer_count" : "lastAnnouncePeerCount"), QJsonValue(1));
+      }
+    };
+    QCOMPARE(result(R"({"method":"torrent-start","arguments":{"ids":[37]}})").value("result"), QJsonValue("success"));
+    QTRY_VERIFY_WITH_TIMEOUT(primaryFailures > 0 && backupReplies > 0, 15000);
+    // Start counting after the fixture replies and allow the owner to process
+    // its first announce alert before the 15-second fallback threshold.
+    QTest::qWait(17500);
+    QVERIFY(!cachedPeer.hasPendingConnections());
+    verifyCache(false);
+
+    backupOnline = false;
+    QCOMPARE(result(R"({"method":"torrent-reannounce","arguments":{"ids":[37]}})").value("result"), QJsonValue("success"));
+    QTRY_VERIFY_WITH_TIMEOUT(backupFailures > 0, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(cachedPeer.hasPendingConnections(), 7000);
+    verifyCache(true);
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 20000);
+#else
+    QSKIP("Tracker peer cache requires libtorrent extensions");
+#endif
   }
 
   void uploadRatioRestoresSavedCounters_data() {
@@ -2327,9 +3840,33 @@ private slots:
     const auto stoppedTrackers = send(R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackers"]}})");
     const QJsonArray expectedTrackers{trackerRow(1, QString::fromStdString(firstTracker)),
         trackerRow(2, "http://127.0.0.1:1/flat-saved"), trackerRow(3, QString::fromStdString(secondTracker)),
-        trackerRow(4, QString::fromStdString(unicodeTracker)), trackerRow(5, QString::fromStdString(primaryTracker))};
+        trackerRow(4, QString::fromStdString(unicodeTracker)), trackerRow(5, QString::fromStdString(primaryTracker)),
+        trackerRow(PeerCacheTrackerId, "Peer cache"), trackerRow(HttpSeedTrackerId, ""),
+        trackerRow(PexTrackerId, ""), trackerRow(IncomingTrackerId, "")};
     QCOMPARE(stoppedTrackers.value("arguments").toObject().value("torrents"),
         QJsonValue(QJsonArray{QJsonObject{{"trackers", expectedTrackers}}}));
+    if (!paused) {
+      const auto stoppedStats = send(R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackerStats"]}})");
+      QCOMPARE(stoppedStats.value("result"), QJsonValue("success"));
+      const auto stats = stoppedStats.value("arguments").toObject().value("torrents").toArray()
+          .at(0).toObject().value("trackerStats").toArray();
+      QVERIFY(!stats.isEmpty());
+      const auto first = stats.at(0).toObject();
+      QCOMPARE(first.value("id"), expectedTrackers.at(0).toObject().value("id"));
+      QCOMPARE(first.value("announce"), QJsonValue(QString::fromStdString(firstTracker)));
+      QCOMPARE(first.value("host"), QJsonValue("127.0.0.1"));
+      QCOMPARE(first.value("hasAnnounced"), QJsonValue(true));
+      QCOMPARE(first.value("hasScraped"), QJsonValue(false));
+      QCOMPARE(first.value("announceState"), QJsonValue(0));
+      QCOMPARE(first.value("lastAnnouncePeerCount"), QJsonValue(-1));
+      QCOMPARE(first.value("lastAnnounceTime"), QJsonValue(0));
+      QCOMPARE(first.value("nextAnnounceTime"), QJsonValue(0));
+      const auto emptySeeds = stats.at(6).toObject();
+      QCOMPARE(emptySeeds.value("id"), QJsonValue(HttpSeedTrackerId));
+      QCOMPARE(emptySeeds.value("announce"), QJsonValue(""));
+      QCOMPARE(emptySeeds.value("host"), QJsonValue("HTTP Seeds"));
+      QCOMPARE(emptySeeds.value("seederCount"), QJsonValue(-1));
+    }
     const auto cachePath = fixture.path + QStringLiteral("/active/cache.dat");
     const auto cachedPrimary = "http://127.0.0.1:1/cache-primary";
     const auto hashBytes = fixture.hash.bytes();
@@ -2346,7 +3883,9 @@ private slots:
     };
     QVERIFY(writeCache("ll" + encoded("http://127.0.0.1:1/cached-group") + "ee"));
     const auto cachedTrackers = send(R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackers"]}})");
-    const QJsonArray expectedCached{trackerRow(1, "http://127.0.0.1:1/cached-group")};
+    const QJsonArray expectedCached{trackerRow(1, "http://127.0.0.1:1/cached-group"),
+        trackerRow(PeerCacheTrackerId, "Peer cache"), trackerRow(HttpSeedTrackerId, ""),
+        trackerRow(PexTrackerId, ""), trackerRow(IncomingTrackerId, "")};
     QCOMPARE(cachedTrackers.value("arguments").toObject().value("torrents"),
         QJsonValue(QJsonArray{QJsonObject{{"trackers", expectedCached}}}));
     for (const auto& malformed : {"l" + encoded("http://127.0.0.1:1/flat-cached") + "e",
@@ -2366,13 +3905,19 @@ private slots:
     test::write(fixture.state, QByteArray::fromStdString(metadata->serialize()));
     const auto primaryOnly = send(R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackers"]}})");
     QCOMPARE(primaryOnly.value("arguments").toObject().value("torrents"),
-        QJsonValue(QJsonArray{QJsonObject{{"trackers", QJsonArray{trackerRow(1, QString::fromStdString(primaryTracker))}}}}));
+        QJsonValue(QJsonArray{QJsonObject{{"trackers", QJsonArray{
+            trackerRow(1, QString::fromStdString(primaryTracker)), trackerRow(PeerCacheTrackerId, "Peer cache"),
+            trackerRow(HttpSeedTrackerId, ""),
+            trackerRow(PexTrackerId, ""), trackerRow(IncomingTrackerId, "")}}}}));
     QVERIFY(writeCache("le", "invalid cached primary"));
     QVERIFY(metadata->replaceValue("announce", encoded("127.0.0.1:1/primary")));
     test::write(fixture.state, QByteArray::fromStdString(metadata->serialize()));
     const auto recoveredPrimary = send(R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["trackers"]}})");
     QCOMPARE(recoveredPrimary.value("arguments").toObject().value("torrents"),
-        QJsonValue(QJsonArray{QJsonObject{{"trackers", QJsonArray{trackerRow(1, QString::fromStdString(primaryTracker))}}}}));
+        QJsonValue(QJsonArray{QJsonObject{{"trackers", QJsonArray{
+            trackerRow(1, QString::fromStdString(primaryTracker)), trackerRow(PeerCacheTrackerId, "Peer cache"),
+            trackerRow(HttpSeedTrackerId, ""),
+            trackerRow(PexTrackerId, ""), trackerRow(IncomingTrackerId, "")}}}}));
     test::write(fixture.state, QByteArray::fromStdString(savedMetadata));
     QVERIFY(writeCache("le", nullptr, true));
     const auto downloadsPath = fixture.path + QStringLiteral("/downloads.config");
@@ -2410,6 +3955,16 @@ private slots:
       QCOMPARE(archived.value("result").toObject().value("torrents"),
           QJsonValue(QJsonArray{QJsonObject{{"trackers", QJsonArray{trackerRow(1, QString::fromStdString(archivedTracker))}}},
               QJsonObject{{"trackers", QJsonArray{trackerRow(1, QJsonValue::Null)}}}}));
+      const auto statsLegacy = send(
+          R"({"method":"torrent-get","arguments":{"ids":[25,26],"fields":["trackerStats"]}})");
+      const QJsonObject noLegacyStats{{"trackerStats", QJsonArray{}}};
+      QCOMPARE(statsLegacy.value("arguments").toObject().value("torrents"),
+          QJsonValue(QJsonArray{noLegacyStats, noLegacyStats}));
+      const auto statsRpc2 = send(
+          R"({"jsonrpc":"2.0","id":81,"method":"torrent_get","params":{"ids":[25,26],"fields":["tracker_stats"]}})");
+      const QJsonObject noRpc2Stats{{"tracker_stats", QJsonArray{}}};
+      QCOMPARE(statsRpc2.value("result").toObject().value("torrents"),
+          QJsonValue(QJsonArray{noRpc2Stats, noRpc2Stats}));
     }
     const auto stoppedFields = send(R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["eta","isStalled","recheckProgress","seedRatioLimit","seedRatioMode"]}})");
     const auto ratioLimit = viewOnly ? 0.0 : paused ? 2.0 : 1.23456;
@@ -2830,16 +4385,18 @@ private slots:
     }
     const auto configPath = fixture.profile + "/downloads.config";
     const auto before = test::read(configPath);
-    const auto configuredPort = saveListener(fixture, viewOnly);
     QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(), 15000);
+    const auto configuredPort = saveListener(fixture, viewOnly);
     app::SessionBridge bridge;
     QSignalSpy rows(&bridge, &app::SessionBridge::snapshotReady);
     QSignalSpy listening(&bridge, &app::SessionBridge::localRpcReady);
     QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QSignalSpy messages(&bridge, &app::SessionBridge::messageReady);
     QVERIFY(bridge.open(fixture.native(), fixture.port()));
     QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !rows.empty(), 10000);
     QVERIFY(bridge.startSavedLocalRpc(viewOnly ? "generated-xmwebui" : "xmwebui"));
-    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && listening.size() == 1, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(), 10000);
+    QVERIFY2(listening.size() == 1, messages.isEmpty() ? "" : qPrintable(messages.last().first().toString()));
     const auto port = static_cast<quint16>(listening.last().at(1).toUInt());
     QCOMPARE(int(port), configuredPort);
     const auto credentials = "Authorization: Basic " + QByteArray("generated-user:generated-token").toBase64() + "\r\n";
@@ -3061,7 +4618,76 @@ private slots:
     test::OwnedEngineFixture fixture(false);
     saveId(fixture, 37);
     saveArchive(fixture);
+    QVERIFY(fixture.hash);
+    QCOMPARE(QString::fromStdString(fixture.hash->hex()), QStringLiteral("84821F338303FE225D8A8B53D8B69A44EEAE89EB"));
+    libtorrent::entry tagConfig;
+    auto& tag = tagConfig["3"]["41"];
+    tag["n"] = "Owned \xce\xb2";
+    tag["o"] = libtorrent::entry::list_type{libtorrent::entry("QSBB6M4DAP7CEXMKRNJ5RNU2ITXK5CPL")};
+    auto& tagOptions = tag["c"];
+    tagOptions["col.rgb"] = "12,34,56";
+    tagOptions["gr"] = "Owned";
+    tagOptions["vis"] = 0;
+    const auto originalLocations = std::array{
+        std::pair{"fl.init", "initial-save-folder"}, std::pair{"fl.comp", "move-on-complete"},
+        std::pair{"fl.copy", "copy-on-complete"}, std::pair{"fl.rem", "move-on-remove"}};
+    QJsonObject locations;
+    for (const auto& [key, field] : originalLocations) {
+      const auto path = QDir::toNativeSeparators(fixture.profile + '/' + QLatin1StringView(field));
+      tagOptions[key] = path.toStdString();
+      locations.insert(QLatin1StringView(field), path);
+      locations.insert(QString::fromLatin1(field) + "-flags", 1);
+    }
+    tagOptions["fl.comp.o"] = 2;
+    tagOptions["fl.rem.o"] = 0;
+    tagOptions["max.t"] = 4294967376LL;
+    tagOptions["max.t.r"] = 4;
+    tagOptions["max.t.o"] = 1;
+    locations.insert("move-on-complete-flags", 2);
+    locations.insert("move-on-remove-flags", 0);
+    const auto tagPath = fixture.profile + QStringLiteral("/tag.config");
+    const auto tagBytes = QByteArray::fromStdString(test::encoded(tagConfig));
+    test::write(tagPath, tagBytes);
+    libtorrent::entry followed, discovered, subscriptions;
+    followed["name"] = "Original feed";
+    followed["local_name"] = "Owned feed";
+    followed["public_key"] = "p10-owned-key";
+    followed["version"] = 4;
+    followed["subscribed"] = 1;
+    followed["history"]["enabled"] = 0;
+    followed["history"]["num_unread"] = 3;
+    followed["hupv"] = 5;
+    followed["tag"] = 12884901929LL;
+    discovered["name"] = "Discovered feed";
+    discovered["public_key"] = "p10-following-key";
+    discovered["version"] = 1;
+    subscriptions["subs"] = libtorrent::entry::list_type{followed, discovered};
+    test::write(fixture.profile + QStringLiteral("/subscriptions.config"), QByteArray::fromStdString(test::encoded(subscriptions)));
+    QVERIFY(QDir().mkpath(fixture.profile + QStringLiteral("/subs")));
+    libtorrent::entry resultRow, deletedRow, history;
+    resultRow["key"] = "owned-res1";
+    resultRow["read"] = 0;
+    resultRow["result_json"] = R"({"n":"Owned result","l":"123.456 MB","ts":"9000000000000","subs_id":"overwritten"})";
+    deletedRow["key"] = "del-result";
+    deletedRow["read"] = 1;
+    deletedRow["deleted"] = 1;
+    history["results"] = libtorrent::entry::list_type{resultRow, deletedRow};
+    const auto historyPath = fixture.profile + QStringLiteral("/subs/F88D191296815362AF54.results");
+    const auto historyBytes = QByteArray::fromStdString(test::encoded(history));
+    test::write(historyPath, historyBytes);
     saveTorrentTransferPrefix(fixture, viewOnly);
+    const auto stateBytes = test::read(fixture.stateFile).toStdString();
+    auto state = core::Document::parse(stateBytes);
+    QVERIFY(state && state->find("attributes"));
+    const auto attrsBytes = core::encodeValue(*state->find("attributes"));
+    QVERIFY(attrsBytes);
+    auto attrs = core::Document::parse(*attrsBytes);
+    const auto sid = QByteArray::fromHex("F88D191296815362AF54").toStdString();
+    libtorrent::entry linked;
+    linked["s"] = libtorrent::entry::list_type{libtorrent::entry(sid), libtorrent::entry(sid), libtorrent::entry("invalid short ID")};
+    QVERIFY(attrs && attrs->replaceValue("Plugin.<internal>.azsubs.subs_info", test::encoded(linked)) &&
+        state->replaceValue("attributes", attrs->serialize()));
+    test::write(fixture.stateFile, QByteArray::fromStdString(state->serialize()));
     if (saved && !viewOnly) {
       const auto preparation = storage::ProfileLease::acquire(fixture.native());
       QVERIFY(preparation && fixture.hash);
@@ -3130,6 +4756,68 @@ private slots:
       test::require(wire.startsWith("HTTP/1.1 200 "), "Read authenticated RPC data");
       return QJsonDocument::fromJson(wire.mid(wire.indexOf("\r\n\r\n") + 4)).object();
     };
+    const auto tags = rpcResult(R"({"method":"tags-get-list","arguments":{"fields":["uid","name"]}})");
+    constexpr qint64 manualUid = (qint64{3} << 32) | 41;
+    const QJsonObject manualTag{{"name", QStringLiteral("Owned β")}, {"uid", manualUid}};
+    const QJsonObject tagList{{"tags-hc", "9fde86de86"}, {"tags", QJsonArray{manualTag}}};
+    QCOMPARE(tags.value("arguments"), QJsonValue(tagList));
+    QCOMPARE(rpcResult(R"({"jsonrpc":"2.0","id":63,"method":"tags_get_list","params":{"fields":["name","uid"]}})")
+        .value("result"), QJsonValue(tagList));
+    const QJsonObject hashOnly{{"tags-hc", "9fde86de86"}};
+    QCOMPARE(rpcResult(R"({"jsonrpc":"2.0","id":64,"method":"tags_get_list","params":{"fields":["name","uid"],"tags-hc":"9fde86de86"}})")
+        .value("result"), QJsonValue(hashOnly));
+    const auto selectedTag = rpcResult(R"({"method":"tags-get-list","arguments":{"fields":["count","id","type","visible","color","group"]}})");
+    const QJsonObject selectedFields{{"count", 1}, {"id", 41}, {"type", 3}, {"visible", false}, {"color", "#0c2238"}, {"group", "Owned"}};
+    QCOMPARE(selectedTag.value("arguments").toObject().value("tags"), QJsonValue(QJsonArray{selectedFields}));
+    const auto properties = rpcResult(R"({"method":"tags-get-list","arguments":{"fields":["file-location","limit"]}})")
+        .value("arguments").toObject();
+    const QJsonObject tagLimits{{"max-taggables", 80}, {"removal-strategy", 4}, {"ordering", 1}};
+    QCOMPARE(properties.value("tags-hc"), QJsonValue("fffffffc7ef8cf95"));
+    QCOMPARE(properties.value("tags"), QJsonValue(QJsonArray{QJsonObject{{"file-location", locations}, {"limit", tagLimits}}}));
+    QCOMPARE(rpcResult(R"({"jsonrpc":"2.0","id":65,"method":"tags_get_list","params":{"fields":["limit","file-location"]}})")
+        .value("result"), QJsonValue(properties));
+    QCOMPARE(test::read(tagPath), tagBytes);
+    for (const auto& [key, field] : originalLocations) {
+      QVERIFY(!QFileInfo::exists(locations.value(QLatin1StringView(field)).toString()));
+    }
+    QCOMPARE(rpcResult(R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["tag-uids"]}})")
+        .value("arguments").toObject().value("torrents"), QJsonValue(QJsonArray{QJsonObject{{"tag-uids", QJsonArray{manualUid}}}}));
+    const QJsonArray modernTagUids{QJsonObject{{"tag_uids", QJsonArray{manualUid}}}};
+    for (const auto field : {"tag-uids", "tag_uids"}) {
+      const QJsonObject parameters{{"ids", QJsonArray{37}}, {"fields", QJsonArray{field}}};
+      const QJsonObject call{{"jsonrpc", "2.0"}, {"id", 65}, {"method", "torrent_get"}, {"params", parameters}};
+      QCOMPARE(rpcResult(QJsonDocument(call).toJson(QJsonDocument::Compact))
+          .value("result").toObject().value("torrents"), QJsonValue(modernTagUids));
+    }
+    const auto readSubscriptions = rpcResult(R"({"method":"subscription-get","arguments":{"fields":["name","subscribed","newResultsCount","highestVersion","tagUID"]}})");
+    const QJsonObject ownedSubscription{{"name", "Owned feed"}, {"subscribed", true},
+        {"newResultsCount", 3}, {"highestVersion", 5}, {"tagUID", manualUid}};
+    QCOMPARE(readSubscriptions.value("arguments").toObject().value("subscriptions"),
+        QJsonValue(QJsonObject{{"7CGRSEUWQFJWFL2U", ownedSubscription}}));
+    const auto explicitSubscriptions = rpcResult(R"({"jsonrpc":"2.0","id":66,"method":"subscription_get","params":{"ids":["YKSNYJSHWMCLJ3Y4","missing"],"fields":["name","subscribed"]}})");
+    const QJsonObject discoveredSubscription{{"name", "Discovered feed"}, {"subscribed", false}};
+    QCOMPARE(explicitSubscriptions.value("result").toObject().value("subscriptions"),
+        QJsonValue(QJsonObject({{"YKSNYJSHWMCLJ3Y4", discoveredSubscription}, {"missing", QJsonObject{}}})));
+    const auto allSubscriptions = rpcResult(R"({"jsonrpc":"2.0","id":67,"method":"subscription_get","params":{"subscribed-only":false,"fields":["name"]}})");
+    QCOMPARE(allSubscriptions.value("result").toObject().value("subscriptions").toObject().size(), 2);
+    const auto queriedHistory = rpcResult(R"({"method":"subscription-get","arguments":{"ids":"7CGRSEUWQFJWFL2U","fields":["results","resultsCount"],"results-fields":["subs_id","subs_is_read","n","l","d"]}})");
+    const QJsonObject historyResult{{"subs_id", "N53W4ZLEFVZGK4ZR"}, {"subs_is_read", false},
+        {"n", "Owned result"}, {"l", "123 MB"}, {"d", "< 1 h"}};
+    const QJsonObject expectedHistory{{"results", QJsonArray{historyResult}}, {"resultsCount", 1}};
+    QCOMPARE(queriedHistory.value("arguments").toObject().value("subscriptions").toObject().value("7CGRSEUWQFJWFL2U"),
+        QJsonValue(expectedHistory));
+    const auto modernHistory = rpcResult(R"({"jsonrpc":"2.0","id":69,"method":"subscription_get","params":{"ids":"7CGRSEUWQFJWFL2U","fields":["results","resultsCount"],"results-fields":["subs_id","subs_is_read","n","l","d"]}})");
+    QCOMPARE(modernHistory.value("result").toObject().value("subscriptions").toObject().value("7CGRSEUWQFJWFL2U"),
+        QJsonValue(expectedHistory));
+    QCOMPARE(test::read(historyPath), historyBytes);
+    const auto byTorrentId = rpcResult(R"({"method":"subscription-get","arguments":{"torrent-ids":[37,999],"fields":["name"]}})");
+    const QJsonObject expectedLinks{{"7CGRSEUWQFJWFL2U", QJsonObject{{"name", "Owned feed"}, {"torrentID", 37}}}};
+    QCOMPARE(byTorrentId.value("arguments").toObject().value("subscriptions"), QJsonValue(expectedLinks));
+    const QJsonObject linkParams{{"torrent-ids", QJsonArray{QString::fromStdString(fixture.hash->hex()).toLower()}},
+        {"fields", QJsonArray{"name"}}};
+    const QJsonObject linkCall{{"jsonrpc", "2.0"}, {"id", 71}, {"method", "subscription_get"}, {"params", linkParams}};
+    QCOMPARE(rpcResult(QJsonDocument(linkCall).toJson(QJsonDocument::Compact)).value("result").toObject().value("subscriptions"),
+        QJsonValue(expectedLinks));
     const auto ratio = rpcResult(R"({"method":"torrent-get","arguments":{"ids":[37],"fields":["uploadRatio"]}})");
     QCOMPARE(ratio.value("arguments").toObject().value("torrents"),
         QJsonValue(QJsonArray{QJsonObject{{"uploadRatio", 2.037}}}));
@@ -3437,7 +5125,7 @@ private slots:
       QVERIFY(withoutExplicitIds.value("result") != QJsonValue("success"));
       const auto archiveStart = rpcResult(R"({"method":"torrent-start","arguments":{"ids":[25]}})");
       QVERIFY(archiveStart.value("result") != QJsonValue("success"));
-      const auto started = rpcResult(startTorrent);
+      const auto started = rpcResult(R"({"method":"torrent-start-all","tag":30})");
       QCOMPARE(started.value("tag"), QJsonValue(30));
       QCOMPARE(started.value("result"), QJsonValue("success"));
       const auto canStop = [&] {
@@ -3489,9 +5177,9 @@ private slots:
       qInfo("PASS original torrent rate limits over saved, current and archived RPC");
       qInfo("PASS per-torrent original payload totals include actual loopback transfer");
 
-      const auto stopped = rpcResult(stopTorrent);
-      QCOMPARE(stopped.value("tag"), QJsonValue(31));
-      QCOMPARE(stopped.value("result"), QJsonValue("success"));
+      const auto stopped = rpcResult(R"({"jsonrpc":"2.0","id":31,"method":"torrent_stop_all"})");
+      QCOMPARE(stopped.value("id"), QJsonValue(31));
+      QCOMPARE(stopped.value("result"), QJsonValue(QJsonObject{}));
       QTRY_VERIFY_WITH_TIMEOUT(!canStop(), 12000);
       const auto stoppedAgain = [&] {
         const auto changes = recentActivity();

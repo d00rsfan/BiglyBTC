@@ -114,6 +114,11 @@ struct QueueTrackerTerminal {
 // BT scraper status is separate from DownloadScrapeResult validity: an ERROR
 // can retain valid counts. A local Unknown is never a definitive tracker error.
 enum class QueueTrackerSelectionStatus { Unknown,Initializing,Scraping,Online,Error };
+struct QueueTrackerScrapeStatistics {
+  std::int64_t nextRegularMillis;
+  std::int32_t downloaded;
+  bool failed;
+};
 class QueueOriginalTrackerResponse final {
 public:
   void observe(const QueueTrackerTerminal&) noexcept;
@@ -142,6 +147,7 @@ public:
   }
   bool publishDht(std::int32_t seeds,std::int32_t peers,std::int64_t startedWallMillis) noexcept;
   QueueOriginalScrapeResponse response() const noexcept;
+  std::optional<QueueTrackerScrapeStatistics> settledScrapeStatistics() const noexcept;
   bool dhtBackup()const noexcept{return backup_;}
   void forgetDhtAuthority()noexcept{ownStart_.reset();}
 private:
@@ -152,6 +158,7 @@ private:
   std::array<PendingAnnounce,MaximumPendingAnnounces> pendingAnnounces_{};
   std::size_t pendingAnnounceCount_=0;bool pendingChronologicalRequest_=false;
   QueueOriginalScrapeContent current_;
+  std::int32_t downloaded_=-1;
   bool known_=true,visible_=false,backup_=false,error_=false;
   bool regular_=false,pending_=false;
   std::int64_t nextRegular_=0,lastChronologicalNanos_=-1,lastChronologicalScrapeNanos_=-1;

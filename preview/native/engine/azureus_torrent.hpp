@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "original_torrent_identity.hpp"
+#include "rpc_tracker_observation.hpp"
 #include "biglybtc/shared_udp_witness.hpp"
 #include <atomic>
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <vector>
 namespace biglybtc::engine {
 inline constexpr std::size_t MaximumAzureusTorrentTargets=8192,MaximumAzureusPeerHints=256;
+inline constexpr unsigned MaximumAzureusScrapePeers=8,MaximumAzureusActiveScrapes=3;
 struct AzureusTorrentTarget {
   core::TorrentHash hash;
   storage::OriginalFullInfoHashes full;
@@ -21,6 +23,7 @@ struct AzureusTorrentTarget {
   std::shared_ptr<std::atomic<bool>> live;
   std::uint64_t scrapeSequence=0;
   bool subscriptionSeed=false;
+  bool scrapeOnly=false;
   bool operator==(const AzureusTorrentTarget&)const=default;
 };
 struct AzureusPeer {
@@ -29,10 +32,15 @@ struct AzureusPeer {
   bool crypto=false,seeding=false;
   bool operator==(const AzureusPeer&)const=default;
 };
+struct AzureusSavedScrape {
+  core::TorrentHash hash;
+  storage::OriginalFullInfoHashes full;
+};
 struct AzureusPeerBatch {
   core::TorrentHash hash;std::uint64_t admission=0;
   std::shared_ptr<std::atomic<bool>> live;
   std::vector<AzureusPeer> peers;
+  std::optional<RpcAzureusDht> lookup{};
 };
 struct SwarmMergeSearchTarget {
   core::TorrentHash hash;
@@ -57,6 +65,7 @@ public:
   ~AzureusTorrentSources();
   std::expected<bool,storage::Error> check(const AzureusTorrentTarget&,bool withdrawing=false);
   std::expected<bool,storage::Error> checkPeerDelivery(const AzureusTorrentTarget&);
+  std::expected<std::vector<AzureusSavedScrape>,storage::Error> savedScrapes();
   std::size_t parses()const noexcept;
 private:
   std::expected<bool,storage::Error> checkCurrent(const AzureusTorrentTarget&, bool withdrawing, bool deliveringPeers);

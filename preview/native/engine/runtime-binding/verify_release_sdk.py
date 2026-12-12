@@ -21,6 +21,9 @@ PEER_TRANSFER_EXPORT = "_ZNK10libtorrent14torrent_handle35get_biglybtc_peer_tran
 TRACKER_FAILURE_REASON_EXPORT = "_ZNK10libtorrent19tracker_error_alert28biglybtc_failure_reason_sizeEv"
 TRACKER_OBSERVATION_EXPORT = "_ZNK10libtorrent13tracker_alert20biglybtc_observationEv"
 BOUNDED_PEER_INFO_EXPORT = "_ZNK10libtorrent14torrent_handle30get_biglybtc_bounded_peer_infoEii"
+PEX_OBSERVATION_EXPORT = "_ZNK10libtorrent14torrent_handle31get_biglybtc_pex_observation_v2Ei"
+MAINLINE_PEERS_EXPORT = "_ZN10libtorrent14session_handle31biglybtc_observe_mainline_peersERKNS_27BiglybtcMainlinePeerRequestE"
+MAINLINE_SWARM_EXPORT = "_ZN10libtorrent14session_handle31biglybtc_observe_mainline_swarmERKNS_28BiglybtcMainlineSwarmRequestE"
 WINDOWS_DLL = "torrent-rasterbar.dll"
 WINDOWS_PEER_CONNECTION_HEADER = "src/biglybtc_tag_gate.hpp"
 WINDOWS_PEER_CONNECTION_HEADER_SHA256 = "297790aa93c25f58aaa3ae7b6858c84668c888390b665ea9db7cb6b1a689fb6b"
@@ -69,9 +72,46 @@ RPC_ACTIVITY = {
     "src/torrent.cpp": "d797366efd8c954bc7df58f40eccaeb0699f1fee98a0edbc008bd668a2d0b353",
     "src/torrent_handle.cpp": "c27ef6699c3c9505647f7d1b6a30ee6464a42ab10b6ceb0346adcddf77e0aa65",
 }
+PEX_OBSERVATION = {
+    "include/libtorrent/bt_peer_connection.hpp": "d9511a6c8dd4b2676d0309ef9cee640caa711747ddc9fc1558f73ab2db239fd0",
+    "include/libtorrent/extensions/ut_pex.hpp": "a3937bd62874a051ecc271f7c8445144a20fb09a1235690d0e74d3f2f51e18b9",
+    "include/libtorrent/peer_list.hpp": "db7c323cb2efefac7b15203a079da4d8a14980f52eeab87df7f25494cc60e0b9",
+    "include/libtorrent/torrent.hpp": "2b4290b2ffd0cc729a904f928d5e67e29b2639cda11736b2947ec623aad6d59c",
+    "include/libtorrent/torrent_handle.hpp": "7e8966f2992ae3d474acb0f01db6ab96ef57609fe947058409f0aa0b48f2ffca",
+    "src/peer_list.cpp": "cac7e4669d147be36db09a4bca984b7d075a39fcdf197e37cb72573e43d7ef84",
+    "src/torrent.cpp": "5d499a7f0171196cf71ea7a90b268dc156551c255ffdb4004d51bb698903a30d",
+    "src/torrent_handle.cpp": "64db7322abb5d08e721dd8bd18f17cb212eddf386a15264571a922c87017a9bb",
+    "src/ut_pex.cpp": "31a7ddef801643ca9dbc0b36cb8dc0b47e79dc4807ee6db33b936bdb331f10a6",
+}
+MAINLINE_PEERS = {
+    "include/libtorrent/aux_/session_impl.hpp": "b07d00441723b0cf5d93d69c147024d920c61da520c438a6f5b3e902ef8e7457",
+    "include/libtorrent/biglybtc_mainline_peers.hpp": "46e1e86c4a74486bd128a2db3abd75ee1f0ccd64b3f7e2825e7eb3716bfa1247",
+    "include/libtorrent/session_handle.hpp": "fdc7207d69ba1c83712d5929ecfe6103b9caf1a78c19ec153b8e57f724cd1c66",
+    "src/session_handle.cpp": "1526bda13abe2c34a3c52aa454724febd57dea298312c2689582aad1b213c911",
+    "src/session_impl.cpp": "4a6f8742c040b71f123dad5f44eb4b2c0c8fbf3c698fdb8a22d0adfb915796bc",
+}
+MAINLINE_SWARM = {
+    "include/libtorrent/aux_/session_impl.hpp": "21d925134d502628854a718227eca14e1e8ee0a4144d905e408f54dd6e0e9b45",
+    "include/libtorrent/biglybtc_mainline_swarm.hpp": "6a3bfb3138abc257c6b1d508fd43f9d04017e7364559c7122c67850e19189b59",
+    "include/libtorrent/kademlia/dht_tracker.hpp": "6d06db6f4e80779b722d5fe539d926e14cc5c4fb5450ba2a4eb0bec1f2fb50b4",
+    "include/libtorrent/kademlia/get_peers.hpp": "ca98b850d90e95fbc782923c8e30fcec39244797f1062ecc2455fd61e62df967",
+    "include/libtorrent/kademlia/node.hpp": "3b161bcf2a28e028827ded5f6c2bf533a8f1b16859ce2bcff94ff80b5da2ac76",
+    "include/libtorrent/session_handle.hpp": "0ce735c9c39d670d227d019bf9eb522a74518b0d84c09ce5d8051055b9685a20",
+    "src/kademlia/dht_tracker.cpp": "8878e96c3cb067a7817d3edc82228ec65a3f508679c1eadfea48631cd98e2a50",
+    "src/kademlia/get_peers.cpp": "77cb564ec86bb842539a8901b3a4d39a9390c47787c17230e6b934ff3b2180e0",
+    "src/kademlia/node.cpp": "e0db209dc11c83dbae3ab5759962947c11a99698c62e7c2814d1a878583cece4",
+    "src/session_handle.cpp": "f26ab70f06dda2d225d86566833e1af4ea16a7684702333e936e1bcbc505d1f4",
+    "src/session_impl.cpp": "cb13c7a051c8c192d662407086902c7e57d8a2e3a5d0852b0a8df5f73dcec908",
+}
 WINDOWS_EXPORTS = {
     BOUNDED_PEER_INFO_EXPORT:
         "?get_biglybtc_bounded_peer_info@torrent_handle@libtorrent@@QEBA?AUbiglybtc_bounded_peer_info@2@HH@Z",
+    PEX_OBSERVATION_EXPORT:
+        "?get_biglybtc_pex_observation_v2@torrent_handle@libtorrent@@QEBA?AUbiglybtc_pex_observation@2@H@Z",
+    MAINLINE_PEERS_EXPORT:
+        "?biglybtc_observe_mainline_peers@session_handle@libtorrent@@QEAAXAEBUBiglybtcMainlinePeerRequest@2@@Z",
+    MAINLINE_SWARM_EXPORT:
+        "?biglybtc_observe_mainline_swarm@session_handle@libtorrent@@QEAAXAEBUBiglybtcMainlineSwarmRequest@2@@Z",
     TRACKER_FAILURE_REASON_EXPORT:
         "?biglybtc_failure_reason_size@tracker_error_alert@libtorrent@@QEBA_KXZ",
     TRACKER_OBSERVATION_EXPORT:
@@ -115,8 +155,18 @@ def verify_source(args, daily):
                    and sha256(args.source / path) == (overlay or {}).get(path, digest)
                    for path, digest in hashes.items())
 
-    rpc_activity = matches(RPC_ACTIVITY)
-    activity_overlay = RPC_ACTIVITY if rpc_activity else {}
+    pex_observation = matches(PEX_OBSERVATION)
+    mainline_swarm = matches(MAINLINE_SWARM)
+    mainline_peers = matches(MAINLINE_PEERS, MAINLINE_SWARM if mainline_swarm else {})
+    if mainline_peers:
+        expected = expected | MAINLINE_PEERS
+    if mainline_swarm:
+        if not mainline_peers:
+            raise ValueError("Mainline swarm observation requires the prepared peer source")
+        expected = expected | MAINLINE_SWARM
+    pex_overlay = PEX_OBSERVATION if pex_observation else {}
+    rpc_activity = matches(RPC_ACTIVITY, pex_overlay)
+    activity_overlay = (RPC_ACTIVITY if rpc_activity else {}) | pex_overlay
     bounded_peers = matches(BOUNDED_PEER_INFO, activity_overlay)
     latest = (BOUNDED_PEER_INFO if bounded_peers else {}) | activity_overlay
     tracker_reason = matches(TRACKER_FAILURE_REASON, latest)
@@ -140,6 +190,10 @@ def verify_source(args, daily):
         if not bounded_peers:
             raise ValueError("RPC payload activity requires the prepared peer inspection source")
         expected = expected | RPC_ACTIVITY
+    if pex_observation:
+        if not rpc_activity:
+            raise ValueError("PEX observations require the prepared RPC payload activity source")
+        expected = expected | PEX_OBSERVATION
     seed_header = args.source / SUBSCRIPTION_SEED_HEADER
     seed_method = seed_header.is_file() and not seed_header.is_symlink() and sha256(seed_header) == SUBSCRIPTION_SEED_HEADER_SHA256
     if seed_method:
@@ -228,6 +282,40 @@ def verify_source(args, daily):
     if rpc_activity:
         installed = installed | {name.removeprefix("include/"): digest
                                  for name, digest in RPC_ACTIVITY.items() if name.startswith("include/")}
+    if args.prepare_pex_observation_source and not pex_observation:
+        if not rpc_activity:
+            raise ValueError("PEX observations require the prepared RPC payload activity source")
+        patch = Path(__file__).with_name("sdk-pex-observation.patch")
+        subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(args.source)],
+                       input=patch.read_bytes(), check=True)
+        expected = expected | PEX_OBSERVATION
+        verify_tree(args.source, expected)
+        pex_observation = True
+    if pex_observation:
+        installed = installed | {name.removeprefix("include/"): digest
+                                 for name, digest in PEX_OBSERVATION.items() if name.startswith("include/")}
+    if args.prepare_mainline_peers_source and not mainline_peers:
+        patch = Path(__file__).with_name("sdk-mainline-peer-observation.patch")
+        subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(args.source)],
+                       input=patch.read_bytes(), check=True)
+        expected = expected | MAINLINE_PEERS
+        verify_tree(args.source, expected)
+        mainline_peers = True
+    if mainline_peers:
+        installed = installed | {name.removeprefix("include/"): digest
+                                 for name, digest in MAINLINE_PEERS.items() if name.startswith("include/")}
+    if args.prepare_mainline_swarm_source and not mainline_swarm:
+        if not mainline_peers:
+            raise ValueError("Mainline swarm observation requires the prepared peer source")
+        patch = Path(__file__).with_name("sdk-mainline-swarm-observation.patch")
+        subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(args.source)],
+                       input=patch.read_bytes(), check=True)
+        expected = expected | MAINLINE_SWARM
+        verify_tree(args.source, expected)
+        mainline_swarm = True
+    if mainline_swarm:
+        installed = installed | {name.removeprefix("include/"): digest
+                                 for name, digest in MAINLINE_SWARM.items() if name.startswith("include/")}
     exports = list(daily["required_exports"])
     if peer_activity:
         exports.append(PEER_TRANSFER_EXPORT)
@@ -238,6 +326,12 @@ def verify_source(args, daily):
 
     if rpc_activity:
         exports.append(RPC_ACTIVITY_EXPORT)
+    if pex_observation:
+        exports.append(PEX_OBSERVATION_EXPORT)
+    if mainline_peers:
+        exports.append(MAINLINE_PEERS_EXPORT)
+    if mainline_swarm:
+        exports.append(MAINLINE_SWARM_EXPORT)
 
     def digest(inventory):
         return hashlib.sha256(json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -310,11 +404,13 @@ def verify_sdk(args, daily):
     required = daily["required_exports"]
     if RPC_ACTIVITY_EXPORT in exports and RPC_ACTIVITY_EXPORT not in required:
         raise ValueError("The payload activity SDK binary requires its matching prepared source and headers")
-    if BOUNDED_PEER_INFO_EXPORT not in required and (
-        BOUNDED_PEER_INFO_EXPORT in exports or
-        (args.platform == "windows" and WINDOWS_EXPORTS[BOUNDED_PEER_INFO_EXPORT] in exports)
-    ):
-        raise ValueError("The bounded-peer SDK binary requires its matching prepared source and headers")
+    for symbol, feature in ((BOUNDED_PEER_INFO_EXPORT, "bounded-peer"), (PEX_OBSERVATION_EXPORT, "PEX-observation"),
+                            (MAINLINE_PEERS_EXPORT, "Mainline-peer-observation"),
+                            (MAINLINE_SWARM_EXPORT, "Mainline-swarm-observation")):
+        if symbol not in required and (symbol in exports or
+                                       (args.platform == "windows" and
+                                        any(name.startswith(WINDOWS_EXPORTS[symbol]) for name in exports))):
+            raise ValueError(f"The {feature} SDK binary requires its matching prepared source and headers")
     if args.platform == "macos":
         # The installed Apple SDK uses libc++ for its public vector argument.
         required = [MACOS_POP_ALERTS if name == LINUX_POP_ALERTS else name for name in required]
@@ -367,6 +463,9 @@ def main():
     parser.add_argument("--prepare-tracker-failure-reason-source", action="store_true")
     parser.add_argument("--prepare-bounded-peer-info-source", action="store_true")
     parser.add_argument("--prepare-rpc-activity-source", action="store_true")
+    parser.add_argument("--prepare-pex-observation-source", action="store_true")
+    parser.add_argument("--prepare-mainline-peers-source", action="store_true")
+    parser.add_argument("--prepare-mainline-swarm-source", action="store_true")
     for name in ("include", "header", "private-header", "receipt"):
         parser.add_argument(f"--{name}", type=Path)
     args = parser.parse_args()
@@ -384,6 +483,12 @@ def main():
         parser.error("Bounded peer inspection source preparation must precede building the library")
     if args.prepare_rpc_activity_source and args.library:
         parser.error("RPC payload activity source preparation must precede building the library")
+    if args.prepare_pex_observation_source and args.library:
+        parser.error("PEX observation source preparation must precede building the library")
+    if args.prepare_mainline_peers_source and args.library:
+        parser.error("Mainline peer observation source preparation must precede building the library")
+    if args.prepare_mainline_swarm_source and args.library:
+        parser.error("Mainline swarm observation source preparation must precede building the library")
     manifest = Path(__file__).with_name("provider-original-rate-policy-runtime.json")
     if sha256(manifest) != DAILY_MANIFEST_SHA256:
         raise ValueError("Unexpected daily SDK source manifest")

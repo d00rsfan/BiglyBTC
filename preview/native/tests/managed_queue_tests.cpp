@@ -8,6 +8,7 @@
 #include "verified_seeding_fixture.hpp"
 #include "versioned_verified_seeding_fixture.hpp"
 #include "managed_queue_observations.hpp"
+#include "managed_file_details.hpp"
 #include "managed_tracker_responses.hpp"
 #include "queued_mainline_scrape.hpp"
 #include <QNetworkDatagram>
@@ -579,9 +580,42 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(seeding(*incumbent.hash),10000);
     auto source=parsed(test::read(seed.stateFile));
     QVERIFY(source.replaceValue("announce",test::encoded(libtorrent::entry(tracker.url()))));
-    test::write(seed.stateFile,QByteArray::fromStdString(source.serialize()));
+    const auto sourceBytes = QByteArray::fromStdString(source.serialize());
+    test::write(seed.stateFile, sourceBytes);
     QVERIFY(service->rearmMainlineScrape(*seed.hash));
+    const auto incomingReady = [&]() -> std::optional<bool> {
+      const auto current = engine::queryCurrentTorrent(*service, lease, *seed.hash,
+          {.storedTrackers = true, .trackerStats = true});
+      if (!current) {
+        qWarning("Incoming query failed: %s", current.error().message.c_str());
+        return {};
+      }
+      const auto& incoming = current->details.rpcIncoming;
+      if (current->admission || incoming.running || incoming.total || incoming.tcp || incoming.utp) { return {}; }
+      return incoming.awaitingActivation;
+    };
+    QCOMPARE(incomingReady(), std::optional{false});
+    service->watchDormantSeedDemand(std::span(&*seed.hash, 1));
+    QCOMPARE(incomingReady(), std::optional{true});
+    const auto inventory = seed.profile + "/downloads.config";
+    const auto inventoryBytes = test::read(inventory);
+    edit(seed, *seed.hash, {{"state", "i70e"}});
+    QCOMPARE(incomingReady(), std::optional{false});
+    test::write(inventory, inventoryBytes);
+    const auto raw = core::encodeValue(*source.find("attributes"));
+    QVERIFY(raw);
+    auto attributes = core::Document::parse(*raw);
+    QVERIFY(attributes && attributes->replaceValue("peersourcesdenied", "l8:Incominge") &&
+        source.replaceValue("attributes", attributes->serialize()));
+    test::write(seed.stateFile, QByteArray::fromStdString(source.serialize()));
+    QCOMPARE(incomingReady(), std::optional{false});
+    test::write(seed.stateFile, sourceBytes);
+    QCOMPARE(incomingReady(), std::optional{true});
+    service->watchDormantSeedDemand({});
+    QCOMPARE(incomingReady(), std::optional{false});
     service->watchDormantSeedDemand(std::span(&*seed.hash,1));
+    QCOMPARE(incomingReady(), std::optional{true});
+    QCOMPARE(tracker.scrapes,0);
     QTcpSocket client;
     client.connectToHost(QHostAddress::LocalHost,net.listenPort);
     QVERIFY(client.waitForConnected(2000));
@@ -598,6 +632,7 @@ private slots:
       return observations.contains(seed.hash->hex());
     };
     QTRY_VERIFY_WITH_TIMEOUT(fresh(),15000);
+    QCOMPARE(incomingReady(), std::optional{true});
     QCOMPARE(tracker.scrapes,1);
     QVERIFY2(tracker.failure.isEmpty(),qPrintable(tracker.failure));
     const auto& result=observations.at(seed.hash->hex());

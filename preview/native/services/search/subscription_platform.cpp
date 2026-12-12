@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "subscription_platform.hpp"
 #include "biglybtc/bencode.hpp"
+#include "subscription_values.hpp"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -14,19 +15,7 @@ using Error=SavedRssSourceError;
 constexpr core::Limits DefinitionLimits{4*1024*1024,4*1024*1024,4096,32};
 
 QString platformId(const std::array<char,10>& shortId) {
-  constexpr auto alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-  QByteArray encoded;
-  encoded.reserve(16);
-  unsigned buffer=0,bits=0;
-  for (const auto byte:shortId) {
-    buffer=(buffer<<8)|static_cast<unsigned char>(byte);
-    bits+=8;
-    while (bits>=5) {
-      bits-=5;
-      encoded+=alphabet[(buffer>>bits)&31];
-    }
-  }
-  return QString::fromLatin1(encoded);
+  return subscriptionId({shortId.data(), shortId.size()});
 }
 
 std::expected<QJsonObject,Error> subscriptionRow(const QJsonArray& replies,const QString& id) {

@@ -1,5 +1,42 @@
 // This code is compiled in the actual PersistentSession translation unit.
 namespace {
+void sampleRpcTrackerCounts(const lt::torrent_handle& handle, RpcTrackerAnnounces& announces) {
+  if (std::ranges::none_of(announces, [](const auto& entry) { return entry.second.protocol != 0; })) {
+    return;
+  }
+  const auto sdkNow = lt::clock_type::now().time_since_epoch();
+  const auto sdkNanos = std::chrono::duration_cast<std::chrono::nanoseconds>(sdkNow).count();
+  const auto sdkSeconds = std::chrono::duration_cast<std::chrono::seconds>(sdkNow).count();
+  const auto wallMillis = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  if (wallMillis < 0 || sdkNanos < 0) { return; }
+  for (auto& [url, observed] : announces) {
+    (void)url;
+    if (observed.completedNanos <= 0 || observed.completedNanos > sdkNanos) { continue; }
+    const auto ageMillis = (sdkNanos - observed.completedNanos) / 1000000;
+    if (ageMillis <= wallMillis) { observed.completedSeconds = (wallMillis - ageMillis) / 1000; }
+  }
+  for (const auto& tracker : handle.trackers()) {
+    const auto found = announces.find(tracker.url);
+    if (found == announces.end() || !found->second.protocol) { continue; }
+    auto& observed = found->second;
+    const auto endpoint = std::ranges::find_if(tracker.endpoints, [&](const auto& item) {
+      return item.enabled && item.local_endpoint.port() == observed.localPort &&
+          item.local_endpoint.address().to_string() == observed.localAddress;
+    });
+    if (endpoint == tracker.endpoints.end()) { continue; }
+    const auto version = observed.protocol == 1 ? lt::protocol_version::V1 : lt::protocol_version::V2;
+    const auto& facts = endpoint->info_hashes[version];
+    observed.leechers = facts.scrape_incomplete;
+    observed.seeders = facts.scrape_complete;
+    observed.downloaded = facts.scrape_downloaded;
+    if (facts.next_announce != (lt::time_point32::min)()) {
+      const auto countdown = static_cast<std::int64_t>(facts.next_announce.time_since_epoch().count()) - sdkSeconds;
+      if (countdown >= 0) { observed.nextSeconds = wallMillis / 1000 + countdown; }
+    }
+  }
+}
+
 std::optional<std::int64_t> verifiedWantedPieceBytes(const compat::OriginalLayout& layout,
     std::span<const compat::FilePolicy> policy, std::span<const std::uint8_t> verified) {
   const auto length = layout.pieceLength;
@@ -32,7 +69,7 @@ std::expected<CurrentTorrentDetails,storage::Error> detail::PersistentCall::quer
     const PersistentSession& owner,const storage::ProfileLease& lease,const core::TorrentHash& hash,
     CurrentTorrentFileQuery query){
   try{
-    const auto& impl=*owner.impl_;
+    auto& impl=*owner.impl_;
     detail::require(impl.onWorker(),"File details require the owning worker",storage::ErrorCode::Conflict);
     detail::require(!impl.closed&&!impl.poisoned&&!impl.closingAdmission&&!impl.call,"File-details owner is closing or unavailable",storage::ErrorCode::Conflict);
     const auto profile = storage::detail::stateStamp(lease.directoryHandle());
@@ -44,17 +81,122 @@ std::expected<CurrentTorrentDetails,storage::Error> detail::PersistentCall::quer
     auto saved = engine::queryTorrent(lease, hash,
         {query.fileStatistics && !retained, query.rateLimits && !retained, query.restoredCompletion && !retained,
          query.storedTrackers, query.fileNames, query.fileRowsLimit, query.fileMetadata, query.fileWanted && !retained,
-         query.metadataFileProgress});
+         query.metadataFileProgress, query.absoluteFilePaths});
     if (!saved) { return std::unexpected(saved.error()); }
-    if (!retained) { return CurrentTorrentDetails{std::move(*saved), 0, {}}; }
+    if (!impl.network || !impl.network->webSeeds) { saved->rpcWebSeeds.reset(); }
+    if (query.storedTrackers) {
+      auto estimate=impl.rpcMainlineScrape(lease,hash,retained?found->second.get():nullptr);
+      if (!estimate) { return std::unexpected(estimate.error()); }
+      saved->rpcMainlineScrape=std::move(*estimate);
+      if (retained && !saved->privateTorrent) {
+        impl.applyRpcMainlineAnnounce(lease, *found->second, saved->rpcMainlineScrape);
+      }
+      const auto key = hash.hex();
+      const auto scrape = impl.azureusScrapes.find(key);
+      const auto ticket = impl.azureusTickets.find(key);
+      if (scrape != impl.azureusScrapes.end() && ticket != impl.azureusTickets.end() &&
+          ticket->second.scrapeOnly && impl.azureusSources && impl.networkBinding &&
+          networkBindingCurrent(*impl.networkBinding)) {
+        const auto allowed = impl.azureusSources->check(ticket->second);
+        if (allowed && *allowed) { saved->rpcAzureusDht = scrape->second; }
+      }
+#ifdef BIGLYBTC_LAN_TRACKER
+      saved->rpcLanTracker = impl.rpcLanTracker(retained ? found->second.get() : nullptr);
+#endif
+    }
+    if (!retained) {
+      if (query.storedTrackers && saved->rpcIncoming.enabled) {
+        const auto ready = impl.dormantIncomingReady(lease, hash);
+        if (!ready) { return std::unexpected(ready.error()); }
+        saved->rpcIncoming.awaitingActivation = *ready;
+      }
+      if (query.trackerStats) {
+        auto stopped = owner.stoppedPublishedTrackerResponse(hash);
+        if (!stopped) { return std::unexpected(stopped.error()); }
+        if (*stopped && (**stopped).stoppedTrackerScrape) {
+          saved->stoppedTrackerScrapes.insert(std::move(*(**stopped).stoppedTrackerScrape));
+        }
+      }
+      return CurrentTorrentDetails{std::move(*saved), 0, {}};
+    }
     const auto& live=*found->second;
     detail::require(live.status.admission&&live.token&&live.token->number==live.status.admission&&!live.stop&&!live.removing&&!live.status.failure&&live.status.phase!=ManagedPhase::Stopping&&live.handle.is_valid(),"Current file owner is retiring or failed",storage::ErrorCode::Busy);
     // AllocateOnly has no checking/ready file facade yet in the Source model.
     if(live.allocationIntent){return CurrentTorrentDetails{std::move(*saved),0,{}};}
+    const bool hasPeerManager = !live.manualPaused &&
+        (live.status.phase == ManagedPhase::Downloading || live.status.phase == ManagedPhase::Seeding);
+    if (query.storedTrackers && hasPeerManager && !live.policyHeld) {
+      auto& pex = saved->rpcPex;
+      pex.running = true;
+#ifndef TORRENT_DISABLE_EXTENSIONS
+      pex.enabled = !saved->privateTorrent && !(live.handle.flags() & lt::torrent_flags::disable_pex);
+#endif
+#ifdef BIGLYBTC_PEX_OBSERVATION_SDK
+      const auto sample = live.handle.get_biglybtc_pex_observation_v2(20000);
+      if (sample.valid) {
+        pex.enabled = !saved->privateTorrent && sample.enabled;
+        pex.counts = RpcPexCounts{sample.connected, sample.pending, sample.other_connect_candidates, sample.selected};
+      }
+#endif
+    }
+    if (query.storedTrackers && hasPeerManager && !live.policyHeld && saved->rpcIncoming.enabled) {
+      auto& incoming=saved->rpcIncoming;
+      incoming.running=true;
+#ifdef BIGLYBTC_BOUNDED_PEER_INFO_SDK
+      const auto peers=live.handle.get_biglybtc_bounded_peer_info(1024,1024);
+      if (peers.valid) {
+        auto lanPolicy=impl.network.value_or(NetworkPolicy{});
+        lanPolicy.lanRates=true; // Original incoming counters exclude LAN independently of rate limits.
+        const auto lan=makeNetworkPeerClassFilter(lanPolicy);
+        if (lan) {
+          constexpr auto local=1U<<static_cast<unsigned>(lt::session_handle::local_peer_class_id);
+          incoming.tcp=0;
+          incoming.utp=0;
+          for (const auto& peer:peers.peers) {
+            if (peer.web_seed || (peer.flags & (lt::peer_info::local_connection | lt::peer_info::connecting |
+                lt::peer_info::handshake | lt::peer_info::i2p_socket)) || peer.ip.address().is_unspecified() ||
+                (lan->access(peer.ip.address()) & local)) { continue; }
+            if (peer.flags & lt::peer_info::utp_socket) { ++*incoming.utp; }
+            else { ++*incoming.tcp; }
+          }
+        }
+      }
+#endif
+#ifndef TORRENT_DISABLE_EXTENSIONS
+      if (live.incomingConnections && !live.incomingConnections->lost.load(std::memory_order_acquire)) {
+        incoming.total=live.incomingConnections->total.load(std::memory_order_acquire);
+      }
+#endif
+    }
+    if (query.storedTrackers && hasPeerManager && !live.policyHeld && live.rpcAzureusDht &&
+        impl.azureusSources && impl.networkBinding && networkBindingCurrent(*impl.networkBinding)) {
+      const auto ticket=impl.azureusTickets.find(hash.hex());
+      if (ticket!=impl.azureusTickets.end() && ticket->second.admission==live.status.admission &&
+          ticket->second.live && ticket->second.live==live.rpcAzureusTicket.lock()) {
+        const auto allowed=impl.azureusSources->check(ticket->second);
+        if (allowed && *allowed) { saved->rpcAzureusDht=live.rpcAzureusDht; }
+      }
+    }
+    if (saved->rpcWebSeeds && hasPeerManager) {
+      auto& seeds = *saved->rpcWebSeeds;
+      seeds.running = true;
+      const auto urlSeeds = live.handle.url_seeds();
+      const auto httpSeeds = live.handle.http_seeds();
+      seeds.urls.assign(urlSeeds.begin(), urlSeeds.end());
+      seeds.urls.insert(seeds.urls.end(), httpSeeds.begin(), httpSeeds.end());
+    }
     if (query.storedTrackers && !live.queueBeforeCheck && !live.manualPaused && live.status.phase != ManagedPhase::Paused &&
         !(live.status.phase == ManagedPhase::Queued && !live.status.complete)) {
       saved->trackerHelperActive = true;
+#ifndef TORRENT_DISABLE_EXTENSIONS
+      if (live.trackerPeerCache && !live.policyHeld) {
+        saved->rpcTrackerPeerCache = live.trackerPeerCache->sample(live.trackerCachePeersEnabled);
+      }
+#endif
       saved->trackerTerminals = live.trackerHealth.rpcTrackerTerminals();
+      if (query.trackerStats && saved->trackerTerminals) {
+        sampleRpcTrackerCounts(live.handle, *saved->trackerTerminals);
+      }
     }
     const auto& layout=live.storage.capturedFileLayout();const auto policy=live.storage.capturedFilePolicy();
     if (!saved->metadataDownload || !query.fileMetadata || query.metadataFileProgress) {
@@ -82,8 +224,6 @@ std::expected<CurrentTorrentDetails,storage::Error> detail::PersistentCall::quer
     std::optional<std::int64_t> verifiedWanted;
     const bool readProgress = query.progress && !saved->metadataDownload;
     const bool readFileStatistics = query.fileStatistics && !saved->metadataDownload;
-    const bool hasPeerManager = !live.manualPaused &&
-        (live.status.phase == ManagedPhase::Downloading || live.status.phase == ManagedPhase::Seeding);
     std::optional<std::int64_t> desiredAvailable;
     if (query.desiredAvailable && !hasPeerManager) { desiredAvailable = 0; }
     if ((readProgress || readFileStatistics || query.verifiedWantedPieces ||

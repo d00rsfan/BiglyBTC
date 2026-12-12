@@ -14,9 +14,11 @@ TorrentRendererHelper.getProgressInfo = function (controller, t) {
 
     if (t.needsMetaData()) {
         pct = t.getMetadataPercentComplete() * 100;
+    } else if (typeof t.getPercentDone() !== 'number') {
+        pct = null;
     } else if (!t.isDone()) {
         pct = Math.round(t.getPercentDone() * 100);
-    } else if (seed_ratio_limit > 0 && t.isSeeding()) { // don't split up the bar if paused or queued
+    } else if (seed_ratio_limit > 0 && t.isSeeding() && typeof t.getUploadRatio() === 'number') {
         pct = Math.round(t.getUploadRatio() * 100 / seed_ratio_limit);
     } else {
         pct = 100;
@@ -77,11 +79,11 @@ TorrentRendererHelper.renderProgressbar = function (controller, t, progressbar) 
     // update the complete progressbar
     e = progressbar.complete;
     style = e.style;
-    width = '' + info.percent + '%';
+    width = info.percent === null ? '' : info.percent + '%';
     display = info.percent > 0 ? 'block' : 'none';
     if (style.width !== width || style.display !== display) {
         $(e).css({
-            width: '' + info.percent + '%',
+            width: width,
             display: display
         });
     };
@@ -92,7 +94,7 @@ TorrentRendererHelper.renderProgressbar = function (controller, t, progressbar) 
 
     // update the incomplete progressbar
     e = progressbar.incomplete;
-    display = (info.percent < 100) ? 'block' : 'none';
+    display = info.percent !== null && info.percent < 100 ? 'block' : 'none';
 
     if (e.style.display !== display) {
         e.style.display = display;
@@ -266,6 +268,11 @@ TorrentRendererFull.prototype = {
         var totalSize = t.getTotalSize();
         var is_done = t.isDone() || t.isSeeding();
 
+        if (typeof sizeWhenDone !== 'number' || typeof t.getPercentDone() !== 'number' ||
+                typeof t.getLeftUntilDone() !== 'number') {
+            return Transmission.fmt.size(totalSize) + ' (Progress unknown)';
+        }
+
         if (is_done) {
             if (totalSize === sizeWhenDone) {
                 // seed: '698.05 MiB'
@@ -274,11 +281,12 @@ TorrentRendererFull.prototype = {
                 c = [Transmission.fmt.size(sizeWhenDone), ' of ', Transmission.fmt.size(t.getTotalSize()), ' (', t.getPercentDoneStr(), '%)'];
             };
             // append UL stats: ', uploaded 8.59 GiB (Ratio: 12.3)'
-            c.push(', uploaded ',
-                Transmission.fmt.size(t.getUploadedEver()),
-                ' (Ratio ',
-                Transmission.fmt.ratioString(t.getUploadRatio()),
-                ')');
+            if (typeof t.getUploadedEver() === 'number') {
+                c.push(', uploaded ', Transmission.fmt.size(t.getUploadedEver()));
+            }
+            if (typeof t.getUploadRatio() === 'number') {
+                c.push(' (Ratio ', Transmission.fmt.ratioString(t.getUploadRatio()), ')');
+            }
         } else { // not done yet
             c = [Transmission.fmt.size(sizeWhenDone - t.getLeftUntilDone()),
                 ' of ', Transmission.fmt.size(sizeWhenDone),
@@ -385,7 +393,7 @@ TorrentRendererCompact.prototype = {
             };
             return s;
         };
-        if (t.isSeeding()) {
+        if (t.isSeeding() && typeof t.getUploadRatio() === 'number') {
             return ['Ratio: ', Transmission.fmt.ratioString(t.getUploadRatio()), ', ', TorrentRendererHelper.formatUL(t)].join('');
         };
         return t.getStateString();

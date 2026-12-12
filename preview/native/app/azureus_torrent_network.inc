@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Included by the sole shared Public network owner. No second socket/session.
 namespace {
+std::int64_t torrentNextWallSeconds(Clock::time_point next, std::int64_t wall=QDateTime::currentSecsSinceEpoch()) {
+ const auto delay=std::chrono::duration_cast<std::chrono::seconds>(next-Clock::now()).count();
+ return delay>=0?wall+delay:0;
+}
 #ifdef BIGLYBTC_PUBLIC_SUBSCRIPTION_DDB
 std::string_view trackerKey(const nodes::NodeId& id) {
  return {reinterpret_cast<const char*>(id.data()),id.size()};
@@ -70,8 +74,15 @@ bool Owner::torrentGate(std::shared_ptr<Torrent> torrent,std::size_t lane,bool w
   return Broker::Data{};
  },[denied]{if(*denied){(*denied)();}});
 }
+void Owner::cancelTorrentLookup(const std::shared_ptr<TorrentLookup>& job) {
+ job->finished=true;
+ const auto tickets=std::exchange(job->tickets,{});
+ if(lanes_[job->lane]&&lanes_[job->lane]->actor){
+  for(const auto& [node,ticket]:tickets){(void)node;lanes_[job->lane]->actor->cancel(ticket);}
+ }
+}
 void Owner::cancelTorrentLookups(const std::shared_ptr<Torrent>& torrent){
- for(const auto& job:torrentLookups_){if(job->torrent!=torrent){continue;}job->finished=true;if(lanes_[job->lane]&&lanes_[job->lane]->actor){for(const auto& [id,ticket]:job->tickets){(void)id;lanes_[job->lane]->actor->cancel(ticket);}}job->tickets.clear();}
+ for(const auto& job:torrentLookups_){if(job->torrent==torrent){cancelTorrentLookup(job);}}
  std::erase_if(torrentPending_,[&](const auto& job){return job->torrent==torrent;});
 }
 void Owner::syncTorrents(){
@@ -100,8 +111,9 @@ bool Owner::beginTorrentLookup(std::shared_ptr<TorrentLookup> job){
  auto& lane=*lanes_[i];if(auto known=lane.diversifications->find(job->key,QDateTime::currentMSecsSinceEpoch())){return torrentGate(job->torrent,i,false,job->end,[this,job,type=known->type]{if(torrentAllowed(*job->torrent,job->lane)){diversifyTorrent(job,type);}job->finished=true;},[job]{job->finished=true;});}const auto route=lane.actor->routingSnapshot();std::vector<control::AdmittedContact> seeds;
  if(route){for(std::size_t n=0;n<route->contactCount;++n){const auto& candidate=route->contacts[n].contact;if(candidate.id!=lane.local.id){seeds.push_back({candidate,true});}}}
  std::ranges::sort(seeds,[&](const auto& a,const auto& b){for(std::size_t n=0;n<20;++n){const auto x=a.contact.id[n]^job->key[n],y=b.contact.id[n]^job->key[n];if(x!=y){return x<y;}}return false;});if(seeds.size()>20){seeds.resize(20);}if(seeds.empty()){return false;}
- control::LookupOptions options;options.target=job->key;options.localId=lane.local.id;options.maximumValues=30;
+ control::LookupOptions options;options.target=job->key;options.localId=lane.local.id;options.maximumValues=job->torrent->target.scrapeOnly?engine::MaximumAzureusScrapePeers:30;
  options.kind=job->read?control::LookupKind::Value:control::LookupKind::Node;options.flags=job->read?(job->torrent->target.seeding?2:1):0;
+ if(job->read){options.valueBudget=control::LookupValueBudget::TorrentPeers;}
  options.timeoutMillis=std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::milliseconds>(job->end-Clock::now()).count());
  options.addressScope=owned_?control::LookupAddressScope::OwnedLoopback:job->read?control::LookupAddressScope::PublicValue:control::LookupAddressScope::PublicNode;
  if(!owned_){options.maximumContacts=control::LookupController::MaximumContacts;}
@@ -111,62 +123,89 @@ bool Owner::beginTorrentLookup(std::shared_ptr<TorrentLookup> job){
 void Owner::pumpTorrentLookup(std::shared_ptr<TorrentLookup> job){
  if(job->finished||job->queued||closing_){return;}job->queued=true;
  const bool queued=torrentGate(job->torrent,job->lane,false,std::min(job->end,Clock::now()+std::chrono::seconds(10)),[this,job]{
-  job->queued=false;if(!torrentAllowed(*job->torrent,job->lane)){job->finished=true;return;}auto& actor=*lanes_[job->lane]->actor;
-  auto intents=job->control.takeIntents(monotonic());if(!intents){job->finished=true;return;}
+  job->queued=false;if(!torrentAllowed(*job->torrent,job->lane)){cancelTorrentLookup(job);return;}auto& actor=*lanes_[job->lane]->actor;
+  auto intents=job->control.takeIntents(monotonic());if(!intents){cancelTorrentLookup(job);return;}
   for(const auto& intent:*intents){const auto peer=peerOf(intent.contact);
-   if(!actor.attachKnownPeer(peer,intent.contact.protocol,job->end)){applied(job,job->control.finish(intent.node,control::LookupNodeState::Rejected,monotonic()));continue;}
+   if(!actor.attachKnownPeer(peer,intent.contact.protocol,job->end)){
+    if(!job->control.finish(intent.node,control::LookupNodeState::Rejected,monotonic())){cancelTorrentLookup(job);return;}
+    continue;
+   }
    const auto timeout=std::min(std::chrono::milliseconds(15000),std::chrono::duration_cast<std::chrono::milliseconds>(job->end-Clock::now()));
    std::expected<udp::Ticket,udp::Failure> sent=std::unexpected(udp::Failure::State);
    if(job->read){sent=actor.findValue(peer,intent.contact.protocol,intent.target,intent.flags,intent.maximumValues,this,[this,job,node=intent.node](auto reply){torrentReply(job,node,std::move(reply));},timeout);}
    else{sent=actor.findNodeDetailed(peer,intent.contact.protocol,intent.target,this,[this,job,node=intent.node](auto reply){torrentNodeReply(job,node,std::move(reply));},timeout);}
-   if(sent){if(!job->observed){job->observed=true;++torrentFacts_.lookups;}job->tickets[intent.node]=*sent;applied(job,job->control.sent(intent.node,sent->value,monotonic()));}
-   else{applied(job,job->control.finish(intent.node,control::LookupNodeState::Failed,monotonic()));}
+   if(sent){
+    if(!job->observed){
+     job->observed=true;++torrentFacts_.lookups;
+     const auto& target=job->torrent->target;
+     if(target.scrapeOnly){
+      const auto next=torrentNextWallSeconds(job->torrent->next[job->lane]);
+      queueTorrentPeers({target.hash,target.admission,target.live,{},engine::RpcAzureusDht{-1,-1,-1,0,next}});
+     }
+    }
+    job->tickets[intent.node]=*sent;
+    if(!job->control.sent(intent.node,sent->value,monotonic())){cancelTorrentLookup(job);return;}
+   }
+   else if(!job->control.finish(intent.node,control::LookupNodeState::Failed,monotonic())){cancelTorrentLookup(job);return;}
   }
   if(const auto cancels=job->control.cancellationIntents()){for(const auto& item:*cancels){const auto at=job->tickets.find(item.node);if(at!=job->tickets.end()){actor.cancel(at->second);}}}
   if(control::lookupTerminal(job->control.state())){finishTorrentLookup(job);}
- },[job]{job->queued=false;job->finished=true;});
- if(!queued){job->queued=false;job->finished=true;job->torrent->next[job->lane]=Clock::now()+std::chrono::seconds(5);}
+ },[this,job]{job->queued=false;cancelTorrentLookup(job);});
+ if(!queued){job->queued=false;cancelTorrentLookup(job);job->torrent->next[job->lane]=Clock::now()+std::chrono::seconds(5);}
 }
 void Owner::torrentNodeReply(std::shared_ptr<TorrentLookup> job,std::uint64_t node,udp::DetailedFindNodeOutcome outcome){
  if(job->finished||closing_){return;}auto reply=std::make_shared<udp::DetailedFindNodeOutcome>(std::move(outcome));
- torrentGate(job->torrent,job->lane,false,std::min(job->end,Clock::now()+std::chrono::seconds(10)),[this,job,node,reply]{
-  if(!torrentAllowed(*job->torrent,job->lane)){job->finished=true;return;}
+ const bool queued=torrentGate(job->torrent,job->lane,false,std::min(job->end,Clock::now()+std::chrono::seconds(10)),[this,job,node,reply]{
+  if(job->finished){return;}
+  if(!torrentAllowed(*job->torrent,job->lane)){cancelTorrentLookup(job);return;}
+  job->tickets.erase(node);
   const auto* decoded=*reply?std::get_if<udp::find::Decoded>(&**reply):nullptr;const auto* body=decoded?std::get_if<udp::find::ReplyBody>(&decoded->body()):nullptr;
-  if(!body){applied(job,job->control.finish(node,control::LookupNodeState::Failed,monotonic()));}
-  else{std::vector<control::AdmittedContact> contacts;for(const auto& contact:body->contacts){if(lanes_[job->lane]->actor->attachKnownPeer(peerOf(contact),contact.protocol,job->end)){contacts.push_back({contact,true});}}applied(job,job->control.contacts(node,contacts,false,monotonic()));}
-  job->tickets.erase(node);later([this,job]{pumpTorrentLookup(job);});
- },[job]{job->finished=true;});
+  if(!body){
+   if(!job->control.finish(node,control::LookupNodeState::Failed,monotonic())){cancelTorrentLookup(job);return;}
+  }else{
+   std::vector<control::AdmittedContact> contacts;for(const auto& contact:body->contacts){if(lanes_[job->lane]->actor->attachKnownPeer(peerOf(contact),contact.protocol,job->end)){contacts.push_back({contact,true});}}
+   if(!job->control.contacts(node,contacts,false,monotonic())){cancelTorrentLookup(job);return;}
+  }
+  later([this,job]{pumpTorrentLookup(job);});
+ },[this,job]{cancelTorrentLookup(job);});
+ if(!queued){cancelTorrentLookup(job);}
 }
 void Owner::torrentReply(std::shared_ptr<TorrentLookup> job,std::uint64_t node,udp::FindValueOutcome outcome){
  if(job->finished||closing_){return;}auto reply=std::make_shared<udp::FindValueOutcome>(std::move(outcome));
- torrentGate(job->torrent,job->lane,false,std::min(job->end,Clock::now()+std::chrono::seconds(10)),[this,job,node,reply]{
-  if(!torrentAllowed(*job->torrent,job->lane)){job->finished=true;return;}auto& actor=*lanes_[job->lane]->actor;
+ const bool queued=torrentGate(job->torrent,job->lane,false,std::min(job->end,Clock::now()+std::chrono::seconds(10)),[this,job,node,reply]{
+  if(job->finished){return;}
+  if(!torrentAllowed(*job->torrent,job->lane)){cancelTorrentLookup(job);return;}auto& actor=*lanes_[job->lane]->actor;
   const auto* body=*reply?std::get_if<udp::lookup::ReplyBody>(&(*reply)->body()):nullptr;
-  if(!body){applied(job,job->control.finish(node,control::LookupNodeState::Failed,monotonic()));job->tickets.erase(node);}
+  if(!body){
+   job->tickets.erase(node);
+   if(!job->control.finish(node,control::LookupNodeState::Failed,monotonic())){cancelTorrentLookup(job);return;}
+  }
   else{
+   if(!body->continuation){job->tickets.erase(node);}
    if(const auto* values=std::get_if<udp::lookup::FoundValues>(&body->result)){
     if(values->diversification!=1&&!job->diversified){diversifyTorrent(job,values->diversification);}
-    applied(job,job->control.values(node,values->values,body->continuation,values->diversification,monotonic()));
-    engine::AzureusPeerBatch batch{job->torrent->target.hash,job->torrent->target.admission,job->torrent->target.live,{}};
-    for(const auto& record:values->values){const auto parsed=engine::decodeAzureusPeer(record.bytes,record.flags,endpoint(peerOf(record.originator)),owned_);if(!parsed){continue;}
-     if(parsed->tcp==endpoint({lanes_[job->lane]->actor->endpoint().address,job->torrent->target.tcpPort})){continue;}
-     if(std::ranges::find(batch.peers,*parsed)==batch.peers.end()&&batch.peers.size()<engine::MaximumAzureusPeerHints){batch.peers.push_back(*parsed);}
+    if(!job->control.values(node,values->values,body->continuation,values->diversification,monotonic())){
+     cancelTorrentLookup(job);return;
     }
-    if(!batch.peers.empty()){torrentFacts_.discoveredPeers+=batch.peers.size();std::lock_guard lock(shared_->mutex);
-     auto at=std::ranges::find_if(shared_->torrentPeers,[&](const auto& old){return old.hash==batch.hash&&old.admission==batch.admission&&old.live==batch.live;});
-     if(at==shared_->torrentPeers.end()){if(shared_->torrentPeers.size()<256){shared_->torrentPeers.push_back(std::move(batch));}}
-     else{for(const auto& peer:batch.peers){if(at->peers.size()<engine::MaximumAzureusPeerHints&&std::ranges::find(at->peers,peer)==at->peers.end()){at->peers.push_back(peer);}}}
+    if(!job->torrent->target.scrapeOnly){
+     engine::AzureusPeerBatch batch{job->torrent->target.hash,job->torrent->target.admission,job->torrent->target.live,{}};
+     for(const auto& record:values->values){const auto parsed=engine::decodeAzureusPeer(record.bytes,record.flags,endpoint(peerOf(record.originator)),owned_);if(!parsed){continue;}
+      if(parsed->tcp==endpoint({lanes_[job->lane]->actor->endpoint().address,job->torrent->target.tcpPort})){continue;}
+      if(std::ranges::find(batch.peers,*parsed)==batch.peers.end()&&batch.peers.size()<engine::MaximumAzureusPeerHints){batch.peers.push_back(*parsed);}
+     }
+     if(!batch.peers.empty()){torrentFacts_.discoveredPeers+=batch.peers.size();queueTorrentPeers(std::move(batch));}
     }
    }else if(const auto* found=std::get_if<udp::lookup::FoundContacts>(&body->result)){
-    std::vector<control::AdmittedContact> contacts;for(const auto& contact:found->contacts){if(actor.attachKnownPeer(peerOf(contact),contact.protocol,job->end)){contacts.push_back({contact,true});}}applied(job,job->control.contacts(node,contacts,body->continuation,monotonic()));
+    std::vector<control::AdmittedContact> contacts;for(const auto& contact:found->contacts){if(actor.attachKnownPeer(peerOf(contact),contact.protocol,job->end)){contacts.push_back({contact,true});}}
+    if(!job->control.contacts(node,contacts,body->continuation,monotonic())){cancelTorrentLookup(job);return;}
    }
-   if(!body->continuation){job->tickets.erase(node);}
   }
   later([this,job]{pumpTorrentLookup(job);});changed();
- },[job]{job->finished=true;});
+ },[this,job]{cancelTorrentLookup(job);});
+ if(!queued){cancelTorrentLookup(job);}
 }
 void Owner::diversifyTorrent(std::shared_ptr<TorrentLookup> job,std::int8_t type){
- job->diversified=true;if((type!=2&&type!=3)||job->depth>=4){return;}
+ job->diversified=true;if(job->torrent->target.scrapeOnly||(type!=2&&type!=3)||job->depth>=4){return;}
  auto record=remoteRecord(job->lane,job->key,type);if(!record){return;}
  auto fork=[this,job,record=*record](bool saved){if(closing_||Clock::now()>=job->end||!job->torrent->target.live||!job->torrent->target.live->load()||(!saved&&job->write)){return;}
  const unsigned a=QRandomGenerator::system()->bounded(10U),b=(a+1+QRandomGenerator::system()->bounded(9U))%10;
@@ -178,13 +217,79 @@ void Owner::diversifyTorrent(std::shared_ptr<TorrentLookup> job,std::int8_t type
  };if(job->write){remoteRemember(job->lane,*record,std::move(fork));}else{remoteRemember(job->lane,*record,[](bool){});fork(true);}
 }
 
+void Owner::queueTorrentPeers(engine::AzureusPeerBatch batch){
+ std::lock_guard lock(shared_->mutex);
+ auto at=std::ranges::find_if(shared_->torrentPeers,[&](const auto& old){
+  return old.hash==batch.hash&&old.admission==batch.admission&&old.live==batch.live;
+ });
+ if(at==shared_->torrentPeers.end()){
+  if(shared_->torrentPeers.size()<256){shared_->torrentPeers.push_back(std::move(batch));}
+  return;
+ }
+ for(const auto& peer:batch.peers){
+  if(at->peers.size()<engine::MaximumAzureusPeerHints&&std::ranges::find(at->peers,peer)==at->peers.end()){
+   at->peers.push_back(peer);
+  }
+ }
+ if(batch.lookup){at->lookup=batch.lookup;}
+}
+
+void Owner::observeTorrentLookup(const TorrentLookup& job){
+ auto& torrent=*job.torrent;
+ if(!job.read||torrent.target.subscriptionSeed||!torrentAllowed(torrent,job.lane)){return;}
+ const auto snapshot=job.control.snapshot();
+ if(!snapshot||!std::ranges::any_of(snapshot->nodes,[](const auto& item){
+  return item.state==control::LookupNodeState::Replied;
+ })){return;}
+
+ const auto self=endpoint({lanes_[job.lane]->actor->endpoint().address,torrent.target.tcpPort});
+ const auto append=[](auto& peers,const engine::AzureusPeer& peer){
+  if(peers.size()<engine::MaximumAzureusPeerHints&&
+      std::ranges::find(peers,peer.tcp,&engine::AzureusPeer::tcp)==peers.end()){
+   peers.push_back(peer);
+  }
+ };
+ for(const auto& entry:snapshot->results){
+  const auto& value=entry.value;
+  const auto peer=engine::decodeAzureusPeer(value.bytes,value.flags,endpoint(peerOf(value.originator)),owned_);
+  if(peer&&peer->tcp!=self){append(job.group->peers,*peer);}
+ }
+ if(torrent.target.scrapeOnly){
+  const auto seeds=static_cast<int>(std::ranges::count(job.group->peers,true,&engine::AzureusPeer::seeding));
+  const auto peers=static_cast<int>(job.group->peers.size());
+  queueTorrentPeers({torrent.target.hash,torrent.target.admission,torrent.target.live,{},
+      engine::RpcAzureusDht{seeds,peers-seeds,-1,0,torrentNextWallSeconds(torrent.next[job.lane])}});
+  return;
+ }
+ // Diversified children contribute to the same round. Keep the last complete
+ // round for each network and count a peer only once across networks.
+ torrent.completedLookups[job.lane]=job.group;
+ std::vector<engine::AzureusPeer> peers;
+ auto next=Clock::time_point::max();
+ for(std::size_t lane=0;lane<torrent.completedLookups.size();++lane){
+  if(!torrent.completedLookups[lane]||!lanes_[lane]||!lanes_[lane]->ready){continue;}
+  for(const auto& peer:torrent.completedLookups[lane]->peers){append(peers,peer);}
+  next=std::min(next,torrent.next[lane]);
+ }
+ if(next==Clock::time_point::max()){return;}
+ const auto seeds=static_cast<int>(std::ranges::count(peers,true,&engine::AzureusPeer::seeding));
+ const auto total=static_cast<int>(peers.size());
+ const auto wall=QDateTime::currentSecsSinceEpoch();
+ queueTorrentPeers({torrent.target.hash,torrent.target.admission,torrent.target.live,{},
+     engine::RpcAzureusDht{seeds,total-seeds,torrent.target.seeding?total-seeds:total,
+         wall,torrentNextWallSeconds(next,wall)}});
+}
+
 void Owner::finishTorrentLookup(std::shared_ptr<TorrentLookup> job){
  if(job->finished){return;}job->finished=true;
- if(job->write&&!job->diversified&&job->control.state()==control::LookupState::Complete){publishTorrent(job);}
+ if(job->control.state()==control::LookupState::Complete){
+  observeTorrentLookup(*job);
+  if(job->write&&!job->diversified){publishTorrent(job);}
+ }
  changed();
 }
 void Owner::publishTorrent(std::shared_ptr<TorrentLookup> job,bool withdrawing){
- if(closing_||!lanes_[job->lane]||!lanes_[job->lane]->ready||!job->torrent->publicationQueued[job->lane].insert(job->key).second){return;}
+ if(closing_||job->torrent->target.scrapeOnly||!lanes_[job->lane]||!lanes_[job->lane]->ready||!job->torrent->publicationQueued[job->lane].insert(job->key).second){return;}
  if(torrentPublications_.size()+torrentPublicationPreflights_>=5){
   if(torrentPublicationPending_.size()<128){if(withdrawing){torrentPublicationPending_.emplace_front(job,true);}else{torrentPublicationPending_.emplace_back(job,false);}}
   else{job->torrent->publicationQueued[job->lane].erase(job->key);job->torrent->next[job->lane]=Clock::now()+std::chrono::seconds(5);}
@@ -288,11 +393,25 @@ void Owner::torrentTick(){
  std::erase_if(retiringTorrents_,[](const auto& torrent){return std::ranges::all_of(torrent->published,[](const auto& keys){return keys.empty();});});
  if(!torrents_.empty()){
   auto at=torrents_.upper_bound(torrentCursor_);if(at==torrents_.end()){at=torrents_.begin();}std::size_t checked=0;
+  const auto passiveCount=static_cast<std::size_t>(std::ranges::count_if(
+      torrents_,[](const auto& entry){return entry.second->target.scrapeOnly;}));
+  const auto activeCount=torrents_.size()-passiveCount;
+  auto activeScrapes=static_cast<std::size_t>(std::ranges::count_if(
+      torrentLookups_,[](const auto& job){return job->torrent->target.scrapeOnly;}));
   while(checked<std::min<std::size_t>(64,torrents_.size())&&torrentLookups_.size()<8){auto torrent=at->second;torrentCursor_=at->first;++checked;
    for(std::size_t lane=0;lane<3&&torrentLookups_.size()<8;++lane){if(!lanes_[lane]||!lanes_[lane]->ready||!torrent->target.live||!torrent->target.live->load()||now<torrent->next[lane]){continue;}
+    const auto passive=torrent->target.scrapeOnly;
+    if(passive&&activeScrapes>=engine::MaximumAzureusActiveScrapes){break;}
     const bool active=std::ranges::any_of(torrentLookups_,[&](const auto& job){return !job->finished&&job->torrent==torrent&&job->lane==lane;});if(active){continue;}
-    auto job=std::make_shared<TorrentLookup>();job->torrent=torrent;job->lane=lane;job->key=torrent->root;job->end=now+std::chrono::seconds(120);job->group=std::make_shared<TorrentGroup>();job->group->seen.insert(job->key);job->read=!torrent->target.subscriptionSeed;
-    const auto delay=std::min<std::size_t>(3600000,std::max<std::size_t>(120000,torrents_.size()*15000));torrent->next[lane]=now+std::chrono::milliseconds(delay);
+    auto job=std::make_shared<TorrentLookup>();job->torrent=torrent;job->lane=lane;job->key=torrent->root;job->end=now+std::chrono::seconds(passive?30:120);job->group=std::make_shared<TorrentGroup>();job->group->seen.insert(job->key);job->read=!torrent->target.subscriptionSeed;
+    if(passive){
+     const auto delay=std::max<std::int64_t>(1800000,passiveCount*15000)+QRandomGenerator::system()->bounded(120000);
+     torrent->next.fill(now+std::chrono::milliseconds(delay));
+     if(beginTorrentLookup(job)){++activeScrapes;}
+     else{torrent->next.fill(now+std::chrono::seconds(5));}
+     break;
+    }
+    const auto delay=std::min<std::size_t>(3600000,std::max<std::size_t>(120000,activeCount*15000));torrent->next[lane]=now+std::chrono::milliseconds(delay);
     if(!beginTorrentLookup(job)){torrent->next[lane]=now+std::chrono::seconds(5);}
    }
    if(++at==torrents_.end()){at=torrents_.begin();}
