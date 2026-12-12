@@ -183,7 +183,9 @@ def check_simple_api(app, scratch, env, port, peer_port):
             "SavePathType": "File", "Tags": ["Simple API tag"],
         }], body
         file_query = "/?apikey=isolated-profile-token&method=listfiles"
-        for identity in (info_hash, base64.b32encode(hash_bytes).decode().lower()):
+        extended_hash = hash_bytes + bytes(range(12))
+        for identity in (info_hash, base64.b32encode(hash_bytes).decode().lower(),
+                         extended_hash.hex(), base64.b32encode(extended_hash).decode().rstrip("=")):
             code, mime, body = simple_api(port, file_query + "&hash=" + identity)
             assert code == 200 and mime == "application/json; charset=UTF-8", (code, mime, body)
             assert json.loads(body) == [{
@@ -192,6 +194,7 @@ def check_simple_api(app, scratch, env, port, peer_port):
                 "IsSkipped": False, "Priority": 1,
             }], body
         assert simple_api(port, file_query + "&hash=invalid")[0] == 400
+        assert simple_api(port, file_query + "&hash=" + "A" * 51 + "0")[0] == 400
         assert simple_api(port, file_query + "&hash=" + info_hash + "&calc_root_hashes=true")[0] == 501
         code, mime, body = simple_api(port, "/?apikey=isolated-profile-token&method=listarchiveddownloads")
         assert code == 200 and mime == "application/json; charset=UTF-8", (code, mime, body)

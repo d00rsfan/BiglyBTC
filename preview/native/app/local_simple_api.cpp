@@ -12,7 +12,6 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <libtorrent/aux_/escape_string.hpp>
 #include <algorithm>
 #include <chrono>
 #include <initializer_list>
@@ -90,13 +89,22 @@ QByteArray decodeHash(QByteArray hash) {
   if ((hash.size() == 40 || hash.size() == 64) && std::ranges::all_of(hash, [](char digit) {
     return (digit >= '0' && digit <= '9') || (digit >= 'A' && digit <= 'F');
   })) { return QByteArray::fromHex(hash); }
-  if ((hash.size() == 32 || hash.size() == 52) && std::ranges::all_of(hash, [](char digit) {
-    return (digit >= 'A' && digit <= 'Z') || (digit >= '2' && digit <= '7');
-  })) {
-    const auto decoded = libtorrent::base32decode({hash.constData(), static_cast<std::size_t>(hash.size())});
-    return QByteArray(decoded.data(), static_cast<qsizetype>(decoded.size()));
+  if (hash.size() != 32 && hash.size() != 52) { return {}; }
+  constexpr QByteArrayView alphabet("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567");
+  QByteArray decoded;
+  decoded.reserve(hash.size() * 5 / 8);
+  unsigned buffer = 0, bits = 0;
+  for (const auto character : hash) {
+    const auto digit = alphabet.indexOf(character);
+    if (digit < 0) { return {}; }
+    buffer = (buffer << 5) | static_cast<unsigned>(digit);
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      decoded.append(static_cast<char>((buffer >> bits) & 0xff));
+    }
   }
-  return {};
+  return decoded;
 }
 
 bool appendJsonRow(QByteArray& result, const QJsonObject& row) {
