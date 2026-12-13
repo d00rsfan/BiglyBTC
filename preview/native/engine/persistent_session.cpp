@@ -5235,30 +5235,37 @@ std::vector<AzureusTorrentTarget> PersistentSession::azureusTorrentTargets(){
    impl_->azureusScrapeRefresh=Clock::now()+2s;
    auto candidates=impl_->azureusSources->savedScrapes();
    if(candidates){impl_->azureusScrapeCandidates=std::move(*candidates);}
-   else{impl_->azureusScrapeCandidates.clear();}
+   // A transient read failure grants no I/O. Preserve deadlines until the next authenticated scan.
  }
- for(const auto& row:impl_->azureusScrapeCandidates){
-   if(out.size()==MaximumAzureusTorrentTargets){break;}
-   const auto key=row.hash.hex();
-   if(current.contains(key)||impl_->magnets.contains(key)){continue;}
-   const auto active=impl_->managed.find(key);
-   if(active!=impl_->managed.end()&&active->second->status.retained&&
-       !active->second->manualPaused&&active->second->status.phase!=ManagedPhase::Queued){continue;}
-   auto at=impl_->azureusTickets.find(key);
-   if(at!=impl_->azureusTickets.end()&&
-       (!at->second.scrapeOnly||at->second.full!=row.full||!at->second.live->load())){
-     impl_->revokeAzureus(row.hash);
-     at=impl_->azureusTickets.end();
-   }
-   if(at==impl_->azureusTickets.end()){
-     if(impl_->azureusScrapeSequence==UINT64_MAX){break;}
-     AzureusTorrentTarget target{.hash=row.hash,.full=row.full,.admission=++impl_->azureusScrapeSequence,
-         .swarmSize={},.live=std::make_shared<std::atomic<bool>>(true),.scrapeOnly=true};
-     at=impl_->azureusTickets.emplace(key,std::move(target)).first;
-   }
-   out.push_back(at->second);
-   current.insert(key);
- }
+ const auto appendScrapes=[&](bool presence){
+  for(const auto& row:impl_->azureusScrapeCandidates){
+    if((row.presence!=AzureusPresence::None)!=presence){continue;}
+    if(out.size()==MaximumAzureusTorrentTargets){break;}
+    const auto key=row.hash.hex();
+    if(current.contains(key)||impl_->magnets.contains(key)){continue;}
+    const auto active=impl_->managed.find(key);
+    if(active!=impl_->managed.end()&&active->second->status.retained&&
+        !active->second->manualPaused&&active->second->status.phase!=ManagedPhase::Queued){continue;}
+    auto at=impl_->azureusTickets.find(key);
+    if(at!=impl_->azureusTickets.end()&&
+        (!at->second.scrapeOnly||at->second.presence!=row.presence||at->second.full!=row.full||!at->second.live->load())){
+      impl_->revokeAzureus(row.hash);
+      at=impl_->azureusTickets.end();
+    }
+    if(at==impl_->azureusTickets.end()){
+      if(impl_->azureusScrapeSequence==UINT64_MAX){break;}
+      AzureusTorrentTarget target{.hash=row.hash,.full=row.full,.admission=++impl_->azureusScrapeSequence,
+          .swarmSize={},.live=std::make_shared<std::atomic<bool>>(true),.scrapeOnly=true,.presence=row.presence};
+      if(row.presence!=AzureusPresence::None){
+        target.presenceDue=Clock::now()+presenceDelay(row.presence,impl_->azureusSelection());
+      }
+      at=impl_->azureusTickets.emplace(key,std::move(target)).first;
+    }
+    out.push_back(at->second);
+    current.insert(key);
+  }
+ };
+ appendScrapes(false);
  if(publicSubscriptionSeedsAvailable()) {
   for(const auto& candidate:impl_->subscriptionSeeds.candidates()) {
    if(out.size()==MaximumAzureusTorrentTargets) { break; }
@@ -5284,6 +5291,7 @@ std::vector<AzureusTorrentTarget> PersistentSession::azureusTorrentTargets(){
    current.insert(key);
   }
  }
+ appendScrapes(true);
  for(auto at=impl_->azureusTickets.begin();at!=impl_->azureusTickets.end();){if(!current.contains(at->first)){at->second.live->store(false);impl_->azureusScrapes.erase(at->first);at=impl_->azureusTickets.erase(at);}else{++at;}}
  return out;
 }

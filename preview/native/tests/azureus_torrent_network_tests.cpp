@@ -106,7 +106,13 @@ struct Client {
  bool ready(){if(!engine||!engine->poll()){return false;}auto status=engine->managedDownloads();return status.size()==1&&status[0].checked&&(status[0].phase==engine::ManagedPhase::Seeding||status[0].phase==engine::ManagedPhase::Downloading);}
  void network(std::span<Seed*> seeds){for(auto* seed:seeds){const auto peer=seed->endpoint();const auto c=contact(peer);auto contacts=storage::AzureusContacts::open(*lease,seed->network,c.address.length,storage::AzureusContactScope::OwnedLoopback);ensure(bool(contacts),"Original seed cache");const storage::AzureusSavedContact saved{1000,55,c.address.length,c.address.bytes,c.address.port};ensure((*contacts)->save(std::span(&saved,1)).has_value(),"Original contact record");}
   auto factory=engine->chatTransport(*lease,true);ensure(bool(factory),factory?"":factory.error().message.c_str());auto opened=app::GeneralChats::create(std::move(*factory),99);ensure(bool(opened),"Shared Public worker");chats=std::move(*opened);pump();}
- void pump(){if(!engine){return;}static_cast<void>(engine->poll());if(chats){const auto peers=chats->takeTorrentPeers();if(!peers.empty()){const auto accepted=engine->acceptAzureusPeers(peers);ensure(bool(accepted),"Fresh peer delivery");chats->recordDeliveredTorrentPeers(*accepted);}chats->updateTorrents(engine->azureusTorrentTargets());}}
+ bool advancePresence=false;
+ void pump(){if(!engine){return;}static_cast<void>(engine->poll());if(chats){const auto peers=chats->takeTorrentPeers();if(!peers.empty()){
+  const auto accepted=engine->acceptAzureusPeers(peers);ensure(bool(accepted),"Fresh peer delivery");chats->recordDeliveredTorrentPeers(*accepted);}auto targets=engine->azureusTorrentTargets();
+  if(advancePresence){
+   for(auto& target:targets){if(target.presence!=engine::AzureusPresence::None){target.presenceDue={};}}
+  }
+  chats->updateTorrents(std::move(targets));}}
  bool complete(){pump();const auto status=engine->managedDownloads();return status.size()==1&&status[0].complete;}
  void close(){if(chats){chats->requestStop();chats->join();chats.reset();}if(engine){const auto result=engine->close(std::chrono::steady_clock::now()+5s);ensure(result.sessionJoined&&result.retirement.storageReleased,"Joined engine/storage");engine.reset();}}
  nodes::NodeId key()const{const auto raw=hash->bytes();const auto digest=QCryptographicHash::hash(QByteArray(reinterpret_cast<const char*>(raw.data()),20),QCryptographicHash::Sha1);nodes::NodeId out{};std::copy_n(reinterpret_cast<const std::uint8_t*>(digest.data()),20,out.begin());return out;}
@@ -639,7 +645,19 @@ private slots:
   QVERIFY(row->replaceValue("state","i70e"));
   QVERIFY(inventory->replaceValue("downloads","l"+row->serialize()+"e"));
   write(inventoryPath,inventory->serialize());
+  queued.advancePresence=true;
   QTRY_VERIFY_WITH_TIMEOUT(!lookup(),5000);
+  const auto presence=[&]() -> std::optional<engine::RpcAzureusDht>{
+   queued.pump();
+   auto source=engine::queryCurrentTorrent(*queued.engine,*queued.lease,*queued.hash,{.storedTrackers=true});
+   return source?source->details.azureusPresenceScrape:std::nullopt;
+  };
+  QTRY_VERIFY_WITH_TIMEOUT((observation=presence(),observation&&observation->seeders==1),20000);
+  const auto remaining=observation->nextSeconds-QDateTime::currentSecsSinceEpoch();
+  QVERIFY(remaining>3500&&remaining<=3601);
+  QVERIFY(!lookup());
+  QVERIFY(queued.engine->managedDownloads().empty());
+  QCOMPARE(queued.chats->snapshot()->torrentDht.deliveredPeers,std::uint64_t{0});
   QVERIFY(!seed.has(queued.key(),queued.port));
  }
 

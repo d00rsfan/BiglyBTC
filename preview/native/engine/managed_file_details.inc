@@ -99,7 +99,10 @@ std::expected<CurrentTorrentDetails,storage::Error> detail::PersistentCall::quer
           ticket->second.scrapeOnly && impl.azureusSources && impl.networkBinding &&
           networkBindingCurrent(*impl.networkBinding)) {
         const auto allowed = impl.azureusSources->check(ticket->second);
-        if (allowed && *allowed) { saved->rpcAzureusDht = scrape->second; }
+        if (allowed && *allowed) {
+          if (ticket->second.presence == AzureusPresence::None) { saved->rpcAzureusDht = scrape->second; }
+          else { saved->azureusPresenceScrape = scrape->second; }
+        }
       }
 #ifdef BIGLYBTC_LAN_TRACKER
       saved->rpcLanTracker = impl.rpcLanTracker(retainedMember);

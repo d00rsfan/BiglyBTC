@@ -27,7 +27,8 @@ bool validOptions(const LookupOptions& o)noexcept{
   if(o.valueBudget!=LookupValueBudget::Bounded&&o.valueBudget!=LookupValueBudget::DistributedDatabase&&
       o.valueBudget!=LookupValueBudget::TorrentPeers){return false;}
   if(o.valueBudget==LookupValueBudget::DistributedDatabase&&(o.kind!=LookupKind::Value||o.flags!=0)){return false;}
-  if(o.valueBudget==LookupValueBudget::TorrentPeers&&(o.kind!=LookupKind::Value||(o.flags!=1&&o.flags!=2))){return false;}
+  const bool presence=o.flags==0&&o.maximumValues<=8;
+  if(o.valueBudget==LookupValueBudget::TorrentPeers&&(o.kind!=LookupKind::Value||(!presence&&o.flags!=1&&o.flags!=2))){return false;}
   return (o.addressScope==LookupAddressScope::OwnedLoopback||(o.addressScope==LookupAddressScope::PublicNode&&o.kind==LookupKind::Node)||(o.addressScope==LookupAddressScope::PublicValue&&o.kind==LookupKind::Value&&(o.flags==0||o.flags==1||o.flags==2)))&&(o.kind==LookupKind::Value||o.kind==LookupKind::Node)&&(o.kind!=LookupKind::Node||o.flags==0)&&o.parallelism>0&&o.parallelism<=LookupController::MaximumParallelism&&o.accuracy>0&&o.accuracy<=20&&o.maximumContacts>=o.parallelism&&o.maximumContacts<=LookupController::MaximumContacts&&(o.addressScope!=LookupAddressScope::OwnedLoopback||o.maximumContacts<=LookupController::MaximumOwnedContacts)&&o.maximumValues>0&&o.maximumValues<=valueLimit(o)&&o.timeoutMillis>0&&o.timeoutMillis<=300000&&(o.flags==0||o.flags==1||o.flags==2||o.flags==8);
 }
 int distance(const NodeId& a,const NodeId& b,const NodeId& target)noexcept{

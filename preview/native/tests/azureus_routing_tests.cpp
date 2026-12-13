@@ -156,6 +156,7 @@ private slots:
   void torrentValueBudgetClipsParallelReplies_data() {
     QTest::addColumn<int>("flags");
     QTest::addColumn<int>("maximum");
+    QTest::newRow("stopped-presence") << 0 << 8;
     QTest::newRow("passive-download-scrape") << 1 << 8;
     QTest::newRow("active-seed-lookup") << 2 << 30;
   }
@@ -178,6 +179,7 @@ private slots:
     QVERIFY(intents);
     QCOMPARE(intents->size(), seeds.size());
     for (const auto& intent : *intents) {
+      QCOMPARE(intent.flags, static_cast<std::uint8_t>(flags));
       QCOMPARE(intent.maximumValues, static_cast<std::uint8_t>(maximum));
       QVERIFY(lookup.sent(intent.node, intent.node, 2));
     }

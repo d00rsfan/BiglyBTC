@@ -67,6 +67,81 @@ void codec(){core::SharedUdpEndpoint origin{{8,8,8,8},6881,4};const auto encoded
  origin.address={};origin.address[0]=0x20;origin.address[1]=1;origin.address[2]=0x48;origin.address[3]=0x60;origin.length=16;peer=engine::decodeAzureusPeer("51413",2,origin);require(peer&&peer->tcp.length==16&&peer->udpPort==6881,"IPv6 originator retains numeric address");
  origin={{127,23,1,2},6881,4};require(engine::decodeAzureusPeer("51413",1,origin,true).has_value(),"Explicit owned scope");require(!engine::decodeAzureusPeer("51413",1,origin),"Owned peer cannot escape into Public scope");
 }
+void incrementalPresence(){
+ Fixture f;
+ auto& rows=f.inventory["downloads"].list();
+ rows.front()["state"]=70;
+ // Put the valid torrent on the second page behind 64 missing state files.
+ for(unsigned i=1;i<=64;++i){
+   auto row=rows.front();
+   std::string key(20,'\0');
+   key.back()=static_cast<char>(i);
+   row["torrent_hash"]=key;
+   rows.push_back(std::move(row));
+ }
+ f.save();
+ auto made=engine::AzureusTorrentSources::create(*f.lease);
+ require(bool(made),"Incremental presence owner");
+ auto& source=**made;
+ const auto first=source.savedScrapes();
+ require(first&&first->empty(),"First page excludes missing metadata");
+ for(int i=0;i<3;++i){
+   f.config["fixture_revision"]=i;
+   write(f.root/"biglybt.config",f.config);
+   const auto page=source.savedScrapes();
+   require(page&&page->size()==1&&page->front().hash==f.target->hash,
+       "Saves preserve scan progress and previously admitted stopped targets");
+ }
+ rows.erase(rows.begin());
+ write(f.root/"downloads.config",f.inventory);
+ const auto removed=source.savedScrapes();
+ require(removed&&removed->empty(),"Removed target pruned before its page is scanned");
+}
+void stoppedPresence(){
+ using namespace std::chrono_literals;
+ using Mode=engine::AzureusPresence;
+ require(engine::presenceDelay(Mode::Decentralised,0)==2min&&
+     engine::presenceDelay(Mode::Decentralised,299999)==7min-1ms,"Decentralised presence window");
+ require(engine::presenceDelay(Mode::Tracker,0)==5min&&
+     engine::presenceDelay(Mode::Tracker,1799999)==35min-1ms,"Tracker presence window");
+ Fixture f;
+ f.inventory["downloads"].list().front()["state"]=70;
+ f.save();
+ auto made=engine::AzureusTorrentSources::create(*f.lease);
+ require(bool(made),"Presence owner");
+ auto& source=**made;
+ auto target=*f.target;
+ target.tcpPort=target.udpPort=0;
+ target.scrapeOnly=true;
+ target.presence=Mode::Tracker;
+ const auto candidates=source.savedScrapes();
+ require(candidates&&candidates->size()==1&&candidates->front().presence==Mode::Tracker&&
+     source.check(target)==true,"Stopped public tracker presence");
+ require(source.checkPeerDelivery(target)==false&&source.check(target,true)==false,"No delivery or withdrawal");
+ f.config["dhtplugin.track.only.decentralised"]=1;
+ f.save();
+ require(source.check(target)==false,"Respect decentralised-only setting");
+ f.state["announce"]="dht://public";
+ f.saveState();
+ require(source.check(target)==false,"Stale tracker schedule rejected");
+ target.presence=Mode::Decentralised;
+ require(source.check(target)==true,"Stopped decentralised presence");
+ f.state["attributes"]["flags"]=512;
+ f.saveState();
+ require(source.check(target)==false,"Metadata downloads excluded");
+ f.state["attributes"]["flags"]=0;
+ f.state["attributes"]["scrapecache"]=(std::int64_t{15}<<32)+16;
+ f.saveState();
+ require(source.check(target)==false,"Skip healthy swarm above thirty");
+ f.state["attributes"]["scrapecache"]=(std::int64_t{15}<<32)+15;
+ f.saveState();
+ require(source.check(target)==true,"Include swarm at thirty");
+ f.inventory["downloads"].list().front()["state"]=75;
+ f.save();
+ require(source.check(target)==false,"Queue transition revokes presence");
+ target.presence=Mode::None;
+ require(source.check(target)==true,"Queued scrape remains separate");
+}
 void policy(){Fixture f;auto made=engine::AzureusTorrentSources::create(*f.lease);require(bool(made),"Source owner");auto& source=**made;auto allowed=[&]{auto value=source.check(*f.target);require(bool(value),"Source check");return *value;};
  require(allowed(),"Public DHT independent of mlDHT disable");const auto parses=source.parses();for(int i=0;i<100;++i){require(allowed(),"Stable source reused");}require(source.parses()==parses,"No repeated unchanged document parsing");
  require(source.checkPeerDelivery(*f.target) == true, "DHT peer results are accepted by default");
@@ -100,4 +175,4 @@ void policy(){Fixture f;auto made=engine::AzureusTorrentSources::create(*f.lease
  require(!fs::exists(f.root/"payload"),"No payload opened or created by source checks");
 }
 }
-int main(){try{codec();policy();std::cout<<"PASS Azureus peer codec/source policy: "<<assertions<<" assertions; unchanged parses memoised; private/passkey source withheld\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}
+int main(){try{codec();policy();stoppedPresence();incrementalPresence();std::cout<<"PASS Azureus peer codec/source policy: "<<assertions<<" assertions; unchanged parses memoised; private/passkey source withheld\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

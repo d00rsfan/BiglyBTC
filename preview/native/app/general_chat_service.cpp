@@ -706,7 +706,7 @@ class Owner final:public QObject {
  void captureTorrentContacts(std::size_t);
  void saveTorrentContacts(bool closing=false);
  void drainTorrentContactSaves();
- Clock::time_point lastTorrentTick_{},lastTorrentConsole_{};std::string torrentCursor_;
+ Clock::time_point lastTorrentTick_{},lastTorrentConsole_{},nextPresence_{};std::string torrentCursor_,presenceCursor_;
  bool torrentGate(std::shared_ptr<Torrent>,std::size_t,bool,Clock::time_point,
      biglybtc::core::MoveOnlyFunction<void()>,biglybtc::core::MoveOnlyFunction<void()> failed={},
      std::shared_ptr<std::optional<std::int32_t>> reserved={});

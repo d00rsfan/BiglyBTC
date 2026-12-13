@@ -87,6 +87,8 @@ struct TorrentDetails {
   std::optional<RpcLanTracker> rpcLanTracker{};
   std::optional<RpcWebSeeds> rpcWebSeeds{};
   std::optional<RpcMainlineScrape> rpcMainlineScrape{};
+  // A background presence result belongs to the core scrape, not the RPC peer source.
+  std::optional<RpcAzureusDht> azureusPresenceScrape{};
   std::optional<RpcAzureusDht> rpcAzureusDht{};
   RpcPex rpcPex{};
   RpcIncomingConnections rpcIncoming{};

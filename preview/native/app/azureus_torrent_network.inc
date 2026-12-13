@@ -98,6 +98,7 @@ void Owner::syncTorrents(){
    auto value=std::make_shared<Torrent>(std::move(target));const auto raw=value->target.hash.bytes();if(raw.size()<20){continue;}
    const QByteArrayView input(reinterpret_cast<const char*>(raw.data()),20);
    if(QCryptographicHash::hashInto(QSpan(value->root),input,QCryptographicHash::Sha1).isEmpty()){continue;}
+   if(value->target.presence!=engine::AzureusPresence::None){value->next.fill(value->target.presenceDue);}
    torrents_.emplace(key,std::move(value));
   }else{at->second->target=std::move(target);}
  }
@@ -112,7 +113,7 @@ bool Owner::beginTorrentLookup(std::shared_ptr<TorrentLookup> job){
  if(route){for(std::size_t n=0;n<route->contactCount;++n){const auto& candidate=route->contacts[n].contact;if(candidate.id!=lane.local.id){seeds.push_back({candidate,true});}}}
  std::ranges::sort(seeds,[&](const auto& a,const auto& b){for(std::size_t n=0;n<20;++n){const auto x=a.contact.id[n]^job->key[n],y=b.contact.id[n]^job->key[n];if(x!=y){return x<y;}}return false;});if(seeds.size()>20){seeds.resize(20);}if(seeds.empty()){return false;}
  control::LookupOptions options;options.target=job->key;options.localId=lane.local.id;options.maximumValues=job->torrent->target.scrapeOnly?engine::MaximumAzureusScrapePeers:30;
- options.kind=job->read?control::LookupKind::Value:control::LookupKind::Node;options.flags=job->read?(job->torrent->target.seeding?2:1):0;
+ options.kind=job->read?control::LookupKind::Value:control::LookupKind::Node;options.flags=job->read&&job->torrent->target.presence==engine::AzureusPresence::None?(job->torrent->target.seeding?2:1):0;
  if(job->read){options.valueBudget=control::LookupValueBudget::TorrentPeers;}
  options.timeoutMillis=std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::milliseconds>(job->end-Clock::now()).count());
  options.addressScope=owned_?control::LookupAddressScope::OwnedLoopback:job->read?control::LookupAddressScope::PublicValue:control::LookupAddressScope::PublicNode;
@@ -138,7 +139,7 @@ void Owner::pumpTorrentLookup(std::shared_ptr<TorrentLookup> job){
     if(!job->observed){
      job->observed=true;++torrentFacts_.lookups;
      const auto& target=job->torrent->target;
-     if(target.scrapeOnly){
+     if(target.scrapeOnly&&target.presence==engine::AzureusPresence::None){
       const auto next=torrentNextWallSeconds(job->torrent->next[job->lane]);
       queueTorrentPeers({target.hash,target.admission,target.live,{},engine::RpcAzureusDht{-1,-1,-1,0,next}});
      }
@@ -151,7 +152,13 @@ void Owner::pumpTorrentLookup(std::shared_ptr<TorrentLookup> job){
   if(const auto cancels=job->control.cancellationIntents()){for(const auto& item:*cancels){const auto at=job->tickets.find(item.node);if(at!=job->tickets.end()){actor.cancel(at->second);}}}
   if(control::lookupTerminal(job->control.state())){finishTorrentLookup(job);}
  },[this,job]{job->queued=false;cancelTorrentLookup(job);});
- if(!queued){job->queued=false;cancelTorrentLookup(job);job->torrent->next[job->lane]=Clock::now()+std::chrono::seconds(5);}
+ if(!queued){
+  job->queued=false;
+  cancelTorrentLookup(job);
+  if(job->torrent->next[job->lane]!=Clock::time_point::max()){
+   job->torrent->next[job->lane]=Clock::now()+std::chrono::seconds(5);
+  }
+ }
 }
 void Owner::torrentNodeReply(std::shared_ptr<TorrentLookup> job,std::uint64_t node,udp::DetailedFindNodeOutcome outcome){
  if(job->finished||closing_){return;}auto reply=std::make_shared<udp::DetailedFindNodeOutcome>(std::move(outcome));
@@ -205,7 +212,12 @@ void Owner::torrentReply(std::shared_ptr<TorrentLookup> job,std::uint64_t node,u
  if(!queued){cancelTorrentLookup(job);}
 }
 void Owner::diversifyTorrent(std::shared_ptr<TorrentLookup> job,std::int8_t type){
- job->diversified=true;if(job->torrent->target.scrapeOnly||(type!=2&&type!=3)||job->depth>=4){return;}
+ job->diversified=true;
+ if(job->torrent->target.presence!=engine::AzureusPresence::None){
+  if(type==2||type==3){job->torrent->next.fill(Clock::time_point::max());}
+  return;
+ }
+ if(job->torrent->target.scrapeOnly||(type!=2&&type!=3)||job->depth>=4){return;}
  auto record=remoteRecord(job->lane,job->key,type);if(!record){return;}
  auto fork=[this,job,record=*record](bool saved){if(closing_||Clock::now()>=job->end||!job->torrent->target.live||!job->torrent->target.live->load()||(!saved&&job->write)){return;}
  const unsigned a=QRandomGenerator::system()->bounded(10U),b=(a+1+QRandomGenerator::system()->bounded(9U))%10;
@@ -242,6 +254,16 @@ void Owner::observeTorrentLookup(const TorrentLookup& job){
   return item.state==control::LookupNodeState::Replied;
  })){return;}
 
+ if(torrent.target.presence!=engine::AzureusPresence::None){
+  if(job.diversified){return;}
+  // Java counts DHT values by flag, including non-connectable presence records.
+  const auto leechers=static_cast<int>(std::ranges::count_if(snapshot->results,
+      [](const auto& entry){return (entry.value.flags&1)!=0;}));
+  const auto seeds=static_cast<int>(snapshot->results.size())-leechers;
+  queueTorrentPeers({torrent.target.hash,torrent.target.admission,torrent.target.live,{},
+      engine::RpcAzureusDht{seeds,leechers,-1,0,torrentNextWallSeconds(torrent.next[job.lane])}});
+  return;
+ }
  const auto self=endpoint({lanes_[job.lane]->actor->endpoint().address,torrent.target.tcpPort});
  const auto append=[](auto& peers,const engine::AzureusPeer& peer){
   if(peers.size()<engine::MaximumAzureusPeerHints&&
@@ -392,30 +414,55 @@ void Owner::torrentTick(){
  for(const auto& [hash,torrent]:torrents_){(void)hash;if(!torrent->permitted){withdrawTorrent(torrent);}}
  std::erase_if(retiringTorrents_,[](const auto& torrent){return std::ranges::all_of(torrent->published,[](const auto& keys){return keys.empty();});});
  if(!torrents_.empty()){
-  auto at=torrents_.upper_bound(torrentCursor_);if(at==torrents_.end()){at=torrents_.begin();}std::size_t checked=0;
-  const auto passiveCount=static_cast<std::size_t>(std::ranges::count_if(
-      torrents_,[](const auto& entry){return entry.second->target.scrapeOnly;}));
-  const auto activeCount=torrents_.size()-passiveCount;
-  auto activeScrapes=static_cast<std::size_t>(std::ranges::count_if(
-      torrentLookups_,[](const auto& job){return job->torrent->target.scrapeOnly;}));
-  while(checked<std::min<std::size_t>(64,torrents_.size())&&torrentLookups_.size()<8){auto torrent=at->second;torrentCursor_=at->first;++checked;
-   for(std::size_t lane=0;lane<3&&torrentLookups_.size()<8;++lane){if(!lanes_[lane]||!lanes_[lane]->ready||!torrent->target.live||!torrent->target.live->load()||now<torrent->next[lane]){continue;}
-    const auto passive=torrent->target.scrapeOnly;
-    if(passive&&activeScrapes>=engine::MaximumAzureusActiveScrapes){break;}
-    const bool active=std::ranges::any_of(torrentLookups_,[&](const auto& job){return !job->finished&&job->torrent==torrent&&job->lane==lane;});if(active){continue;}
-    auto job=std::make_shared<TorrentLookup>();job->torrent=torrent;job->lane=lane;job->key=torrent->root;job->end=now+std::chrono::seconds(passive?30:120);job->group=std::make_shared<TorrentGroup>();job->group->seen.insert(job->key);job->read=!torrent->target.subscriptionSeed;
-    if(passive){
-     const auto delay=std::max<std::int64_t>(1800000,passiveCount*15000)+QRandomGenerator::system()->bounded(120000);
-     torrent->next.fill(now+std::chrono::milliseconds(delay));
-     if(beginTorrentLookup(job)){++activeScrapes;}
-     else{torrent->next.fill(now+std::chrono::seconds(5));}
-     break;
-    }
-    const auto delay=std::min<std::size_t>(3600000,std::max<std::size_t>(120000,activeCount*15000));torrent->next[lane]=now+std::chrono::milliseconds(delay);
-    if(!beginTorrentLookup(job)){torrent->next[lane]=now+std::chrono::seconds(5);}
-   }
-   if(++at==torrents_.end()){at=torrents_.begin();}
+  std::size_t passiveCount=0,activeCount=0;
+  for(const auto& entry:torrents_){
+   const auto& target=entry.second->target;
+   if(!target.scrapeOnly){++activeCount;}
+   else if(target.presence==engine::AzureusPresence::None){++passiveCount;}
   }
+  auto activeScrapes=static_cast<std::size_t>(std::ranges::count_if(
+      torrentLookups_,[](const auto& job){
+       const auto& target=job->torrent->target;
+       return target.scrapeOnly&&target.presence==engine::AzureusPresence::None;
+      }));
+  const auto scan=[&](bool stopped,std::string& cursor){
+   auto at=torrents_.upper_bound(cursor);
+   std::size_t checked=0;
+   for(std::size_t visited=0;visited<torrents_.size()&&checked<64&&torrentLookups_.size()<8;++visited){
+    if(stopped&&now<nextPresence_){break;}
+    if(at==torrents_.end()){at=torrents_.begin();}
+    const auto entry=at++;
+    const auto& torrent=entry->second;
+    if((torrent->target.presence!=engine::AzureusPresence::None)!=stopped){continue;}
+    cursor=entry->first;
+    ++checked;
+    for(std::size_t lane=0;lane<3&&torrentLookups_.size()<8;++lane){if(!lanes_[lane]||!lanes_[lane]->ready||!torrent->target.live||!torrent->target.live->load()||now<torrent->next[lane]){continue;}
+     const auto passive=torrent->target.scrapeOnly;
+     const bool presence=stopped;
+     if(!presence&&passive&&activeScrapes>=engine::MaximumAzureusActiveScrapes){break;}
+     const bool active=std::ranges::any_of(torrentLookups_,[&](const auto& job){return !job->finished&&job->torrent==torrent&&job->lane==lane;});if(active){continue;}
+     auto job=std::make_shared<TorrentLookup>();job->torrent=torrent;job->lane=lane;job->key=torrent->root;job->end=now+std::chrono::seconds(passive&&!presence?30:120);job->group=std::make_shared<TorrentGroup>();job->group->seen.insert(job->key);job->read=!torrent->target.subscriptionSeed;
+     if(passive){
+      if(presence){
+       torrent->next.fill(now+std::chrono::hours(torrent->target.presence==engine::AzureusPresence::Decentralised?1:4));
+      }else{
+       const auto delay=std::max<std::int64_t>(1800000,passiveCount*15000)+QRandomGenerator::system()->bounded(120000);
+       torrent->next.fill(now+std::chrono::milliseconds(delay));
+      }
+      if(beginTorrentLookup(job)){
+       if(presence){nextPresence_=now+std::chrono::minutes(1);}
+       else{++activeScrapes;}
+      }
+      else{torrent->next.fill(now+std::chrono::seconds(5));}
+      break;
+     }
+     const auto delay=std::min<std::size_t>(3600000,std::max<std::size_t>(120000,activeCount*15000));torrent->next[lane]=now+std::chrono::milliseconds(delay);
+     if(!beginTorrentLookup(job)){torrent->next[lane]=now+std::chrono::seconds(5);}
+    }
+   }
+  };
+  scan(false,torrentCursor_);
+  scan(true,presenceCursor_);
  }
  torrentFacts_.deliveredPeers=shared_->deliveredTorrentPeers.load(std::memory_order_relaxed);
  torrentFacts_.eligible=std::ranges::count_if(torrents_,[](const auto& entry){return entry.second->permitted&&entry.second->target.live&&entry.second->target.live->load();});

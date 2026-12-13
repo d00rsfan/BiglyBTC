@@ -12,6 +12,12 @@
 namespace biglybtc::engine {
 inline constexpr std::size_t MaximumAzureusTorrentTargets=8192,MaximumAzureusPeerHints=256;
 inline constexpr unsigned MaximumAzureusScrapePeers=8,MaximumAzureusActiveScrapes=3;
+enum class AzureusPresence { None, Decentralised, Tracker };
+constexpr std::chrono::milliseconds presenceDelay(AzureusPresence mode,std::uint32_t random) {
+  using namespace std::chrono_literals;
+  return mode==AzureusPresence::Decentralised ? 2min+std::chrono::milliseconds(random%300000)
+      : 5min+std::chrono::milliseconds(random%1800000);
+}
 struct AzureusTorrentTarget {
   core::TorrentHash hash;
   storage::OriginalFullInfoHashes full;
@@ -24,6 +30,8 @@ struct AzureusTorrentTarget {
   std::uint64_t scrapeSequence=0;
   bool subscriptionSeed=false;
   bool scrapeOnly=false;
+  AzureusPresence presence=AzureusPresence::None;
+  std::chrono::steady_clock::time_point presenceDue{};
   bool operator==(const AzureusTorrentTarget&)const=default;
 };
 struct AzureusPeer {
@@ -33,6 +41,7 @@ struct AzureusPeer {
   bool operator==(const AzureusPeer&)const=default;
 };
 struct AzureusSavedScrape {
+  AzureusPresence presence;
   core::TorrentHash hash;
   storage::OriginalFullInfoHashes full;
 };
