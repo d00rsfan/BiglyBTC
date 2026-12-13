@@ -4865,9 +4865,9 @@ std::expected<std::optional<LibraryTrackerResponse>, storage::Error> PersistentS
     if (!config) { return std::unexpected(config.error()); }
   }
   auto result = stopped->view;
-  if (stopped->statistics && result.response.content) {
+  if (stopped->statistics && stopped->statistics->observedWallMillis > 0 && result.response.content) {
     result.stoppedTrackerScrape.emplace(existingTrackerRuntimeUrl(target->configuredTracker),
-        Impl::rpcScrapeStatistics(*stopped->statistics, result.observedWallMillis, *result.response.content));
+        Impl::rpcScrapeStatistics(*stopped->statistics, *result.response.content));
   }
   return std::optional{std::move(result)};
 }

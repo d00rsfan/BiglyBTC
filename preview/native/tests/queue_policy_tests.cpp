@@ -438,6 +438,38 @@ int main(){try{
     responses[0].requested();CHECK(sourceQueueTrackerSelection(rows)==std::optional<std::size_t>{0});responses[0].cancelRequest();
     CHECK(sourceQueueTrackerSelection(rows)==std::optional<std::size_t>{1});
   });
+  run("counted announces update scraper history without creating a scrape request", [] {
+    QueueOriginalTrackerResponse source;
+    QueueTrackerTerminal reply;
+    reply.kind = QueueTrackerTerminalKind::Announce;
+    reply.comparable = true;
+    reply.present = 7;
+    reply.complete = 5;
+    reply.incomplete = 6;
+    reply.downloaded = 9;
+    reply.observedWallMillis = 1234000;
+    CHECK(source.observeChronological(reply, 100));
+    CHECK(source.announceTimingCurrent(100));
+    CHECK(source.deferRegularUntil(60000, 100));
+    const auto first = source.settledScrapeStatistics();
+    CHECK(first && first->fromAnnounce && !first->failed && first->observedWallMillis == 1234000);
+    CHECK(first->downloaded == 9 && first->nextRegularMillis == 60000);
+    reply.observedWallMillis = 1235000;
+    reply.present = 0;
+    CHECK(!source.observeChronological(reply, 200));
+    CHECK(source.settledScrapeStatistics()->observedWallMillis == 1234000);
+    reply.present = 3;
+    reply.complete = 0;
+    CHECK(source.observeChronological(reply, 300));
+    CHECK(source.response().content->seeds == 0);
+    CHECK(source.settledScrapeStatistics()->downloaded == 9);
+    reply.present = 7;
+    reply.downloaded = 12;
+    CHECK(!source.observeChronological(reply, 250));
+    CHECK(source.settledScrapeStatistics()->downloaded == 9);
+    CHECK(source.observeChronological(reply, 400));
+    CHECK(source.settledScrapeStatistics()->downloaded == 12);
+  });
   run("settled scrape statistics retain completed count and exclude backup and unknown", [] {
     QueueOriginalTrackerResponse source;
     CHECK(!source.settledScrapeStatistics());
@@ -452,7 +484,7 @@ int main(){try{
     reply.regularDelayMillis = 60000;
     CHECK(source.observeChronological(reply, 1000000000));
     auto statistics = source.settledScrapeStatistics();
-    CHECK(statistics && statistics->downloaded == 9 && statistics->nextRegularMillis == 61000 && !statistics->failed);
+    CHECK(statistics && !statistics->fromAnnounce && statistics->downloaded == 9 && statistics->nextRegularMillis == 61000 && !statistics->failed);
     reply.present = 3;
     reply.observedMillis = 2000;
     CHECK(source.observeChronological(reply, 2000000000));
@@ -471,6 +503,14 @@ int main(){try{
     CHECK(statistics && statistics->downloaded == 9 && statistics->nextRegularMillis == 603000 && statistics->failed);
     CHECK(source.publishDht(11, 12, 4000));
     CHECK(!source.settledScrapeStatistics());
+    // The Java BT response changes its backup flag only via setScrape,
+    // not through setSeedsPeers on an announce or the TrackerStatus parser.
+    reply.kind = QueueTrackerTerminalKind::Announce;
+    CHECK(source.observeChronological(reply, 5000000000));
+    CHECK(source.dhtBackup() && !source.settledScrapeStatistics());
+    reply.kind = QueueTrackerTerminalKind::Scrape;
+    CHECK(source.observeChronological(reply, 6000000000));
+    CHECK(source.dhtBackup() && !source.settledScrapeStatistics());
     source.unavailable();
     CHECK(!source.settledScrapeStatistics());
   });

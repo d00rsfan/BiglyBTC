@@ -58,8 +58,9 @@ QueueOriginalScrapeResponse QueueOriginalTrackerResponse::response()const noexce
   return sourceQueueOriginalScrapeResponse(visible_?std::optional{current_}:std::nullopt);
 }
 std::optional<QueueTrackerScrapeStatistics> QueueOriginalTrackerResponse::settledScrapeStatistics() const noexcept {
-  if (!known_ || !visible_ || backup_ || lastChronologicalScrapeNanos_ <= 0) { return {}; }
-  return QueueTrackerScrapeStatistics{nextRegular_, downloaded_, error_};
+  if (!known_ || !visible_ || backup_ || lastChronologicalNanos_ <= 0) { return {}; }
+  return QueueTrackerScrapeStatistics{nextRegular_, downloaded_, error_,
+      announceTimingCurrent(lastChronologicalNanos_), observedWallMillis_};
 }
 bool QueueOriginalTrackerResponse::eligible(std::int64_t now)const noexcept {
   return known_&&regular_&&!pending_&&now>=0&&now<nextRegular_
@@ -79,7 +80,11 @@ bool QueueOriginalTrackerResponse::observeChronological(const QueueTrackerTermin
   // An inapplicable announce cannot displace a real scrape still in the Qt mailbox.
   if(!mutatesOriginalScrape(value)){return false;}
   const bool accepted=stamp>lastChronologicalNanos_;
-  if(accepted){lastChronologicalNanos_=stamp;observe(value);}
+  if(accepted){
+    lastChronologicalNanos_=stamp;
+    observedWallMillis_=value.observedWallMillis;
+    observe(value);
+  }
   const bool scrape=value.kind==QueueTrackerTerminalKind::Scrape||value.kind==QueueTrackerTerminalKind::ScrapeFailed;
   if(scrape&&stamp>lastChronologicalScrapeNanos_){
     // A real scrape assigns next time, even when a later announce's counts
@@ -163,6 +168,8 @@ void QueueOriginalTrackerResponse::observe(const QueueTrackerTerminal& value) no
     if(downloaded>=0){downloaded_=downloaded;}
     current_={seeds,peers,value.requestStartedWallMillis};error_=false;visible_=true;known_=true;
   }else if(value.present&&seeds>=0&&peers>=0){
+    // TRTrackerBTAnnouncerImpl also updates the scraper on a counted announce.
+    if(downloaded>=0){downloaded_=downloaded;}
     current_={seeds,peers,value.observedWallMillis};error_=false;visible_=true;known_=true;
   }
 }

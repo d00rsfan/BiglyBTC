@@ -689,20 +689,22 @@ void advanceRegularTrackers(Clock::time_point now)noexcept {
       if(target.publishedStopped&&response->second->selectionStatus()==core::QueueTrackerSelectionStatus::Unknown){
         stoppedPublishUnavailable.insert(target.hash.hex());continue;
       }
-      if(observed==libraryHttpObservedWall.end()||observed->second<0){continue;}
+      const auto statistics = response->second->settledScrapeStatistics();
+      const auto wall = statistics ? statistics->observedWallMillis :
+          (observed == libraryHttpObservedWall.end() ? 0 : observed->second);
+      if (wall <= 0) { continue; }
       const auto content=response->second->response();
       if(content.type!=core::QueueOriginalScrapeType::Unknown&&content.content){
         if (target.publishedStopped) {
-          stoppedPublishViews.push_back({{target.hash,content,observed->second},target.trackerResponseKey,
-              response->second->settledScrapeStatistics()});
+          stoppedPublishViews.push_back({{target.hash,content,wall},target.trackerResponseKey,statistics});
           continue;
         }
         const auto stamp=libraryHttpObservedNanos.find(target.trackerResponseKey);
         const bool confirmed=target.dormantPrivateSeed&&stamp!=libraryHttpObservedNanos.end()&&dormantSeedDemand&&!target.admission
             &&target.hash.bytes().size()==20&&content.type==core::QueueOriginalScrapeType::Success
             &&content.content->peers>0&&dormantSeedDemand->confirmed(discoveryHash(target.hash),target.trackerResponseKey,stamp->second,target.scope);
-        next.push_back({target.hash,content,observed->second,target.admission,target.completePrivateSeedResume});
-        if(confirmed){dormantTrackerReceipts.insert_or_assign(target.hash.hex(),DormantTrackerReceipt{target.trackerResponseKey,target.scope,stamp->second,observed->second});}
+        next.push_back({target.hash,content,wall,target.admission,target.completePrivateSeedResume});
+        if(confirmed){dormantTrackerReceipts.insert_or_assign(target.hash.hex(),DormantTrackerReceipt{target.trackerResponseKey,target.scope,stamp->second,wall});}
       }
     }
     regularTrackerViews=std::move(next);

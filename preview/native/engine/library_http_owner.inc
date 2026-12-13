@@ -196,13 +196,13 @@ std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularTrac
 }
 
 static RpcTrackerScrape rpcScrapeStatistics(const core::QueueTrackerScrapeStatistics& stats,
-    std::int64_t observedWallMillis, const auto& counts) {
+    const auto& counts) {
   const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
   const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
   const auto next = now >= 0 && wall >= 0 && stats.nextRegularMillis >= now
       ? wall / 1000 + (stats.nextRegularMillis - now) / 1000 : 0;
-  return {observedWallMillis / 1000, next, counts.seeds, counts.peers, stats.downloaded, stats.failed};
+  return {stats.observedWallMillis / 1000, next, counts.seeds, counts.peers, stats.downloaded, stats.failed};
 }
 
 bool trackerRouteAvailable(const storage::ProfileLease& lease, std::string_view url) {
@@ -221,20 +221,26 @@ bool trackerRouteAvailable(const storage::ProfileLease& lease, std::string_view 
 void collectTrackerHistory(const storage::ProfileLease& lease, const core::TorrentHash& hash,
     RpcTrackerScrapes& scrapes) {
   const auto prefix = hash.hex() + ":";
-  const auto first = libraryHttpObservedWall.lower_bound(prefix);
-  if (first == libraryHttpObservedWall.end() || !first->first.starts_with(prefix) ||
+  // A newly attached observer may have no response yet. Avoid reading the
+  // library again until at least one URL has usable history.
+  auto first = trackerResponses.lower_bound(prefix);
+  while (first != trackerResponses.end() && first->first.starts_with(prefix) &&
+      !first->second->settledScrapeStatistics()) { ++first; }
+  if (first == trackerResponses.end() || !first->first.starts_with(prefix) ||
       !mainlineLease || !lease.sharesOwnership(*mainlineLease) || !networkBinding ||
       !networkBindingCurrent(*networkBinding)) { return; }
   const auto targets = readCurrentMainlineScrapeTargets(lease, {}, true, nullptr, SavedTrackerPurpose::History, &hash);
   if (!targets || targets->size() != 1) { return; }
   const auto collect = [&](const std::string& url, const std::string& key) {
-    const auto observed = libraryHttpObservedWall.find(key);
     const auto response = trackerResponses.find(key);
-    if (observed == libraryHttpObservedWall.end() || observed->second <= 0 || response == trackerResponses.end()) { return; }
+    if (response == trackerResponses.end()) { return; }
     const auto stats = response->second->settledScrapeStatistics();
     const auto content = response->second->response().content;
-    if (!stats || !content || !trackerRouteAvailable(lease, url)) { return; }
-    scrapes.try_emplace(existingTrackerRuntimeUrl(url), rpcScrapeStatistics(*stats, observed->second, *content));
+    if (!stats || stats->observedWallMillis <= 0 || !content) { return; }
+    if (stats->fromAnnounce) {
+      if (!detail::announceHistoryAllowed(lease, networkBinding->effective, url, mixedNetworks)) { return; }
+    } else if (!trackerRouteAvailable(lease, url)) { return; }
+    scrapes.try_emplace(existingTrackerRuntimeUrl(url), rpcScrapeStatistics(*stats, *content));
   };
   const auto& target = targets->front();
   if (target.configuredTrackers.empty()) { collect(target.configuredTracker, target.trackerResponseKey); }

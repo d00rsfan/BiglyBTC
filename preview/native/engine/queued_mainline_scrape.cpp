@@ -1,4 +1,5 @@
 #include "queued_mainline_scrape.hpp"
+#include "network_policy.hpp"
 #include "library_view.hpp"
 #include "managed_storage.hpp"
 #include "managed_tracker_responses.hpp"
@@ -496,7 +497,8 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       std::string responseKey;std::vector<SavedMainlineTracker> trackers;
       if(configured){
         for(const auto& url:*configured){
-          const auto ownerKey=detail::originalTrackerResponseKey(lease,*identity,*raw,url.url,generation);if(!ownerKey){return error(Code::Io,"Cannot bind configured tracker response");}
+          const auto runtimeUrl=history?existingTrackerRuntimeUrl(url.url):url.url;
+          const auto ownerKey=detail::originalTrackerResponseKey(lease,*identity,*raw,runtimeUrl,generation);if(!ownerKey){return error(Code::Io,"Cannot bind configured tracker response");}
           trackers.push_back({url.url,*ownerKey,url.tier});
         }
         responseKey=trackers.front().responseKey;

@@ -282,9 +282,16 @@ void prepareDirectHttp(test::OwnedEngineFixture& saved,const std::string& url,bo
 engine::NetworkPolicy directPolicy(bool dht){
   auto p=policy();p.dht=dht;p.mainlineIpv4=true;p.mainlineIpv6=false;p.mainlinePeerBootstrapOnly=true;
   QTcpServer transfer,discovery;QUdpSocket reserved;
-  test::require(transfer.listen(QHostAddress::LocalHost,0)&&discovery.listen(QHostAddress::LocalHost,0)
-      &&reserved.bind(QHostAddress::LocalHost,discovery.serverPort(),QUdpSocket::DontShareAddress),"Cannot reserve owned DIRECT ports");
-  p.listenPort=transfer.serverPort();p.mainlinePort=discovery.serverPort();return p;
+  test::require(transfer.listen(QHostAddress::LocalHost,0),"Cannot reserve owned DIRECT transfer port");
+  // A free TCP port may already have a UDP owner.
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    if (!discovery.listen(QHostAddress::LocalHost, 0)) { break; }
+    if (reserved.bind(QHostAddress::LocalHost, discovery.serverPort(), QUdpSocket::DontShareAddress)) {
+      p.listenPort=transfer.serverPort();p.mainlinePort=discovery.serverPort();return p;
+    }
+    discovery.close();
+  }
+  throw std::runtime_error("Cannot reserve owned DIRECT discovery ports");
 }
 QByteArray directSettings(bool dht){return krpc::dictionary({{"Peer Source Selection Default.DHT",dht?"i1e":"i0e"}});}
 // Saved-tier UDP endpoint: only actual CONNECT/SCRAPE packets are valid.
@@ -399,6 +406,72 @@ private slots:
     owner->revokeMainlineScrape(*saved.hash);QVERIFY(owner->libraryTrackerResponses().empty());QVERIFY(pump());QCOMPARE(server.requests,1);QVERIFY(inventory.unchanged()&&state.unchanged()&&statistics.unchanged()&&tables.unchanged());
     const auto closed=owner->close(std::chrono::steady_clock::now()+10s);QVERIFY(closed.sessionJoined&&closed.retirement.storageReleased&&!closed.checkpointFailure);QVERIFY(watch.untouched());watch.stop();QCOMPARE(test::read(saved.payload+"/sample.bin"),payload);QVERIFY(saved.intact(false));auto reacquired=storage::ProfileLease::acquire(saved.native());QVERIFY(reacquired);
   }
+  void passiveAnnounceHistoryDoesNotRequireAScrapeEndpoint() {
+    test::OwnedEngineFixture fixture(false);
+    test::write(fixture.profile + "/biglybt.config", directSettings(false));
+    const auto lease = storage::ProfileLease::acquire(fixture.native());
+    QVERIFY(lease);
+    auto binding = policy();
+    binding.udpTrackers = true;
+    const auto http = "http://tracker.invalid/tracker.php";
+    const auto udp = "udp://tracker.invalid:80/announce";
+    QVERIFY(!detail::libraryHttpRoute(binding, http));
+    QVERIFY(!detail::libraryUdpRoute(binding, udp, true));
+    QVERIFY(detail::announceHistoryAllowed(*lease, binding, http, false));
+    QVERIFY(detail::announceHistoryAllowed(*lease, binding, udp, false));
+    binding.udpTrackers = false;
+    QVERIFY(!detail::announceHistoryAllowed(*lease, binding, udp, false));
+    auto settings = core::Document::parse(directSettings(false).toStdString());
+    QVERIFY(settings && settings->replaceValue("Tracker Client Enable TCP", "i0e"));
+    test::write(fixture.profile + "/biglybt.config", QByteArray::fromStdString(settings->serialize()));
+    QVERIFY(!detail::announceHistoryAllowed(*lease, binding, http, false));
+  }
+
+  void passiveAnnounceHistoryUsesSessionSettings() {
+    test::OwnedEngineFixture fixture(false);
+    const auto lease = storage::ProfileLease::acquire(fixture.native());
+    QVERIFY(lease);
+    auto binding = policy();
+    binding.mainlineDirectory = "CustomML";
+    const auto url = "http://tracker.invalid/announce";
+    auto settings = core::Document::parse(directSettings(false).toStdString());
+    QVERIFY(settings && settings->replaceValue("Auto Upload Speed Enabled", "i1e") &&
+        settings->replaceValue("Plugin.mldht.port", "3:bad"));
+    const auto save = [&] { test::write(fixture.profile + "/biglybt.config", QByteArray::fromStdString(settings->serialize())); };
+    save();
+    QVERIFY(detail::announceHistoryAllowed(*lease, binding, url, false));
+    QVERIFY(settings->replaceValue("Auto Upload Speed Enabled", "i0e") &&
+        settings->replaceValue("Network Selection Default.I2P", "i1e") &&
+        settings->replaceValue("Network Selection Default.Public", "i1e"));
+    save();
+    QVERIFY(!detail::announceHistoryAllowed(*lease, binding, url, false));
+    QVERIFY(detail::announceHistoryAllowed(*lease, binding, url, true));
+    QVERIFY(settings->replaceValue("Plugin.CustomML.port", "3:bad"));
+    save();
+    QVERIFY(!detail::announceHistoryAllowed(*lease, binding, url, true));
+  }
+
+  void passiveUdpHistoryMatchesTheAdmittedDefaultPort() {
+    test::OwnedEngineFixture fixture(false);
+    const std::string saved = "udp://tracker.invalid/announce";
+    prepareDirectHttp(fixture, saved, false, false, true);
+    test::write(fixture.profile + "/biglybt.config", directSettings(false));
+    const auto lease = storage::ProfileLease::acquire(fixture.native());
+    QVERIFY(lease);
+    const auto history = [&] {
+      return engine::readCurrentMainlineScrapeTargets(*lease, {}, true, nullptr,
+          engine::SavedTrackerPurpose::History, &*fixture.hash);
+    };
+    const auto implicit = history();
+    QVERIFY(implicit && implicit->size() == 1);
+    auto state = core::Document::parse(test::read(fixture.stateFile).toStdString());
+    QVERIFY(state && state->replaceValue("announce", "33:udp://tracker.invalid:80/announce"));
+    test::write(fixture.stateFile, QByteArray::fromStdString(state->serialize()));
+    const auto explicitPort = history();
+    QVERIFY(explicitPort && explicitPort->size() == 1);
+    QCOMPARE(implicit->front().trackerResponseKey, explicitPort->front().trackerResponseKey);
+  }
+
   void stoppedPublishUsesOnlyItsSavedPrimaryTracker_data() {
     QTest::addColumn<int>("scenario");
     QTest::newRow("HTTP-primary") << 0;

@@ -5,6 +5,28 @@
 #include <QCryptographicHash>
 #include <algorithm>
 namespace biglybtc::engine::detail {
+// An SDK announce can report counts for a URL with no standalone scrape
+// route. Revalidate protocol and proxy settings without constructing a scrape.
+inline bool announceHistoryAllowed(const storage::ProfileLease& lease, const NetworkPolicy& binding,
+    std::string_view url, bool mixedNetworks) {
+  const bool udp = url.starts_with("udp://");
+  if (!udp && !url.starts_with("http://") && !url.starts_with("https://")) { return false; }
+  if (binding.mode != NetworkMode::Normal ||
+      (udp ? !binding.udpTrackers : !binding.httpTrackers)) { return false; }
+  const auto settings = udpTrackerConfig(lease, "biglybt.config");
+  if (!settings) { return false; }
+  const NetworkPolicyOptions options{.mode = NetworkMode::Normal, .socks4Capability = binding.socks4Capability,
+      .mldhtDirectory = binding.mainlineDirectory, .context = binding.context, .autoSpeedAvailable = !mixedNetworks};
+  const auto* config = *settings ? &(**settings).document() : nullptr;
+  const auto current = mixedNetworks ? readMixedNetworkPolicy(config, options) : readNetworkPolicy(config, options);
+  if (!current || (udp ? !current->udpTrackers : !current->httpTrackers)) { return false; }
+  const auto& a = current->proxy;
+  const auto& b = binding.proxy;
+  return a.kind == b.kind && a.host == b.host && a.port == b.port &&
+      a.username == b.username && a.password == b.password && a.peers == b.peers &&
+      a.trackers == b.trackers && a.remoteDns == b.remoteDns;
+}
+
 struct LibraryHttpConfiguration {std::string scope;bool singleOnly=false;std::optional<QList<QSslCertificate>> trustAnchors=std::nullopt;};
 inline std::expected<LibraryHttpConfiguration,storage::Error> libraryHttpConfiguration(const storage::ProfileLease& lease,bool https=false,
     std::optional<storage::ConfigFile>* authenticationSnapshot=nullptr,const NetworkPolicy* routing=nullptr){

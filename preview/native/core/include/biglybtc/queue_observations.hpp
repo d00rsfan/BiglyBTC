@@ -117,7 +117,8 @@ enum class QueueTrackerSelectionStatus { Unknown,Initializing,Scraping,Online,Er
 struct QueueTrackerScrapeStatistics {
   std::int64_t nextRegularMillis;
   std::int32_t downloaded;
-  bool failed;
+  bool failed, fromAnnounce;
+  std::int64_t observedWallMillis;
 };
 class QueueOriginalTrackerResponse final {
 public:
@@ -158,6 +159,7 @@ private:
   std::array<PendingAnnounce,MaximumPendingAnnounces> pendingAnnounces_{};
   std::size_t pendingAnnounceCount_=0;bool pendingChronologicalRequest_=false;
   QueueOriginalScrapeContent current_;
+  std::int64_t observedWallMillis_=0;
   std::int32_t downloaded_=-1;
   bool known_=true,visible_=false,backup_=false,error_=false;
   bool regular_=false,pending_=false;
