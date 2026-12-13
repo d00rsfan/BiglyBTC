@@ -68,6 +68,7 @@ inline RpcMainlineScrape combineMainlineObservations(RpcMainlineScrape announced
 struct RpcAzureusDht {
   int seeders, leechers, peers;
   std::int64_t completedSeconds, nextSeconds;
+  bool running=false;
 };
 
 struct RpcTrackerPeerCache {

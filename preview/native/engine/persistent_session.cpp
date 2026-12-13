@@ -322,6 +322,8 @@ struct PersistentSession::Impl {
     std::optional<std::int64_t> rpcPauseSettledMillis;
 #endif
     std::pair<std::int64_t, std::int64_t> payloadActivityTotals;
+    std::optional<RpcAzureusDht> rpcAzureusDht;
+    std::weak_ptr<std::atomic<bool>> rpcAzureusTicket;
     std::optional<core::QueueSwarm> swarm;
 #ifndef TORRENT_DISABLE_EXTENSIONS
     std::shared_ptr<IncomingConnectionCount> incomingConnections;
@@ -329,8 +331,6 @@ struct PersistentSession::Impl {
     detail::TrackerCacheFailures trackerCacheFailures;
     bool trackerCachePeersEnabled = false;
 #endif
-    std::optional<RpcAzureusDht> rpcAzureusDht;
-    std::weak_ptr<std::atomic<bool>> rpcAzureusTicket;
 #ifdef BIGLYBTC_LAN_TRACKER
     std::string lanLookup;
     struct LanCounts { int seeders, leechers, peers; bool seeding; };
@@ -389,6 +389,15 @@ struct PersistentSession::Impl {
   Clock::time_point lanNextOpen{};
   int lanInstances = 0;
 #endif
+  struct AzureusHistory {
+    storage::OriginalFullInfoHashes full;
+    PresenceGeneration generation;
+    RpcAzureusDht observation;
+    std::weak_ptr<std::atomic<bool>> ticket;
+    std::uint64_t sequence;
+  };
+  std::map<core::TorrentHash,AzureusHistory,MainlineHashLess> azureusHistory;
+  std::uint64_t azureusHistorySequence=0;
   std::map<std::string,AzureusTorrentTarget> azureusTickets;
   std::map<std::string,RpcAzureusDht> azureusScrapes;
   std::vector<AzureusSavedScrape> azureusScrapeCandidates;
@@ -399,7 +408,7 @@ struct PersistentSession::Impl {
   std::mt19937 azureusSelection{std::random_device{}()};
   std::unique_ptr<AzureusTorrentSources> azureusSources;
   void revokeAzureus(const core::TorrentHash& hash)noexcept{const auto key=hash.hex();const auto at=azureusTickets.find(key);if(at!=azureusTickets.end()){if(at->second.live){at->second.live->store(false);}azureusTickets.erase(at);}azureusScrapes.erase(key);}
-  void revokeAllAzureus()noexcept{for(auto& [key,value]:azureusTickets){(void)key;if(value.live){value.live->store(false);}}azureusTickets.clear();azureusScrapes.clear();azureusScrapeCandidates.clear();azureusScrapeRefresh={};}
+  void revokeAllAzureus()noexcept{azureusHistory.clear();for(auto& [key,value]:azureusTickets){(void)key;if(value.live){value.live->store(false);}}azureusTickets.clear();azureusScrapes.clear();azureusScrapeCandidates.clear();azureusScrapeRefresh={};}
 
   std::map<lt::torrent_handle, Managed*> managedByHandle;
   const storage::ProfileLease* managedLease = nullptr; // Same bound lease, owned by Host.
@@ -3056,6 +3065,11 @@ std::expected<void, storage::Error> PersistentSession::startManagedImpl(
       }
     }
     auto value = mixedPrepared?std::move(mixedPrepared):std::make_unique<Impl::Managed>(++impl_->operation,std::move(*preparedStorage),options.hash);
+    std::optional<std::string> freshAggregate;
+    if(options.queued){
+      try{freshAggregate=impl_->savedTrackerAggregate(options.hash);}
+      catch(...){ /* Optional queue observations cannot fail admission. */ }
+    }
     if (const auto current = impl_->azureusTickets.find(options.hash.hex());
         current != impl_->azureusTickets.end() && current->second.scrapeOnly) {
       impl_->revokeAzureus(options.hash);
@@ -3165,8 +3179,7 @@ std::expected<void, storage::Error> PersistentSession::startManagedImpl(
           value->storage.identity().selected==storage::OriginalSelectedHash::V1?1u:2u);
       const auto& metadata=value->storage.queueMetadata();
       value->queueObservations->trackerOrder(metadata.trackerOrder);
-      const auto fresh=options.queued?impl_->savedTrackerAggregate(options.hash):std::nullopt;
-      const auto& aggregate=fresh?fresh:metadata.aggregateScrapeCache;
+      const auto& aggregate=freshAggregate?freshAggregate:metadata.aggregateScrapeCache;
       value->queueObservations->restore(aggregate?std::optional<std::string_view>{*aggregate}:std::nullopt,metadata.legacyScrapeCache);
     }catch(...){value->queueObservations.reset();} // Optional policy facts cannot fail storage admission.
     detail::require(detail::attachManagedPayloadCounters(parameters, value->payloadCounters, payloadBridge,value->queueObservations),
@@ -3513,8 +3526,12 @@ std::expected<void, storage::Error> PersistentSession::stopManaged(const core::T
 std::expected<void, storage::Error> PersistentSession::forgetManaged(const core::TorrentHash& hash, bool removePeerHints) {
   return releaseManagedDescriptors(hash, removePeerHints, std::nullopt);
 }
-void PersistentSession::discardMainlineAnnounceHistory(const core::TorrentHash& hash) noexcept {
-  if (impl_->onWorker()) { impl_->mainlineHistory.erase(hash); }
+void PersistentSession::discardDhtAnnounceHistory(const core::TorrentHash& hash) noexcept {
+  if (impl_->onWorker()) {
+    impl_->mainlineHistory.erase(hash);
+    impl_->azureusHistory.erase(hash);
+    impl_->revokeAzureus(hash);
+  }
 }
 std::expected<void, storage::Error> PersistentSession::forgetRevokedSharedSeed(const core::TorrentHash& hash,
     std::uint64_t admission) {
@@ -4731,10 +4748,13 @@ std::vector<MainlineScrapeEstimate> PersistentSession::mainlineScrapeEstimates()
   if(!impl_->onWorker()||impl_->closed||impl_->poisoned||impl_->closingAdmission||!impl_->mainline){return {};}
   return impl_->mainlineScrapes.estimates();
 }
-std::map<std::string,PersistentSession::SavedTrackerSwarm> PersistentSession::savedTrackerSwarms() const {
+std::map<std::string,PersistentSession::SavedTrackerSwarm> PersistentSession::savedTrackerSwarms(
+    const std::map<std::string,core::TorrentHash>* candidates) const {
   std::map<std::string,SavedTrackerSwarm> result;
   if(!impl_->onWorker()||impl_->closed||impl_->poisoned||impl_->closingAdmission){return result;}
+  if(candidates&&candidates->empty()){return result;}
   for(const auto& row:impl_->regularTrackerViews){
+    if(candidates&&!candidates->contains(row.hash.hex())){continue;}
     if(!impl_->usableSavedTrackerSwarm(row)){continue;}
     const auto& counts=*row.response.content;
     auto& latest=result[row.hash.hex()];
@@ -4748,9 +4768,18 @@ std::map<std::string,PersistentSession::SavedTrackerSwarm> PersistentSession::sa
     const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     for(const auto& estimate:impl_->mainlineScrapes.queuedTrackerlessEstimates(now)){
+      if(candidates&&!candidates->contains(estimate.hash.hex())){continue;}
       if(!impl_->libraryUdpUnadmitted(estimate.hash)){continue;}
       result.try_emplace(estimate.hash.hex(),SavedTrackerSwarm{
           {estimate.counts.seeds,estimate.counts.peers,true,true},estimate.startedWallMillis});
+    }
+  }
+  // Presence feeds the core scraper even without a prior DHT announcement.
+  // Prefer ordinary tracker responses and never infer dormant demand from DHT.
+  if(impl_->azureusSources&&impl_->networkBinding&&networkBindingCurrent(*impl_->networkBinding)){
+    for(const auto& [key,scrape]:impl_->azureusScrapes){
+      if(scrape.completedSeconds<=0||result.contains(key)||(candidates&&!candidates->contains(key))){continue;}
+      if(const auto source=impl_->savedAzureusSwarm(key)){result.emplace(key,*source);}
     }
   }
   return result;
@@ -5354,7 +5383,34 @@ std::expected<std::size_t,storage::Error> PersistentSession::acceptAzureusPeers(
         ((result->seeders==-1&&result->leechers==-1)||(result->seeders>=0&&result->leechers>=0&&
           static_cast<std::int64_t>(result->seeders)+result->leechers<=MaximumAzureusScrapePeers))){
       const auto allowed=impl_->azureusSources->check(*at);
-      if(allowed&&*allowed){impl_->azureusScrapes.insert_or_assign(batch.hash.hex(),*result);}
+      if(allowed&&*allowed){
+        auto scrape=*result;
+        scrape.running=false;
+        if(scrape.seeders>=0){
+          scrape.completedSeconds=std::chrono::duration_cast<std::chrono::seconds>(
+              std::chrono::system_clock::now().time_since_epoch()).count();
+        }
+        if(at->presence!=AzureusPresence::None){
+          if(scrape.seeders<0){continue;}
+          const auto cached=impl_->azureusHistory.find(batch.hash);
+          if(cached!=impl_->azureusHistory.end()&&cached->second.full==at->full&&
+              cached->second.generation==at->generation){
+            auto& previous=cached->second.observation;
+            const auto total=scrape.seeders+scrape.leechers;
+            if(total<static_cast<int>(MaximumAzureusScrapePeers)){
+              previous.seeders=scrape.seeders;
+              previous.leechers=scrape.leechers;
+              previous.peers=total;
+            }else{
+              previous.seeders=std::max(previous.seeders,scrape.seeders);
+              previous.leechers=std::max(previous.leechers,scrape.leechers);
+            }
+            previous.completedSeconds=scrape.completedSeconds;
+            previous.nextSeconds=0;
+          }
+        }
+        impl_->azureusScrapes.insert_or_assign(batch.hash.hex(),scrape);
+      }
     }
     continue;
   }
@@ -5372,7 +5428,20 @@ std::expected<std::size_t,storage::Error> PersistentSession::acceptAzureusPeers(
    const auto permitted=impl_->azureusSources->check(*at);
    if(permitted&&*permitted){
     entry->second->rpcAzureusDht=observed;
+    entry->second->rpcAzureusDht->running=true;
     entry->second->rpcAzureusTicket=at->live;
+    const auto& source=entry->second->storage.mainlineLibraryGeneration();
+    if(source){
+      const PresenceGeneration generation{source->creationTime,source->addedTime};
+      if(impl_->azureusSources->permitsHistory(batch.hash,at->full,generation)){
+        auto& history=impl_->azureusHistory;
+        if(history.size()>=MaximumAzureusTorrentTargets&&!history.contains(batch.hash)){
+          history.erase(std::ranges::min_element(history,{},[](const auto& row){return row.second.sequence;}));
+        }
+        history.insert_or_assign(batch.hash,Impl::AzureusHistory{
+            at->full,generation,*observed,at->live,++impl_->azureusHistorySequence});
+      }
+    }
    }
   }
   if(batch.peers.empty()){continue;}

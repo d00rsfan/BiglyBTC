@@ -329,7 +329,7 @@ void Owner::observeTorrentLookup(TorrentLookup& job){
  const auto wall=QDateTime::currentSecsSinceEpoch();
  queueTorrentPeers({torrent.target.hash,torrent.target.admission,torrent.target.live,{},
      engine::RpcAzureusDht{seeds,total-seeds,torrent.target.seeding?total-seeds:total,
-         wall,torrentNextWallSeconds(next,wall)}});
+         wall,torrentNextWallSeconds(next,wall),true}});
 }
 
 void Owner::finishTorrentLookup(std::shared_ptr<TorrentLookup> job){

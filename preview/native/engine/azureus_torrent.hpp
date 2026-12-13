@@ -86,6 +86,8 @@ public:
   std::expected<PresenceDecision,storage::Error> checkPresence(
       const AzureusTorrentTarget&,PresenceOperation,
       const std::function<std::expected<void,storage::Error>()>& reserveVersion={});
+  bool permitsHistory(const core::TorrentHash&,const storage::OriginalFullInfoHashes&,
+      const PresenceGeneration&);
   std::expected<bool,storage::Error> checkPeerDelivery(const AzureusTorrentTarget&);
   std::expected<std::vector<AzureusSavedScrape>,storage::Error> savedScrapes();
   std::size_t parses()const noexcept;

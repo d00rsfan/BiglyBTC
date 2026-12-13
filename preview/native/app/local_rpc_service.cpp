@@ -536,7 +536,7 @@ std::optional<QJsonArray> trackerRows(const engine::TorrentDetails& details,
   if (const auto& dht = details.rpcAzureusDht) {
     TrackerRowStatistics row;
     row.host = QCoreApplication::translate("LocalRpcService", "DHT");
-    row.state = dht->peers >= 0 ? 1 : 0;
+    row.state = dht->running ? 1 : 0;
     row.seeders = dht->seeders;
     row.leechers = dht->leechers;
     row.peers = dht->peers;

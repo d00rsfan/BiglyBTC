@@ -481,7 +481,7 @@ private slots:
       checkHistory();
       const auto archived = storage::archiveStoppedDownload(*lease, *source.hash, 1700000000000);
       QVERIFY2(archived, archived ? "" : archived.error().message.c_str());
-      actual->discardMainlineAnnounceHistory(*source.hash);
+      actual->discardDhtAnnounceHistory(*source.hash);
       const auto restored = storage::restoreArchivedDownload(*lease, *source.hash);
       QVERIFY2(restored, restored ? "" : restored.error().message.c_str());
     } else {
@@ -493,7 +493,7 @@ private slots:
       QVERIFY(confirmed);
       const auto removed = storage::applyFileOperation(*lease, std::move(*removal), *confirmed);
       QVERIFY2(removed, removed ? "" : removed.error().message.c_str());
-      actual->discardMainlineAnnounceHistory(*source.hash);
+      actual->discardDhtAnnounceHistory(*source.hash);
       if (fullV2) {
         // Restore the same explicit key and generation to exercise the
         // removal fence independently of differences in a new intake row.

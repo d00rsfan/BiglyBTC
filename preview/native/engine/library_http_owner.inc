@@ -80,6 +80,17 @@ bool usableSavedTrackerSwarm(const LibraryTrackerResponse& row) const {
       && row.response.content && row.response.content->seeds>=0 && row.response.content->peers>=0
       && row.observedWallMillis>0 && !mainlineScrapes.revoked(row.hash) && libraryUdpUnadmitted(row.hash);
 }
+std::optional<SavedTrackerSwarm> savedAzureusSwarm(const std::string& key) const {
+  const auto scrape=azureusScrapes.find(key);
+  const auto ticket=azureusTickets.find(key);
+  if(scrape==azureusScrapes.end()||scrape->second.completedSeconds<=0||ticket==azureusTickets.end()||
+      !ticket->second.scrapeOnly||!libraryUdpUnadmitted(ticket->second.hash)||!azureusSources||
+      !networkBinding||!networkBindingCurrent(*networkBinding)){return {};}
+  const auto allowed=azureusSources->check(ticket->second);
+  if(!allowed||!*allowed){return {};}
+  const auto& counts=scrape->second;
+  return SavedTrackerSwarm{{counts.seeders,counts.leechers,true,true},counts.completedSeconds*1000,false,false,true};
+}
 std::optional<std::string> savedTrackerAggregate(const core::TorrentHash& hash) const {
   const LibraryTrackerResponse* latest=nullptr;
   for(const auto& row:regularTrackerViews){
@@ -101,6 +112,9 @@ std::optional<std::string> savedTrackerAggregate(const core::TorrentHash& hash) 
     if(const auto estimate=mainlineScrapes.queuedTrackerlessEstimate(hash,now)){
       return encode(estimate->startedWallMillis,estimate->counts.seeds,estimate->counts.peers);
     }
+  }
+  if(const auto source=savedAzureusSwarm(hash.hex())){
+    return encode(source->observedWallMillis,source->swarm.seeds,source->swarm.peers);
   }
   return std::nullopt;
 }

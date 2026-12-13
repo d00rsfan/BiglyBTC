@@ -100,13 +100,44 @@ std::expected<CurrentTorrentDetails,storage::Error> detail::PersistentCall::quer
           networkBindingCurrent(*impl.networkBinding)) {
         const auto allowed = impl.azureusSources->check(ticket->second);
         if (allowed && *allowed) {
-          if (ticket->second.presence == AzureusPresence::None) { saved->rpcAzureusDht = scrape->second; }
+          if (ticket->second.presence == AzureusPresence::None) {
+            saved->rpcAzureusDht = scrape->second;
+            saved->rpcAzureusDht->completedSeconds=0; // No announce yet.
+          }
           else { saved->azureusPresenceScrape = scrape->second; }
         }
       }
 #ifdef BIGLYBTC_LAN_TRACKER
       saved->rpcLanTracker = impl.rpcLanTracker(retainedMember);
 #endif
+      const auto history=impl.azureusHistory.find(hash);
+      if(history!=impl.azureusHistory.end()&&impl.azureusSources&&impl.networkBinding&&
+          networkBindingCurrent(*impl.networkBinding)&&!saved->privateTorrent&&!saved->metadataDownload){
+        const auto& cached=history->second;
+        const bool active=retainedMember&&!retainedMember->manualPaused&&!retainedMember->policyHeld&&
+            (retainedMember->status.phase==ManagedPhase::Downloading||retainedMember->status.phase==ManagedPhase::Seeding);
+        const auto& generation=cached.generation;
+        const bool sameMember=!retainedMember||
+            (retainedMember->storage.identity().full==cached.full&&
+             retainedMember->storage.mainlineLibraryGeneration()==
+                 detail::MainlineLibraryGeneration{generation.creation,generation.added});
+        if(sameMember&&impl.azureusSources->permitsHistory(hash,cached.full,generation)){
+          auto observation=cached.observation;
+          // Cached run data takes precedence over SCRAPE_DATA_KEY counts.
+          // Only the queued scrape supplies a deadline while stopped.
+          observation.running=false;
+          observation.nextSeconds=saved->rpcAzureusDht?saved->rpcAzureusDht->nextSeconds:0;
+          if(active&&ticket!=impl.azureusTickets.end()&&!ticket->second.scrapeOnly&&
+              !ticket->second.subscriptionSeed&&ticket->second.admission==retainedMember->status.admission){
+            const auto allowed=impl.azureusSources->check(ticket->second);
+            if(allowed&&*allowed){
+              observation.running=true;
+              if(ticket->second.live==cached.ticket.lock()){observation.nextSeconds=cached.observation.nextSeconds;}
+            }
+          }
+          saved->rpcAzureusDht=observation;
+        }
+      }
     }
     if (!retained) {
       if (query.storedTrackers && saved->rpcIncoming.enabled) {
@@ -172,7 +203,9 @@ std::expected<CurrentTorrentDetails,storage::Error> detail::PersistentCall::quer
       }
 #endif
     }
+    // A live response does not require a durable inventory generation.
     if (query.storedTrackers && hasPeerManager && !live.policyHeld && live.rpcAzureusDht &&
+        !live.storage.mainlineLibraryGeneration() &&
         impl.azureusSources && impl.networkBinding && networkBindingCurrent(*impl.networkBinding)) {
       const auto ticket=impl.azureusTickets.find(hash.hex());
       if (ticket!=impl.azureusTickets.end() && ticket->second.admission==live.status.admission &&

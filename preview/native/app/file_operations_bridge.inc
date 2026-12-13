@@ -320,7 +320,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
       }();
       if(!applied){host_->fileRecoveryRequired=storage::hasPendingFileOperation(host_->lease);throw Failure{applied.error()};}
       if (removal) {
-        if (host_->engine) { host_->engine->discardMainlineAnnounceHistory(stored.hash); }
+        if (host_->engine) { host_->engine->discardDhtAnnounceHistory(stored.hash); }
         removed = true;
         host_->retiredMoveTagSubjects.erase(request.target.hash);
         host_->retiredDeletingTagSubjects.erase(request.target.hash);

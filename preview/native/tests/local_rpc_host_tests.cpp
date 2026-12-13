@@ -1218,12 +1218,12 @@ private slots:
 
     enum class IncomingState { Inactive, AwaitingActivation, Running };
     enum class PexState { Stopped, Active, Disabled, Private, Unavailable };
-    struct Providers { bool webSeeds, azureus, mainline; IncomingState incoming; PexState pex; bool mainlineHistory = false; };
-    for (const auto [webSeeds, azureus, mainline, incoming, pex, mainlineHistory] : {
+    struct Providers { bool webSeeds, azureus, mainline; IncomingState incoming; PexState pex; bool announceHistory = false; };
+    for (const auto [webSeeds, azureus, mainline, incoming, pex, announceHistory] : {
         Providers{true, false, false, IncomingState::Inactive, PexState::Stopped},
         Providers{true, true, true, IncomingState::Running, PexState::Active},
         Providers{false, false, true, IncomingState::AwaitingActivation, PexState::Disabled},
-        Providers{false, false, true, IncomingState::Inactive, PexState::Stopped, true},
+        Providers{false, true, true, IncomingState::Inactive, PexState::Stopped, true},
         Providers{false, true, false, IncomingState::Running, PexState::Private},
         Providers{false, true, false, IncomingState::Inactive, PexState::Stopped},
         Providers{true, false, false, IncomingState::Inactive, PexState::Unavailable}}) {
@@ -1231,7 +1231,7 @@ private slots:
       details.rpcAzureusDht.reset();
       details.rpcMainlineScrape.reset();
       const bool running = incoming == IncomingState::Running;
-      const bool mainlineAnnounced = running || mainlineHistory;
+      const bool announced = running || announceHistory;
       torrent.providerAdmission = running ? 41 : 0;
       details.rpcIncoming = {.enabled = true, .running = running,
           .awaitingActivation = incoming == IncomingState::AwaitingActivation,
@@ -1257,12 +1257,12 @@ private slots:
         expected.insert("HTTP Seeds", HttpSeedTrackerId);
       }
       if (azureus) {
-        details.rpcAzureusDht = engine::RpcAzureusDht{2, 3, running?5:-1, running?1700000000:0, 0};
+        details.rpcAzureusDht = engine::RpcAzureusDht{2, 3, announced?5:-1, announced?1700000000:0, 0, running};
         expected.insert("DHT", AzureusDhtTrackerId);
       }
       if (mainline) {
         details.rpcMainlineScrape = engine::RpcMainlineScrape{7, 11, 1700000001, running,
-            mainlineAnnounced ? 3 : -1, mainlineAnnounced ? 1700000900 : 0};
+            announced ? 3 : -1, announced ? 1700000900 : 0};
         expected.insert("Plugin", MainlineDhtTrackerId);
       }
       for (const bool jsonrpc2 : {false, true}) {
@@ -1312,19 +1312,23 @@ private slots:
             QCOMPARE(row.value("host"), QJsonValue("DHT"));
             QCOMPARE(row.value(jsonrpc2 ? "announce_state" : "announceState"), QJsonValue(running ? 1 : 0));
             QCOMPARE(row.value(jsonrpc2 ? "last_announce_peer_count" : "lastAnnouncePeerCount"),
-                QJsonValue(running ? 5 : -1));
+                QJsonValue(announced ? 5 : -1));
+            QCOMPARE(row.value(jsonrpc2 ? "last_announce_time" : "lastAnnounceTime"),
+                QJsonValue(announced ? 1700000000 : 0));
+            QCOMPARE(row.value(jsonrpc2 ? "last_announce_succeeded" : "lastAnnounceSucceeded"), QJsonValue(announced));
+            QCOMPARE(row.value(jsonrpc2 ? "next_announce_time" : "nextAnnounceTime"), QJsonValue(0));
           }
           if (row.value("id") == QJsonValue(MainlineDhtTrackerId)) {
-            QCOMPARE(row.value("announce"), QJsonValue(mainlineAnnounced ? "mlDHT 7/11/3" : "mlDHT 7/11"));
+            QCOMPARE(row.value("announce"), QJsonValue(announced ? "mlDHT 7/11/3" : "mlDHT 7/11"));
             QCOMPARE(trackers.at(i).toObject().value("announce"), row.value("announce"));
             QCOMPARE(row.value(jsonrpc2 ? "seeder_count" : "seederCount"), QJsonValue(7));
             QCOMPARE(row.value(jsonrpc2 ? "leecher_count" : "leecherCount"), QJsonValue(11));
             QCOMPARE(row.value(jsonrpc2 ? "announce_state" : "announceState"), QJsonValue(running ? 1 : 0));
             QCOMPARE(row.value(jsonrpc2 ? "last_announce_peer_count" : "lastAnnouncePeerCount"),
-                QJsonValue(mainlineAnnounced ? 3 : -1));
+                QJsonValue(announced ? 3 : -1));
             QCOMPARE(row.value(jsonrpc2 ? "last_announce_time" : "lastAnnounceTime"), QJsonValue(1700000001));
-            QCOMPARE(row.value(jsonrpc2 ? "last_announce_succeeded" : "lastAnnounceSucceeded"), QJsonValue(mainlineAnnounced));
-            QCOMPARE(row.value(jsonrpc2 ? "next_announce_time" : "nextAnnounceTime"), QJsonValue(mainlineAnnounced ? 1700000900 : 0));
+            QCOMPARE(row.value(jsonrpc2 ? "last_announce_succeeded" : "lastAnnounceSucceeded"), QJsonValue(announced));
+            QCOMPARE(row.value(jsonrpc2 ? "next_announce_time" : "nextAnnounceTime"), QJsonValue(announced ? 1700000900 : 0));
           }
           ids.insert(row.value("host").toString(), row.value("id"));
         }

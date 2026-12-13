@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "library_commands.hpp"
 #include "general_chat_service.hpp"
 #include "persistent_session.hpp"
 #include "managed_file_details.hpp"
@@ -607,6 +608,96 @@ private slots:
   QTRY_VERIFY_WITH_TIMEOUT((a.pump(),!seed.has(a.key(),a.port)),15000);
   const auto profile=a.profile;a.close();b.close();a.lease.reset();b.lease.reset();auto held=storage::ProfileLease::acquire(profile.toStdString());QVERIFY(held); // All worker aliases released before the next client.
  }
+ void azureusAnnounceHistorySurvivesStop(){
+  Client client(true,false,false,{});
+  client.open();
+  QTRY_VERIFY_WITH_TIMEOUT(client.ready(),15000);
+  auto& owner=*client.engine;
+  auto transport=owner.chatTransport(*client.lease,true);
+  QVERIFY(transport);
+  const auto hash=*client.hash;
+  const auto readHistory=[&]() -> std::optional<engine::RpcAzureusDht>{
+   const auto source=engine::queryCurrentTorrent(owner,*client.lease,hash,{.storedTrackers=true});
+   return source?source->details.rpcAzureusDht:std::nullopt;
+  };
+  const auto send=[&](const engine::AzureusTorrentTarget& target,engine::RpcAzureusDht lookup){
+   const engine::AzureusPeerBatch batch{hash,target.admission,target.live,{},lookup};
+   return owner.acceptAzureusPeers(std::span(&batch,1))==0;
+  };
+  const auto targets=owner.azureusTorrentTargets();
+  QCOMPARE(targets.size(),std::size_t{1});
+  const auto now=QDateTime::currentSecsSinceEpoch();
+  QVERIFY(send(targets.front(),{2,3,3,now-30,now+120,true}));
+  auto live=readHistory();
+  QVERIFY(live&&live->running&&live->peers==3&&live->nextSeconds==now+120);
+  const auto cached=[&]{
+   const auto item=readHistory();
+   return item&&!item->running&&item->peers==3&&item->seeders==2&&item->leechers==3&&
+       item->completedSeconds==now-30&&item->nextSeconds==0;
+  };
+  QVERIFY(owner.pauseManaged(hash,true));
+  QVERIFY(cached());
+  QVERIFY(owner.pauseManaged(hash,false));
+  QTRY_VERIFY_WITH_TIMEOUT(client.ready(),15000);
+  QVERIFY(cached()); // The new admission has not obtained an Azureus ticket yet.
+  QVERIFY(!owner.azureusTorrentTargets().empty());
+  QVERIFY(readHistory()&&readHistory()->running&&readHistory()->nextSeconds==0);
+  QVERIFY(owner.stopManaged(hash));
+  QTRY_VERIFY_WITH_TIMEOUT(([&]{
+   if(!owner.poll()){return false;}
+   const auto status=owner.managedDownloads();
+   return status.size()==1&&!status.front().retained;
+  }()),15000);
+  QVERIFY(cached());
+  QVERIFY(owner.forgetManaged(hash));
+  QVERIFY(storage::applyLibraryCommand(*client.lease,hash,core::DownloadAction::Stop));
+  QVERIFY(cached());
+  const auto saved=read(client.state);
+  auto torrent=core::Document::parse(saved);
+  QVERIFY(torrent&&torrent->find("attributes"));
+  auto attributes=core::Document::parse(core::encodeValue(*torrent->find("attributes")).value_or(""));
+  QVERIFY(attributes);
+  for(const auto& [name,value]:std::array<std::pair<std::string_view,std::string_view>,2>{{
+      {"peersourcesdenied","l3:DHTe"},{"parameters","d25:stats.download.added.timei123ee"}}}){
+   auto changed=*attributes;
+   QVERIFY(changed.replaceValue(name,std::string(value)));
+   QVERIFY(torrent->replaceValue("attributes",changed.serialize()));
+   write(client.state,torrent->serialize());
+   QVERIFY(!readHistory());
+   write(client.state,saved);
+   QVERIFY(cached());
+  }
+  std::vector<engine::AzureusTorrentTarget> stopped;
+  QTRY_VERIFY_WITH_TIMEOUT((stopped=owner.azureusTorrentTargets(),stopped.size()==1&&
+      stopped[0].presence==engine::AzureusPresence::Tracker),6000);
+  QVERIFY(send(stopped.front(),{5,3,-1,0,now+14400}));
+  auto full=readHistory();
+  QVERIFY(full&&!full->running&&full->seeders==5&&full->leechers==3&&full->peers==3&&
+      full->completedSeconds>=now&&full->nextSeconds==0);
+  QVERIFY(send(stopped.front(),{1,2,-1,0,now+14400}));
+  auto low=readHistory();
+  QVERIFY(low&&!low->running&&low->seeders==1&&low->leechers==2&&low->peers==3&&low->nextSeconds==0);
+  std::map<std::string,core::TorrentHash> candidates;
+  QVERIFY(owner.savedTrackerSwarms(&candidates).empty());
+  candidates.emplace(hash.hex(),hash);
+  const auto swarms=owner.savedTrackerSwarms(&candidates);
+  QVERIFY(swarms.contains(hash.hex()));
+  QVERIFY(swarms.at(hash.hex()).azureus);
+  QCOMPARE(swarms.at(hash.hex()).swarm.seeds,1);
+  QCOMPARE(swarms.at(hash.hex()).swarm.peers,2);
+  auto blocked=*attributes;
+  QVERIFY(blocked.replaceValue("peersourcesdenied","l3:DHTe"));
+  QVERIFY(torrent->replaceValue("attributes",blocked.serialize()));
+  write(client.state,torrent->serialize());
+  QVERIFY(!readHistory());
+  QVERIFY(!owner.savedTrackerSwarms().contains(hash.hex()));
+  write(client.state,saved);
+  QVERIFY(readHistory());
+  owner.discardDhtAnnounceHistory(hash);
+  QVERIFY(!readHistory());
+  QVERIFY(!owner.savedTrackerSwarms().contains(hash.hex()));
+ }
+
  void queuedDecentralisedTorrentScrapesWithoutPublishing(){
   Seed seed(0,false);
   std::array<Seed*,1> seeds{&seed};
@@ -648,6 +739,10 @@ private slots:
   QCOMPARE(observation->completedSeconds,std::int64_t{0});
   QVERIFY(observation->nextSeconds>QDateTime::currentSecsSinceEpoch());
   QVERIFY(queued.engine->managedDownloads().empty());
+  const auto queuedSwarms=queued.engine->savedTrackerSwarms();
+  QVERIFY(queuedSwarms.contains(queued.hash->hex()));
+  const auto& swarm=queuedSwarms.at(queued.hash->hex());
+  QVERIFY(swarm.azureus&&swarm.observedWallMillis>0&&swarm.swarm.seeds==1&&swarm.swarm.peers==0);
   QVERIFY(!seed.has(queued.key(),queued.port));
   QCOMPARE(queued.chats->snapshot()->torrentDht.publications,std::uint64_t{0});
   QCOMPARE(queued.chats->snapshot()->torrentDht.deliveredPeers,std::uint64_t{0});
@@ -709,6 +804,10 @@ private slots:
    return scrape.seeders==values&&scrape.leechers==0&&scrape.nextSeconds>QDateTime::currentSecsSinceEpoch()+14300;
   };
   QTRY_VERIFY_WITH_TIMEOUT(complete(),20000);
+  const auto swarms=stopped.engine->savedTrackerSwarms();
+  QVERIFY(swarms.contains(stopped.hash->hex()));
+  QCOMPARE(swarms.at(stopped.hash->hex()).swarm.seeds,values);
+  QVERIFY(!swarms.at(stopped.hash->hex()).dormantDemandConfirmed);
   QCOMPARE(responder.lastFlags,0);
   QCOMPARE(responder.lastMaximum,8);
   if(values<8){QTRY_COMPARE_WITH_TIMEOUT((stopped.pump(),responder.rootStores),1u,15000);}

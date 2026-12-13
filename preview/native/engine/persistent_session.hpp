@@ -243,8 +243,11 @@ public:
     std::int64_t observedWallMillis=0;
     bool dormantDemandConfirmed=false;
     bool completePrivateSeedResume=false;
+    bool azureus=false;
   };
-  std::map<std::string,SavedTrackerSwarm> savedTrackerSwarms() const;
+  // Restrict profile revalidation to downloads the queue is considering.
+  std::map<std::string,SavedTrackerSwarm> savedTrackerSwarms(
+      const std::map<std::string,core::TorrentHash>* candidates=nullptr) const;
   std::vector<LibraryTrackerResponse> libraryTrackerResponses() const; // Passive last successful worker refresh, no IO/drain.
   // My Tracker consumes the current per-torrent result. A stopped recording
   // needs its current saved Publish and route authority even when cached.
@@ -389,7 +392,7 @@ public:
   // flush, exact handle removal and compatible checkpoint. Owner counters stay.
   std::expected<void, storage::Error> forgetManaged(const core::TorrentHash&, bool removePeerHints = false);
   // Called by the owner after a committed library removal or archive transition.
-  void discardMainlineAnnounceHistory(const core::TorrentHash&) noexcept;
+  void discardDhtAnnounceHistory(const core::TorrentHash&) noexcept;
   // A changed shared payload can invalidate its checkpoint after the read-only
   // SDK owner was removed. Release only that exact detached seeding admission.
   std::expected<void, storage::Error> forgetRevokedSharedSeed(const core::TorrentHash&, std::uint64_t admission);

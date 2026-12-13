@@ -1044,7 +1044,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     std::set<std::string> promote;
     // Use only current, successful observations for the saved (unadmitted)
     // hash. A previous admission's response cannot wake a retired seed.
-    const auto recent=engine->savedTrackerSwarms();
+    const auto recent=engine->savedTrackerSwarms(&deferredDownloads);
     for(auto it=deferredDownloads.begin();it!=deferredDownloads.end();){
       const auto& [key,hash]=*it;
       const auto* value=candidate(key);
@@ -2066,6 +2066,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       const auto* primary=primaryPresentation(hash);return primary?primary->route:Route::Unsupported;
     };
     if(opening){opening(0,source.items.size());}
+    const auto savedSwarms=engine?engine->savedTrackerSwarms():std::map<std::string,engine::PersistentSession::SavedTrackerSwarm>{};
     const auto mainlineEstimates=engine?engine->mainlineScrapeEstimates():std::vector<engine::MainlineScrapeEstimate>{};
     const auto trackerResponses=engine?engine->libraryTrackerResponses():std::vector<engine::LibraryTrackerResponse>{};
     readMagnets();
@@ -2442,6 +2443,14 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
         const auto estimate=std::ranges::find_if(mainlineEstimates,[&](const auto& item){return item.hash.hex()==hash;});
         if(!retained&&estimate!=mainlineEstimates.end()){result->items.back().mainlineEstimate=ui::MainlineEstimateValues{
             estimate->counts.seeds,estimate->counts.peers,estimate->startedWallMillis};}
+      }
+      if(unique&&!retained&&!magnetRetained&&!admissionFailures.contains(hash)&&!result->items.back().trackerScrape){
+        const auto source=savedSwarms.find(hash);
+        if(source!=savedSwarms.end()&&source->second.azureus){
+          const auto& sample=source->second;
+          result->items.back().trackerScrape=ui::TrackerScrapeValues{
+              sample.swarm.seeds,sample.swarm.peers,sample.observedWallMillis,false};
+        }
       }
       ui::TrackerStatusFacts trackerStatus;trackerStatus.live=retained;trackerStatus.queued=saved.startup==core::StartupState::Queued;trackerStatus.paused=paused;
       if(retained){const auto& current=active->second;trackerStatus.outcome=current.trackerState;trackerStatus.peers=current.trackerPeers;trackerStatus.configured=current.trackerConfigured;trackerStatus.error=text(current.trackerErrorDetail);trackerStatus.queued=current.phase==engine::ManagedPhase::Queued;trackerStatus.paused=current.manuallyPaused||current.phase==engine::ManagedPhase::Paused;trackerStatus.checking=current.phase==engine::ManagedPhase::Checking;}
@@ -4405,7 +4414,7 @@ bool SessionBridge::archiveStoppedDownload(quint64 session, ui::Target target) {
       owner.fileRecoveryRequired = owner.fileRecoveryRequired || storage::hasPendingArchiveRestore(owner.lease);
       throw Failure{archived.error()};
     }
-    if (owner.engine) { owner.engine->discardMainlineAnnounceHistory(hash); }
+    if (owner.engine) { owner.engine->discardDhtAnnounceHistory(hash); }
     owner.known.erase(hash.hex());
     ready(owner.query({}), tr("Download moved to the archive"));
   });
@@ -4592,7 +4601,7 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
         });
         if (changed) {
           if (!removing) {
-            if (owner.engine) { owner.engine->discardMainlineAnnounceHistory(hash); }
+            if (owner.engine) { owner.engine->discardDhtAnnounceHistory(hash); }
             restoredHashes.push_back(text(hash.hex()));
           }
           if (lifecycleStart) { lifecycleStarts.emplace_back(hash, *lifecycleStart); }
