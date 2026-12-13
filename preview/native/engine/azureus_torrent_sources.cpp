@@ -49,9 +49,19 @@ struct AzureusTorrentSources::Impl {
  std::shared_ptr<const storage::ConfigFile> config;std::optional<storage::LibrarySourceSnapshot> library;
  std::map<std::string,const storage::LibraryItem*> rows;std::set<std::string> duplicates,paused;
  std::map<std::string,const Node*> cache;
+ struct Publication {
+   PresenceGeneration generation;
+   std::weak_ptr<std::atomic<bool>> live;
+   bool enabled;
+ };
+ std::map<std::string,Publication> published;
+ const std::int64_t started=std::chrono::duration_cast<std::chrono::milliseconds>(
+     std::chrono::system_clock::now().time_since_epoch()).count();
+ std::set<std::string> created;
  struct Metadata {
    std::string stamp;
    AzureusPresence presence=AzureusPresence::None;
+   std::optional<std::int64_t> added;
    bool ready=false,allowed=false,decentralised=false,requested=false,acceptsPeers=false,passive=false;
    storage::OriginalFullInfoHashes full;
  };
@@ -76,6 +86,18 @@ struct AzureusTorrentSources::Impl {
    config=std::make_shared<storage::ConfigFile>(std::move(*cfg));library=std::move(*source);rows.clear();duplicates.clear();paused.clear();cache.clear();metadata.clear();
    for(const auto& row:library->view.items){if(row.saved.hash){const auto key=row.saved.hash->hex();if(!rows.emplace(key,&row).second){duplicates.insert(key);}}}
    for(const auto& row:library->view.pauses){paused.insert(row.hash.hex());}
+   created.clear();
+   if(const auto* list=config->document().find("my.created.torrents");list&&list->type==Node::Type::List){
+     for(const auto& item:list->children){
+       if(item.type!=Node::Type::Bytes||item.bytes.size()!=20){continue;}
+       if(const auto hash=core::TorrentHash::parse(item.bytes)){created.insert(hash->hex());}
+     }
+   }
+   std::erase_if(published,[&](const auto& entry){
+     const auto row=rows.find(entry.first);
+     return row==rows.end()||duplicates.contains(entry.first)||!row->second->saved.persistent||
+         row->second->saved.creationTime!=entry.second.generation.creation;
+   });
    // Keep the scan cursor across ordinary profile saves. Network operations
    // still revalidate the full identity and permissions before each effect.
    std::erase_if(savedScrapeCandidates,[&](const auto& entry){
@@ -133,12 +155,19 @@ std::expected<const AzureusTorrentSources::Impl::Metadata*,Error> AzureusTorrent
    const bool eligible=publicOnly&&flags&& !(*flags&core::OriginalMetadataDownloadFlag);
    memo.passive=eligible&&decentralised;
    memo.presence=AzureusPresence::None;
+   const auto* parameters=attributes?attributes->find("parameters"):nullptr;
+   const auto* added=parameters?parameters->find("stats.download.added.time"):nullptr;
+   const bool validTime=(!parameters||unique(*parameters))&&
+       (!added||(added->type==Node::Type::Integer&&added->integer>=0));
+   memo.added=validTime&&added?std::optional{added->integer}:std::nullopt;
+   if(const auto prior=published.find(key);prior!=published.end()&&validTime&&
+       prior->second.generation.added!=memo.added){published.erase(prior);}
    const auto* cacheValue=attributes?attributes->find("scrapecache"):nullptr;
    const auto packed=cacheValue?static_cast<std::uint64_t>(cacheValue->integer):0;
    const bool small=!cacheValue||(cacheValue->type==Node::Type::Integer&&
        (cacheValue->integer==-1||((packed>>32)&0xffffff)+(packed&0xffffff)<=30));
    const auto onlyDht=boolean(settings.find("dhtplugin.track.only.decentralised"),false);
-   if(eligible&&small&&memo.allowed&&(decentralised||onlyDht==false)){
+   if(validTime&&eligible&&(small||created.contains(key))&&memo.allowed&&(decentralised||onlyDht==false)){
      memo.presence=decentralised?AzureusPresence::Decentralised:AzureusPresence::Tracker;
    }
    memo.decentralised=decentralised;memo.requested=requested&&*requested;memo.full=identity->full;memo.ready=true;memo.stamp=fileStamp;++parses;
@@ -164,7 +193,8 @@ std::expected<bool,Error> AzureusTorrentSources::checkCurrent(
    if(!metadata){return std::unexpected(metadata.error());}
    if(!*metadata||(*metadata)->full!=target.full){return false;}
    if(queued){return (*metadata)->passive&&target.presence==AzureusPresence::None;}
-   return target.presence!=AzureusPresence::None&&target.presence==(*metadata)->presence;
+   return target.presence!=AzureusPresence::None&&target.presence==(*metadata)->presence&&
+       target.generation==PresenceGeneration{row->second->saved.creationTime,(*metadata)->added};
  }
  if(!withdrawing&&(impl_->paused.contains(key)||row->second->saved.startup==core::StartupState::Stopped)){return false;}
  const auto encryption=boolean(config.find("network.transport.encrypted.require"),false);if(!encryption||*encryption!=target.crypto){return false;}
@@ -178,6 +208,44 @@ std::expected<bool,Error> AzureusTorrentSources::checkCurrent(
  const auto offline=boolean(config.find("Plugin.DHT Tracker.dhttracker.tracknormalwhenoffline"),true),limited=boolean(config.find("Plugin.DHT Tracker.dhttracker.tracklimitedwhenonline"),true);
  if(!offline||!limited){return false;}if(!*offline||!target.trackerHealthy){return true;}
  return *limited&&target.swarmSize&&(*target.swarmSize<=16||target.selection%*target.swarmSize<16);
+}
+
+std::expected<PresenceDecision,Error> AzureusTorrentSources::checkPresence(
+    const AzureusTorrentTarget& target,PresenceOperation operation,
+    const std::function<std::expected<void,storage::Error>()>& reserveVersion){
+ if(target.presence==AzureusPresence::None||!target.scrapeOnly){return PresenceDecision::Denied;}
+ const auto valid=check(target);
+ if(!valid){return std::unexpected(valid.error());}
+ if(!*valid){return PresenceDecision::Denied;}
+ const auto key=target.hash.hex();
+ const auto& settings=impl_->config->document();
+ const auto proxy=boolean(settings.find("Enable.Proxy"),false);
+ const auto socks=boolean(settings.find("Enable.SOCKS"),false);
+ const bool enabled=proxy&&socks&&!(*proxy&&*socks);
+ auto& published=impl_->published;
+ if(operation==PresenceOperation::Publish){
+   const auto at=published.find(key);
+   return enabled&&at!=published.end()&&at->second.enabled&&at->second.live.lock()==target.live
+       ?PresenceDecision::Allowed:PresenceDecision::Denied;
+ }
+ if(published.contains(key)){return PresenceDecision::Published;}
+ if(!impl_->created.contains(key)){
+   const auto* limit=settings.find("Plugin.DHT Tracker.dhttracker.presencepubmax");
+   if(limit&&limit->type!=Node::Type::Integer){return PresenceDecision::Denied;}
+   const auto maximum=limit?limit->integer:30;
+   // Java checks the set size before adding, with a strict greater-than test.
+   if(maximum>0&&published.size()>static_cast<std::uint64_t>(maximum)){return PresenceDecision::Capped;}
+ }
+ if(operation==PresenceOperation::Lookup){return PresenceDecision::Allowed;}
+ if(operation!=PresenceOperation::Claim){return PresenceDecision::Denied;}
+ if(enabled){
+   if(!reserveVersion){return PresenceDecision::Denied;}
+   const auto reserved=reserveVersion();
+   if(!reserved){return std::unexpected(reserved.error());}
+ }
+ // A suppressed put still consumes the one presence opportunity for this download.
+ published.emplace(key,Impl::Publication{target.generation,target.live,enabled});
+ return enabled?PresenceDecision::Allowed:PresenceDecision::Suppressed;
 }
 
 std::expected<std::vector<AzureusSavedScrape>,Error> AzureusTorrentSources::savedScrapes() {
@@ -209,7 +277,12 @@ std::expected<std::vector<AzureusSavedScrape>,Error> AzureusTorrentSources::save
        if(stopped!=candidates.end()){candidates.erase(stopped);}
      }
      if(candidates.size()<MaximumAzureusTorrentTargets||candidates.contains(key)){
-       impl_->savedScrapeCandidates.insert_or_assign(key,AzureusSavedScrape{queued?AzureusPresence::None:(*metadata)->presence,*row->saved.hash,(*metadata)->full});
+       const bool own=!queued&&impl_->created.contains(key);
+       impl_->savedScrapeCandidates.insert_or_assign(key,AzureusSavedScrape{
+           queued?AzureusPresence::None:(*metadata)->presence,own,
+           own&&row->saved.creationTime.value_or((*metadata)->added.value_or(0))>impl_->started,
+           queued?PresenceGeneration{}:PresenceGeneration{row->saved.creationTime,(*metadata)->added},
+           *row->saved.hash,(*metadata)->full});
      }
    }else{impl_->savedScrapeCandidates.erase(key);}
  }

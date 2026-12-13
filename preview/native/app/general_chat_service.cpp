@@ -682,7 +682,7 @@ class Owner final:public QObject {
   std::shared_ptr<Torrent> torrent;std::size_t lane=0;nodes::NodeId key{};
   services::azureus_control::LookupController control;std::map<std::uint64_t,udp::Ticket> tickets;
   std::shared_ptr<TorrentGroup> group;Clock::time_point end;unsigned depth=0;
-  bool read=true,write=true,finished=false,diversified=false,queued=false,observed=false;
+  bool presenceStore=false,read=true,write=true,finished=false,diversified=false,queued=false,observed=false;
  };
  struct TorrentPublication {
   std::shared_ptr<TorrentLookup> lookup;services::azureus_values::Value value;
@@ -709,7 +709,7 @@ class Owner final:public QObject {
  Clock::time_point lastTorrentTick_{},lastTorrentConsole_{},nextPresence_{};std::string torrentCursor_,presenceCursor_;
  bool torrentGate(std::shared_ptr<Torrent>,std::size_t,bool,Clock::time_point,
      biglybtc::core::MoveOnlyFunction<void()>,biglybtc::core::MoveOnlyFunction<void()> failed={},
-     std::shared_ptr<std::optional<std::int32_t>> reserved={});
+     std::shared_ptr<std::optional<std::int32_t>> reserved={},bool publishing=false);
  bool torrentAllowed(const Torrent&,std::size_t,bool=false)const;
  void syncTorrents();void torrentTick();void cancelTorrentLookups(const std::shared_ptr<Torrent>&);
  void cancelTorrentLookup(const std::shared_ptr<TorrentLookup>&);
@@ -720,7 +720,7 @@ class Owner final:public QObject {
  void diversifyTorrent(std::shared_ptr<TorrentLookup>,std::int8_t);
  void finishTorrentLookup(std::shared_ptr<TorrentLookup>);
  void queueTorrentPeers(engine::AzureusPeerBatch);
- void observeTorrentLookup(const TorrentLookup&);
+ void observeTorrentLookup(TorrentLookup&);
  void publishTorrent(std::shared_ptr<TorrentLookup>,bool=false);
  void pumpTorrentPublication(std::shared_ptr<TorrentPublication>);
  void withdrawTorrent(const std::shared_ptr<Torrent>&);

@@ -51,6 +51,7 @@ class ShardedDht final:public QObject {
  QUdpSocket socket_;services::azureus_nodes::NodeCache cache_;
 public:
  services::msgsync::DiscoveryKey base{};std::optional<services::azureus_values::Value> member;
+ int rootValues=0,lastFlags=-1,lastMaximum=0;
  unsigned baseReads=0,shardReads=0,stores=0,rootStores=0;std::int8_t type=2;std::set<std::string> storedKeys;
  ShardedDht(){if(!socket_.bind(QHostAddress("127.122.31.1"),0)){throw std::runtime_error("Owned sharded seed");}connect(&socket_,&QUdpSocket::readyRead,this,[this]{drain();});}
  udp::Peer endpoint()const{return {socket_.localAddress(),socket_.localPort()};}
@@ -59,7 +60,17 @@ public:
   std::optional<std::string> wire;
   if(request.action==1028){reply.action=1029;udp::find::ReplyFields fields;fields.header=reply;fields.randomId=123;const std::vector<std::optional<services::azureus_positions::WirePosition>> positions;fields.positions=positions;const std::vector<services::azureus_nodes::Snapshot> contacts;fields.contacts=contacts;auto encoded=udp::find::encodeReply(fields);if(encoded){wire=std::move(*encoded);}}
   else if(request.action==1030){udp::lookup::Context query;query.header=context;auto decoded=udp::lookup::decode(services::azureus_dht::Kind::Request,bytes,query,cache_);if(!decoded){continue;}const auto* body=std::get_if<udp::lookup::RequestBody>(&decoded->body());if(!body){continue;}reply.action=1031;udp::lookup::ReplyFields fields;fields.header=reply;const std::string target=body->target,root(reinterpret_cast<const char*>(base.data()),base.size());std::vector<std::optional<services::azureus_values::Snapshot>> values;
-   if(target==root){++baseReads;fields.diversification=type;}else{for(unsigned i=0;i<10;++i){auto key=services::msgsync::diversifiedDiscoveryKey(base,i);if(key&&target==std::string(reinterpret_cast<const char*>(key->data()),key->size())){++shardReads;if(member){values.push_back(services::azureus_values::Snapshot{member->version,member->created,member->bytes,services::azureus_nodes::Snapshot{true,member->originator.protocol,member->originator.address},member->flags,0,-1});}break;}}}fields.values=std::span<const std::optional<services::azureus_values::Snapshot>>(values);auto encoded=udp::lookup::encodeReply(fields);if(encoded){wire=std::move(*encoded);}
+   if(target==root){
+    ++baseReads;
+    fields.diversification=type;
+    lastFlags=body->flags;
+    lastMaximum=body->maximumValues;
+    for(int i=0;i<rootValues;++i){
+     const auto origin=contact({QHostAddress(QStringLiteral("127.42.1.%1").arg(i+1)),static_cast<quint16>(33000+i)});
+     values.push_back(services::azureus_values::Snapshot{1,context.now,"0",
+         services::azureus_nodes::Snapshot{true,origin.protocol,origin.address},0,0,-1});
+    }
+   }else{for(unsigned i=0;i<10;++i){auto key=services::msgsync::diversifiedDiscoveryKey(base,i);if(key&&target==std::string(reinterpret_cast<const char*>(key->data()),key->size())){++shardReads;if(member){values.push_back(services::azureus_values::Snapshot{member->version,member->created,member->bytes,services::azureus_nodes::Snapshot{true,member->originator.protocol,member->originator.address},member->flags,0,-1});}break;}}}fields.values=std::span<const std::optional<services::azureus_values::Snapshot>>(values);auto encoded=udp::lookup::encodeReply(fields);if(encoded){wire=std::move(*encoded);}
   }else if(request.action==1026){++stores;udp::storage::Context input;input.header=context;auto decoded=udp::storage::decode(services::azureus_dht::Kind::Request,bytes,input,cache_);if(!decoded){continue;}const auto* body=std::get_if<udp::storage::RequestBody>(&decoded->body());if(!body){continue;}for(const auto& key:body->keys){if(key==std::string(reinterpret_cast<const char*>(base.data()),20)){++rootStores;}else{storedKeys.insert(key);}}reply.action=1027;udp::storage::ReplyFields fields;fields.header=reply;const std::string types(body->keys.size(),'\1');fields.diversification=types;const auto encoded=udp::storage::encodeReply(fields);if(encoded){wire=std::move(*encoded);}}
   if(wire){socket_.writeDatagram(QByteArray::fromStdString(*wire),datagram.senderAddress(),datagram.senderPort());}
  }}
@@ -80,7 +91,7 @@ struct Seed {
   ensure(actor->serveDatabase(std::move(*router),database,[]{return true;},[](auto done){done(true);return true;}).has_value(),"Owned DB service");
  }
  bool has(const nodes::NodeId& key,quint16 tcp){if(java){const auto hex=QByteArray(reinterpret_cast<const char*>(key.data()),20).toHex();java->write("HAS "+hex+" "+QByteArray::number(tcp)+"\n");java->waitForBytesWritten(1000);if(!java->canReadLine()){java->waitForReadyRead(1000);}return java->readLine().trimmed()=="HAS 1";}Wall clock;const auto found=database->read(std::string(reinterpret_cast<const char*>(key.data()),20),contact(actor->endpoint()),64,0,clock);if(!found||!*found){return false;}
-  for(const auto& value:(*found)->values){ensure(value.bytes.find("generated-secret")==std::string::npos&&value.bytes.find("http")==std::string::npos,"Tracker credentials never enter DHT values");if(value.bytes==std::to_string(tcp)||value.bytes.starts_with(std::to_string(tcp)+";")){return true;}}return false;
+  for(const auto& value:(*found)->values){ensure(value.bytes.find("generated-secret")==std::string::npos&&value.bytes.find("http")==std::string::npos,"Tracker credentials never enter DHT values");if(tcp==0){if(value.bytes=="0"&&value.flags==0){return true;}continue;}if(value.bytes==std::to_string(tcp)||value.bytes.starts_with(std::to_string(tcp)+";")){return true;}}return false;
  }
 };
 struct Client {
@@ -645,6 +656,7 @@ private slots:
   QVERIFY(row->replaceValue("state","i70e"));
   QVERIFY(inventory->replaceValue("downloads","l"+row->serialize()+"e"));
   write(inventoryPath,inventory->serialize());
+  QVERIFY(!seed.has(queued.key(),0));
   queued.advancePresence=true;
   QTRY_VERIFY_WITH_TIMEOUT(!lookup(),5000);
   const auto presence=[&]() -> std::optional<engine::RpcAzureusDht>{
@@ -655,10 +667,54 @@ private slots:
   QTRY_VERIFY_WITH_TIMEOUT((observation=presence(),observation&&observation->seeders==1),20000);
   const auto remaining=observation->nextSeconds-QDateTime::currentSecsSinceEpoch();
   QVERIFY(remaining>3500&&remaining<=3601);
+  QTRY_VERIFY_WITH_TIMEOUT((queued.pump(),seed.has(queued.key(),0)),15000);
+  QTRY_VERIFY_WITH_TIMEOUT((queued.pump(),queued.chats->snapshot()->torrentDht.publications>0),5000);
   QVERIFY(!lookup());
   QVERIFY(queued.engine->managedDownloads().empty());
   QCOMPARE(queued.chats->snapshot()->torrentDht.deliveredPeers,std::uint64_t{0});
   QVERIFY(!seed.has(queued.key(),queued.port));
+ }
+
+ void stoppedPresenceAvailability_data(){
+  QTest::addColumn<int>("values");
+  QTest::newRow("below-limit")<<7;
+  QTest::newRow("at-limit")<<8;
+ }
+ void stoppedPresenceAvailability(){
+  QFETCH(int,values);
+  ShardedDht responder;
+  responder.type=1;
+  responder.rootValues=values;
+  Seed seed(0,false);
+  seed.fixtureEndpoint=responder.endpoint();
+  Client stopped(false,false,false,{unsigned(seed.endpoint().port%5)});
+  responder.base=stopped.key();
+  const auto path=stopped.profile+"/downloads.config";
+  auto inventory=core::Document::parse(read(path));
+  const auto* rows=inventory?inventory->find("downloads"):nullptr;
+  QVERIFY(rows&&rows->children.size()==1);
+  auto row=core::Document::parse(core::encodeValue(rows->children.front()).value_or(""));
+  QVERIFY(row&&row->replaceValue("state","i70e")&&row->replaceValue("forceStart","i0e"));
+  QVERIFY(inventory->replaceValue("downloads","l"+row->serialize()+"e"));
+  write(path,inventory->serialize());
+  stopped.open(false);
+  stopped.advancePresence=true;
+  std::array<Seed*,1> seeds{&seed};
+  stopped.network(seeds);
+  const auto complete=[&]{
+   stopped.pump();
+   const auto result=engine::queryCurrentTorrent(*stopped.engine,*stopped.lease,*stopped.hash,{.storedTrackers=true});
+   if(!result||!result->details.azureusPresenceScrape||result->details.rpcAzureusDht){return false;}
+   const auto& scrape=*result->details.azureusPresenceScrape;
+   return scrape.seeders==values&&scrape.leechers==0&&scrape.nextSeconds>QDateTime::currentSecsSinceEpoch()+14300;
+  };
+  QTRY_VERIFY_WITH_TIMEOUT(complete(),20000);
+  QCOMPARE(responder.lastFlags,0);
+  QCOMPARE(responder.lastMaximum,8);
+  if(values<8){QTRY_COMPARE_WITH_TIMEOUT((stopped.pump(),responder.rootStores),1u,15000);}
+  QTRY_COMPARE_WITH_TIMEOUT((stopped.pump(),stopped.chats->snapshot()->torrentDht.pending),std::size_t{0},10000);
+  QCOMPARE(responder.stores,values<8?1u:0u);
+  QVERIFY(stopped.engine->managedDownloads().empty());
  }
 
  void frequencyAndSizeDiversificationDiscoverAndPublish_data(){QTest::addColumn<int>("type");QTest::newRow("Frequency")<<2;QTest::newRow("Size")<<3;}

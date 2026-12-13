@@ -67,6 +67,95 @@ void codec(){core::SharedUdpEndpoint origin{{8,8,8,8},6881,4};const auto encoded
  origin.address={};origin.address[0]=0x20;origin.address[1]=1;origin.address[2]=0x48;origin.address[3]=0x60;origin.length=16;peer=engine::decodeAzureusPeer("51413",2,origin);require(peer&&peer->tcp.length==16&&peer->udpPort==6881,"IPv6 originator retains numeric address");
  origin={{127,23,1,2},6881,4};require(engine::decodeAzureusPeer("51413",1,origin,true).has_value(),"Explicit owned scope");require(!engine::decodeAzureusPeer("51413",1,origin),"Owned peer cannot escape into Public scope");
 }
+void presencePublication(){
+ using Decision=engine::PresenceDecision;
+ using Op=engine::PresenceOperation;
+ Fixture f;
+ std::vector<engine::AzureusTorrentTarget> targets;
+ for(int i=0;i<4;++i){
+   f.state["info"]["name"]="generated"+std::to_string(i)+".bin";
+   auto previous=f.inventory["downloads"].list();
+   f.save(true);
+   auto& downloads=f.inventory["downloads"].list();
+   downloads.front()["state"]=70;
+   if(i){downloads.insert(downloads.end(),previous.begin(),previous.end());}
+   auto target=*f.target;
+   target.tcpPort=target.udpPort=0;
+   target.scrapeOnly=true;
+   target.presence=engine::AzureusPresence::Tracker;
+   targets.push_back(target);
+ }
+ f.config["Plugin.DHT Tracker.dhttracker.presencepubmax"]=1;
+ f.save();
+ auto made=engine::AzureusTorrentSources::create(*f.lease);
+ require(bool(made),"Presence publication owner");
+ auto& source=**made;
+ int reservations=0;
+ const auto check=[&](int index,Op operation){
+   return source.checkPresence(targets[index],operation,[&]() -> std::expected<void,storage::Error>{
+     ++reservations;
+     return {};
+   });
+ };
+ const auto failed=source.checkPresence(targets[0],Op::Claim,[]() -> std::expected<void,storage::Error>{
+   return std::unexpected(storage::Error{storage::ErrorCode::Io,"Reservation failed"});
+ });
+ require(!failed&&check(0,Op::Lookup)==Decision::Allowed,"Failed version reservation leaves claim open");
+ require(check(0,Op::Publish)==Decision::Denied,"No write before presence completion");
+ require(check(0,Op::Claim)==Decision::Allowed&&check(0,Op::Publish)==Decision::Allowed,"First presence write authorised");
+ require(check(0,Op::Lookup)==Decision::Published&&check(0,Op::Claim)==Decision::Published,"No duplicate presence");
+ const auto original=targets[0].live;
+ targets[0].live=std::make_shared<std::atomic<bool>>(true);
+ require(check(0,Op::Publish)==Decision::Denied,"New ticket cannot reuse old authorisation");
+ targets[0].live=original;
+ f.config["Enable.Proxy"]=1;
+ f.save();
+ require(check(0,Op::Publish)==Decision::Allowed,"Proxy without SOCKS permits write");
+ f.config["Enable.SOCKS"]=1;
+ f.save();
+ require(check(0,Op::Publish)==Decision::Denied,"SOCKS revokes pending write");
+ require(check(1,Op::Lookup)==Decision::Allowed&&check(1,Op::Claim)==Decision::Suppressed,"SOCKS permits lookup at exact limit and suppresses put");
+ f.config["Enable.SOCKS"]=0;
+ f.save();
+ require(check(1,Op::Publish)==Decision::Denied&&check(1,Op::Lookup)==Decision::Published,"Suppressed download remains counted");
+ require(check(2,Op::Lookup)==Decision::Capped,"Above configured presence limit");
+ require(check(2,Op::Claim)==Decision::Capped&&reservations==1,
+     "Suppression, duplicate and cap checks never reserve a version");
+ const auto raw=targets[2].hash.bytes();
+ f.config["my.created.torrents"]=lt::entry::list_type{lt::entry(std::string(reinterpret_cast<const char*>(raw.data()),raw.size()))};
+ f.save();
+ require(check(2,Op::Lookup)==Decision::Allowed&&check(2,Op::Claim)==Decision::Allowed,"Created torrent bypasses cap");
+ f.config["Plugin.DHT Tracker.dhttracker.presencepubmax"]=0;
+ f.save();
+ require(check(3,Op::Lookup)==Decision::Allowed,"Zero disables limit");
+ f.state["attributes"]["parameters"]["stats.download.added.time"]=1234;
+ f.saveState();
+ targets[3].generation.added=1234;
+ require(check(3,Op::Claim)==Decision::Allowed,"Native timestamp permits initial claim");
+ f.state["attributes"]["parameters"]["stats.download.added.time"]=2345;
+ f.saveState();
+ require(check(3,Op::Publish)==Decision::Denied,"Replacement revokes stale native ticket");
+ targets[3].generation.added=2345;
+ require(check(3,Op::Lookup)==Decision::Allowed,"Native re-add without intermediate scan resets publication");
+ const auto own=targets[3].hash.bytes();
+ f.config["my.created.torrents"]=lt::entry::list_type{lt::entry(std::string(reinterpret_cast<const char*>(own.data()),own.size()))};
+ f.state["attributes"]["parameters"]["stats.download.added.time"]=std::int64_t{4102444800000};
+ f.state["attributes"]["scrapecache"]=31;
+ f.save();
+ const auto candidates=source.savedScrapes();
+ require(candidates&&std::ranges::any_of(*candidates,[&](const auto& row){
+   return row.hash==targets[3].hash&&row.createdHere&&row.newlyCreated&&
+       row.generation.added==4102444800000;
+ }),"Fresh native creation bypasses swarm threshold and initial delay");
+ auto& downloads=f.inventory["downloads"].list();
+ const auto removed=downloads.back();
+ downloads.pop_back();
+ f.save();
+ require(check(0,Op::Publish)==Decision::Denied,"Removed download loses write authorisation");
+ downloads.push_back(removed);
+ f.save();
+ require(check(0,Op::Lookup)==Decision::Allowed&&check(0,Op::Publish)==Decision::Denied,"Re-added download needs a fresh lookup");
+}
 void incrementalPresence(){
  Fixture f;
  auto& rows=f.inventory["downloads"].list();
@@ -175,4 +264,4 @@ void policy(){Fixture f;auto made=engine::AzureusTorrentSources::create(*f.lease
  require(!fs::exists(f.root/"payload"),"No payload opened or created by source checks");
 }
 }
-int main(){try{codec();policy();stoppedPresence();incrementalPresence();std::cout<<"PASS Azureus peer codec/source policy: "<<assertions<<" assertions; unchanged parses memoised; private/passkey source withheld\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}
+int main(){try{codec();policy();stoppedPresence();incrementalPresence();presencePublication();std::cout<<"PASS Azureus peer codec/source policy: "<<assertions<<" assertions; unchanged parses memoised; private/passkey source withheld\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

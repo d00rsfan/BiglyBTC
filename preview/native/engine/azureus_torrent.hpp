@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -18,6 +19,10 @@ constexpr std::chrono::milliseconds presenceDelay(AzureusPresence mode,std::uint
   return mode==AzureusPresence::Decentralised ? 2min+std::chrono::milliseconds(random%300000)
       : 5min+std::chrono::milliseconds(random%1800000);
 }
+struct PresenceGeneration {
+  std::optional<std::int64_t> creation{},added{};
+  bool operator==(const PresenceGeneration&)const=default;
+};
 struct AzureusTorrentTarget {
   core::TorrentHash hash;
   storage::OriginalFullInfoHashes full;
@@ -32,6 +37,7 @@ struct AzureusTorrentTarget {
   bool scrapeOnly=false;
   AzureusPresence presence=AzureusPresence::None;
   std::chrono::steady_clock::time_point presenceDue{};
+  PresenceGeneration generation{};
   bool operator==(const AzureusTorrentTarget&)const=default;
 };
 struct AzureusPeer {
@@ -40,8 +46,12 @@ struct AzureusPeer {
   bool crypto=false,seeding=false;
   bool operator==(const AzureusPeer&)const=default;
 };
+enum class PresenceDecision { Denied, Allowed, Suppressed, Published, Capped };
+enum class PresenceOperation { Lookup, Claim, Publish };
 struct AzureusSavedScrape {
   AzureusPresence presence;
+  bool createdHere=false,newlyCreated=false;
+  PresenceGeneration generation{};
   core::TorrentHash hash;
   storage::OriginalFullInfoHashes full;
 };
@@ -73,6 +83,9 @@ public:
   static std::expected<std::unique_ptr<AzureusTorrentSources>,storage::Error> create(const storage::ProfileLease&);
   ~AzureusTorrentSources();
   std::expected<bool,storage::Error> check(const AzureusTorrentTarget&,bool withdrawing=false);
+  std::expected<PresenceDecision,storage::Error> checkPresence(
+      const AzureusTorrentTarget&,PresenceOperation,
+      const std::function<std::expected<void,storage::Error>()>& reserveVersion={});
   std::expected<bool,storage::Error> checkPeerDelivery(const AzureusTorrentTarget&);
   std::expected<std::vector<AzureusSavedScrape>,storage::Error> savedScrapes();
   std::size_t parses()const noexcept;

@@ -5248,16 +5248,20 @@ std::vector<AzureusTorrentTarget> PersistentSession::azureusTorrentTargets(){
         !active->second->manualPaused&&active->second->status.phase!=ManagedPhase::Queued){continue;}
     auto at=impl_->azureusTickets.find(key);
     if(at!=impl_->azureusTickets.end()&&
-        (!at->second.scrapeOnly||at->second.presence!=row.presence||at->second.full!=row.full||!at->second.live->load())){
+        (!at->second.scrapeOnly||at->second.presence!=row.presence||at->second.generation!=row.generation||at->second.full!=row.full||!at->second.live->load())){
       impl_->revokeAzureus(row.hash);
       at=impl_->azureusTickets.end();
     }
     if(at==impl_->azureusTickets.end()){
       if(impl_->azureusScrapeSequence==UINT64_MAX){break;}
       AzureusTorrentTarget target{.hash=row.hash,.full=row.full,.admission=++impl_->azureusScrapeSequence,
-          .swarmSize={},.live=std::make_shared<std::atomic<bool>>(true),.scrapeOnly=true,.presence=row.presence};
+          .swarmSize={},.live=std::make_shared<std::atomic<bool>>(true),.scrapeOnly=true,.presence=row.presence,.generation=row.generation};
       if(row.presence!=AzureusPresence::None){
-        target.presenceDue=Clock::now()+presenceDelay(row.presence,impl_->azureusSelection());
+        target.presenceDue=Clock::now();
+        if(!row.newlyCreated){
+          const auto timing=row.createdHere?AzureusPresence::Decentralised:row.presence;
+          target.presenceDue+=presenceDelay(timing,impl_->azureusSelection());
+        }
       }
       at=impl_->azureusTickets.emplace(key,std::move(target)).first;
     }

@@ -54,23 +54,50 @@ bool Owner::torrentAllowed(const Torrent& torrent,std::size_t lane,bool withdraw
 }
 bool Owner::torrentGate(std::shared_ptr<Torrent> torrent,std::size_t lane,bool withdrawing,Clock::time_point end,
     biglybtc::core::MoveOnlyFunction<void()> effect,biglybtc::core::MoveOnlyFunction<void()> failed,
-    std::shared_ptr<std::optional<std::int32_t>> reserved){
+    std::shared_ptr<std::optional<std::int32_t>> reserved,bool publishing){
  if(closing_||lane>=lanes_.size()||!lanes_[lane]||!lanes_[lane]->ready||!shared_->torrentSources){return false;}
  const auto policy=lanes_[lane]->policy;const auto versions=lanes_[lane]->versions;
  auto accepted=std::make_shared<bool>(false),revoked=std::make_shared<bool>(false);const auto target=torrent->target;
+ using Decision=engine::PresenceDecision;
+ auto decision=std::make_shared<Decision>(Decision::Denied);
  auto denied=std::make_shared<biglybtc::core::MoveOnlyFunction<void()>>(std::move(failed));
- return gateWithSourceAccess(end,[this,torrent,lane,withdrawing,accepted,revoked,effect=std::move(effect),denied]()mutable{
+ return gateWithSourceAccess(end,[this,torrent,lane,withdrawing,accepted,revoked,decision,reserved,effect=std::move(effect),denied]()mutable{
+  if(*decision==Decision::Published||*decision==Decision::Suppressed||
+      (reserved&&*decision==Decision::Allowed)){
+   torrent->next.fill(Clock::time_point::max());
+  }
   if(*revoked&&torrent->target.live){torrent->target.live->store(false);}
   if(!*accepted||(!withdrawing&&(!torrent->target.live||!torrent->target.live->load()
-      ||!currentTorrentPublication(*shared_,torrent->target,torrent->root)))){torrent->permitted=false;if(*denied){(*denied)();}return;}
+      ||!currentTorrentPublication(*shared_,torrent->target,torrent->root)))){
+   if(*decision!=Decision::Published){torrent->permitted=false;}
+   if(*denied){(*denied)();}return;}
   active_->operation->data.lanes[lane]=true;active_->operation->data.torrents.insert(torrent->target.live.get());torrent->permitted=!withdrawing;effect();
- },[policy,versions,shared=shared_,target,root=torrent->root,withdrawing,reserved,accepted,revoked,end]
+ },[policy,versions,shared=shared_,target,root=torrent->root,withdrawing,reserved,publishing,accepted,revoked,decision,end]
      (std::stop_token stop,const storage::ProfileSourceAccess& access)->Broker::Result{
   if(stop.stop_requested()||Clock::now()>=end){return std::unexpected(failure(storage::ErrorCode::Cancelled,"Torrent DHT operation expired"));}
   auto valid=policy->validate();if(!valid){return std::unexpected(valid.error());}
-  auto checked=checkTorrentSource(*shared,target,root,withdrawing,access);if(!checked){return std::unexpected(checked.error());}*accepted=*checked;
+  if(target.presence!=engine::AzureusPresence::None){
+   if(withdrawing||target.subscriptionSeed){return Broker::Data{};}
+   using Op=engine::PresenceOperation;
+   const auto operation=reserved?Op::Claim:publishing?Op::Publish:Op::Lookup;
+   auto checked=shared->torrentSources->checkPresence(target,operation,
+       [&]() -> std::expected<void,storage::Error>{
+         auto version=versions->next(QDateTime::currentMSecsSinceEpoch());
+         if(!version){return std::unexpected(version.error());}
+         *reserved=*version;
+         return {};
+       });
+   if(!checked){return std::unexpected(checked.error());}
+   *decision=*checked;
+   if(*decision!=Decision::Allowed){return Broker::Data{};}
+   *accepted=true;
+  }else{
+   auto checked=checkTorrentSource(*shared,target,root,withdrawing,access);
+   if(!checked){return std::unexpected(checked.error());}
+   *accepted=*checked;
+  }
   if(!*accepted&&!withdrawing&&!target.subscriptionSeed){const auto permission=shared->torrentSources->check(target,true);*revoked=!permission||!*permission;}
-  if(*accepted&&reserved){auto version=versions->next(QDateTime::currentMSecsSinceEpoch());if(!version){return std::unexpected(version.error());}*reserved=*version;}
+  if(*accepted&&reserved&&target.presence==engine::AzureusPresence::None){auto version=versions->next(QDateTime::currentMSecsSinceEpoch());if(!version){return std::unexpected(version.error());}*reserved=*version;}
   return Broker::Data{};
  },[denied]{if(*denied){(*denied)();}});
 }
@@ -139,7 +166,9 @@ void Owner::pumpTorrentLookup(std::shared_ptr<TorrentLookup> job){
     if(!job->observed){
      job->observed=true;++torrentFacts_.lookups;
      const auto& target=job->torrent->target;
-     if(target.scrapeOnly&&target.presence==engine::AzureusPresence::None){
+     if(target.presence!=engine::AzureusPresence::None){
+      nextPresence_=Clock::now()+std::chrono::minutes(1);
+     }else if(target.scrapeOnly){
       const auto next=torrentNextWallSeconds(job->torrent->next[job->lane]);
       queueTorrentPeers({target.hash,target.admission,target.live,{},engine::RpcAzureusDht{-1,-1,-1,0,next}});
      }
@@ -246,7 +275,7 @@ void Owner::queueTorrentPeers(engine::AzureusPeerBatch batch){
  if(batch.lookup){at->lookup=batch.lookup;}
 }
 
-void Owner::observeTorrentLookup(const TorrentLookup& job){
+void Owner::observeTorrentLookup(TorrentLookup& job){
  auto& torrent=*job.torrent;
  if(!job.read||torrent.target.subscriptionSeed||!torrentAllowed(torrent,job.lane)){return;}
  const auto snapshot=job.control.snapshot();
@@ -260,6 +289,7 @@ void Owner::observeTorrentLookup(const TorrentLookup& job){
   const auto leechers=static_cast<int>(std::ranges::count_if(snapshot->results,
       [](const auto& entry){return (entry.value.flags&1)!=0;}));
   const auto seeds=static_cast<int>(snapshot->results.size())-leechers;
+  job.presenceStore=snapshot->results.size()<engine::MaximumAzureusScrapePeers;
   queueTorrentPeers({torrent.target.hash,torrent.target.admission,torrent.target.live,{},
       engine::RpcAzureusDht{seeds,leechers,-1,0,torrentNextWallSeconds(torrent.next[job.lane])}});
   return;
@@ -306,12 +336,14 @@ void Owner::finishTorrentLookup(std::shared_ptr<TorrentLookup> job){
  if(job->finished){return;}job->finished=true;
  if(job->control.state()==control::LookupState::Complete){
   observeTorrentLookup(*job);
-  if(job->write&&!job->diversified){publishTorrent(job);}
+  if(job->write&&!job->diversified&&(!job->torrent->target.scrapeOnly||job->presenceStore)){publishTorrent(job);}
  }
  changed();
 }
 void Owner::publishTorrent(std::shared_ptr<TorrentLookup> job,bool withdrawing){
- if(closing_||job->torrent->target.scrapeOnly||!lanes_[job->lane]||!lanes_[job->lane]->ready||!job->torrent->publicationQueued[job->lane].insert(job->key).second){return;}
+ const bool presence=job->torrent->target.presence!=engine::AzureusPresence::None;
+ if(presence&&(withdrawing||!job->presenceStore||job->diversified||job->key!=job->torrent->root)){return;}
+ if(closing_||(job->torrent->target.scrapeOnly&&!presence)||!lanes_[job->lane]||!lanes_[job->lane]->ready||!job->torrent->publicationQueued[job->lane].insert(job->key).second){return;}
  if(torrentPublications_.size()+torrentPublicationPreflights_>=5){
   if(torrentPublicationPending_.size()<128){if(withdrawing){torrentPublicationPending_.emplace_front(job,true);}else{torrentPublicationPending_.emplace_back(job,false);}}
   else{job->torrent->publicationQueued[job->lane].erase(job->key);job->torrent->next[job->lane]=Clock::now()+std::chrono::seconds(5);}
@@ -323,21 +355,21 @@ void Owner::publishTorrent(std::shared_ptr<TorrentLookup> job,bool withdrawing){
   --torrentPublicationPreflights_;job->torrent->publicationQueued[job->lane].erase(job->key);
   if(!torrentAllowed(*job->torrent,job->lane,withdrawing)||!reserved->has_value()){return;}auto& lane=*lanes_[job->lane];
   const std::string key(reinterpret_cast<const char*>(job->key.data()),20);PublicationClock clock;
-  const auto flags=job->torrent->target.seeding?db::LocalPublicationFlags::Seeding:db::LocalPublicationFlags::Downloading;
-  const auto payload=engine::encodeAzureusPeer(job->torrent->target.tcpPort,job->torrent->target.udpPort,lane.actor->endpoint().port,job->torrent->target.crypto);
+  const auto flags=job->presenceStore?db::LocalPublicationFlags::Normal:job->torrent->target.seeding?db::LocalPublicationFlags::Seeding:db::LocalPublicationFlags::Downloading;
+  const auto payload=job->presenceStore?std::string("0"):engine::encodeAzureusPeer(job->torrent->target.tcpPort,job->torrent->target.udpPort,lane.actor->endpoint().port,job->torrent->target.crypto);
   std::optional<services::azureus_db_value::DbValue> value;
   if(withdrawing){auto removed=lane.database->removeLocal(key,**reserved,clock);if(!removed){return;}value=std::move(*removed);
    if(!value){const auto temporary=lane.database->putLocal(key,payload,**reserved,clock,flags);if(!temporary){return;}removed=lane.database->removeLocal(key,**reserved,clock);if(!removed){return;}value=std::move(*removed);}
   }else{auto put=lane.database->putLocal(key,payload,**reserved,clock,flags);if(!put){return;}value=std::move(*put);}
   if(!value){return;}
-  if(withdrawing){localTorrentKeys_[job->lane].erase(key);}else{localTorrentKeys_[job->lane].insert_or_assign(key,job->torrent);job->torrent->published[job->lane].try_emplace(job->key);}
+  if(withdrawing){localTorrentKeys_[job->lane].erase(key);}else{localTorrentKeys_[job->lane].insert_or_assign(key,job->torrent);if(!job->presenceStore){job->torrent->published[job->lane].try_emplace(job->key);}}
   auto publication=std::make_shared<TorrentPublication>();publication->lookup=job;publication->withdrawing=withdrawing;publication->end=Clock::now()+std::chrono::seconds(60);
   publication->value={value->version(),value->creationTime(),withdrawing?std::string{}:payload,lane.local,value->flags(),value->lifeTimeHours(),value->replicationControl()};
   if(withdrawing){const auto at=job->torrent->published[job->lane].find(job->key);if(at!=job->torrent->published[job->lane].end()){publication->destinations=at->second;job->torrent->published[job->lane].erase(at);}}
   else if(const auto snapshot=job->control.snapshot()){for(const auto& node:snapshot->nodes){if(node.state==control::LookupNodeState::Replied){publication->destinations.push_back(node.contact);}}}
   std::ranges::sort(publication->destinations,[&](const auto& a,const auto& b){for(std::size_t n=0;n<20;++n){const auto x=a.id[n]^job->key[n],y=b.id[n]^job->key[n];if(x!=y){return x<y;}}return false;});if(publication->destinations.size()>20){publication->destinations.resize(20);}
   if(publication->destinations.empty()){return;}torrentPublications_.push_back(publication);pumpTorrentPublication(std::move(publication));changed();
- },[this,job,withdrawing]{--torrentPublicationPreflights_;job->torrent->publicationQueued[job->lane].erase(job->key);if(withdrawing){forgetLocalTorrent(job->torrent,job->lane,job->key);job->torrent->published[job->lane].erase(job->key);}else{job->torrent->next[job->lane]=Clock::now()+std::chrono::seconds(30);}},reserved);
+ },[this,job,withdrawing]{--torrentPublicationPreflights_;job->torrent->publicationQueued[job->lane].erase(job->key);if(withdrawing){forgetLocalTorrent(job->torrent,job->lane,job->key);job->torrent->published[job->lane].erase(job->key);}else if(!job->presenceStore){job->torrent->next[job->lane]=Clock::now()+std::chrono::seconds(30);}},reserved);
  if(!queued){--torrentPublicationPreflights_;job->torrent->publicationQueued[job->lane].erase(job->key);if(withdrawing){forgetLocalTorrent(job->torrent,job->lane,job->key);job->torrent->published[job->lane].erase(job->key);}}
 }
 void Owner::pumpTorrentPublication(std::shared_ptr<TorrentPublication> publication){
@@ -362,12 +394,12 @@ void Owner::pumpTorrentPublication(std::shared_ptr<TorrentPublication> publicati
      },std::chrono::seconds(15));
      // A sent STORE can succeed remotely even when its reply is lost or pause
      // wins the completion race. Withdraw from every actual attempted receiver.
-     if(sent&&!publication->withdrawing){auto& destinations=job->torrent->published[job->lane][job->key];const auto candidate=::biglybtc::app::contact(peer,version);if(destinations.size()<20&&std::ranges::none_of(destinations,[&](const auto& old){return old.address==candidate.address;})){destinations.push_back(candidate);}}
+     if(sent&&!publication->withdrawing&&!job->presenceStore){auto& destinations=job->torrent->published[job->lane][job->key];const auto candidate=::biglybtc::app::contact(peer,version);if(destinations.size()<20&&std::ranges::none_of(destinations,[&](const auto& old){return old.address==candidate.address;})){destinations.push_back(candidate);}}
      if(!sent&&publication->pending){--publication->pending;}
-    },[publication]{if(publication->pending){--publication->pending;}publication->done=true;})){if(publication->pending){--publication->pending;}}
+    },[publication]{if(publication->pending){--publication->pending;}publication->done=true;},{},true)){if(publication->pending){--publication->pending;}}
    },std::chrono::seconds(15));if(!ticket&&publication->pending){--publication->pending;}
   }
- },[publication]{publication->queued=false;publication->done=true;});
+ },[publication]{publication->queued=false;publication->done=true;},{},true);
  if(!queued){publication->queued=false;publication->done=true;}
 }
 void Owner::forgetLocalTorrent(const std::shared_ptr<Torrent>& torrent,std::size_t lane,const nodes::NodeId& key){
@@ -390,10 +422,29 @@ bool Owner::torrentReadPermit(std::size_t lane,std::string key,biglybtc::core::M
   if(!*accepted||!local->target.live||!local->target.live->load()||!currentTorrentPublication(*shared_,local->target,local->root)){nodes::NodeId id{};if(key.size()==20){std::copy_n(reinterpret_cast<const std::uint8_t*>(key.data()),20,id.begin());forgetLocalTorrent(local,lane,id);}}
   (*callback)(allowed(lane));
  },[policy,shared=shared_,target,root=local->root,accepted](std::stop_token stop,const storage::ProfileSourceAccess& access)->Broker::Result{
-  if(stop.stop_requested()){return std::unexpected(failure(storage::ErrorCode::Cancelled,"Torrent read preflight cancelled"));}auto current=policy->validate();if(!current){return std::unexpected(current.error());}auto source=checkTorrentSource(*shared,target,root,false,access);if(!source){return std::unexpected(source.error());}*accepted=*source;return Broker::Data{};
+  if(stop.stop_requested()){return std::unexpected(failure(storage::ErrorCode::Cancelled,"Torrent read preflight cancelled"));}auto current=policy->validate();if(!current){return std::unexpected(current.error());}
+  if(target.presence!=engine::AzureusPresence::None){
+   const auto source=shared->torrentSources->checkPresence(target,engine::PresenceOperation::Publish);
+   if(!source){return std::unexpected(source.error());}
+   *accepted=*source==engine::PresenceDecision::Allowed;
+  }else{
+   const auto source=checkTorrentSource(*shared,target,root,false,access);
+   if(!source){return std::unexpected(source.error());}
+   *accepted=*source;
+  }
+  return Broker::Data{};
  },[callback]{(*callback)(false);});
 }
 void Owner::withdrawTorrent(const std::shared_ptr<Torrent>& torrent){
+ if(torrent->target.presence!=engine::AzureusPresence::None){
+  // Presence expires remotely. Never withdraw a subsequent active registration.
+  const std::string key(reinterpret_cast<const char*>(torrent->root.data()),20);
+  for(std::size_t lane=0;lane<3;++lane){
+   const auto local=localTorrentKeys_[lane].find(key);
+   if(local!=localTorrentKeys_[lane].end()&&local->second==torrent){forgetLocalTorrent(torrent,lane,torrent->root);}
+  }
+  return;
+ }
  for(std::size_t lane=0;lane<3;++lane){if(torrent->published[lane].empty()){continue;}auto at=torrent->published[lane].begin();
   auto job=std::make_shared<TorrentLookup>();job->torrent=torrent;job->lane=lane;job->key=at->first;job->group=std::make_shared<TorrentGroup>();job->finished=true;
   if(torrentPublications_.size()<5){publishTorrent(job,true);}
@@ -425,11 +476,14 @@ void Owner::torrentTick(){
        const auto& target=job->torrent->target;
        return target.scrapeOnly&&target.presence==engine::AzureusPresence::None;
       }));
+  bool presencePending=std::ranges::any_of(torrentLookups_,[](const auto& job){
+   return !job->finished&&!job->observed&&job->torrent->target.presence!=engine::AzureusPresence::None;
+  });
   const auto scan=[&](bool stopped,std::string& cursor){
    auto at=torrents_.upper_bound(cursor);
    std::size_t checked=0;
    for(std::size_t visited=0;visited<torrents_.size()&&checked<64&&torrentLookups_.size()<8;++visited){
-    if(stopped&&now<nextPresence_){break;}
+    if(stopped&&(presencePending||now<nextPresence_)){break;}
     if(at==torrents_.end()){at=torrents_.begin();}
     const auto entry=at++;
     const auto& torrent=entry->second;
@@ -450,7 +504,7 @@ void Owner::torrentTick(){
        torrent->next.fill(now+std::chrono::milliseconds(delay));
       }
       if(beginTorrentLookup(job)){
-       if(presence){nextPresence_=now+std::chrono::minutes(1);}
+       if(presence){presencePending=true;}
        else{++activeScrapes;}
       }
       else{torrent->next.fill(now+std::chrono::seconds(5));}
