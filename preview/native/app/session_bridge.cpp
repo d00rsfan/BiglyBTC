@@ -4414,7 +4414,7 @@ bool SessionBridge::archiveStoppedDownload(quint64 session, ui::Target target) {
       owner.fileRecoveryRequired = owner.fileRecoveryRequired || storage::hasPendingArchiveRestore(owner.lease);
       throw Failure{archived.error()};
     }
-    if (owner.engine) { owner.engine->discardDhtAnnounceHistory(hash); }
+    if (owner.engine) { owner.engine->discardTrackerHistory(hash); }
     owner.known.erase(hash.hex());
     ready(owner.query({}), tr("Download moved to the archive"));
   });
@@ -4601,7 +4601,7 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
         });
         if (changed) {
           if (!removing) {
-            if (owner.engine) { owner.engine->discardDhtAnnounceHistory(hash); }
+            if (owner.engine) { owner.engine->discardTrackerHistory(hash); }
             restoredHashes.push_back(text(hash.hex()));
           }
           if (lifecycleStart) { lifecycleStarts.emplace_back(hash, *lifecycleStart); }

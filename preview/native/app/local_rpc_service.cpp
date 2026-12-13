@@ -438,7 +438,7 @@ std::optional<QJsonArray> trackerRows(const engine::TorrentDetails& details,
         newest = result->second.completedNanos;
         name = url;
       }
-      if (!details.trackerHelperActive && stats) {
+      if (stats) {
         const auto found = details.stoppedTrackerScrapes.find(runtimeUrl);
         if (found != details.stoppedTrackerScrapes.end()) {
           const auto& scrape = found->second;
@@ -450,6 +450,8 @@ std::optional<QJsonArray> trackerRows(const engine::TorrentDetails& details,
           if (scrape.nextSeconds && (!aggregate.nextSeconds || scrape.nextSeconds < aggregate.nextSeconds)) {
             aggregate.nextSeconds = scrape.nextSeconds;
           }
+          // DownloadManagerImpl.getScrape takes the last usable status in
+          // declared URL order independently of the per-field maxima.
           aggregate.failed = scrape.failed;
         }
       }
@@ -479,15 +481,17 @@ std::optional<QJsonArray> trackerRows(const engine::TorrentDetails& details,
       row.downloaded = sample->downloaded;
       row.completedSeconds = sample->completedSeconds;
       row.nextSeconds = sample->nextSeconds;
-    } else if (stopped) {
+    } else if (stopped && !details.trackerHelperActive) {
       row.result = stopped->failed
           ? QCoreApplication::translate("LocalRpcService", "Scrape Error")
           : QCoreApplication::translate("LocalRpcService", "Scrape OK");
-      row.seeders = stopped->seeders;
-      row.leechers = stopped->leechers;
-      row.downloaded = stopped->downloaded;
       row.completedSeconds = stopped->completedSeconds;
       row.nextSeconds = stopped->nextSeconds;
+    }
+    if (stopped) {
+      if (row.seeders < 0) { row.seeders = stopped->seeders; }
+      if (row.leechers < 0) { row.leechers = stopped->leechers; }
+      if (row.downloaded < 0) { row.downloaded = stopped->downloaded; }
     }
     return appendTracker(rows, display, remainingBytes, &row, jsonrpc2);
   };

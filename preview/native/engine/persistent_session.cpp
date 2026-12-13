@@ -3190,7 +3190,7 @@ std::expected<void, storage::Error> PersistentSession::startManagedImpl(
       }
       value->trackerResponse=detail::attachManagedTrackerResponse(parameters,lease,
           value->storage.identity(),value->status.admission,impl_->trackerResponses,
-          impl_->libraryRegularTrackerMode()?&detail::libraryHttpAnnounceScrapeDeadline:nullptr,impl_->trackerResponseApi);
+          impl_->libraryRegularTrackerMode()?&detail::libraryHttpAnnounceScrapeDeadline:nullptr,impl_->trackerResponseApi,value->storage.mainlineLibraryGeneration());
     }
     detail::attachPeerPayloadObserver(parameters, impl_->peerPayloadLedger, impl_->operation);
 #ifndef TORRENT_DISABLE_EXTENSIONS
@@ -3441,7 +3441,7 @@ std::expected<void, storage::Error> PersistentSession::updateLibraryHostAnnounce
     value.trackerResponse->loseDispatch();
     const auto metadata = value.handle.torrent_file();
     if (!metadata || !detail::bindManagedRuntimeTracker(*value.trackerResponse, lease, value.storage.identity(),
-        *metadata, selected.front().url, impl_->trackerResponses)) {
+        *metadata, selected.front().url, impl_->trackerResponses, value.storage.mainlineLibraryGeneration())) {
       value.trackerResponse->lost.store(true, std::memory_order_release);
     }
   }
@@ -3526,10 +3526,31 @@ std::expected<void, storage::Error> PersistentSession::stopManaged(const core::T
 std::expected<void, storage::Error> PersistentSession::forgetManaged(const core::TorrentHash& hash, bool removePeerHints) {
   return releaseManagedDescriptors(hash, removePeerHints, std::nullopt);
 }
-void PersistentSession::discardDhtAnnounceHistory(const core::TorrentHash& hash) noexcept {
+void PersistentSession::discardTrackerHistory(const core::TorrentHash& hash) noexcept {
   if (impl_->onWorker()) {
     impl_->mainlineHistory.erase(hash);
     impl_->azureusHistory.erase(hash);
+    impl_->cancelLibraryUdp(&hash);
+    impl_->cancelLibraryHttp(&hash);
+    std::erase_if(impl_->regularTrackerViews, [&](const auto& row) { return row.hash == hash; });
+    std::erase_if(impl_->stoppedPublishViews, [&](const auto& row) { return row.view.hash == hash; });
+    try {
+      const auto key = hash.hex();
+      impl_->stoppedPublishUnavailable.erase(key);
+      impl_->dormantTrackerReceipts.erase(key);
+      const auto matches = [&](const auto& row) {
+        return row.first.size() > key.size() && row.first.starts_with(key) && row.first[key.size()] == ':';
+      };
+      std::erase_if(impl_->trackerResponses, matches);
+      std::erase_if(impl_->libraryHttpObservedWall, matches);
+      std::erase_if(impl_->libraryHttpObservedNanos, matches);
+    } catch (...) {
+      // If the key cannot be allocated, fail closed on retained observations.
+      impl_->trackerResponses.clear();
+      impl_->libraryHttpObservedWall.clear();
+      impl_->libraryHttpObservedNanos.clear();
+      impl_->regularTrackerRefreshKnown = false;
+    }
     impl_->revokeAzureus(hash);
   }
 }
@@ -4845,16 +4866,8 @@ std::expected<std::optional<LibraryTrackerResponse>, storage::Error> PersistentS
   }
   auto result = stopped->view;
   if (stopped->statistics && result.response.content) {
-    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
-    const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    const auto& stats = *stopped->statistics;
-    const auto next = now >= 0 && wall >= 0 && stats.nextRegularMillis >= now
-        ? wall / 1000 + (stats.nextRegularMillis - now) / 1000 : 0;
-    const auto& counts = *result.response.content;
     result.stoppedTrackerScrape.emplace(existingTrackerRuntimeUrl(target->configuredTracker),
-        RpcTrackerScrape{result.observedWallMillis / 1000, next, counts.seeds, counts.peers,
-            stats.downloaded, stats.failed});
+        Impl::rpcScrapeStatistics(*stopped->statistics, result.observedWallMillis, *result.response.content));
   }
   return std::optional{std::move(result)};
 }

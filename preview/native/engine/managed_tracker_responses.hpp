@@ -3,6 +3,7 @@
 #include "original_torrent_identity.hpp"
 #include "persistent_runtime_guard.hpp"
 #include "queued_mainline_scrape.hpp"
+#include "mainline_library_generation.hpp"
 #include "state_file_io.hpp"
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/torrent_info.hpp>
@@ -27,7 +28,8 @@ namespace biglybtc::engine::detail {
 // Full subject, selected/full identity, URL and exact held profile directory.
 // The reader and BEFORE-activation attachment compute the same value.
 inline std::optional<std::string> originalTrackerResponseKey(const storage::ProfileLease& lease,
-    const storage::OriginalTorrentIdentity& identity,std::string_view rawInfo,std::string_view url){
+    const storage::OriginalTorrentIdentity& identity,std::string_view rawInfo,std::string_view url,
+    const std::optional<MainlineLibraryGeneration>& generation=MainlineLibraryGeneration{}){
   if (!lease.valid() || identity.originalKey.bytes().size() != 20
       || rawInfo.empty() || url.empty() || url.size() > 2048) { return {}; }
   const auto profile = storage::detail::stateStamp(lease.directoryHandle());
@@ -38,6 +40,9 @@ inline std::optional<std::string> originalTrackerResponseKey(const storage::Prof
     return EVP_DigestUpdate(ctx.get(),length.data(),length.size())==1&&EVP_DigestUpdate(ctx.get(),bytes.data(),bytes.size())==1;};
   if(!part(std::to_string(profile->device))||!part(std::to_string(profile->inode))||!part(identity.originalKey.hex())
       ||!part(identity.selected==storage::OriginalSelectedHash::V1?"v1":"v2")||!part(rawInfo)||!part(url)){return {};}
+  if(!generation){return {};}
+  if(generation->creationTime&&!part("created:"+std::to_string(*generation->creationTime))){return {};}
+  if(generation->addedTime&&!part("added:"+std::to_string(*generation->addedTime))){return {};}
   for(const auto value:identity.full.v1.value_or(std::array<std::byte,20>{})){const auto byte=static_cast<unsigned char>(value);if(EVP_DigestUpdate(ctx.get(),&byte,1)!=1){return {};}}
   for(const auto value:identity.full.v2.value_or(std::array<std::byte,32>{})){const auto byte=static_cast<unsigned char>(value);if(EVP_DigestUpdate(ctx.get(),&byte,1)!=1){return {};}}
   std::array<unsigned char,32> digest{};unsigned size=0;if(EVP_DigestFinal_ex(ctx.get(),digest.data(),&size)!=1||size!=digest.size()){return {};}
@@ -233,9 +238,10 @@ private:
 using LibraryTrackerResponses=std::map<std::string,std::shared_ptr<core::QueueOriginalTrackerResponse>>;
 inline bool bindManagedRuntimeTracker(ManagedTrackerResponse& observer, const storage::ProfileLease& lease,
     const storage::OriginalTorrentIdentity& identity, const libtorrent::torrent_info& metadata,
-    std::string_view url, LibraryTrackerResponses& library) noexcept try {
+    std::string_view url, LibraryTrackerResponses& library,
+    const std::optional<MainlineLibraryGeneration>& generation=MainlineLibraryGeneration{}) noexcept try {
   const auto section = metadata.info_section();
-  const auto key = originalTrackerResponseKey(lease, identity, {section.data(), static_cast<std::size_t>(section.size())}, url);
+  const auto key = originalTrackerResponseKey(lease, identity, {section.data(), static_cast<std::size_t>(section.size())}, url, generation);
   const auto digest = originalTrackerUrlDigest(url);
   if (!key || !digest) { return false; }
   const auto existing = library.find(*key);
@@ -256,7 +262,8 @@ inline bool bindManagedRuntimeTracker(ManagedTrackerResponse& observer, const st
 }
 inline std::shared_ptr<ManagedTrackerResponse> attachManagedTrackerResponse(libtorrent::add_torrent_params& params,
     const storage::ProfileLease& lease,const storage::OriginalTorrentIdentity& identity,std::uint64_t admission,LibraryTrackerResponses& library,ManagedTrackerResponse::AnnounceDeadline deadline=nullptr,
-    std::shared_ptr<const ManagedTrackerResponseApi> api={})noexcept{
+    std::shared_ptr<const ManagedTrackerResponseApi> api={},
+    const std::optional<MainlineLibraryGeneration>& generation=MainlineLibraryGeneration{})noexcept{
 #if BIGLYBTC_TRACKER_RESPONSE_BRIDGE
   namespace lt=libtorrent;
   try{
@@ -264,7 +271,7 @@ inline std::shared_ptr<ManagedTrackerResponse> attachManagedTrackerResponse(libt
     const auto section=params.ti->info_section();std::vector<ManagedTrackerResponse::Binding> bindings;
     LibraryTrackerResponses additions;
     for(const auto& url:*urls){
-      const auto key=originalTrackerResponseKey(lease,identity,{section.data(),static_cast<std::size_t>(section.size())},url);
+      const auto key=originalTrackerResponseKey(lease,identity,{section.data(),static_cast<std::size_t>(section.size())},url,generation);
       const auto digest=originalTrackerUrlDigest(url);if(!key||!digest){return {};}
       const auto found=library.find(*key);auto response=found==library.end()?std::make_shared<core::QueueOriginalTrackerResponse>():found->second;
       if(found==library.end()){additions.emplace(*key,response);}
@@ -296,7 +303,7 @@ inline std::shared_ptr<ManagedTrackerResponse> attachManagedTrackerResponse(libt
     });return ring;
   }catch(...){return {};}
 #else
-  (void)params;(void)lease;(void)identity;(void)admission;(void)library;(void)deadline;(void)api;return {};
+  (void)params;(void)lease;(void)identity;(void)admission;(void)library;(void)deadline;(void)api;(void)generation;return {};
 #endif
 }
 } // namespace biglybtc::engine::detail

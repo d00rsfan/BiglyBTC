@@ -693,7 +693,7 @@ private slots:
   QVERIFY(!owner.savedTrackerSwarms().contains(hash.hex()));
   write(client.state,saved);
   QVERIFY(readHistory());
-  owner.discardDhtAnnounceHistory(hash);
+  owner.discardTrackerHistory(hash);
   QVERIFY(!readHistory());
   QVERIFY(!owner.savedTrackerSwarms().contains(hash.hex()));
  }

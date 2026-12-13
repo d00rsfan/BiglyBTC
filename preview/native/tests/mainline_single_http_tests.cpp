@@ -437,7 +437,14 @@ private slots:
     if (scenario == 7) { QVERIFY(attrs->replaceValue("networks", "l3:I2Pe")); }
     QVERIFY(state->replaceValue("attributes", attrs->serialize()));
     const auto tier = [](const std::string& url) { return "l" + krpc::string(QByteArray::fromStdString(url)).toStdString() + "e"; };
-    QVERIFY(state->replaceValue("announce-list", "l" + tier(alternate.url(true)) + tier(url) + "e"));
+    auto tiers = "l" + tier(alternate.url(true)) + tier(url);
+    if (scenario == 5) { tiers += tier("wss://unsupported.invalid/announce"); }
+    QVERIFY(state->replaceValue("announce-list", tiers + "e"));
+    if (scenario == 1) {
+      QVERIFY(attrs->replaceValue("parameters", "d25:stats.download.added.timei1700000654888ee"));
+      test::write(fixture.profile + "/active/cache.dat", gzip("d5:stateld4:hash20:" + key +
+          "10:attributes" + QByteArray::fromStdString(attrs->serialize()) + "eee"));
+    }
     test::write(fixture.stateFile, QByteArray::fromStdString(state->serialize()));
     const auto inventoryFile = fixture.profile + "/downloads.config";
     auto inventory = core::Document::parse(test::read(inventoryFile).toStdString());
@@ -539,16 +546,52 @@ private slots:
       test::write(trackerFile, "d8:torrentslee");
       const auto removed = (*owner)->stoppedPublishedTrackerResponse(*fixture.hash);
       QVERIFY(removed && !*removed);
-      const auto revoked = engine::queryCurrentTorrent(**owner, *lease, *fixture.hash,
-          {.storedTrackers = true, .trackerStats = true});
-      QVERIFY(revoked && revoked->details.stoppedTrackerScrapes.empty());
+      const auto history = [&] {
+        return engine::queryCurrentTorrent(**owner, *lease, *fixture.hash,
+            {.storedTrackers = true, .trackerStats = true});
+      };
+      QVERIFY((*owner)->poll());
+      const auto retained = history();
+      QVERIFY(retained && retained->details.stoppedTrackerScrapes.size() == 1);
+      const auto& last = retained->details.stoppedTrackerScrapes.at(found->first);
+      QCOMPARE(last.completedSeconds, receipt.completedSeconds);
+      QCOMPARE(last.seeders, receipt.seeders);
+      QCOMPARE(last.leechers, receipt.leechers);
+      QCOMPARE(last.downloaded, receipt.downloaded);
+      QCOMPARE(last.failed, receipt.failed);
+      if (scenario == 9) {
+        QVERIFY(row->replaceValue("state", "i75e"));
+        QVERIFY(inventory->replaceValue("downloads", "l" + row->serialize() + "e"));
+        test::write(inventoryFile, QByteArray::fromStdString(inventory->serialize()));
+        const auto queued = history();
+        QVERIFY(queued && queued->details.stoppedTrackerScrapes.size() == 1);
+        QCOMPARE(queued->details.stoppedTrackerScrapes.at(found->first).completedSeconds, receipt.completedSeconds);
+        QVERIFY(row->replaceValue("creationTime", "i1700012345e"));
+        QVERIFY(inventory->replaceValue("downloads", "l" + row->serialize() + "e"));
+        test::write(inventoryFile, QByteArray::fromStdString(inventory->serialize()));
+        const auto replaced = history();
+        QVERIFY(replaced && replaced->details.stoppedTrackerScrapes.empty());
+        test::write(inventoryFile, inventoryBefore.bytes);
+      }
+      if (scenario == 0) {
+        QVERIFY(attrs->replaceValue("networks", "l3:I2Pe"));
+        QVERIFY(state->replaceValue("attributes", attrs->serialize()));
+        test::write(fixture.stateFile, QByteArray::fromStdString(state->serialize()));
+        const auto denied = history();
+        QVERIFY(denied && denied->details.stoppedTrackerScrapes.empty());
+        test::write(fixture.stateFile, stateBefore.bytes);
+      }
+      (*owner)->discardTrackerHistory(*fixture.hash);
+      const auto discarded = history();
+      QVERIFY(discarded && discarded->details.stoppedTrackerScrapes.empty());
     }
     QCOMPARE(alternate.connections, 0);
     QVERIFY(primary.failure.isEmpty() && udp.failure.isEmpty());
     QVERIFY((*owner)->managedDownloads().empty() && (*owner)->pendingMagnets().empty());
     QVERIFY((*owner)->libraryTrackerResponses().empty() && (*owner)->savedTrackerSwarms().empty());
     QVERIFY(watch.untouched());
-    QVERIFY(stateBefore.unchanged());
+    if (scenario == 0) { QCOMPARE(test::read(fixture.stateFile), stateBefore.bytes); }
+    else { QVERIFY(stateBefore.unchanged()); }
     if (scenario == 9) { QCOMPARE(test::read(inventoryFile), inventoryBefore.bytes); }
     else { QVERIFY(inventoryBefore.unchanged()); }
     const auto closed = (*owner)->close(std::chrono::steady_clock::now() + 10s);

@@ -195,6 +195,52 @@ std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularTrac
   return result;
 }
 
+static RpcTrackerScrape rpcScrapeStatistics(const core::QueueTrackerScrapeStatistics& stats,
+    std::int64_t observedWallMillis, const auto& counts) {
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+  const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  const auto next = now >= 0 && wall >= 0 && stats.nextRegularMillis >= now
+      ? wall / 1000 + (stats.nextRegularMillis - now) / 1000 : 0;
+  return {observedWallMillis / 1000, next, counts.seeds, counts.peers, stats.downloaded, stats.failed};
+}
+
+bool trackerRouteAvailable(const storage::ProfileLease& lease, std::string_view url) {
+  const auto& binding = networkBinding->effective;
+  if (url.starts_with("udp://")) {
+    return libraryUdpRegularMode() && detail::libraryUdpRoute(binding, url, true) &&
+        detail::libraryUdpConfiguration(lease, &binding);
+  }
+  if (!libraryHttpRegularMode()) { return false; }
+  const auto route = detail::libraryHttpRoute(binding, url);
+  return route && detail::libraryHttpConfiguration(lease, route->scrape.scheme() == "https", nullptr, &binding);
+}
+
+// Java's scraper retains the last response after the host stops publishing.
+// This lookup never registers a request or changes tracker selection.
+void collectTrackerHistory(const storage::ProfileLease& lease, const core::TorrentHash& hash,
+    RpcTrackerScrapes& scrapes) {
+  const auto prefix = hash.hex() + ":";
+  const auto first = libraryHttpObservedWall.lower_bound(prefix);
+  if (first == libraryHttpObservedWall.end() || !first->first.starts_with(prefix) ||
+      !mainlineLease || !lease.sharesOwnership(*mainlineLease) || !networkBinding ||
+      !networkBindingCurrent(*networkBinding)) { return; }
+  const auto targets = readCurrentMainlineScrapeTargets(lease, {}, true, nullptr, SavedTrackerPurpose::History, &hash);
+  if (!targets || targets->size() != 1) { return; }
+  const auto collect = [&](const std::string& url, const std::string& key) {
+    const auto observed = libraryHttpObservedWall.find(key);
+    const auto response = trackerResponses.find(key);
+    if (observed == libraryHttpObservedWall.end() || observed->second <= 0 || response == trackerResponses.end()) { return; }
+    const auto stats = response->second->settledScrapeStatistics();
+    const auto content = response->second->response().content;
+    if (!stats || !content || !trackerRouteAvailable(lease, url)) { return; }
+    scrapes.try_emplace(existingTrackerRuntimeUrl(url), rpcScrapeStatistics(*stats, observed->second, *content));
+  };
+  const auto& target = targets->front();
+  if (target.configuredTrackers.empty()) { collect(target.configuredTracker, target.trackerResponseKey); }
+  for (const auto& member : target.configuredTrackers) { collect(member.url, member.responseKey); }
+}
+
 std::expected<bool, storage::Error> dormantIncomingReady(
     const storage::ProfileLease& lease, const core::TorrentHash& hash) {
   if (!watchingPrivateSeeds || !dormantSeedDemand || !dormantSeedWatchAvailable() ||
@@ -211,15 +257,7 @@ std::expected<bool, storage::Error> dormantIncomingReady(
   // before reporting the watch, including changes since it was installed.
   const auto targets = regularTrackerTargets(nullptr, &hash);
   if (!targets) { return std::unexpected(targets.error()); }
-  const auto hasRoute = [&](std::string_view url) {
-    if (url.starts_with("udp://")) {
-      return libraryUdpRegularMode() && detail::libraryUdpRoute(binding, url, true) &&
-          detail::libraryUdpConfiguration(lease, &binding);
-    }
-    if (!libraryHttpRegularMode()) { return false; }
-    const auto route = detail::libraryHttpRoute(binding, url);
-    return route && detail::libraryHttpConfiguration(lease, route->scrape.scheme() == "https", nullptr, &binding);
-  };
+  const auto hasRoute = [&](std::string_view url) { return trackerRouteAvailable(lease, url); };
   return std::ranges::any_of(*targets, [&](const auto& target) {
     if (target.hash != hash || target.admission || !target.dormantPrivateSeed) { return false; }
     if (target.configuredTrackers.empty()) { return hasRoute(target.configuredTracker); }

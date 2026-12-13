@@ -197,7 +197,11 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
     std::vector<std::string>* authenticatedInventoryHashes,SavedTrackerPurpose purpose,const core::TorrentHash* onlyHash,
     SavedTrackerMetadataCache* cache,bool* stoppedPublicationKnown){
   try{
-    if(purpose!=SavedTrackerPurpose::MainlineBackup&&purpose!=SavedTrackerPurpose::RegularHttp&&purpose!=SavedTrackerPurpose::RegularUdp&&purpose!=SavedTrackerPurpose::RegularSavedTiers&&purpose!=SavedTrackerPurpose::ActiveSingleUdpTier){return error(Code::InvalidFormat,"Invalid saved tracker purpose");}
+    const bool history=purpose==SavedTrackerPurpose::History;
+    if(history&&(!onlyHash||!observations.empty()||authenticatedInventoryHashes||cache)){
+      return error(Code::InvalidFormat,"History requires a single passive tracker lookup");
+    }
+    if(!history&&purpose!=SavedTrackerPurpose::MainlineBackup&&purpose!=SavedTrackerPurpose::RegularHttp&&purpose!=SavedTrackerPurpose::RegularUdp&&purpose!=SavedTrackerPurpose::RegularSavedTiers&&purpose!=SavedTrackerPurpose::ActiveSingleUdpTier){return error(Code::InvalidFormat,"Invalid saved tracker purpose");}
     if(onlyHash){cache=nullptr;} // Actual dispatch/completion always re-authenticates from files.
     const bool regular=purpose!=SavedTrackerPurpose::MainlineBackup;
     if(observations.size()>MaximumSavedScrapeTargets){return error(Code::Unsupported,"Active Mainline scrape target bound");}
@@ -301,14 +305,14 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       const auto* observation=admitted==active.end()?nullptr:admitted->second;
       const auto publishedRow = published.stoppedRows.find(key.hex());
       const bool publishedStopped = !observation && row.saved.originalState == 70 && publishedRow != published.stoppedRows.end();
-      if(!row.saved.persistent||(paused.contains(key.hex())&&!publishedStopped)||(purpose==SavedTrackerPurpose::RegularSavedTiers&&observation)
+      if(!row.saved.persistent||(paused.contains(key.hex())&&!publishedStopped&&!history)||(purpose==SavedTrackerPurpose::RegularSavedTiers&&observation)
           ||(purpose==SavedTrackerPurpose::ActiveSingleUdpTier&&!observation)){continue;}
       if(observation){
         // Current checked Downloading/Seeding comes from the owner, not this
         // persisted number. Stop/error/unknown saved intent still withdraws it.
         if(row.saved.originalState!=0&&row.saved.originalState!=50
             &&row.saved.originalState!=60&&row.saved.originalState!=75){continue;}
-      }else if(!publishedStopped&&(row.saved.startup!=core::StartupState::Queued||row.saved.originalState!=75||row.saved.forceStart)){continue;}
+      }else if(!history&&!publishedStopped&&(row.saved.startup!=core::StartupState::Queued||row.saved.originalState!=75||row.saved.forceStart)){continue;}
       if(result.size()==MaximumSavedScrapeTargets){return error(Code::Unsupported,"Saved Mainline scrape target bound");}
       const Node* savedRow=nullptr;
       if(row.saved.legacyKey){
@@ -332,7 +336,7 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
           append(input, std::to_string(publishedRow->second));
           append(input, std::to_string(row.saved.downloaded.value_or(0)));
         }
-        for(const auto* field:{"file_priorities","file_priorities_c"}){const auto* value=savedRow->find(field);if(value){const auto encoded=core::encodeValue(*value,storage::compatibleConfigLimits());if(!encoded){return error(Code::InvalidFormat,"Invalid cached file selection");}append(input,*encoded);}else{append(input,"");}}
+        for(const auto* field:{"file_priorities","file_priorities_c","creationTime"}){const auto* value=savedRow->find(field);if(value){const auto encoded=core::encodeValue(*value,storage::compatibleConfigLimits());if(!encoded){return error(Code::InvalidFormat,"Invalid cached file selection");}append(input,*encoded);}else{append(input,"");}}
         for(const auto* field:{"attributes","azp","azpp"}){const auto* value=cached!=cachedAttributes.end()?cached->second->find(field):nullptr;if(value){const auto& rawCache=librarySource->cacheDocument->document().originalBytes();append(input,std::string_view(rawCache).substr(value->begin,value->end-value->begin));}else{append(input,"");}}
         if(observation){append(input,std::to_string(observation->admission));append(input,observation->wholeComplete?"complete":"partial");append(input,observation->storage->capturedQueueMappingScope());for(const auto& policy:observation->storage->capturedFilePolicy()){append(input,std::to_string(policy.priority));append(input,policy.skipped?"skipped":"selected");}}else{append(input,"saved");}
         fingerprint=digest(input);
@@ -378,6 +382,8 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       std::optional<std::vector<TrackerUrl>> configured;
       if(!withoutRealTracker(doc,key)){
         if(!configuredCandidates){continue;}configured=publishedStopped?publishedTracker(doc):configuredTrackerTiers(doc);
+        // Unsupported siblings cannot hide a primary that was scraped while published.
+        if(history&&!configured){configured=publishedTracker(doc);}
         // This returns an authenticated candidate, not network permission.
         // The sole owner additionally requires its actual library response.
         if(!configured||!listIncludes(attrs->find("peersources"),"Tracker",true)
@@ -465,7 +471,14 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
         if(const auto* value=attrs->find(name)){auto encodedValue=core::encodeValue(*value,storage::compatibleConfigLimits());if(!encodedValue){return error(Code::InvalidFormat,"Scrape scope exceeds encoding bound");}append(scope,*encodedValue);}else{append(scope,"");}
       }
       if(const auto* az=doc.find("azureus_properties")){auto value=core::encodeValue(*az,storage::compatibleConfigLimits());if(!value){return error(Code::InvalidFormat,"Scrape source scope exceeds encoding bound");}append(scope,*value);}
+      // Stopped publication keeps its raw dispatch policy, but its response
+      // must belong to the same cached library generation as a later admission.
+      const auto* cachedAttrs=cached==cachedAttributes.end()?nullptr:cached->second->find("attributes");
+      const auto generation=detail::readMainlineLibraryGeneration(*savedRow,cachedAttrs?cachedAttrs:attrs);
       if(configured){
+        if(!generation){continue;}
+        if(generation->creationTime){append(scope,"created:"+std::to_string(*generation->creationTime));}
+        if(generation->addedTime){append(scope,"added:"+std::to_string(*generation->addedTime));}
         append(scope,configured->size()==1?"single-configured-tracker":"ordered-configured-tracker-tiers");
         for(const auto& url:*configured){append(scope,url.url);if(configured->size()>1){append(scope,std::to_string(url.tier));}}
         if(configured->size()>1){
@@ -483,7 +496,7 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       std::string responseKey;std::vector<SavedMainlineTracker> trackers;
       if(configured){
         for(const auto& url:*configured){
-          const auto ownerKey=detail::originalTrackerResponseKey(lease,*identity,*raw,url.url);if(!ownerKey){return error(Code::Io,"Cannot bind configured tracker response");}
+          const auto ownerKey=detail::originalTrackerResponseKey(lease,*identity,*raw,url.url,generation);if(!ownerKey){return error(Code::Io,"Cannot bind configured tracker response");}
           trackers.push_back({url.url,*ownerKey,url.tier});
         }
         responseKey=trackers.front().responseKey;

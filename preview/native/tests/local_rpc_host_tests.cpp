@@ -1232,6 +1232,21 @@ private slots:
       details.rpcMainlineScrape.reset();
       const bool running = incoming == IncomingState::Running;
       const bool announced = running || announceHistory;
+      const auto& url = details.storedTrackers->announce;
+      details.stoppedTrackerScrapes[url] = {1700000020, 1700000620, 8, 9, 15, false};
+      const std::string alternate = "http://127.0.0.1:2/announce";
+      details.storedTrackers->tiers = {{url, alternate}};
+      details.stoppedTrackerScrapes[alternate] = {1700000010, 1700000700, -1, -1, -1, announceHistory};
+      details.trackerHelperActive = running;
+      details.trackerTerminals->clear();
+      if (running) {
+        auto& terminal = (*details.trackerTerminals)[url];
+        terminal.completedNanos = 1;
+        terminal.completedSeconds = 1700000120;
+        terminal.succeeded = true;
+        terminal.result = "OK";
+        terminal.seeders = 0;
+      }
       torrent.providerAdmission = running ? 41 : 0;
       details.rpcIncoming = {.enabled = true, .running = running,
           .awaitingActivation = incoming == IncomingState::AwaitingActivation,
@@ -1278,6 +1293,14 @@ private slots:
         const auto trackers = torrentFields.value("trackers").toArray();
         QCOMPARE(stats.size(), expected.size());
         QCOMPARE(trackers.size(), stats.size());
+        const auto primary = stats.first().toObject();
+        QCOMPARE(primary.value(jsonrpc2 ? "seeder_count" : "seederCount"), QJsonValue(running ? 0 : 8));
+        QCOMPARE(primary.value(jsonrpc2 ? "leecher_count" : "leecherCount"), QJsonValue(9));
+        QCOMPARE(primary.value(jsonrpc2 ? "download_count" : "downloadCount"), QJsonValue(15));
+        QCOMPARE(primary.value(jsonrpc2 ? "last_announce_time" : "lastAnnounceTime"),
+            QJsonValue(running ? 1700000120 : 1700000020));
+        QCOMPARE(primary.value(jsonrpc2 ? "last_announce_result" : "lastAnnounceResult"),
+            QJsonValue(running ? "OK" : announceHistory ? "Scrape Error" : "Scrape OK"));
         const auto incomingStats = stats.last().toObject();
         QCOMPARE(incomingStats.value("host"), QJsonValue("Incoming"));
         QCOMPARE(incomingStats.value(jsonrpc2 ? "announce_state" : "announceState"),

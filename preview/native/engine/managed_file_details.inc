@@ -139,6 +139,9 @@ std::expected<CurrentTorrentDetails,storage::Error> detail::PersistentCall::quer
         }
       }
     }
+    if (query.trackerStats && saved->storedTrackers) {
+      impl.collectTrackerHistory(lease, hash, saved->stoppedTrackerScrapes);
+    }
     if (!retained) {
       if (query.storedTrackers && saved->rpcIncoming.enabled) {
         const auto ready = impl.dormantIncomingReady(lease, hash);
@@ -149,7 +152,8 @@ std::expected<CurrentTorrentDetails,storage::Error> detail::PersistentCall::quer
         auto stopped = owner.stoppedPublishedTrackerResponse(hash);
         if (!stopped) { return std::unexpected(stopped.error()); }
         if (*stopped && (**stopped).stoppedTrackerScrape) {
-          saved->stoppedTrackerScrapes.insert(std::move(*(**stopped).stoppedTrackerScrape));
+          auto& [url, scrape] = *(**stopped).stoppedTrackerScrape;
+          saved->stoppedTrackerScrapes.insert_or_assign(std::move(url), scrape);
         }
       }
       return CurrentTorrentDetails{std::move(*saved), 0, {}};

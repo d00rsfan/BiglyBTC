@@ -26,7 +26,7 @@ struct ManagedMainlineScrapeObservation {
 // Passive query authority, never a payload claim or transfer permission. Scope
 // binds selected raw/full identity, current policy and optional actual admission.
 class SavedTrackerMetadataCache;
-enum class SavedTrackerPurpose {MainlineBackup,RegularHttp,RegularUdp,RegularSavedTiers,ActiveSingleUdpTier};
+enum class SavedTrackerPurpose {MainlineBackup,RegularHttp,RegularUdp,RegularSavedTiers,ActiveSingleUdpTier,History};
 struct SavedMainlineTracker {std::string url,responseKey;unsigned tier=0;};
 struct SavedMainlineScrapeTarget {
   core::TorrentHash hash;
@@ -49,6 +49,7 @@ std::optional<SavedMainlineScrapeTarget> selectConfiguredMainlineTracker(
     const SavedMainlineScrapeTarget&,std::string_view responseKey);
 std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error>
 readSavedMainlineScrapeTargets(const storage::ProfileLease&);
+// History only resolves retained responses for one hash. Never use it for dispatch.
 // Combines saved queued75 with actual active Downloading/Seeding observations
 // whose current explicit mlDHT enableannounce Java-int value is zero. Saved
 // row state alone can never manufacture the active branch. RegularHttp also
