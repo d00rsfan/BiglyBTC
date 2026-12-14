@@ -42,11 +42,11 @@ exec > >(tee "$destination/bootstrap.log") 2>&1
 # Keep GCC 16 while allowing APT to select a consistent Ubuntu package revision.
 packages=(gcc-16 g++-16 libstdc++-16-dev
   ca-certificates curl cmake ninja-build pkgconf dpkg-dev binutils git python3-venv zlib1g-dev libssl-dev)
-apt_install_timeout=10m
+download_timeout=10m
 if [[ $variant == bundled-qt || $variant == system-qt ]]; then
   # A cold desktop runner can spend nearly ten minutes downloading over 400 MB
   # before dpkg starts. Allow time for both phases.
-  apt_install_timeout=20m
+  download_timeout=20m
   packages+=(libboost1.90-dev=1.90.0-6ubuntu1 libtorrent-rasterbar-dev=2.0.12-1 libtorrent-rasterbar2.0t64=2.0.12-1 libmaxminddb-dev libarchive-dev libmpv-dev)
 fi
 if [[ $variant != compiler-only ]]; then
@@ -73,8 +73,19 @@ if [[ $variant == system-qt ]]; then
   packages+=(qt6-base-dev qt6-base-dev-tools qt6-qpa-plugins qt6-wayland)
 fi
 printf '%s\n' "${packages[@]}" > "$destination/requested-packages.txt"
-sudo env DEBIAN_FRONTEND=noninteractive timeout --verbose --signal=TERM --kill-after=15s "$apt_install_timeout" \
-  apt-get "${apt_options[@]}" install --yes --no-install-recommends "${packages[@]}"
+tools=$(cd -- "$(dirname -- "$0")" && pwd -P)
+source "$tools/apt_archives.sh"
+cache=${BIGLYBTC_DOWNLOAD_CACHE:-$destination/downloads}/apt
+# _apt needs traversal permission through every parent of archives/partial.
+apt_archives=$(mktemp -d /tmp/biglybtc-apt.XXXXXXXX)
+trap 'sudo rm -rf -- "$apt_archives"' EXIT
+chmod 755 "$apt_archives"
+restore_apt_archives "$cache" "$apt_archives"
+apt_options+=(-o "Dir::Cache::archives=$apt_archives" install --yes --no-install-recommends)
+sudo timeout --verbose --kill-after=20s "$download_timeout" bash "$tools/apt_archives.sh" \
+  /etc/apt/apt-mirrors.txt 180s "${apt_options[@]}" "${packages[@]}"
+save_apt_archives "$apt_archives" "$cache"
+sudo env DEBIAN_FRONTEND=noninteractive apt-get --no-download "${apt_options[@]}" "${packages[@]}"
 dpkg-query -W -f='${binary:Package}\t${Version}\n' > "$destination/installed-packages.tsv"
 /usr/bin/gcc-16 --version | tee "$destination/compiler-c.txt"
 /usr/bin/g++-16 --version | tee "$destination/compiler.txt"
@@ -85,8 +96,7 @@ if [[ $variant == bundled-qt || $variant == qt-core ]]; then
   wheel=https://files.pythonhosted.org/packages/7f/70/849fa1005fa197fc28a744fd69598ab9da883b737a1ab9461d88721ddd0b/aqtinstall-3.3.0-py3-none-any.whl
   wheel_sha=e88dbd87226f276fdd5d05347a44578d390d93a7f176e9476fbda0a7c9635f69
   metadata=https://download.qt.io/online/qtsdkrepository/$qt_host/desktop/qt6_6120/qt6_6120/Updates.xml
-  curl --fail --location --retry 3 --proto '=https' --tlsv1.2 "$wheel" -o "$destination/aqtinstall-3.3.0-py3-none-any.whl"
-  printf '%s  %s\n' "$wheel_sha" "$destination/aqtinstall-3.3.0-py3-none-any.whl" | sha256sum --check --strict
+  python3 "$tools/verified_download.py" "$wheel" "$destination/aqtinstall-3.3.0-py3-none-any.whl" "$wheel_sha"
   curl --fail --location --retry 3 --proto '=https' --tlsv1.2 "$metadata" -o "$destination/qt-Updates.xml"
   printf '%s  %s\n' "$metadata_sha" "$destination/qt-Updates.xml" | sha256sum --check --strict
   python3 -m venv "$destination/installer"
@@ -112,7 +122,7 @@ AQT_CONFIG
     archives+=(qtsvg qtwayland qttranslations)
     modules=(--modules qtimageformats)
   fi
-  AQT_CONFIG="$destination/aqt.ini" "$destination/installer/bin/python" -m aqt install-qt "$aqt_host" desktop 6.12.0 "$qt_arch" \
+  AQT_CONFIG="$destination/aqt.ini" "$destination/installer/bin/python" "$tools/cached_aqt.py" install-qt "$aqt_host" desktop 6.12.0 "$qt_arch" \
     --base https://qt.mirror.constant.com --outputdir "$destination/Qt" \
     --archives "${archives[@]}" "${modules[@]}" --keep --archive-dest "$destination/archives"
   find "$destination/archives" -type f -print0 | sort -z | xargs -0 -r sha256sum > "$destination/qt-archives-SHA256SUMS"

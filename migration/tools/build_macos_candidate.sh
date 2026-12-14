@@ -23,6 +23,10 @@ python3 -B "$repo/preview/native/engine/runtime-binding/verify_release_sdk.py" -
 
 fetch() {
   local url=$1 output=$2 expected=$3
+  if [[ $url != */Updates.xml ]]; then
+    python3 "$repo/migration/tools/verified_download.py" "$url" "$output" "$expected"
+    return
+  fi
   curl --fail --location --retry 3 --proto '=https' --tlsv1.2 "$url" -o "$output"
   local checksum
   checksum=$(shasum -a 256 < "$output")
@@ -59,7 +63,7 @@ qt_metadata_sha=0932ba7a2c1f2b9978cb6199527dd4abb85a95791ce8afc72b7a1cf53943466c
 fetch "$qt_metadata" "$work/qt-Updates.xml" "$qt_metadata_sha"
 python3 -m venv "$work/installer"
 "$work/installer/bin/python" -m pip install "$work/$wheel"
-"$work/installer/bin/python" -m aqt install-qt mac desktop 6.12.0 clang_64 \
+"$work/installer/bin/python" "$repo/migration/tools/cached_aqt.py" install-qt mac desktop 6.12.0 clang_64 \
   --base https://download.qt.io --outputdir "$work/Qt" --archives qtbase qtsvg --modules qtimageformats
 fetch "$qt_metadata" "$work/qt-Updates-after.xml" "$qt_metadata_sha"
 qt="$work/Qt/6.12.0/macos"

@@ -1,2 +1,2 @@
-https://mirrors.mit.edu/ubuntu	priority:1
+https://mirrors.edge.kernel.org/ubuntu	priority:1
 https://archive.ubuntu.com/ubuntu	priority:2

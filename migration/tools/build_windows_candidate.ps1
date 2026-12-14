@@ -21,8 +21,7 @@ $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToSt
 if ($arch -ine $Architecture) { throw "Expected a native $Architecture Windows runner, got $arch" }
 
 function Fetch([string]$Url, [string]$Path, [string]$Hash, [string]$Algorithm = 'SHA256') {
-    curl.exe --silent --show-error --fail --location --retry 3 --proto '=https' --tlsv1.2 --output $Path $Url
-    if ((Get-FileHash -Algorithm $Algorithm $Path).Hash -ine $Hash) { throw "Unexpected $Algorithm for $Url" }
+    python -B "$PSScriptRoot/verified_download.py" $Url $Path $Hash $Algorithm
 }
 
 $qtRoot = "$work/Qt"

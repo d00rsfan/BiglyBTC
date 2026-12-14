@@ -5,12 +5,20 @@ on:
     paths:
       - 'preview/**'
       - '.github/workflows/native-preview.yml'
+      - '.github/actions/download-cache/**'
+      - 'migration/tools/apt_archives.sh'
+      - 'migration/tools/verified_download.py'
+      - 'migration/tools/cached_aqt.py'
       - 'migration/tools/hosted_preview_dependencies.sh'
       - 'migration/tools/ubuntu-amd64-mirrors.txt'
   pull_request:
     paths:
       - 'preview/**'
       - '.github/workflows/native-preview.yml'
+      - '.github/actions/download-cache/**'
+      - 'migration/tools/apt_archives.sh'
+      - 'migration/tools/verified_download.py'
+      - 'migration/tools/cached_aqt.py'
       - 'migration/tools/hosted_preview_dependencies.sh'
       - 'migration/tools/ubuntu-amd64-mirrors.txt'
   workflow_dispatch:
@@ -31,20 +39,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out reviewed pure mlDHT identity dependency
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/download-cache
         with:
-          repository: d00rsfan/BiglyBTC-plugin-mlDHT
-          ref: 92c72c92c7a98efcfd2b29e3fb37a1c12880ea5a
-          path: _dependencies/mldht-identity
-          persist-credentials: false
-      - name: Check out reviewed Tor SAFECOOKIE dependency
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          group: bundled-qt
+      - name: Cache pinned preview inputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          repository: d00rsfan/BiglyBTC-plugin-aznettor
-          ref: 223467c0afef06bf3835ec20863c6f1ec7d79583
-          path: _dependencies/tor-auth
-          persist-credentials: false
+          path: |
+            ${{ runner.temp }}/country-fixtures
+            ${{ runner.temp }}/preview-downloads
+          key: preview-inputs-v1-${{ hashFiles('.github/workflows/native-preview.yml', 'preview/native/tests/fetch_country_fixture.py') }}
+      - name: Verify pinned mlDHT and Tor sources
+        env:
+          BIGLYBTC_DOWNLOAD_CACHE: ${{ runner.temp }}/preview-downloads
+        run: |
+          set -euo pipefail
+          unpack_plugin() {
+            local project=$1 commit=$2 digest=$3 target=$4
+            python3 migration/tools/verified_download.py "https://codeload.github.com/d00rsfan/$project/tar.gz/$commit" "$RUNNER_TEMP/$target.tgz" "$digest"
+            mkdir -p "_dependencies/$target"
+            tar -xzf "$RUNNER_TEMP/$target.tgz" --strip-components=1 -C "_dependencies/$target"
+          }
+          unpack_plugin BiglyBTC-plugin-mlDHT 92c72c92c7a98efcfd2b29e3fb37a1c12880ea5a 564647891fc3a3208eea9f37e8bf73daf909c963d94e533b306843430da19253 mldht-identity
+          unpack_plugin BiglyBTC-plugin-aznettor 223467c0afef06bf3835ec20863c6f1ec7d79583 97ef55490e98a0f6e79122de784172ade62e4a1d7423e71dbc1120fa9fd23f7e tor-auth
       - name: Check offline preview console forwarding
         run: python3 -B preview/native/packaging/test_preview.py
       - name: Install GCC 16, libtorrent and the Qt 6.12.0 SDK

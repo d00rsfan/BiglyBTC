@@ -1,0 +1,53 @@
+name: Cache dependency downloads
+description: Keep downloaded packages separate from fresh build and release directories
+inputs:
+  group:
+    description: Dependency set (compiler-only, bundled-qt, system-qt, runtime, sdk, desktop, tools)
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: scope
+      shell: bash
+      env:
+        GROUP: ${{ inputs.group }}
+        TEMP_DIR: ${{ runner.temp }}
+      run: |
+        set -eu
+        # Refresh immutable entries periodically as package repositories change.
+        echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+        echo "BIGLYBTC_CACHE_WEEK=$(date -u +%G-%V)" >> "$GITHUB_ENV"
+        case "$GROUP" in
+          runtime|sdk) root="$TEMP_DIR/biglybtc-sources" ;;
+          *) root="$TEMP_DIR/biglybtc-deps" ;;
+        esac
+        echo "root=$root" >> "$GITHUB_OUTPUT"
+        echo "BIGLYBTC_DOWNLOAD_CACHE=$root" >> "$GITHUB_ENV"
+        case "$RUNNER_OS" in
+          Windows) mkdir -p "$root/vcpkg"
+                   echo "VCPKG_DOWNLOADS=$root/vcpkg" >> "$GITHUB_ENV" ;;
+          macOS) echo "HOMEBREW_CACHE=$root/brew" >> "$GITHUB_ENV" ;;
+        esac
+        echo "PIP_CACHE_DIR=$root/pip" >> "$GITHUB_ENV"
+    - name: Restore verified source archives and data
+      if: inputs.group == 'runtime' || inputs.group == 'sdk'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.scope.outputs.root }}
+        key: sources-v1-${{ inputs.group }}-${{ hashFiles('migration/tools/build_release_runtime.sh') }}
+    - name: Restore Ubuntu packages
+      if: runner.os == 'Linux' && inputs.group != 'runtime' && inputs.group != 'sdk'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.scope.outputs.root }}/apt
+        key: apt-26.04-v1-${{ runner.arch }}-${{ inputs.group }}-${{ hashFiles('migration/tools/hosted_preview_dependencies.sh') }}-${{ steps.scope.outputs.week }}
+    - name: Restore platform downloads
+      if: runner.os != 'Linux' || inputs.group == 'bundled-qt'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ steps.scope.outputs.root }}/files
+          ${{ steps.scope.outputs.root }}/pip
+          ${{ steps.scope.outputs.root }}/brew/downloads
+          ${{ steps.scope.outputs.root }}/vcpkg
+        key: deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.group }}-${{ hashFiles('migration/tools/build_*candidate.*', 'migration/tools/hosted_preview_dependencies.sh') }}-${{ steps.scope.outputs.week }}

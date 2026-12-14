@@ -11,9 +11,8 @@ mkdir -m 700 "$work"
 archive() {
   local project=$1 commit=$2 digest=$3
   local path="$work/${project##*/}.tar.gz"
-  curl --fail --location --retry 3 --proto '=https' \
-    "https://codeload.github.com/$project/tar.gz/$commit" -o "$path"
-  printf '%s  %s\n' "$digest" "$path" | sha256sum --check --strict
+  python3 "$repo/migration/tools/verified_download.py" \
+    "https://codeload.github.com/$project/tar.gz/$commit" "$path" "$digest"
   tar --extract --gzip --no-same-owner --no-same-permissions --file "$path" --directory "$work"
 }
 
@@ -53,10 +52,8 @@ archive d00rsfan/BiglyBTC-plugin-azmsgsync "$azmsgsync" defd7b07dea43ddabb62ec48
 mkdir "$work/geoip"
 geoip() {
   local database=$1 month=$2 name=$3 digest=$4
-  curl --fail --location --retry 3 --proto '=https' \
-    "https://download.db-ip.com/free/dbip-$database-lite-$month.mmdb.gz" -o "$work/$database.mmdb.gz"
-  gzip -dc "$work/$database.mmdb.gz" > "$work/geoip/$name"
-  printf '%s  %s\n' "$digest" "$work/geoip/$name" | sha256sum --check --strict
+  python3 "$repo/migration/tools/verified_download.py" \
+    "https://download.db-ip.com/free/dbip-$database-lite-$month.mmdb.gz" "$work/geoip/$name" "$digest" gzip
 }
 geoip country 2026-11 DBIP-Country.mmdb 145ce5dfb812d8de28547e6289bb5c5f8b3df2f1dea21d324d5b575e0431311f
 geoip asn 2026-11 DBIP-ASN.mmdb 81565a450281c949fc83745f5ec9cfea70b035163b1152b055645884765d153d

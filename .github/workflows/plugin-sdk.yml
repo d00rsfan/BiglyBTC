@@ -21,7 +21,7 @@ jobs:
           - runner: windows-11-arm
             arguments: -A ARM64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
@@ -29,6 +29,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/download-cache
+        if: runner.os == 'Linux'
+        with:
+          group: compiler-only
+      - uses: ./.github/actions/download-cache
+        if: runner.os == 'macOS'
+        with:
+          group: tools
+      - name: Test download cache and mirror recovery
+        if: runner.os == 'Linux'
+        run: python3 -B migration/tools/test_download_cache.py
       - name: Install GCC 16 on Ubuntu
         if: runner.os == 'Linux'
         run: bash migration/tools/hosted_preview_dependencies.sh --install compiler-only "$RUNNER_TEMP/plugin-sdk-deps"

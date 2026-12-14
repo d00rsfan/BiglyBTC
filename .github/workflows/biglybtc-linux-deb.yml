@@ -75,8 +75,14 @@ jobs:
               env.write("BIGLYBTC_PACKAGE_OUTPUT=" + str(output) + "\n")
               env.write("BIGLYBTC_DEPENDENCY_ROOT=" + str(pathlib.Path(os.environ["RUNNER_TEMP"]) / ("biglybtc-dependencies-" + suffix)) + "\n")
           PYCODE
+      - uses: ./.github/actions/download-cache
+        with:
+          group: ${{ matrix.qt }}
       - name: Provision hosted dependencies
         run: bash migration/tools/hosted_preview_dependencies.sh --install "$BIGLYBTC_QT_VARIANT" "$BIGLYBTC_DEPENDENCY_ROOT"
+      - uses: ./.github/actions/download-cache
+        with:
+          group: runtime
       - name: Build the daily's torrent SDK for the runner architecture
         run: |
           set -o pipefail
@@ -155,20 +161,29 @@ jobs:
             cp "$BIGLYBTC_DEPENDENCY_ROOT/qt-archives-SHA256SUMS" "$BIGLYBTC_PACKAGE_OUTPUT/"
             cp "$BIGLYBTC_DEPENDENCY_ROOT/python-packages.txt" "$BIGLYBTC_PACKAGE_OUTPUT/"
           fi
+      - name: Reuse clean-image dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/deb-cache
+          key: smoke-26.04-v1-${{ runner.arch }}-${{ matrix.qt }}-${{ hashFiles('preview/native/packaging/Debian.cmake') }}-${{ env.BIGLYBTC_CACHE_WEEK }}
       - name: Install and start the DEB in a clean Ubuntu image
         run: |
           set -euo pipefail
           packages=("$BIGLYBTC_PACKAGE_OUTPUT"/*.deb)
           test "${#packages[@]}" -eq 1
+          mkdir -p "$RUNNER_TEMP/deb-cache"
           docker run --rm --platform "linux/$BIGLYBTC_PACKAGE_ARCH" --mount "type=bind,source=${packages[0]},target=/tmp/package.deb,readonly" \
             --mount "type=bind,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/runner-ca-certificates.crt,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/deb-cache,target=/tmp/deb-cache" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/migration/tools/apt_archives.sh,target=/tmp/apt_archives.sh,readonly" \
             --mount "type=bind,source=$GITHUB_WORKSPACE/migration/tools/ubuntu-amd64-mirrors.txt,target=/tmp/ubuntu-amd64-mirrors.txt,readonly" \
             --env DEBIAN_FRONTEND=noninteractive --env QT_QPA_PLATFORM=offscreen \
             ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db \
             bash -euo pipefail -c '
               sed -i "s|^URIs: http://|URIs: https://|" /etc/apt/sources.list.d/ubuntu.sources
               if test "$(dpkg --print-architecture)" = amd64; then
-                sed -i -E "s~^URIs: https://(archive|security)\.ubuntu\.com/ubuntu/?$~URIs: mirror+file:/tmp/ubuntu-amd64-mirrors.txt~" /etc/apt/sources.list.d/ubuntu.sources
+                cp /tmp/ubuntu-amd64-mirrors.txt /tmp/mirrors.txt
+                sed -i -E "s~^URIs: https://(archive|security)\.ubuntu\.com/ubuntu/?$~URIs: mirror+file:/tmp/mirrors.txt~" /etc/apt/sources.list.d/ubuntu.sources
               fi
               apt_options=(-o Acquire::Retries=3 -o Acquire::https::Timeout=30
                 -o Acquire::https::CaInfo=/tmp/runner-ca-certificates.crt)
@@ -181,7 +196,12 @@ jobs:
               printf "old payload\n" > "$legacy/usr/bin/BiglyBTC"
               dpkg-deb --build --root-owner-group "$legacy" /tmp/legacy.deb
               dpkg -i /tmp/legacy.deb
-              apt-get "${apt_options[@]}" install -qy --no-install-recommends /tmp/package.deb
+              source /tmp/apt_archives.sh
+              restore_apt_archives /tmp/deb-cache /var/cache/apt/archives
+              apt_options+=(install -qy --no-install-recommends /tmp/package.deb)
+              timeout 12m bash /tmp/apt_archives.sh /tmp/mirrors.txt 180s "${apt_options[@]}"
+              save_apt_archives /var/cache/apt/archives /tmp/deb-cache
+              apt-get "${apt_options[@]}"
               dpkg -s biglybtc | grep -Fx "Status: install ok installed"
               dpkg -s libmpv2 | grep -Fx "Status: install ok installed"
               if dpkg -s biglybtc-experimental 2>/dev/null | grep -Fxq "Status: install ok installed"; then
