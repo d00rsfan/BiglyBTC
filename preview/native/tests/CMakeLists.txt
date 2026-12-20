@@ -5462,6 +5462,13 @@ if(TARGET biglybtc_desktop_host)
   endif()
 endif()
 
+if(TARGET biglybtc_pairing_tunnel)
+  add_executable(biglybtc-pairing-registration-tests pairing_registration_tests.cpp)
+  target_link_libraries(biglybtc-pairing-registration-tests PRIVATE biglybtc_pairing_tunnel)
+  target_compile_options(biglybtc-pairing-registration-tests PRIVATE ${BIGLYBTC_WARNINGS})
+  add_test(NAME pairing-registration-wire COMMAND biglybtc-pairing-registration-tests)
+endif()
+
 if(TARGET biglybtc_pairing_srp)
   add_executable(biglybtc-pairing-srp-tests pairing_srp_tests.cpp)
   target_link_libraries(biglybtc-pairing-srp-tests PRIVATE biglybtc_pairing_srp)

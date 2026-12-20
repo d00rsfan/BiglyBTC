@@ -15,8 +15,8 @@ target_include_directories(biglybtc_pairing_srp PUBLIC "${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(biglybtc_pairing_srp PRIVATE OpenSSL::Crypto)
 target_compile_features(biglybtc_pairing_srp PUBLIC cxx_std_23)
 target_compile_options(biglybtc_pairing_srp PRIVATE ${BIGLYBTC_WARNINGS})
-add_library(biglybtc_pairing_tunnel STATIC pairing/local_tunnel.cpp)
-target_link_libraries(biglybtc_pairing_tunnel PUBLIC biglybtc_pairing_srp Qt6::Core PRIVATE OpenSSL::Crypto)
+add_library(biglybtc_pairing_tunnel STATIC pairing/local_tunnel.cpp pairing/registration.cpp)
+target_link_libraries(biglybtc_pairing_tunnel PUBLIC biglybtc_pairing_srp Qt6::Core OpenSSL::Crypto PRIVATE BiglyBTC::Core)
 target_compile_options(biglybtc_pairing_tunnel PRIVATE ${BIGLYBTC_WARNINGS})
 
 add_library(biglybtc_java_properties STATIC java_properties.cpp)
