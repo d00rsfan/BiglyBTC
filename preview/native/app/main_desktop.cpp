@@ -3,7 +3,6 @@
 #include "library_window.hpp"
 #include "local_media_controls.hpp"
 #include "local_rpc_controls.hpp"
-#include "ndt7_controls.hpp"
 #include "session_bridge.hpp"
 #ifndef _WIN32
 #include "native_plugin_updates.hpp"
@@ -343,7 +342,6 @@ int main(int argc, char** argv) {
     biglybtc::app::bindLocalMediaControls(window, bridge, std::move(mediaInterface), std::move(mediaFfmpeg),
         std::move(mediaInfo));
     biglybtc::app::bindLocalRpcControls(window, bridge);
-    biglybtc::app::bindNetworkMeasurementControl(window);
 #ifndef _WIN32
     biglybtc::app::bindNativePluginUpdateControls(window, bridge);
     if (biglybtc::app::NativePluginPublicKey[0] != '\0') {

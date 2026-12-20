@@ -79,6 +79,16 @@ private slots:
     QApplication::setQuitOnLastWindowClosed(false);
   }
 
+  void networkSpeedTestRemainsVisibleAndDisabled() {
+    ui::LibraryWindow window;
+    auto* tools = window.findChild<QMenu*>(QStringLiteral("classic-tools-menu"));
+    QVERIFY(tools);
+    auto* action = tools->findChild<QAction*>(QStringLiteral("network-speed-test-action"));
+    QVERIFY(action && tools->actions().contains(action));
+    QVERIFY(action->isVisible());
+    QVERIFY(!action->isEnabled());
+  }
+
   void consoleShowsMessagesRecordedBeforeOpening() {
     core::applicationConsole().append("Console startup message");
     ui::LibraryWindow window;

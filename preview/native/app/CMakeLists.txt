@@ -62,56 +62,9 @@ if(BIGLYBTC_DESKTOP)
     target_link_libraries(biglybtc_desktop_host PRIVATE biglybtc_mainline_identity)
     target_compile_definitions(biglybtc_desktop_host PRIVATE BIGLYBTC_HOST_MAINLINE_IDENTITY=1)
   endif()
-  add_library(biglybtc_ndt7 STATIC ndt7_measurement.cpp ndt7_measurement.hpp ndt7_controls.cpp)
-  set_target_properties(biglybtc_ndt7 PROPERTIES AUTOMOC ON)
-  target_include_directories(biglybtc_ndt7 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-  target_link_libraries(biglybtc_ndt7 PUBLIC biglybtc_media_program Qt6::Widgets)
-  target_compile_options(biglybtc_ndt7 PRIVATE ${BIGLYBTC_WARNINGS})
-
-  if(BUILD_TESTING)
-    find_package(Qt6 ${BIGLYBTC_QT_REQUIREMENT} REQUIRED COMPONENTS Test)
-    foreach(mode RANGE 0 6)
-      add_executable(biglybtc-ndt7-fixture-${mode} ../tests/ndt7_fixture.cpp)
-      target_compile_features(biglybtc-ndt7-fixture-${mode} PRIVATE cxx_std_17)
-      target_compile_definitions(biglybtc-ndt7-fixture-${mode} PRIVATE NDT7_CHILD_MODE=${mode})
-      target_compile_options(biglybtc-ndt7-fixture-${mode} PRIVATE ${BIGLYBTC_WARNINGS})
-      # The measurement runner copies only the fixture executable and restricts its PATH.
-      if(MSVC)
-        set_property(TARGET biglybtc-ndt7-fixture-${mode} PROPERTY
-          MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-      elseif(MINGW)
-        target_link_options(biglybtc-ndt7-fixture-${mode} PRIVATE -static)
-      endif()
-    endforeach()
-    add_executable(biglybtc-ndt7-tests ../tests/ndt7_measurement_tests.cpp)
-    set_target_properties(biglybtc-ndt7-tests PROPERTIES AUTOMOC ON)
-    target_link_libraries(biglybtc-ndt7-tests PRIVATE biglybtc_ndt7 Qt6::Test)
-    target_compile_options(biglybtc-ndt7-tests PRIVATE ${BIGLYBTC_WARNINGS})
-    add_dependencies(biglybtc-ndt7-tests biglybtc-ndt7-fixture-0 biglybtc-ndt7-fixture-1
-        biglybtc-ndt7-fixture-2 biglybtc-ndt7-fixture-3 biglybtc-ndt7-fixture-4 biglybtc-ndt7-fixture-5 biglybtc-ndt7-fixture-6)
-    set(ndt7_test_platform offscreen)
-    set(ndt7_test_timeout 30)
-    if(WIN32)
-      set(ndt7_test_platform windows)
-      # Allow for Windows Qt startup and the timeouts of the individual child-process checks.
-      set(ndt7_test_timeout 120)
-      set(ndt7_test_args -v1 -o -,txt -o local-ndt7-measurement.log,txt)
-    endif()
-    add_test(NAME local-ndt7-measurement COMMAND biglybtc-ndt7-tests ${ndt7_test_args})
-    set_tests_properties(local-ndt7-measurement PROPERTIES TIMEOUT ${ndt7_test_timeout})
-    set_property(TEST local-ndt7-measurement PROPERTY ENVIRONMENT
-      "QT_QPA_PLATFORM=${ndt7_test_platform}"
-      "BIGLYBTC_TEST_NDT7_SUCCESS=$<TARGET_FILE:biglybtc-ndt7-fixture-0>"
-      "BIGLYBTC_TEST_NDT7_SLOW=$<TARGET_FILE:biglybtc-ndt7-fixture-1>"
-      "BIGLYBTC_TEST_NDT7_OVERSIZE=$<TARGET_FILE:biglybtc-ndt7-fixture-2>"
-      "BIGLYBTC_TEST_NDT7_ZERO=$<TARGET_FILE:biglybtc-ndt7-fixture-3>"
-      "BIGLYBTC_TEST_NDT7_INCOMPLETE=$<TARGET_FILE:biglybtc-ndt7-fixture-4>"
-      "BIGLYBTC_TEST_NDT7_ERROR=$<TARGET_FILE:biglybtc-ndt7-fixture-5>"
-      "BIGLYBTC_TEST_NDT7_NONZERO=$<TARGET_FILE:biglybtc-ndt7-fixture-6>")
-  endif()
 
   add_executable(BiglyBTC main_desktop.cpp headless_rpc.cpp headless_console.cpp)
-  target_link_libraries(BiglyBTC PRIVATE biglybtc_desktop_host biglybtc_ndt7 biglybtc_profile biglybtc_profile_preflight biglybtc_profile_path)
+  target_link_libraries(BiglyBTC PRIVATE biglybtc_desktop_host biglybtc_profile biglybtc_profile_preflight biglybtc_profile_path)
   target_compile_options(BiglyBTC PRIVATE ${BIGLYBTC_WARNINGS})
 
   set(biglybtc_icon_sizes 16 32 48 64 128 256)

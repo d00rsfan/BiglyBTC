@@ -688,6 +688,9 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
   connect(categoryAction_,&QAction::triggered,this,&LibraryWindow::openCategories);
   manualTagAction_=tools->addAction(tr("Tags…"));manualTagAction_->setObjectName(QStringLiteral("classic-manual-tags"));manualTagAction_->setEnabled(false);
   connect(manualTagAction_,&QAction::triggered,this,&LibraryWindow::openManualTags);
+  auto* speedTest = tools->addAction(tr("Network Speed Test…"));
+  speedTest->setObjectName(QStringLiteral("network-speed-test-action"));
+  speedTest->setEnabled(false);
   schedulerAction_=tools->addAction(tr("Speed Scheduler…"));
   schedulerAction_->setObjectName(QStringLiteral("classic-speed-scheduler"));
   connect(schedulerAction_,&QAction::triggered,this,&LibraryWindow::openScheduler);
