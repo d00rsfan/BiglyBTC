@@ -215,6 +215,34 @@ def check_simple_api(app, scratch, env, port, peer_port):
         ], records
         assert all(path.read_bytes() == contents for path, contents in saved_sources.items())
         assert not (scratch / name).exists() and data_path.read_bytes() == payload
+        category = "/?apikey=isolated-profile-token&method=setcategory&hash="
+        assign = category + info_hash
+        original = state.read_bytes()
+        definitions = profile / "categories.config"
+        previous = definitions.read_bytes() if definitions.exists() else None
+        assert simple_api(port, assign.replace("isolated-profile-token", "wrong") + "&category=News")[0] == 403
+        assert simple_api(port, category + extended_hash.hex() + "&category=Books")[0] == 404
+        assert simple_api(port, assign)[0] == 500
+        for invalid in ("__all__", "x%00", "%FF", "%GG", "x&category=y", "%20"):
+            assert simple_api(port, assign + "&category=" + invalid)[0] == 400
+        assert state.read_bytes() == original
+        assert (definitions.read_bytes() if definitions.exists() else None) == previous
+        alternate = category.replace("setcategory", "AddCategory") + base64.b32encode(hash_bytes).decode().lower()
+        code, _, body = simple_api(port, alternate + "&tag=Caf%C3%A9+News&category=Other")
+        assert code == 200 and body == b"", (code, body)
+        encoded = bencode("Café News")
+        assigned = state.read_bytes()
+        assert b"8:category" + encoded in assigned and encoded in definitions.read_bytes()
+        assert b"Other" not in definitions.read_bytes()
+        prior = state.stat().st_ino, definitions.stat().st_ino
+        assert simple_api(port, assign + "&category=Caf%C3%A9+News")[0] == 200
+        assert prior == (state.stat().st_ino, definitions.stat().st_ino)
+        assert simple_api(port, assign + "&category=Books")[0] == 200
+        assert b"8:category5:Books" in state.read_bytes()
+        assert simple_api(port, assign + "&category=")[0] == 200
+        assert state.read_bytes() == original
+        assert encoded in definitions.read_bytes() and b"5:Books" in definitions.read_bytes()
+        assert data_path.read_bytes() == payload
         mark = "/?method=markresultsread&apikey="
         authorized = mark + "isolated-profile-token"
         subscription = "&subscription_id=" + subscription_id
@@ -241,7 +269,44 @@ def check_simple_api(app, scratch, env, port, peer_port):
         assert code == 200 and body == b"", (code, body)
         assert process.wait(timeout=15) == 0
     assert result_path.read_bytes() == expected_results
-    print("Simple API read its saved profile, saved subscription results and acknowledged shutdown")
+    # Wait for actual ownership so the test cannot pass in the window
+    # between opening the listener and admitting a non-stopped download.
+    live = scratch / "simple-api-live"
+    (live / "active").mkdir(parents=True, mode=0o700)
+    (live / "biglybt.config").write_bytes(bencode(settings))
+    live_state = live / "active" / (info_hash + ".dat")
+    (scratch / name).write_bytes(payload)
+    live_state.write_bytes(bencode({
+        "info": info, "attributes": {"networks": ["Public"], "storetypes": ["L"]},
+        "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01"}},
+    }))
+    (live / "downloads.config").write_bytes(bencode({"downloads": [{
+        "torrent_hash": hash_bytes, "torrent": str(live_state), "save_dir": str(scratch), "save_file": name,
+        "persistent": 1, "state": 0, "forceStart": 1, "position": 1, "file_priorities": [1],
+        "completedbytes": len(payload),
+    }]}))
+    log_path = scratch / "live-category.log"
+    with running([app, "--headless-simple-api", str(live)], env, log_path) as process:
+        end = time.monotonic() + 15
+        while time.monotonic() < end and process.poll() is None:
+            if b"torrent.admitted" in log_path.read_bytes():
+                try:
+                    if simple_api(port, query)[0] == 200:
+                        break
+                except OSError:
+                    pass
+            time.sleep(0.05)
+        else:
+            raise AssertionError("No active Simple API torrent")
+        for request, category_name in ((alternate, "Live"), (assign, "Saved")):
+            code, _, body = simple_api(port, request + "&category=" + category_name)
+            assert code == 200 and not body, (code, body)
+            assert b"8:category" + bencode(category_name) in live_state.read_bytes()
+        assert simple_api(port, "/?apikey=isolated-profile-token&method=shutdown")[0] == 200
+        assert process.wait(timeout=15) == 0
+    assert b"8:category5:Saved" in live_state.read_bytes()
+    assert (scratch / name).read_bytes() == payload and b"checkpoint_failure=0" in log_path.read_bytes()
+    print("Simple API checked saved results and stopped and active categories through shutdown")
 
 
 def serve_metadata(peer, info):
@@ -531,8 +596,8 @@ def check_console(app, scratch, env, port, peer_port):
 
 
 @contextmanager
-def running(command, env):
-    with tempfile.TemporaryFile() as log:
+def running(command, env, log_path=None):
+    with (log_path.open("w+b") if log_path else tempfile.TemporaryFile()) as log:
         process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
             yield process

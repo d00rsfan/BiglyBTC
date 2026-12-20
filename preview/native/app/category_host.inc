@@ -101,6 +101,87 @@
     if(i2p){auto rebased=i2p->rebaseCategory(lease,hash);if(!rebased){return std::unexpected(rebased.error());}}
     return {};
   }
+  std::expected<void, storage::Error> setSimpleApiCategory(
+      const core::TorrentHash& hash, const std::optional<std::string>& name) {
+    using Code = storage::ErrorCode;
+    const auto conflict = [] {
+      return std::unexpected(storage::Error{Code::Conflict, "Resolve category or torrent ownership before assignment"});
+    };
+    std::unique_ptr<storage::CategoryStore> store;
+    try {
+      const auto key = hash.hex();
+      if (!normalNetwork || !engine || !lastSnapshot || replacementReviewOnly || !engine->managedAvailable() ||
+          fileRecoveryRequired || recoveryDrainStarted || i2p || mixed || recheckTargets.contains(key) ||
+          pendingIntents.contains(key) || pendingTargets.contains(key) || privateImports.contains(key) ||
+          allocationPending.contains(key) || verifiedSeedPending.contains(key) ||
+          incompleteRpcImport(hash) || (categoryStore && categoryStore->recoveryRequired()) ||
+          storage::hasPendingCategoryDeletion(lease) || storage::hasPendingFileOperation(lease) ||
+          storage::hasPendingOriginalCompaction(lease) || storage::hasPendingTorrentIntake(lease)) {
+        return conflict();
+      }
+      for (const auto& pending : engine->pendingMagnets()) {
+        if (pending.hash == hash) { return conflict(); }
+      }
+      for (const auto& row : engine->managedDownloads()) {
+        using Phase = engine::ManagedPhase;
+        if (row.hash == hash && (row.failure || row.recheck || row.verificationHeld ||
+            row.allocationMode != core::TorrentAllocationMode::None || row.phase == Phase::Stopping ||
+            row.phase == Phase::Failed || row.phase == Phase::Allocating)) { return conflict(); }
+      }
+      accepts({text(key), lastSnapshot->revision});
+      store = take(storage::CategoryStore::open(lease));
+      auto definitions = take(store->snapshot());
+      auto target = take(store->readTarget(definitions, hash));
+      if (!definitions.writable() || !target.writable() || !target.assignment()) { return conflict(); }
+      const auto before = target.assignment()->source;
+      std::optional<SavedSubscriptionAcquisition::CategoryCreation> creation;
+      bool changed = false;
+      auto result = publishTarget(hash, [&]() -> std::expected<void, storage::Error> {
+        if (name) {
+          const auto created = store->create(definitions, *name);
+          if (!created) { return std::unexpected(created.error()); }
+          if (created->createdName) {
+            creation.emplace(SavedSubscriptionAcquisition::CategoryCreation{*created->createdName,
+                std::string(definitions.categories()->source->originalBytes()),
+                std::string(created->snapshot.categories()->source->originalBytes())});
+            definitions = created->snapshot;
+            auto fresh = store->readTarget(definitions, hash);
+            if (!fresh) { return std::unexpected(fresh.error()); }
+            if (!fresh->assignment() || fresh->assignment()->source->originalBytes() != before->originalBytes()) {
+              return conflict();
+            }
+            target = std::move(*fresh);
+          }
+        }
+        auto assigned = store->assign(definitions, target, name);
+        if (!assigned) { return std::unexpected(assigned.error()); }
+        changed = assigned->changed;
+        return changed ? rebaseCategoryOwners(hash) : std::expected<void, storage::Error>{};
+      });
+      if (creation || changed) {
+        invalidateCategoryCaches();
+        categoryAssignment = {};
+        categorySelection = {};
+        // Creation may be durable even if assignment failed. Refresh both
+        // observers independently and preserve the actual write outcome.
+        if (creation) {
+          try { noteCategoryCreation(*creation); }
+          catch (...) { qWarning("Simple API category saved but observers could not refresh"); }
+        }
+        try { query({}); }
+        catch (...) { qWarning("Simple API category library refresh failed"); }
+      }
+      take(std::move(result));
+      return {};
+    } catch (const Failure& failure) {
+      if (store && store->recoveryRequired()) {
+        categoryStore = std::move(store);
+        invalidateCategoryCaches();
+        invalidateCategoryRead();
+      }
+      return std::unexpected(failure.error);
+    }
+  }
   bool categoryRetainedOwners()const{
     // Actual owner observations, outside any source gate. An idle engine alone
     // does not prevent category recovery or ordinary close.

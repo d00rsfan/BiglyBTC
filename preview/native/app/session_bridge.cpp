@@ -5255,6 +5255,8 @@ bool SessionBridge::startSavedSimpleApi() {
               {.fileStatistics = true, .fileRowsLimit = 4096, .absoluteFilePaths = true});
           if (!details) { return std::unexpected(details.error()); }
           return std::move(details->details);
+        }, [owner = host_.get()](const core::TorrentHash& hash, const std::optional<std::string>& name) {
+          return owner->setSimpleApiCategory(hash, name);
         }, [this](QStringView id, const QSet<QString>& results) {
           return markLocalSubscriptionResultsRead(id, results);
         }, [this, session = host_->columnLayoutSession](bool restart) {
