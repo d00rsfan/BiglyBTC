@@ -176,7 +176,9 @@ public:
         const auto found=std::ranges::find(bindings_,value.tracker,&Binding::tracker);
         if(found==bindings_.end()){lost=true;break;}destination=found->response.get();latest=&found->latest;
       }else if(value.tracker!=tracker){lost=true;break;}
-      const bool accepted=(deadline_||!sole())?destination->observeChronological(value.terminal,value.observedNanos):(destination->observe(value.terminal),true);
+      // Without a separate scrape producer the ring sequence resolves clock ties.
+      const bool accepted=destination->observeChronological(
+          value.terminal,value.observedNanos,sole()&&!deadline_);
       // Projection runs only on the existing worker drain, for every accepted
       // terminal in order. It cannot supply counts, epochs or network rights.
       if(deadline_){try{if(const auto due=deadline_(value.terminal)){if(destination->announceTimingCurrent(value.observedNanos)&&!destination->deferRegularUntil(*due,value.observedNanos)){lost=true;break;}if(accepted){*latest=value;}}}

@@ -60,7 +60,7 @@ QueueOriginalScrapeResponse QueueOriginalTrackerResponse::response()const noexce
 std::optional<QueueTrackerScrapeStatistics> QueueOriginalTrackerResponse::settledScrapeStatistics() const noexcept {
   if (!known_ || !visible_ || backup_ || lastChronologicalNanos_ <= 0) { return {}; }
   return QueueTrackerScrapeStatistics{nextRegular_, downloaded_, error_,
-      announceTimingCurrent(lastChronologicalNanos_), observedWallMillis_};
+      lastFromAnnounce_, observedWallMillis_};
 }
 bool QueueOriginalTrackerResponse::eligible(std::int64_t now)const noexcept {
   return known_&&regular_&&!pending_&&now>=0&&now<nextRegular_
@@ -75,13 +75,14 @@ bool QueueOriginalTrackerResponse::regularDue(std::int64_t now)const noexcept {
       &&!sourceQueueQueuedScrapeEligible(current,ownStart_)){return false;}
   return !regular_||now>=nextRegular_;
 }
-bool QueueOriginalTrackerResponse::observeChronological(const QueueTrackerTerminal& value,std::int64_t stamp) noexcept {
+bool QueueOriginalTrackerResponse::observeChronological(const QueueTrackerTerminal& value,std::int64_t stamp,bool orderedTies) noexcept {
   if(stamp<=0||value.observedMillis<0||(value.present&~7u)){unavailable();return false;}
   // An inapplicable announce cannot displace a real scrape still in the Qt mailbox.
   if(!mutatesOriginalScrape(value)){return false;}
-  const bool accepted=stamp>lastChronologicalNanos_;
+  const bool accepted=stamp>lastChronologicalNanos_||(orderedTies&&stamp==lastChronologicalNanos_);
   if(accepted){
     lastChronologicalNanos_=stamp;
+    lastFromAnnounce_=value.kind==QueueTrackerTerminalKind::Announce;
     observedWallMillis_=value.observedWallMillis;
     observe(value);
   }
