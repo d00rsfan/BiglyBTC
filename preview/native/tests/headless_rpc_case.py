@@ -293,6 +293,11 @@ def check_console(app, scratch, env, port, peer_port):
         assert "storage_released=1" in output and inventory.read_bytes().count(b"5:statei70e") == 2, output
         for entry in downloads:
             assert (scratch / entry["save_file"]).read_bytes() == data
+    for selector in (["-u", "console"], ["--ui", "console"], ["--ui=console"]):
+        selected = subprocess.run([app, *selector, "--profile", str(profile)], input="show torrents\nquit\n",
+                                  env=env, capture_output=True, text=True, timeout=15)
+        assert selected.returncode == 0 and "owned-console.bin" in selected.stdout, selected
+        assert "storage_released=1" in selected.stdout + selected.stderr, selected
     eof = subprocess.run(command, input="", env=env, capture_output=True, text=True, timeout=15)
     assert eof.returncode == 0 and "storage_released=1" in eof.stdout + eof.stderr, eof
     print("Console started, queued, force-started and stopped a saved torrent and released the profile on quit and EOF")
@@ -330,6 +335,17 @@ def main(app):
             directory = scratch / key.lower()
             directory.mkdir(mode=0o700)
             env[key] = str(directory)
+        for selector in (["-u", "telnet"], ["--ui", "telnet"], ["--ui=console,telnet"],
+                         ["--ui", "telnet,console"], ["--ui", "none"]):
+            refused = subprocess.run([app, *selector, "--profile", str(profile)], input="", env=env,
+                                     capture_output=True, text=True, timeout=5)
+            assert refused.returncode == 2 and "Only the local console" in refused.stderr, refused
+        for selector in (["-u", "console"], ["--ui=console", "--profile"],
+                         ["--ui", "console", "--profile", str(profile), "--ui", "telnet"]):
+            refused = subprocess.run([app, *selector], input="", env=env, capture_output=True,
+                                     text=True, timeout=5)
+            assert refused.returncode == 2 and "Usage:" in refused.stderr, refused
+        assert not list(profile.iterdir())
         command = [app, "--headless-rpc", str(profile)]
         rpc_port, peer_port = reserve_port(), reserve_port()
         while peer_port == rpc_port:
