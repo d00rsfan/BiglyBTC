@@ -69,6 +69,9 @@ std::expected<PendingMagnet, storage::Error> queuePendingMagnet(
 // Same destination is a no-op; a different existing destination is a conflict.
 std::expected<PendingMagnet, storage::Error> attachPendingMagnetDestination(
     storage::ProfileLease&, const PendingMagnet&, const std::filesystem::path&, const NetworkPolicy&, MagnetNetwork context=MagnetNetwork::Public);
+// Check the entire saved map, even when recovery is disabled or another
+// network owns the pending row. A failed read cannot release reserved IDs.
+bool pendingMagnetMapEmpty(const storage::ProfileLease&) noexcept;
 std::expected<std::vector<PendingMagnet>, storage::Error> readPendingMagnets(
     const storage::ProfileLease&, const NetworkPolicy&, MagnetNetwork context=MagnetNetwork::Public);
 // Read-only exact original row CAS, returns reparsed saved values rather than

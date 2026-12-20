@@ -10,7 +10,7 @@ std::expected<RpcTorrentAddReceipt, storage::Error> SessionBridge::addLocalRpcTo
   auto& host = *host_;
   try {
     const auto control = take(host.lease.prioritizeControls());
-    if (guardedLibraryRecovery(host.lease) || (request.magnet.isEmpty() && !host.pendingTargets.empty()) ||
+    if (guardedLibraryRecovery(host.lease) || (request.magnet.isEmpty() && !host.canAllocateOrdinaryRpcId()) ||
         storage::hasPendingOriginalCompaction(host.lease) || storage::hasPendingTorrentIntake(host.lease)) {
       return error(Code::Conflict, "Resolve the pending profile or torrent work before adding a new torrent");
     }
@@ -22,12 +22,12 @@ std::expected<RpcTorrentAddReceipt, storage::Error> SessionBridge::addLocalRpcTo
     }
 
     if (!request.magnet.isEmpty()) {
-      if (!host.localRpc || request.directory.isEmpty() || !request.stopped || request.pauseAfterImport) {
-        return error(Code::Unsupported, "Select a save directory and stopped import without automatic pause for magnets");
+      if (!host.localRpc || request.directory.isEmpty() || request.pauseAfterImport) {
+        return error(Code::Unsupported, "Select a save directory without automatic pause for magnets");
       }
       auto& rpc = *host.localRpc;
       auto intent = take(engine::parseMagnetIntent(request.magnet.toStdString(),
-          platform::pathFromUtf8(request.directory.toStdString()), true, host.networkPolicy));
+          platform::pathFromUtf8(request.directory.toStdString()), request.stopped, host.networkPolicy));
       const auto& hash = intent.hash;
       const auto key = text(hash.hex());
       const auto pending = take(engine::readPendingMagnets(host.lease, host.networkPolicy));
@@ -71,6 +71,7 @@ std::expected<RpcTorrentAddReceipt, storage::Error> SessionBridge::addLocalRpcTo
       rpc.revision_ = 0;
       rpc.pendingMagnet_ = LocalRpcService::PendingMagnet{receipt, saved.sourceEntry, *intent.addedMillis / 1000};
       try {
+        host.refreshMagnetScheduler();
         const auto started = host.startPending(saved);
         if (!started) {
           host.admissionFailures.insert_or_assign(hash.hex(), started.error());

@@ -81,6 +81,10 @@ int main() try {
     check(lease && !storage::reserveMagnetRpcIdentity(*lease, "xmwebui", *active, 43), "active hash");
     const auto id = storage::reserveMagnetRpcIdentity(*lease, "xmwebui", *hash, 43);
     check(id && *id == 74, "advance past active IDs");
+    const auto before = read(settings);
+    check(storage::checkMagnetRpcCompletion(*lease, "xmwebui", *hash, 74).has_value(), "preflight valid completion");
+    check(!storage::checkMagnetRpcCompletion(*lease, "xmwebui", *hash, 73), "preflight ID collision");
+    check(read(settings) == before, "preflight leaves the counter unchanged");
     check(read(state) == attributes && read(inventory) == saved, "unchanged active attributes");
   }
   write(state, QByteArray(attributes).replace("i73e", "i41e"));
@@ -88,6 +92,7 @@ int main() try {
     auto lease = storage::ProfileLease::acquire(path);
     const auto before = read(settings);
     check(lease && !storage::reserveMagnetRpcIdentity(*lease, "xmwebui", *hash, 74), "duplicate IDs");
+    check(!storage::checkMagnetRpcCompletion(*lease, "xmwebui", *hash, 74), "preflight duplicate IDs");
     check(read(settings) == before, "preserve duplicate inventory counter");
   }
   write(state, attributes);
@@ -98,12 +103,32 @@ int main() try {
   {
     auto lease = storage::ProfileLease::acquire(path);
     check(lease.has_value(), "reopen after metadata");
+    check(!storage::allocateWaitingMagnetRpcIdentity(*lease, "xmwebui", *hash, 74), "reject stopped import");
     const auto id = storage::allocateRpcIdentity(*lease, "xmwebui", *hash, storage::RpcIdentityMember::Stopped);
     if (!id) { throw std::runtime_error(id.error().message); }
     check(*id == 75, "completed download gets its own ID");
     const auto snapshot = storage::readRpcProfileSnapshot(*lease, "xmwebui");
     check(snapshot && snapshot->nextId == 76 && snapshot->identities.size() == 2 &&
         snapshot->identities.front().id == 75, "persist completed download ID");
+  }
+  const auto waiting = QByteArray(saved).replace(QByteArray(20, 'b'), QByteArray(20, 'm')).replace("i70e", "i0e");
+  write(inventory, waiting);
+  write(completed, "d10:attributesde4:infod4:name9:generatedee");
+  {
+    auto lease = storage::ProfileLease::acquire(path);
+    check(lease.has_value(), "reopen waiting magnet");
+    const auto before = read(settings);
+    check(!storage::allocateRpcIdentity(*lease, "xmwebui", *hash, storage::RpcIdentityMember::Stopped),
+        "ordinary allocation rejects waiting rows");
+    for (const auto pending : {0, 41, 76}) {
+      check(!storage::allocateWaitingMagnetRpcIdentity(*lease, "xmwebui", *hash, pending), "invalid pending ID");
+    }
+    check(read(settings) == before, "rejected completion preserves sequence");
+    const auto id = storage::allocateWaitingMagnetRpcIdentity(*lease, "xmwebui", *hash, 74);
+    check(id && *id == 76, "waiting magnet gets its own ID");
+    const auto after = read(settings);
+    const auto retry = storage::allocateWaitingMagnetRpcIdentity(*lease, "xmwebui", *hash, 74);
+    check(retry && *retry == *id && read(settings) == after && read(inventory) == waiting, "repeat waiting completion");
   }
   write(inventory, saved);
   for (const auto* value : {"i9223372036854775806e", "i9223372036854775807e", "3:bad", "i0e"}) {

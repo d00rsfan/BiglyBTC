@@ -15,6 +15,15 @@ std::expected<std::int64_t, Error> prepareMagnetRpcIdentity(const ProfileLease&,
 std::expected<std::int64_t, Error> reserveMagnetRpcIdentity(const ProfileLease&,
     std::string originalPluginDirectory, const core::TorrentHash&, std::int64_t lastTemporaryId);
 
+// Preflight before a new magnet import, without publishing the counter.
+std::expected<void, Error> checkMagnetRpcCompletion(const ProfileLease&,
+    std::string originalPluginDirectory, const core::TorrentHash&, std::int64_t pendingId);
+
+// Called only by pending magnet completion after matching the imported
+// destination, before admitting its first payload handle.
+std::expected<std::int64_t, Error> allocateWaitingMagnetRpcIdentity(const ProfileLease&,
+    std::string originalPluginDirectory, const core::TorrentHash&, std::int64_t pendingId);
+
 enum class RpcIdentityMember { Stopped, Archived };
 
 // Worker-only publication for one selected identity. An archive selection can

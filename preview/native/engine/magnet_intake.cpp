@@ -543,8 +543,8 @@ PendingMagnet queue(storage::ProfileLease& lease,const PendingMagnet& supplied,c
     const auto key = base32(intent.hash);
     require(!map || (!map->find(key) && map->children.size() / 2 < MaximumPending), Code::Conflict, "Magnet is already pending or pending limit reached");
     if (rpc) {
-      require(c.file && (!map || map->children.empty()) && intent.stopped && !rpc->name.empty() && rpc->name.size() <= MaximumUri + 64,
-          Code::Conflict, "Select a single stopped RPC magnet with a primary configuration");
+      require(c.file && (!map || map->children.empty()) && !intent.forceStart && !rpc->name.empty() && rpc->name.size() <= MaximumUri + 64,
+          Code::Conflict, "Select a single non-forced RPC magnet with a primary configuration");
       rpc->id = take(storage::prepareMagnetRpcIdentity(lease, c.doc, rpc->directory, intent.hash, rpc->id));
     }
     put(c.doc, Active, mapChange(c, key, entry(intent,submitted?std::optional<std::string_view>{*submitted}:std::nullopt,rpc)));
@@ -564,7 +564,8 @@ std::expected<std::optional<PendingRpcIdentity>, Error> pendingRpcIdentity(const
     const auto* other = source.find("other_metadata");
     if (!other || !other->find(RpcId)) { return std::nullopt; }
     PendingRpcIdentity rpc{number(other->find(RpcId), 0), text(other->find(RpcDirectory)), text(other->find(RpcName))};
-    require(intent.network == MagnetNetwork::Public && intent.stopped && !intent.forceStart &&
+    require(intent.network == MagnetNetwork::Public && !intent.forceStart &&
+        number(source.find("ss"), 0) == (intent.stopped ? 3 : 2) &&
         rpc.id > 0 && !rpc.name.empty() && rpc.name.size() <= MaximumUri + 64 &&
         storage::originalPluginBinding("xmwebui", rpc.directory).has_value(),
         Code::InvalidFormat, "Invalid pending RPC magnet");
@@ -675,12 +676,27 @@ std::expected<bool,Error> hasSavedPendingMagnetIdentity(const storage::ProfileLe
   }catch(const Failure& error){return std::unexpected(error.error);}
   catch(const std::exception&){return std::unexpected(Error{Code::Io,"Cannot check saved pending magnet ownership"});}
 }
+bool pendingMagnetMapEmpty(const storage::ProfileLease& lease) noexcept {
+  try {
+    const auto config = load(lease);
+    const auto* map = active(config);
+    return !map || map->children.empty();
+  } catch (...) { return false; }
+}
 std::expected<std::vector<PendingMagnet>, Error> readPendingMagnets(const storage::ProfileLease& lease,
     const NetworkPolicy& network,MagnetNetwork context) {
   try {
     auto c = load(lease);
     std::vector<PendingMagnet> result;
-    if (!recoveryEnabled(c)) { return result; }
+    if (!recoveryEnabled(c)) {
+      if (const auto* map = active(c)) {
+        for (std::size_t i = 1; i < map->children.size(); i += 2) {
+          const auto* other = map->children[i].find("other_metadata");
+          require(!other || !other->find(RpcId), Code::Conflict, "Enable recovery to finish pending RPC magnets");
+        }
+      }
+      return result;
+    }
     const auto* map = active(c); if (!map) { return result; }
     for (std::size_t n = 0; n < map->children.size(); n += 2) { auto value=row(c, map->children[n + 1], map->children[n].bytes, network);if(context==MagnetNetwork::PublicAndI2p||value.network==context){result.push_back(std::move(value));} }
     return result;
@@ -806,6 +822,7 @@ std::expected<core::TorrentHash, Error> completePendingMagnet(storage::ProfileLe
       }
     }
     if (!already) {
+      if (rpc) { take(storage::checkMagnetRpcCompletion(lease, rpc->directory, intent.hash, rpc->id)); }
       storage::IntakeHistoryOutcome history;
       const auto imported = take(storage::importTorrent(lease, profile / sourceName,
           *intent.destination, intent.stopped, nullptr, intent.forceStart,
@@ -824,7 +841,11 @@ std::expected<core::TorrentHash, Error> completePendingMagnet(storage::ProfileLe
     if (rpc) {
       // All completion paths, including recovery of a committed import, must
       // publish the saved ID before dropping the temporary association.
-      take(storage::allocateRpcIdentity(lease, rpc->directory, intent.hash, storage::RpcIdentityMember::Stopped));
+      if (intent.stopped) {
+        take(storage::allocateRpcIdentity(lease, rpc->directory, intent.hash, storage::RpcIdentityMember::Stopped));
+      } else {
+        take(storage::allocateWaitingMagnetRpcIdentity(lease, rpc->directory, intent.hash, rpc->id));
+      }
     }
     take(cancelPendingMagnet(lease, intent));
     // Source is an owned recovery artifact; only remove exact matching bytes.

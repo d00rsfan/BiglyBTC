@@ -416,7 +416,7 @@ def check_magnet(app, scratch, env, port, peer_port):
         uri = f"magnet:?xt=urn:btih:{key}&dn=Fixture&x.pe=127.0.0.1%3A{listener.getsockname()[1]}"
         args = {"filename": uri, "download-dir": str(destination), "paused": True}
         before = inventory.read_bytes()
-        for rejected in (dict(args, paused=False), dict(args, vuze_tags=["Test"]), dict(args, filename="magnet:?xt=bad")):
+        for rejected in (dict(args, paused="false"), dict(args, vuze_tags=["Test"]), dict(args, filename="magnet:?xt=bad")):
             assert call("torrent-add", rejected)["result"] != "success"
             assert inventory.read_bytes() == before
         reply = call("torrent-add", args)
@@ -425,6 +425,7 @@ def check_magnet(app, scratch, env, port, peer_port):
         assert pending["name"] == "Magnet download for 'Fixture'" and pending["hashString"] == key, pending
         assert pending["id"] > 0 and "warning" not in pending, pending
         assert call("torrent-add", args)["arguments"]["torrent-duplicate"] == pending
+        assert call("torrent-add", dict(args, paused=False))["arguments"]["torrent-duplicate"] == pending
         assert inventory.read_bytes() == before
         status, _, body = rpc(port, {"jsonrpc": "2.0", "id": 9, "method": "torrent_get",
                                    "params": {"ids": [pending["id"]], "fields": ["id", "metadata_percent_complete", "status"]}}, token)
@@ -443,12 +444,13 @@ def check_magnet(app, scratch, env, port, peer_port):
             else:
                 raise AssertionError(current)
         completed = current["arguments"]["torrents"][0]
+        stopped = profile / "active" / (key + ".dat")
         assert completed["id"] > pending["id"] and completed["status"] == 0, completed
         recent = {"fields": ["id"], "ids": "recently-active"}
         assert call("torrent-get", recent)["arguments"]["removed"] == [pending["id"]]
         assert "removed" not in call("torrent-get", recent)["arguments"]
         assert not list(destination.iterdir())
-        cancel = dict(args, filename="magnet:?xt=urn:btih:" + "b" * 40)
+        cancel = dict(args, filename="magnet:?xt=urn:btih:" + "b" * 40, paused=False)
         reply = call("torrent-add", cancel)
         assert reply["result"] == "success", reply
         temporary = reply["arguments"]["torrent-added"]
@@ -474,7 +476,93 @@ def check_magnet(app, scratch, env, port, peer_port):
         assert call("torrent-get", {"fields": ["id"]})["arguments"]["torrents"] == [{"id": completed["id"]}]
         process.terminate()
         assert process.wait(timeout=15) == 0
-    print("Stopped RPC magnet resolved over loopback with distinct pending and saved IDs")
+    # A non-paused magnet starts only after the final identity is persisted.
+    with socket.socket() as listener, running(command, env) as process:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(12)
+        token = wait_for_token(process, port)
+        info = bencode({"length": 4, "name": "started.bin", "piece length": 16384, "pieces": hashlib.sha1(b"test").digest()})
+        key = hashlib.sha1(info).hexdigest().upper()
+        uri = f"magnet:?xt=urn:btih:{key}&dn=Start&x.pe=127.0.0.1%3A{listener.getsockname()[1]}"
+        args = {"filename": uri, "download-dir": str(destination), "paused": False}
+        reply = call("torrent-add", args)
+        assert reply["result"] == "success", reply
+        pending = reply["arguments"]["torrent-added"]
+        assert pending["id"] > temporary["id"] and "warning" not in pending, pending
+        assert call("torrent-add", dict(args, paused=True))["arguments"]["torrent-duplicate"] == pending
+        pending_config = config.read_bytes()
+        peer, _ = listener.accept()
+        with peer:
+            serve_metadata(peer, info)
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                current = call("torrent-get", {"fields": ["id", "name", "status"]})
+                rows = current.get("arguments", {}).get("torrents", [])
+                active = [row for row in rows if row.get("name") == "started.bin" and row.get("status") == 4]
+                if active:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(current)
+        assert len(active) == 1 and active[0]["id"] > pending["id"], active
+        assert call("torrent-get", recent)["arguments"]["removed"] == [pending["id"]]
+        waiting = inventory.read_bytes()
+        assert call("torrent-stop", {"ids": [active[0]["id"]]})["result"] == "success"
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    # Recreate an interrupted import with Waiting already published but no
+    # saved ID. A stale sequence must block both startup and manual commands.
+    state = profile / "active" / (key + ".dat")
+    assigned = bencode("Plugin.xmwebui.xmui.dl.id") + bencode(active[0]["id"])
+    assert state.read_bytes().count(assigned) == 1 and b"5:statei0e" in waiting
+    state.write_bytes(state.read_bytes().replace(assigned, b""))
+    inventory.write_bytes(waiting)
+    counter = bencode("Plugin.xmwebui.xmui.next.id")
+    assert counter + bencode(active[0]["id"]) in pending_config
+    config.write_bytes(pending_config.replace(counter + bencode(active[0]["id"]), counter + bencode(pending["id"])))
+    held = subprocess.run([app, "--console", str(profile)], env=env, capture_output=True, text=True,
+                          input="sh t started*\nstart 1\nstop 1\nsh t active\nquit\n", timeout=20)
+    output = held.stdout + held.stderr
+    assert held.returncode == 0 and "stage=applied" not in output and "torrent.admitted" not in output, output
+    assert b"5:statei0e" in inventory.read_bytes() and assigned not in state.read_bytes(), output
+    # The waiting row is already visible in the library, so its pending
+    # magnet is no longer a separate displayed target. Keep its ID reserved.
+    original = stopped.read_bytes()
+    stopped_id = bencode("Plugin.xmwebui.xmui.dl.id") + bencode(completed["id"])
+    assert original.count(stopped_id) == 1
+    stopped.write_bytes(original.replace(stopped_id, b""))
+    before = [path.read_bytes() for path in (config, inventory, stopped)]
+    with running(command, env) as process:
+        token = wait_for_token(process, port)
+        lookup = call("torrent-get", {"ids": [stopped.stem], "fields": ["id"]})
+        assert lookup["result"] != "success", lookup
+        other = bencode({"info": {"length": 4, "name": "other.bin", "piece length": 16384,
+                                  "pieces": hashlib.sha1(b"test").digest()}})
+        added = call("torrent-add", {"metainfo": base64.b64encode(other).decode(),
+                                     "download-dir": str(destination), "paused": True})
+        assert added["result"] != "success", added
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    assert before == [path.read_bytes() for path in (config, inventory, stopped)]
+    stopped.write_bytes(original)
+    config.write_bytes(pending_config)
+    recovery_log = scratch / "recovered-magnet.log"
+    with running(command, env, recovery_log) as process:
+        token = wait_for_token(process, port)
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            current = call("torrent-get", {"ids": [active[0]["id"]], "fields": ["id", "name", "status"]})
+            if current.get("arguments", {}).get("torrents") == active:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(current)
+        assert assigned in state.read_bytes() and b"BiglyBTC.pending.rpc.id" not in config.read_bytes()
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    assert b"checkpoint_failure=0" in recovery_log.read_bytes()
+    print("Stopped and starting RPC magnets resolved over loopback with distinct pending and saved IDs")
 
 
 def check_idle_seeds(app, scratch, env, port, peer_port):

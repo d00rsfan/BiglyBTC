@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Included inside the actual serialized Host;no separate timer or source owner.
   std::expected<void,storage::Error> executePublicLibraryCommand(const core::TorrentHash& hash,core::DownloadAction action,bool controllerQueue=false){
+    if (pendingIntents.contains(hash.hex())) {
+      return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Pending magnet recovery is incomplete"});
+    }
     const bool mixedRow=route(hash)==Route::Mixed;
     if(mixedRow&&(action==core::DownloadAction::Stop||action==core::DownloadAction::Pause)){
       const auto removed=removeMixed(hash);if(!removed){return std::unexpected(removed.error());}

@@ -1018,7 +1018,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     }
     const auto candidate=[&](const std::string& key)->const core::SavedDownload* {
       const auto current=startupRows.find(key);
-      if(current==startupRows.end()||startupDuplicates.contains(key)||startupWithdrawn.contains(key)
+      if(!pendingSourceCurrent||pendingIntents.contains(key)||current==startupRows.end()||startupDuplicates.contains(key)||startupWithdrawn.contains(key)
           ||startupPaused.contains(key)||engine->retainsDownload(key)||!current->second.persistent
           ||current->second.startup==core::StartupState::Stopped){return nullptr;}
       return &current->second;
@@ -1877,6 +1877,27 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     }
   }
 
+  bool canAllocateOrdinaryRpcId() const {
+    // Partially published rows disappear from pendingTargets before the
+    // reserved number is released. Recheck the durable map as well.
+    return pendingSourceCurrent && pendingIntents.empty() && pendingTargets.empty() &&
+        engine::pendingMagnetMapEmpty(lease);
+  }
+  bool magnetSchedulerDirty = false;
+  void refreshMagnetScheduler() {
+    magnetSchedulerDirty = false;
+    if (!scheduler) { return; }
+    const auto refreshed = scheduler->reload(lease);
+    if (!refreshed) {
+      magnetSchedulerDirty = true;
+      schedulerFailure = text(refreshed.error().message);
+      return;
+    }
+    schedulerMemberships.clear();
+    schedulerTagsLoaded = false;
+    schedulerTagsAvailable = false;
+    schedulerLastTick.reset();
+  }
   void readMagnets() {
     auto read = engine::readPendingMagnets(lease, networkPolicy,magnetContext());
     pendingSourceCurrent = read.has_value();
@@ -1946,6 +1967,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       else { admissionFailures.erase(hash); }
     }
     readMagnets();
+    if (!pending.empty()) { refreshMagnetScheduler(); }
   }
   ui::Presentation query(std::stop_token stop, const std::function<void(std::size_t,std::size_t)>& opening = {},
       qint64 idleThreshold = 0, QSet<QString>* idleSeeds = nullptr) {
@@ -2354,7 +2376,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
         if(activeI2p){state=i2pPackets.at(hash).state;}
 
       }
-      if(guardedFileReview){actions=0;}
+      const bool pendingImport = pendingIntents.contains(hash) || (!pendingSourceCurrent && !retained);
+      if (guardedFileReview || pendingImport) { actions = 0; }
       auto completed = saved.completedBytes && *saved.completedBytes >= 0 ? saved.completedBytes : std::nullopt;
       if (retained) { completed = active->second.completed; size = active->second.bytes; }
       if(i2pRow&&i2p&&i2pPackets.contains(hash)){completed=i2pPackets.at(hash).verifiedBytes;}
@@ -2420,7 +2443,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       result->items.push_back({.key = text(key), .hash = text(hash), .name = name, .state = state,
           .bytes = size, .completed = completed,
           .received = received, .sent = sent,
-          .canContinue = !guardedFileReview && peerPort != 0 && unique && saved.persistent && !stopped && !paused && !retained && !magnetRetained && !i2pOptions && selectedRoute==Route::Public,
+          .canContinue = !guardedFileReview && !pendingImport && peerPort != 0 && unique && saved.persistent && !stopped && !paused && !retained && !magnetRetained && !i2pOptions && selectedRoute==Route::Public,
           .savedPosition = saved.position, .savedSelected = std::move(savedSelected), .actionMask = actions,
           .savePath=std::move(savePath),
           .assumedComplete=assumedComplete, .trackerName=trackerName,.originalValues=std::move(originalValues),.goodReceived=goodReceived,
@@ -2909,6 +2932,18 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
               releasedQueuedSeed=true;
             }
           }
+          // Metadata completion and cancellation can both rewrite the
+          // scheduler's saved configuration baseline inside poll().
+          for (const auto& item : host_->pendingMagnets()) {
+            if (item.phase != engine::MagnetPhase::Imported && item.phase != engine::MagnetPhase::Cancelled &&
+                item.phase != engine::MagnetPhase::Failed) { continue; }
+            const auto prior = host_->lastMagnetPhases.find(item.hash.hex());
+            if (prior == host_->lastMagnetPhases.end() || std::get<0>(prior->second) != item.admission ||
+                std::get<1>(prior->second) != item.phase) {
+              host_->magnetSchedulerDirty = true;
+              break;
+            }
+          }
           host_->scheduleCoexistence();tickScheduler();tickAccounting();pollPublications(stop);
           if(polled){stepMissingLowNoiseRemoval(stop);}
           auto current = host_->engine->managedDownloads();
@@ -3310,6 +3345,9 @@ bool SessionBridge::openNormal(std::filesystem::path profile, StartupListener li
     checkpoint(stop);
     initializePersistentOwner(stop);
     if (!host_->engine && (!host_->i2pOptions||host_->coexistence())) { throw Failure{{storage::ErrorCode::Unsupported, "This build lacks a qualified runtime for the requested networks"}}; }
+    // Finish pending ID publication before either immediate or deferred
+    // startup can capture the torrent's state for live checkpoints.
+    host_->bootstrapMagnets(stop);
     const auto source = take(storage::readLibraryView(host_->lease));
     std::set<std::string> paused;
     for (const auto& pause : source.pauses) { paused.insert(pause.hash.hex()); }
@@ -3317,6 +3355,7 @@ bool SessionBridge::openNormal(std::filesystem::path profile, StartupListener li
       checkpoint(stop);
       const auto& saved = item.saved;
       if (!saved.hash || !saved.persistent || saved.startup == core::StartupState::Stopped
+          || !host_->pendingSourceCurrent || host_->pendingIntents.contains(saved.hash->hex())
           || paused.contains(saved.hash->hex()) || !host_->currentHashes.contains(saved.hash->hex())) { continue; }
       if(!host_->i2pOptions){host_->startupQueue.push_back(*saved.hash);continue;}
       auto started = host_->startSaved(*saved.hash,saved.forceStart,saved.startup==core::StartupState::Queued);
@@ -3339,7 +3378,6 @@ bool SessionBridge::openNormal(std::filesystem::path profile, StartupListener li
       while(incomplete<endIncomplete||complete<sorted.size()){if(incomplete<endIncomplete){host_->startupQueue.push_back(sorted[incomplete++]);}if(complete<sorted.size()){host_->startupQueue.push_back(sorted[complete++]);}}
       host_->startupTotal=host_->startupQueue.size();host_->startupDone=0;
     }
-    host_->bootstrapMagnets(stop);
     QString trackerFailure;
     if (!host_->privateOnly() && !host_->coexistence()) {
       std::error_code error;
@@ -3421,6 +3459,8 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
         throw Failure{{storage::ErrorCode::Conflict, "Pending magnet changed; refresh the library"}};
       }
       pendingSelection.emplace(hash.hex(), fresh->second);
+    } else if (host_->pendingIntents.contains(hash.hex())) {
+      throw Failure{{storage::ErrorCode::Conflict, "Finish pending magnet recovery before changing this download"}};
     }
     hashes.push_back(std::move(hash));
   }
@@ -3454,6 +3494,7 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
         // The engine owns retirement whenever an exact handle is retained.
         // Adapter-only cancellation is safe solely without a metadata handle.
         (void)live;controlled = host_->cancelPending(pending->second);
+        host_->refreshMagnetScheduler();
       }
       if (!controlled) {
         host_->admissionFailures.insert_or_assign(hash.hex(), controlled.error());
@@ -5780,6 +5821,7 @@ void SessionBridge::openLocalRpc(quint16 port, plugins::rpc::HttpCredentials cre
   }
   const auto endpoint = rpc->port();
   for (const auto& [hash, intent] : host_->pendingIntents) {
+    if (!host_->pendingTargets.contains(hash)) { continue; }
     const auto marker = engine::pendingRpcIdentity(intent);
     if (!marker || !*marker || (**marker).directory != rpc->originalPluginDirectory_) { continue; }
     const auto& identity = **marker;
@@ -5811,7 +5853,7 @@ std::expected<qint64, storage::Error> SessionBridge::allocateLocalRpcIdentity(
     } else if (target.generation != host_->revision) {
       return std::unexpected(storage::Error{Code::Conflict, "The current archive selection is stale"});
     }
-    if (!host_->pendingTargets.empty() || storage::hasPendingCategoryDeletion(host_->lease) ||
+    if (!host_->canAllocateOrdinaryRpcId() || storage::hasPendingCategoryDeletion(host_->lease) ||
         storage::hasPendingFileOperation(host_->lease) || storage::hasPendingOriginalCompaction(host_->lease)) {
       return std::unexpected(storage::Error{Code::Conflict, "Resolve the pending profile or magnet work before allocating an RPC ID"});
     }
@@ -7712,6 +7754,10 @@ void SessionBridge::tickScheduler() noexcept {
   try{
     if(host_->fileRecoveryRequired||guardedLibraryRecovery(host_->lease)||storage::hasPendingOriginalCompaction(host_->lease)){return;}
     ensureScheduler();if(!host_->scheduler){return;}
+    if (host_->magnetSchedulerDirty) {
+      host_->refreshMagnetScheduler();
+      if (host_->magnetSchedulerDirty) { return; }
+    }
     if(!host_->scheduler->snapshot().settings.enabled&&host_->schedulerPaused.empty()&&!host_->schedulerRestoreDefaults
         &&host_->scheduler->snapshot().ownershipBytes.empty()){return;}
     const auto now=std::chrono::steady_clock::now();
