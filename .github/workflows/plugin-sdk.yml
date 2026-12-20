@@ -36,7 +36,8 @@ jobs:
       - uses: ./.github/actions/download-cache
         if: runner.os == 'macOS'
         with:
-          group: tools
+          # Other macOS tools jobs also require openssl@3. Keep their immutable cache separate.
+          group: boost-only
       - name: Test download cache and mirror recovery
         if: runner.os == 'Linux'
         run: python3 -B migration/tools/test_download_cache.py

@@ -322,6 +322,13 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
       if (removal) {
         if (host_->engine) { host_->engine->discardTrackerHistory(stored.hash); }
         removed = true;
+        if (host_->incompleteRpcImport(stored.hash)) {
+          const auto cleared = host_->setRpcImportHold(stored.hash, false);
+          if (!cleared) {
+            if (!result->failure.isEmpty()) { result->failure += QStringLiteral("\n"); }
+            result->failure += tr("Torrent removed. Cleanup needs attention. %1").arg(text(cleared.error().message));
+          }
+        }
         host_->retiredMoveTagSubjects.erase(request.target.hash);
         host_->retiredDeletingTagSubjects.erase(request.target.hash);
         host_->missingLowNoiseCandidates.erase(stored.hash.hex());

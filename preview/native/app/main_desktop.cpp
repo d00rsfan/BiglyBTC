@@ -3,7 +3,6 @@
 #include "library_window.hpp"
 #include "local_media_controls.hpp"
 #include "local_rpc_controls.hpp"
-#include "ndt7_controls.hpp"
 #include "session_bridge.hpp"
 #ifndef _WIN32
 #include "native_plugin_updates.hpp"
@@ -99,24 +98,42 @@ int main(int argc, char** argv) {
 #endif
   const bool defaultProfile = packagedDesktop && argc == 1;
   const auto mode = argc >= 2 ? std::string_view(argv[1]) : std::string_view{};
+  int profileIndex = 2;
+  const bool uiSelector = mode == "-u" || mode == "--ui" || mode.starts_with("--ui=");
+  if (uiSelector) {
+    const bool inlineName = mode.starts_with("--ui=");
+    const auto name = inlineName ? mode.substr(5) : argc > 2 ? std::string_view(argv[2]) : std::string_view{};
+    profileIndex = inlineName ? 3 : 4;
+    // Never partially honor a comma-separated Java UI list. In particular,
+    // selecting a local console cannot implicitly opt into a remote listener.
+    if (name != "console") {
+      std::cerr << "Only the local console is available through --ui. Telnet and multiple UIs are unsupported.\n";
+      return 2;
+    }
+    if (argc != profileIndex + 1 || std::string_view(argv[profileIndex - 1]) != "--profile") {
+      std::cerr << "Usage: BiglyBTC --ui console --profile ABSOLUTE_PROFILE\n";
+      return 2;
+    }
+  }
   using biglybtc::app::HeadlessMode;
   std::optional<HeadlessMode> headless;
   if (mode == "--headless-rpc") { headless = HeadlessMode::Xmwebui; }
   if (mode == "--headless-simple-api") { headless = HeadlessMode::SimpleApi; }
-  if (mode == "--console") { headless = HeadlessMode::Console; }
+  if (mode == "--console" || uiSelector) { headless = HeadlessMode::Console; }
   const bool normal = defaultProfile || (argc >= 2 && std::string_view(argv[1]) == "--profile");
   const bool local = argc >= 2 && std::string_view(argv[1]) == "--experimental-local";
   if ((!normal && !local && !headless) || (normal && !defaultProfile && argc < 3) ||
-      (local && argc < 4) || (headless && argc != 3)) {
+      (local && argc < 4) || (headless && argc != profileIndex + 1)) {
     std::cerr << "Usage: BiglyBTC --profile ABSOLUTE_PROFILE [--country-db ABSOLUTE_DIRECTORY] [--media-lan INTERFACE=IPV4] [--media-ffmpeg ABSOLUTE_PATH=SHA256] [--media-info ABSOLUTE_PATH=SHA256] [--i2p-router I2CP_PORT | --private-i2p I2CP_PORT]\n"
                  "       BiglyBTC --experimental-local GENERATED_PROFILE OWNED_PEER_PORT [--country-db ABSOLUTE_DIRECTORY] [--media-lan INTERFACE=IPV4] [--media-ffmpeg ABSOLUTE_PATH=SHA256] [--media-info ABSOLUTE_PATH=SHA256] [--private-i2p I2CP_PORT]\n"
                  "       BiglyBTC --headless-rpc ABSOLUTE_PROFILE\n"
                  "       BiglyBTC --headless-simple-api ABSOLUTE_PROFILE\n"
-                 "       BiglyBTC --console ABSOLUTE_PROFILE\n";
+                 "       BiglyBTC --console ABSOLUTE_PROFILE\n"
+                 "       BiglyBTC --ui console --profile ABSOLUTE_PROFILE\n";
     return 2;
   }
   auto profile = [&] {
-    if (!defaultProfile) { return biglybtc::platform::pathFromUtf8(argv[2]); }
+    if (!defaultProfile) { return biglybtc::platform::pathFromUtf8(argv[profileIndex]); }
     return biglybtc::platform::defaultBiglyBtProfile(nativePath(QDir::homePath()));
   }();
   std::error_code pathError;
@@ -325,7 +342,6 @@ int main(int argc, char** argv) {
     biglybtc::app::bindLocalMediaControls(window, bridge, std::move(mediaInterface), std::move(mediaFfmpeg),
         std::move(mediaInfo));
     biglybtc::app::bindLocalRpcControls(window, bridge);
-    biglybtc::app::bindNetworkMeasurementControl(window);
 #ifndef _WIN32
     biglybtc::app::bindNativePluginUpdateControls(window, bridge);
     if (biglybtc::app::NativePluginPublicKey[0] != '\0') {

@@ -253,6 +253,25 @@ struct SchedulerService::Impl {
 };
 SchedulerService::SchedulerService(std::unique_ptr<Impl> value):impl_(std::move(value)){}
 SchedulerService::~SchedulerService()=default;
+std::expected<bool,Error> SchedulerService::hasSavedOwnership(const ProfileLease& lease,const core::TorrentHash& hash) {
+  return guarded([&]()->std::expected<bool,Error>{
+    auto access=lease.sourceAccess();
+    if(!access){return std::unexpected(access.error());}
+    auto plugins=directory(lease.directoryHandle(),"plugins",true);
+    if(plugins.get()==InvalidStateHandle){return false;}
+    const auto cfg=configuration(lease);
+    const auto leaf=locate(plugins.get(),cfg.document);
+    auto data=directory(plugins.get(),leaf.c_str(),true);
+    if(data.get()==InvalidStateHandle){return false;}
+    const auto own=read(data.get(),OwnershipName,scheduler::OwnershipFile::MaximumBytes);
+    if(!own.bytes){return false;}
+    const auto file=scheduler::OwnershipFile::read(*own.bytes);
+    if(!file){fail(ErrorCode::InvalidFormat,"Invalid scheduler ownership file");}
+    const auto present=file->contains(hashBytes(hash));
+    if(!present){fail(ErrorCode::InvalidFormat,"Invalid scheduler ownership key");}
+    return *present;
+  });
+}
 const SchedulerSnapshot& SchedulerService::snapshot()const noexcept{return impl_->snapshot;}
 std::expected<std::unique_ptr<SchedulerService>,Error> SchedulerService::open(const ProfileLease& lease,plugins::Module&& module,std::stop_token stop) {
   return guarded([&]()->std::expected<std::unique_ptr<SchedulerService>,Error>{

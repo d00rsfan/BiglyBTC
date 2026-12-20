@@ -11,6 +11,7 @@
 #include <QSslKey>
 #include <QSslSocket>
 #include <QTcpServer>
+#include <QTimer>
 #include <functional>
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
@@ -62,7 +63,7 @@ inline TestCertificate generatedCertificate(const char* commonName="github.com",
 
 class OwnedConnectProxy final : public QTcpServer {
 public:
-  enum class Mode { Good, ApprovedRedirect, DeniedRedirect, OtherRepository, WrongBytes, Oversize, Silent };
+  enum class Mode { Good, ApprovedRedirect, DeniedRedirect, OtherRepository, WrongBytes, Oversize, Silent, EarlyClose };
 
   OwnedConnectProxy(QSslConfiguration tls, QByteArray bytes, bool socks = false)
       : tls_(std::move(tls)), bytes_(std::move(bytes)), socks_(socks) {
@@ -71,6 +72,8 @@ public:
   }
 
   Mode mode = Mode::Good;
+  QByteArray additionalConnectTarget;
+  QByteArray heldResponse;
   QList<QByteArray> destinations;
   QList<QByteArray> requests;
   QList<std::pair<QByteArray, QByteArray>> socksCredentials;
@@ -102,7 +105,8 @@ protected:
         destinations.push_back(address);
         if (connectObserved) { connectObserved(); }
         if (mode == Mode::Silent) { return; }
-        if (address != "github.com:443" && address != "release-assets.fixture:443") {
+        if (address != "github.com:443" && address != "release-assets.fixture:443" &&
+            (additionalConnectTarget.isEmpty() || address != additionalConnectTarget)) {
           socket->abort();
           return;
         }
@@ -114,6 +118,15 @@ protected:
 
       requests.push_back(line);
       if (requestObserved) { requestObserved(line); }
+      if (!heldResponse.isEmpty()) {
+        const auto split = heldResponse.indexOf("\r\n\r\n") + 4;
+        socket->write(heldResponse.left(split));
+        if (split < heldResponse.size()) {
+          QTimer::singleShot(20, socket, [socket, tail = heldResponse.mid(split)] { socket->write(tail); });
+        }
+        return;
+      }
+      if (mode == Mode::EarlyClose) { socket->disconnectFromHost(); return; }
       if (line.startsWith("GET /owner/")) {
         if (mode == Mode::ApprovedRedirect) {
           send(*socket, "302 Found", "Location: https://release-assets.fixture/archive?generated=1\r\n", {});

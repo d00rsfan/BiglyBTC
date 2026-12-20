@@ -41,6 +41,17 @@ struct PendingMagnet {
   // Owned raw original row for stale-intent detection. Empty before queue.
   std::string sourceEntry;
 };
+struct PendingRpcIdentity {
+  std::int64_t id;
+  std::string directory, name;
+  bool autoPause = false;
+};
+std::expected<std::optional<PendingRpcIdentity>, storage::Error> pendingRpcIdentity(const PendingMagnet&);
+std::expected<PendingMagnet, storage::Error> queuePendingRpcMagnet(storage::ProfileLease&,
+    const PendingMagnet&, const NetworkPolicy&, PendingRpcIdentity&);
+
+// Original Base32 recovery key, also the xmwebui fallback display name.
+std::string pendingMagnetKey(const core::TorrentHash&);
 bool magnetMatchesOriginalTorrentIdentity(const PendingMagnet&,const storage::OriginalTorrentIdentity&) noexcept;
 std::expected<bool,storage::Error> hasSavedPendingMagnetIdentity(
     const storage::ProfileLease&,const storage::OriginalTorrentIdentity&);
@@ -59,6 +70,9 @@ std::expected<PendingMagnet, storage::Error> queuePendingMagnet(
 // Same destination is a no-op; a different existing destination is a conflict.
 std::expected<PendingMagnet, storage::Error> attachPendingMagnetDestination(
     storage::ProfileLease&, const PendingMagnet&, const std::filesystem::path&, const NetworkPolicy&, MagnetNetwork context=MagnetNetwork::Public);
+// Check the entire saved map, even when recovery is disabled or another
+// network owns the pending row. A failed read cannot release reserved IDs.
+bool pendingMagnetMapEmpty(const storage::ProfileLease&) noexcept;
 std::expected<std::vector<PendingMagnet>, storage::Error> readPendingMagnets(
     const storage::ProfileLease&, const NetworkPolicy&, MagnetNetwork context=MagnetNetwork::Public);
 // Read-only exact original row CAS, returns reparsed saved values rather than

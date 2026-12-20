@@ -125,7 +125,8 @@ public:
   void observe(const QueueTrackerTerminal&) noexcept;
   // Common actual steady-clock source stamps order independent producers.
   // Older terminal status/counts cannot replace a later accepted observation.
-  bool observeChronological(const QueueTrackerTerminal&,std::int64_t observedNanos) noexcept;
+  bool observeChronological(const QueueTrackerTerminal&,std::int64_t observedNanos,
+      bool orderedTies=false) noexcept;
   bool announceTimingCurrent(std::int64_t observedNanos)const noexcept;
 
   void unavailable() noexcept {known_=false;pending_=false;pendingChronologicalRequest_=false;pendingAnnounceCount_=0;}
@@ -163,6 +164,7 @@ private:
   std::int32_t downloaded_=-1;
   bool known_=true,visible_=false,backup_=false,error_=false;
   bool regular_=false,pending_=false;
+  bool lastFromAnnounce_=false;
   std::int64_t nextRegular_=0,lastChronologicalNanos_=-1,lastChronologicalScrapeNanos_=-1;
   std::optional<std::int64_t> ownStart_;
 };

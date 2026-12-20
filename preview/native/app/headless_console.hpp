@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include "biglybtc/download_action.hpp"
 #include "library_model.hpp"
 
 #include <QByteArray>
+#include <QHash>
 #include <QObject>
 #include <QStringList>
 #include <functional>
@@ -26,12 +28,20 @@ private:
   void readInput();
   void drain();
   void execute(const QByteArray& line);
-  void showTorrents();
-  void changeTorrents(const QStringList&, bool start);
+  void showTorrent(const QString&, const QStringList& sections);
+  void showTorrents(const QStringList&, const QSet<QString>* idleSeeds = nullptr);
+  void changeTorrents(const QStringList&, std::optional<core::DownloadAction>);
+  quint64 session_ = 0, checkRequest_ = 0;
+  bool checking_ = false, refreshAfterCheck_ = false, interactive_ = false;
 
   SessionBridge& bridge_;
   std::function<bool()> close_;
   ui::Presentation library_;
+  struct LiveProgress {
+    bool transferring = false;
+    std::optional<ui::Telemetry> update{};
+  };
+  QHash<QString, LiveProgress> progress_;
   QStringList displayed_;
   QSocketNotifier* input_ = nullptr;
   QByteArray pending_;

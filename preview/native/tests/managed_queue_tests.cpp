@@ -708,6 +708,53 @@ private slots:
     params.trackers.push_back("http://127.0.0.1:9/announce");QVERIFY(!engine::detail::effectiveTrackerResponseUrls(params));
     params.trackers={"udp://127.0.0.1:1/announce","udp://127.0.0.1:2/announce"};params.tracker_tiers={0,0};QVERIFY(engine::detail::singleTierUdpResponseUrls(params));params.tracker_tiers={0,1};QVERIFY(!engine::detail::singleTierUdpResponseUrls(params));
   }
+  void singleTrackerWithoutScrapeDeadlineRetainsAnnounceHistory(){
+    for (bool priorFailure : {false, true}) {
+      using Ring = engine::detail::ManagedTrackerResponse;
+      auto response = std::make_shared<core::QueueOriginalTrackerResponse>();
+      std::array<unsigned char,32> digest{};
+      digest[0] = 1;
+      Ring ring(41, 1, digest, response);
+      ring.installed = true;
+      Ring::Value value{};
+      value.admission = 41;
+      value.sequence = value.request = value.protocol = 1;
+      value.tracker = digest;
+      value.requestStartedNanos = 1;
+      value.observedNanos = 1000000000;
+      auto& reply = value.terminal;
+      if (priorFailure) {
+        reply.kind = core::QueueTrackerTerminalKind::ScrapeFailed;
+        reply.definitiveFailure = true;
+        reply.observedMillis = 1000;
+        ring.observe(value);
+        // The producer can deliver both terminals in the same clock tick.
+        value.sequence = value.request = 2;
+        reply.definitiveFailure = false;
+      }
+      reply.kind = core::QueueTrackerTerminalKind::Announce;
+      reply.comparable = true;
+      reply.present = 7;
+      reply.complete = 5;
+      reply.incomplete = 6;
+      reply.downloaded = 9;
+      reply.observedMillis = 1000;
+      reply.observedWallMillis = 10000;
+      ring.observe(value);
+      QVERIFY(ring.drain());
+      Ring restarted(42, 1, digest, response);
+      restarted.installed = true;
+      QVERIFY(restarted.drain());
+      const auto stats = response->settledScrapeStatistics();
+      QVERIFY(stats && stats->fromAnnounce);
+      QCOMPARE(stats->observedWallMillis, 10000);
+      QCOMPARE(stats->downloaded, 9);
+      QVERIFY(response->response().content);
+      QCOMPARE(response->response().content->seeds, 5);
+      QCOMPARE(response->response().content->peers, 6);
+      QVERIFY(!restarted.latestTerminal());
+    }
+  }
   void perUrlActiveRingKeepsCountsSeparateAndLossWithdrawsEveryBinding(){
     using Ring=engine::detail::ManagedTrackerResponse;
     auto a=std::make_shared<core::QueueOriginalTrackerResponse>(),b=std::make_shared<core::QueueOriginalTrackerResponse>();

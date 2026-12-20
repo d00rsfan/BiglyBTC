@@ -13,6 +13,11 @@ struct TrackerInspection {
  std::string url,local,protocol,message;int tier=0,state=0,seeds=-1,leechers=-1,completed=-1,failures=0,nextSeconds=-1,peers=-1;
 };
 struct PieceInspection {int index=0,blocks=0,finished=0,writing=0,requested=0,availability=-1,priority=-1;};
+struct ConsolePieces {
+  int total = 0;
+  bool truncated = false;
+  std::vector<PieceInspection> rows;
+};
 struct BlockInspection {int piece=0,index=0,state=0,received=0,size=0,requests=0;std::string peer;};
 struct TorrentInspection {
  std::string hash,error,name,comment,creator,v1,v2,resumeDecision;

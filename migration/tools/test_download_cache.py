@@ -44,10 +44,22 @@ class DownloadTests(unittest.TestCase):
         with patch("subprocess.run") as run:
             run.side_effect = lambda args, **kwargs: Path(args[-2]).write_bytes(gzip.compress(b"database"))
             fetch("https://example.invalid", str(path), expected, "gzip")
+            self.assertFalse(path.with_suffix(".gz").exists())
             path.unlink()
             fetch("https://example.invalid", str(path), expected, "gzip")
             run.assert_called_once()
             self.assertEqual(path.read_bytes(), b"database")
+
+    def test_failed_database_download_leaves_no_compressed_artifact(self):
+        path = self.root / "database"
+        expected = hashlib.sha256(b"database").hexdigest()
+        with patch("subprocess.run") as run:
+            run.side_effect = lambda args, **kwargs: Path(args[-2]).write_bytes(b"invalid gzip")
+            with self.assertRaises(gzip.BadGzipFile):
+                fetch("https://example.invalid", str(path), expected, "gzip")
+            self.assertFalse(path.exists())
+            self.assertFalse(Path(run.call_args.args[0][-2]).exists())
+            self.assertFalse((self.root / "files" / expected).exists())
 
     def command(self, name, script):
         executable = self.root / name

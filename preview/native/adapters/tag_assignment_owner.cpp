@@ -48,6 +48,9 @@ std::expected<bool,Error> metadata(const ProfileLease& lease,const core::Torrent
   return (static_cast<std::uint64_t>(flags->integer)&0x200U)!=0;
 }
 }
+bool TagAssignmentReceipt::targets(const core::TorrentHash& hash)const noexcept{
+  return data_ && data_->hash == hash;
+}
 bool TagAssignmentReceipt::done()const noexcept{
   if(!data_){return true;}const auto owner=data_->owner.lock();
   return !owner||data_->store.expired()||owner->closed.load()||owner->thread!=std::this_thread::get_id()

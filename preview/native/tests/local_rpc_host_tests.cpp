@@ -1764,12 +1764,21 @@ private slots:
 
   void addMetainfoThroughTheOwnedProfile_data() {
     QTest::addColumn<bool>("viewOnly");
-    QTest::newRow("full") << false;
-    QTest::newRow("view") << true;
+    QTest::addColumn<bool>("categoryOnly");
+    QTest::addColumn<bool>("disabledTags");
+    QTest::addColumn<bool>("backupArchive");
+    QTest::newRow("full") << false << false << false << false;
+    QTest::newRow("category-only") << false << true << false << false;
+    QTest::newRow("disabled-stale") << false << true << true << false;
+    QTest::newRow("backup-archive") << false << false << false << true;
+    QTest::newRow("view") << true << false << false << false;
   }
 
   void addMetainfoThroughTheOwnedProfile() {
     QFETCH(bool, viewOnly);
+    QFETCH(bool, categoryOnly);
+    QFETCH(bool, disabledTags);
+    QFETCH(bool, backupArchive);
     existing_controls_fixture::Profile profile(false, false, false);
     test::OwnedEngineFixture multi(true), single(false);
     const auto meta = [](const auto& fixture) {
@@ -1786,12 +1795,24 @@ private slots:
     QVERIFY(settings && settings->replaceValue("TCP.Listen.Port.Enable", "i1e") &&
         settings->replaceValue("Default Start Torrents Stopped Auto Pause", "i1e") &&
         settings->replaceValue("Default save path", existing_controls_fixture::b(destination.toUtf8().toStdString())));
+    QVERIFY(settings->replaceValue("locale", "5:de_DE"));
+    if (disabledTags) { QVERIFY(settings->replaceValue("tagmanager.enable", "i0e")); }
+    if (backupArchive) { test::write(profile.path + "/dlarchive.config.bak", "de"); }
     setListenerFields(*settings, reserveRpcPort(), viewOnly);
     test::write(settingsPath, QByteArray::fromStdString(settings->serialize()));
     const auto inventoryPath = profile.path + QStringLiteral("/downloads.config");
     const auto before = test::read(inventoryPath);
 
+    QVERIFY(multi.hash);
+    const auto tagsPath = profile.path + "/tag.config";
+    const auto oldTag = core::editSavedDownloadTags("de", core::SavedTagCreate{"tag.type.ds.stop", {}});
+    QVERIFY(oldTag && oldTag->createdId);
+    const auto stale = core::editSavedDownloadTags(oldTag->value.source->originalBytes(),
+        core::SavedTagAddMember{*oldTag->createdId, *multi.hash, 123});
+    QVERIFY(stale && stale->changed);
+    test::write(tagsPath, QByteArray::fromStdString(stale->value.source->originalBytes()));
     app::SessionBridge bridge;
+    QSignalSpy statistics(&bridge, &app::SessionBridge::manualTagStatisticsReady);
     QSignalSpy ready(&bridge, &app::SessionBridge::snapshotReady), endpoints(&bridge, &app::SessionBridge::localRpcReady),
         closed(&bridge, &app::SessionBridge::sessionClosed);
     QVERIFY(bridge.openNormal(profile.path.toStdString()));
@@ -1812,8 +1833,10 @@ private slots:
       const auto wire = request(QJsonDocument(call).toJson(QJsonDocument::Compact), session);
       return QJsonDocument::fromJson(wire.mid(wire.indexOf("\r\n\r\n") + 4)).object();
     };
-    const QJsonObject arguments{{"metainfo", meta(multi)}, {"paused", true}, {"download-dir", destination},
+    QJsonObject arguments{{"vuze_tags", QJsonArray{" tag.type.ds.stop ", "Two", "Angehalten", "Stopped", "Two", " "}},
+        {"vuze_category", "  Books  "}, {"metainfo", meta(multi)}, {"paused", true}, {"download-dir", destination},
         {"files-unwanted", QJsonArray{1}}, {"priority-high", QJsonArray{0}}, {"sequential", true}};
+    if (categoryOnly) { arguments.remove("vuze_tags"); }
     const QJsonObject legacy{{"method", "torrent-add"}, {"arguments", arguments}};
     const QJsonObject modern{{"jsonrpc", "2.0"}, {"id", 17}, {"method", "torrent_add"}, {"params", arguments}};
     const auto features = rpc(QJsonObject{{"method", "session-get"}, {"arguments", QJsonObject{{"fields", QJsonArray{"rpc-supports"}}}}})
@@ -1850,17 +1873,124 @@ private slots:
       const auto invalid = rpc(QJsonObject{{"method", "torrent-add"}, {"arguments", QJsonObject{{"metainfo", "invalid ?"}}}});
       QVERIFY(invalid.value("result").toString().contains("base64"));
       QCOMPARE(test::read(inventoryPath), before);
+      auto reserved = arguments;
+      reserved.insert("vuze_category", "__all__");
+      QVERIFY(rpc(QJsonObject{{"method", "torrent-add"}, {"arguments", reserved}}).value("result").toString().contains("category"));
+      QCOMPARE(test::read(inventoryPath), before);
+      reserved = arguments;
+      reserved.insert("vuze_tags", QJsonArray{"valid", false});
+      QVERIFY(rpc(QJsonObject{{"method", "torrent-add"}, {"arguments", reserved}}).value("result").toString().contains("tag"));
+      QCOMPARE(test::read(inventoryPath), before);
+      reserved.insert("vuze_tags", QJsonArray{"Books\n2026"});
+      QVERIFY(rpc(QJsonObject{{"method", "torrent-add"}, {"arguments", reserved}}).value("result").toString().contains("tag"));
+      QCOMPARE(test::read(inventoryPath), before);
+      QCOMPARE(test::read(tagsPath), QByteArray::fromStdString(stale->value.source->originalBytes()));
+      if (!disabledTags && !backupArchive) {
+        auto malformed = arguments;
+        auto metainfo = QByteArray::fromBase64(meta(multi).toLatin1());
+        metainfo.insert(1, "10:attributesd8:categoryi1ee");
+        malformed.insert("metainfo", QString::fromLatin1(metainfo.toBase64()));
+        const auto invalidCategory = rpc(QJsonObject{{"method", "torrent-add"}, {"arguments", malformed}});
+        QVERIFY(invalidCategory.value("result").toString().contains("category"));
+        QCOMPARE(test::read(inventoryPath), before);
+        const auto hold = profile.path + "/BiglyBTC.rpc-intake." + QString::fromStdString(multi.hash->hex()) + ".config";
+        for (const auto& id : {QByteArray("3:bad"), QByteArray("i7e")}) {
+          auto original = QByteArray::fromBase64(meta(multi).toLatin1());
+          original.insert(1, "10:attributesd25:Plugin.xmwebui.xmui.dl.id" + id + "e");
+          malformed.insert("metainfo", QString::fromLatin1(original.toBase64()));
+          const auto invalidId = rpc(QJsonObject{{"method", "torrent-add"}, {"arguments", malformed}});
+          QVERIFY2(invalidId.value("result").toString().contains("RPC ID"), QJsonDocument(invalidId).toJson().constData());
+          QCOMPARE(test::read(inventoryPath), before);
+          QVERIFY(!QFileInfo::exists(hold));
+        }
+        auto flagged = QByteArray::fromBase64(meta(multi).toLatin1());
+        flagged.insert(1, "10:attributesd5:flagsi512ee");
+        malformed.insert("metainfo", QString::fromLatin1(flagged.toBase64()));
+        const auto invalidMode = rpc(QJsonObject{{"method", "torrent-add"}, {"arguments", malformed}});
+        QVERIFY(invalidMode.value("result").toString().contains("metadata-only"));
+        QCOMPARE(test::read(inventoryPath), before);
+        QVERIFY(!QFileInfo::exists(hold));
+        auto relative = arguments;
+        relative.insert("download-dir", "relative");
+        const auto rejected = rpc(QJsonObject{{"method", "torrent-add"}, {"arguments", relative}});
+        QVERIFY(rejected.value("result") != QJsonValue("success"));
+        QCOMPARE(test::read(inventoryPath), before);
+        QVERIFY(!QFileInfo::exists(hold));
+        const auto cacheSaving = profile.path + "/active/cache.dat.bak.saving";
+        test::write(cacheSaving, "pending");
+        const auto blockedCache = rpc(legacy);
+        QVERIFY(blockedCache.value("result").toString().contains("recovery"));
+        QCOMPARE(test::read(inventoryPath), before);
+        QCOMPARE(test::read(tagsPath), QByteArray::fromStdString(stale->value.source->originalBytes()));
+        QVERIFY(!QFileInfo::exists(profile.path + "/categories.config"));
+        QVERIFY(QFile::remove(cacheSaving));
+        const auto key = QByteArray::fromStdString(multi.hash->hex());
+        test::write(hold + ".saving", "d4:hash" + QByteArray::number(key.size()) + ":" + key + "e");
+      }
       const auto first = rpc(legacy);
+      if (disabledTags || backupArchive) {
+        QVERIFY2(first.value("result").toString().contains(disabledTags ? "tag" : "recovery"),
+            QJsonDocument(first).toJson(QJsonDocument::Compact).constData());
+        QCOMPARE(test::read(inventoryPath), before);
+        QCOMPARE(test::read(tagsPath), QByteArray::fromStdString(stale->value.source->originalBytes()));
+        QVERIFY(!QFileInfo::exists(profile.path + "/categories.config"));
+        QVERIFY(bridge.closeSession());
+        QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 20000);
+        return;
+      }
       QVERIFY2(first.value("result") == QJsonValue("success"), QJsonDocument(first).toJson(QJsonDocument::Compact).constData());
       const auto added = first.value("arguments").toObject().value("torrent-added").toObject();
       const auto id = added.value("id").toInteger(-1);
       QVERIFY(id > 0);
+      QVERIFY2(!added.contains("warning"), QJsonDocument(first).toJson(QJsonDocument::Compact).constData());
       QCOMPARE(added.value("name"), QJsonValue("bundle"));
       QVERIFY(multi.hash);
       const auto hash = QString::fromStdString(multi.hash->hex());
       QCOMPARE(added.value("hashString"), QJsonValue(hash));
       const auto after = test::read(inventoryPath);
-      const auto requestAgain = rpc(modern);
+      QVERIFY(!QFileInfo::exists(profile.path + "/BiglyBTC.rpc-intake." + hash + ".config"));
+      QVERIFY(!QFileInfo::exists(profile.path + "/BiglyBTC.rpc-intake." + hash + ".config.saving"));
+      const auto definitions = test::read(profile.path + "/categories.config");
+      QVERIFY(definitions.contains("Books"));
+      const auto initialTags = test::read(tagsPath);
+      const auto savedTags = core::readSavedDownloadTags(initialTags.toStdString());
+      if (categoryOnly) {
+        QVERIFY(savedTags && savedTags->tags.size() == 1 && savedTags->tags.front().uniqueHashes.empty());
+        const auto state = core::Document::parse(test::read(profile.path + "/active/" + hash + ".dat").toStdString());
+        QVERIFY(state && state->find("attributes") && state->find("attributes")->find("category") &&
+            state->find("attributes")->find("category")->bytes == "Books");
+        QVERIFY(bridge.closeSession());
+        QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 20000);
+        return;
+      }
+      QVERIFY(savedTags && savedTags->tags.size() == 2 && !initialTags.contains("Discovery"));
+      const auto* manual = savedTags->source->find("3");
+      const auto* refreshed = manual ? manual->find("1") : nullptr;
+      const auto* properties = refreshed ? refreshed->find("p") : nullptr;
+      QVERIFY(properties && properties->children.size() == 1 && properties->children.front().find("a") &&
+          properties->children.front().find("a")->integer > 123);
+      for (const auto& tag : savedTags->tags) {
+        QVERIFY(tag.rawName == "tag.type.ds.stop" || tag.rawName == "Two");
+        QVERIFY(tag.uniqueHashes.size() == 1 && tag.uniqueHashes.front() == *multi.hash);
+      }
+      const auto tagStatisticsReady = [&] {
+        if (statistics.isEmpty() || ready.isEmpty()) { return false; }
+        const auto packet = qvariant_cast<ui::ManualTagStatisticsPresentation>(statistics.last().front());
+        const auto library = qvariant_cast<ui::Presentation>(ready.last().front());
+        return packet && library && packet->libraryRevision == library->revision && packet->membership &&
+            packet->membership->rows().size() == 2 && std::ranges::all_of(packet->membership->rows(), [&](const auto& row) {
+              return !row.unresolvedCount && row.resolvedCount == 1 && row.resolvedHashes.front() == *multi.hash;
+            });
+      };
+      QTRY_VERIFY_WITH_TIMEOUT(tagStatisticsReady(), 5000);
+      auto other = arguments;
+      other.insert("vuze_category", "Other");
+      other.insert("vuze_tags", QJsonArray{"Other"});
+      auto duplicate = modern;
+      duplicate.insert("params", other);
+      const auto requestAgain = rpc(duplicate);
+      QCOMPARE(test::read(tagsPath), initialTags);
+      QCOMPARE(test::read(profile.path + "/categories.config"), definitions);
       const auto receipt = requestAgain.value("result").toObject().value("torrent_duplicate").toObject();
       QCOMPARE(receipt.value("id"), QJsonValue(id));
       QCOMPARE(receipt.value("hash_string"), QJsonValue(hash));
@@ -1884,14 +2014,30 @@ private slots:
       QVERIFY(state && state->find("attributes"));
       const auto* flags = state->find("attributes")->find("flags");
       QVERIFY(flags && (flags->integer & 0x2000) != 0);
+      const auto* category = state->find("attributes")->find("category");
+      QVERIFY(category && category->bytes == "Books");
       QVERIFY(!QFileInfo::exists(destination + "/bundle"));
 
-      const QJsonObject secondCall{{"jsonrpc", "2.0"}, {"id", 18}, {"method", "torrent_add"}, {"params", QJsonObject{{"metainfo", meta(single)}}}};
+      const QJsonObject secondCall{{"jsonrpc", "2.0"}, {"id", 18}, {"method", "torrent_add"}, {"params", QJsonObject{
+          {"metainfo", meta(single)}, {"vuze_category", "Books"}, {"vuze_tags", QJsonArray{"tag.type.ds.stop", "Three"}}}}};
       const auto secondReply = rpc(secondCall);
       const auto second = secondReply.value("result").toObject().value("torrent_added").toObject();
       QVERIFY2(second.value("id").toInteger(-1) > id, QJsonDocument(secondReply).toJson(QJsonDocument::Compact).constData());
+      QVERIFY2(!second.contains("warning"), QJsonDocument(secondReply).toJson(QJsonDocument::Compact).constData());
       QVERIFY(single.hash);
       const auto startedHash = QString::fromStdString(single.hash->hex());
+      QCOMPARE(test::read(profile.path + "/categories.config"), definitions);
+      const auto updatedTags = core::readSavedDownloadTags(test::read(tagsPath).toStdString());
+      QVERIFY(updatedTags && updatedTags->tags.size() == 3);
+      for (const auto& tag : updatedTags->tags) {
+        QVERIFY(tag.id && tag.rawName);
+        QCOMPARE(*tag.id, *tag.rawName == "tag.type.ds.stop" ? 1 : *tag.rawName == "Two" ? 3 : 4);
+        QCOMPARE(std::ranges::contains(tag.uniqueHashes, *single.hash), *tag.rawName != "Two");
+        QCOMPARE(std::ranges::contains(tag.uniqueHashes, *multi.hash), *tag.rawName != "Three");
+      }
+      const auto started = core::Document::parse(test::read(profile.path + "/active/" + startedHash + ".dat").toStdString());
+      QVERIFY(started && started->find("attributes") && started->find("attributes")->find("category") &&
+          started->find("attributes")->find("category")->bytes == "Books");
       const auto admitted = [&] {
         const auto current = qvariant_cast<ui::Presentation>(ready.last().front());
         if (!current) { return false; }
@@ -1899,6 +2045,16 @@ private slots:
         return item != current->items.end() && item->providerAdmission != 0;
       };
       QTRY_VERIFY_WITH_TIMEOUT(admitted(), 10000);
+
+      const auto heldPath = profile.path + "/BiglyBTC.rpc-intake." + hash + ".config";
+      test::write(heldPath, "d4:hash40:" + hash.toLatin1() + "e");
+      const QJsonObject selection{{"ids", QJsonArray{id, second.value("id")}}};
+      for (const auto* method : {"torrent-start", "torrent-start-now"}) {
+        const auto refused = rpc(QJsonObject{{"method", method}, {"arguments", selection}});
+        QVERIFY2(refused.value("result").toString().contains("individually"), QJsonDocument(refused).toJson().constData());
+        QVERIFY(QFileInfo::exists(heldPath));
+      }
+      QVERIFY(QFile::remove(heldPath));
 
       const auto settingsBefore = test::read(settingsPath);
       const QJsonObject relativePreferences{{"download-dir", "relative"}, {"start-added-torrents", false}};
@@ -1916,6 +2072,15 @@ private slots:
       QCOMPARE(prefs.value("result"), QJsonValue(QJsonObject{}));
       test::OwnedEngineFixture third(false, false, QByteArray(16384, 'f'), 0, false, {}, {}, QStringLiteral("default-stopped.bin"));
       const QJsonObject thirdCall{{"method", "torrent-add"}, {"arguments", QJsonObject{{"metainfo", meta(third)}}}};
+      const auto beforeRecovery = test::read(inventoryPath);
+      const auto saving = tagsPath + ".saving";
+      test::write(saving, initialTags);
+      const auto blocked = rpc(QJsonObject{{"method", "torrent-add"}, {"arguments",
+          QJsonObject{{"metainfo", meta(third)}, {"vuze_tags", QJsonArray{"Two"}}}}});
+      QVERIFY2(blocked.value("result").toString().contains("tag"), QJsonDocument(blocked).toJson(QJsonDocument::Compact).constData());
+      QCOMPARE(test::read(inventoryPath), beforeRecovery);
+      QCOMPARE(test::read(saving), initialTags);
+      QVERIFY(QFile::remove(saving));
       const auto thirdReply = rpc(thirdCall);
       const auto stoppedId = thirdReply.value("arguments").toObject().value("torrent-added").toObject().value("id").toInteger(-1);
       QVERIFY2(stoppedId > second.value("id").toInteger(), QJsonDocument(thirdReply).toJson(QJsonDocument::Compact).constData());
@@ -2855,12 +3020,15 @@ private slots:
 
   void trackerHistoryAcrossRestart_data() {
     QTest::addColumn<bool>("scrape");
-    QTest::newRow("announce-counts-only") << false;
-    QTest::newRow("regular-scrape") << true;
+    QTest::addColumn<bool>("proxy");
+    QTest::newRow("announce-counts-only") << false << false;
+    QTest::newRow("http-proxy-no-scrape-deadline") << false << true;
+    QTest::newRow("regular-scrape") << true << false;
   }
 
   void trackerHistoryAcrossRestart() {
     QFETCH(bool, scrape);
+    QFETCH(bool, proxy);
     existing_controls_fixture::Profile fixture(true, false, false);
     const auto bytes = fixture.hash.bytes();
     const QByteArray hash(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -2869,6 +3037,10 @@ private slots:
     QTcpServer tracker;
     tracker.setProxy(QNetworkProxy::NoProxy);
     QVERIFY(tracker.listen(QHostAddress::LocalHost, 0));
+    const auto url = "http://127.0.0.1:" + std::to_string(tracker.serverPort()) + "/announce";
+    // The owned server answers proxy requests itself. Absolute-form targets
+    // prove that the tracker client actually used the configured proxy.
+    const auto announcePrefix = proxy ? "GET " + QByteArray::fromStdString(url) + "?" : QByteArray("GET /announce?");
     connect(&tracker, &QTcpServer::newConnection, &tracker, [&] {
       while (auto* socket = tracker.nextPendingConnection()) {
         const auto input = std::make_shared<QByteArray>();
@@ -2882,7 +3054,7 @@ private slots:
             ++scrapes;
             body = "d5:filesd20:" + hash + "d" + counts + "eee";
           } else {
-            QVERIFY(input->startsWith("GET /announce?"));
+            QVERIFY(input->startsWith(announcePrefix));
             if (!input->contains("event=stopped")) { ++announces; }
             body = "d";
             if (!scrape && !restarted && !input->contains("event=stopped")) { body += counts; }
@@ -2894,7 +3066,6 @@ private slots:
         });
       }
     });
-    const auto url = "http://127.0.0.1:" + std::to_string(tracker.serverPort()) + "/announce";
     auto torrent = core::Document::parse(test::read(fixture.state).toStdString());
     QVERIFY(torrent && torrent->replaceValue("announce", existing_controls_fixture::b(url)));
     libtorrent::entry resume;
@@ -2910,6 +3081,13 @@ private slots:
     const auto configPath = fixture.path + "/biglybt.config";
     auto config = core::Document::parse(test::read(configPath).toStdString());
     QVERIFY(config && config->replaceValue("Peer Source Selection Default.Tracker", "i1e"));
+    if (proxy) {
+      QVERIFY(config->replaceValue("Enable.Proxy", "i1e"));
+      QVERIFY(config->replaceValue("Enable.SOCKS", "i0e"));
+      QVERIFY(config->replaceValue("Server Enable UDP", "i0e"));
+      QVERIFY(config->replaceValue("Proxy.Host", existing_controls_fixture::b("127.0.0.1")));
+      QVERIFY(config->replaceValue("Proxy.Port", existing_controls_fixture::b(std::to_string(tracker.serverPort()))));
+    }
     const auto port = reserveRpcPort();
     setListenerFields(*config, port, false);
     test::write(configPath, QByteArray::fromStdString(config->serialize()));
@@ -2955,7 +3133,11 @@ private slots:
         QCOMPARE(fields.value(modern ? "download_count" : "downloadCount"), QJsonValue(9));
         const auto last = fields.value(modern ? "last_announce_time" : "lastAnnounceTime").toInteger();
         QVERIFY(last > 0);
-        if (!active) { QVERIFY(fields.value(modern ? "next_announce_time" : "nextAnnounceTime").toInteger() > last); }
+        if (!active) {
+          const auto next = fields.value(modern ? "next_announce_time" : "nextAnnounceTime");
+          if (proxy) { QCOMPARE(next, QJsonValue(0)); }
+          else { QVERIFY(next.toInteger() > last); }
+        }
       }
     };
     const QByteArray start = R"({"method":"torrent-start","arguments":{"ids":[37]}})";
@@ -4734,7 +4916,11 @@ private slots:
         QCOMPARE(removed.value("id"), QJsonValue(87));
         QCOMPARE(removed.value("result"), QJsonValue(QJsonObject{}));
       } else {
+        const auto key = QString::fromStdString(fixture.hash->hex());
+        const auto heldPath = fixture.profile + "/BiglyBTC.rpc-intake." + key + ".config";
+        test::write(heldPath, "d4:hash40:" + key.toLatin1() + "e");
         QCOMPARE(rpc(R"({"method":"torrent-remove","arguments":{"ids":[37]}})").value("result"), QJsonValue("success"));
+        QVERIFY(!QFileInfo::exists(heldPath));
       }
       qInfo("PASS authenticated RPC Keep Data removes the original record and queues one committed receipt");
     }

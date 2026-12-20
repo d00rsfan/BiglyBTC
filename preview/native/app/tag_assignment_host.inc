@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Included inside the actual serialized Host;no separate timer or source owner.
   std::expected<void,storage::Error> executePublicLibraryCommand(const core::TorrentHash& hash,core::DownloadAction action,bool controllerQueue=false){
+    if (pendingIntents.contains(hash.hex())) {
+      return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Pending magnet recovery is incomplete"});
+    }
     const bool mixedRow=route(hash)==Route::Mixed;
     if(mixedRow&&(action==core::DownloadAction::Stop||action==core::DownloadAction::Pause)){
       const auto removed=removeMixed(hash);if(!removed){return std::unexpected(removed.error());}
@@ -57,6 +60,9 @@
     if(tagAssignmentWork.size()>=32){throw Failure{{storage::ErrorCode::Busy,"Assignment command queue is full"}};}
   }
   storage::TagAssignmentObservation tagAssignmentObservation(const core::TorrentHash& hash,bool add,bool rateOnly=false){
+    if(add&&!rateOnly&&incompleteRpcImport(hash)){
+      throw Failure{{storage::ErrorCode::Unsupported,"Review the incomplete RPC import and start it explicitly before assigning lifecycle tags"}};
+    }
     activateTagAssignments();
     if((route(hash)!=Route::Public&&!(rateOnly&&route(hash)==Route::Mixed))||pendingTargets.contains(hash.hex())||pendingIntents.contains(hash.hex())
         ||verifiedSeedPending.contains(hash.hex())||allocationPending.contains(hash.hex())||recheckTargets.contains(hash.hex())
@@ -187,6 +193,11 @@
           work.current=take(tagAssignmentOwner->next(*manualTagStore,manualTagSnapshot,work.receipt,stop));work.effect=0;
         }
         const auto& hash=work.current->hash;
+        if(incompleteRpcImport(hash)){
+          work.current.reset();
+          if(work.receipt.done()){tagAssignmentWork.erase(tagAssignmentWork.begin());}
+          continue;
+        }
         if(route(hash)!=Route::Public||fileRecoveryRequired||recoveryDrainStarted||storage::hasPendingCategoryDeletion(lease)
             ||storage::hasPendingFileOperation(lease)||storage::hasPendingOriginalCompaction(lease)){
           throw Failure{{storage::ErrorCode::Conflict,"Assignment command source requires review"}};

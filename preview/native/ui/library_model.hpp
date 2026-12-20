@@ -108,6 +108,8 @@ struct LibraryItem {
   std::optional<RestoredTorrentBadPayload> restoredBadPayload{};
   std::optional<QString> localError{};
   bool rpcFailedScrape=false;
+  // Activity and failure are independent of RPC status availability and error text.
+  bool activeDownload = false, downloadError = false;
 };
 struct LibraryPresentation {
   quint64 revision = 0;

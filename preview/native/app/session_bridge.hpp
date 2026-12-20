@@ -69,7 +69,7 @@
 
 class QTimer;
 
-namespace biglybtc::engine { struct ApplicationPeerObservation; struct TrackerAnnounceObservation; struct TrackerAnnounceObservations; }
+namespace biglybtc::engine { struct ConsolePieces; struct PeerSnapshot; struct TorrentDetails; struct ApplicationPeerObservation; struct TrackerAnnounceObservation; struct TrackerAnnounceObservations; }
 namespace biglybtc::media { struct MediaDeviceIdentity; struct FfmpegJob; }
 namespace biglybtc::search {class MetasearchHttpFetch; class MetasearchMetainfoFetch; class SavedMetasearchService; class SavedMetasearchResultHandle; struct SavedSubscriptionResultSelector; struct SavedSubscriptionSelector; struct SubscriptionResultEdit; class RssHttpFetch; class SavedSubscriptionService; class SubscriptionMetainfoFetch; }
 namespace biglybtc::sharing {class SavedShareHandle;}
@@ -190,6 +190,9 @@ public:
   bool saveTagStripSettings(ui::TagStripSettingsCommand);
   bool saveColumnLayout(ui::ColumnLayoutSaveSubmission);
   bool details(ui::Target target);
+  bool consoleIdleSeeds(qint64 seconds, std::function<void(quint64, const QSet<QString>&)>);
+  bool consoleDetails(ui::Target, bool includePeers, bool includePieces,
+      std::function<void(const engine::TorrentDetails&, const engine::PeerSnapshot*, const engine::ConsolePieces*)>);
   bool continueDownload(ui::Target target);
   bool startLocalMedia(media::MediaDeviceIdentity identity, quint16 port, bool discovery,
       std::optional<LocalMediaInterface> network = {});

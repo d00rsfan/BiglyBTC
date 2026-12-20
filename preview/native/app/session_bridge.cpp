@@ -6,6 +6,7 @@
 #include "torrent_options.hpp"
 #include "runtime_console.hpp"
 #include "original_tag_names.hpp"
+#include "plugin_attributes.hpp"
 #include "original_plugin_inventory.hpp"
 #include "network_identity_controller.hpp"
 #include "tracker_status_text.hpp"
@@ -20,7 +21,6 @@
 #include "automatic_speed_control.hpp"
 #include "chat_notifications.hpp"
 #include "swarm_discovery_controller.hpp"
-#include "manual_tag_identity.hpp"
 #endif
 #include "subscription_acquisition.hpp"
 #include "original_filename_policy.hpp"
@@ -120,6 +120,7 @@
 #include "statistics_view.hpp"
 #include "saved_download_tags_view.hpp"
 #include "biglybtc/stock_tag_names.hpp"
+#include "manual_tag_identity.hpp"
 #include "manual_tag_store.hpp"
 #include "tag_assignment_owner.hpp"
 #include "library_controller_stop.hpp"
@@ -648,6 +649,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     };
     const bool publishing=allowPrivateSession&&subscriptionPublicationTarget==identity.originalKey;
     const auto available=[&](const core::TorrentHash& key){
+      if (incompleteRpcImport(key)) { return false; }
       return publishing?libraryTargetDetached(key,false):targetDetached(key,false,allowPrivateSession);
     };
     if(!available(identity.originalKey)||(engine&&engine->retainsSubscriptionIdentity(identity))){return conflict();}
@@ -1016,7 +1018,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     }
     const auto candidate=[&](const std::string& key)->const core::SavedDownload* {
       const auto current=startupRows.find(key);
-      if(current==startupRows.end()||startupDuplicates.contains(key)||startupWithdrawn.contains(key)
+      if(!pendingSourceCurrent||pendingIntents.contains(key)||current==startupRows.end()||startupDuplicates.contains(key)||startupWithdrawn.contains(key)
           ||startupPaused.contains(key)||engine->retainsDownload(key)||!current->second.persistent
           ||current->second.startup==core::StartupState::Stopped){return nullptr;}
       return &current->second;
@@ -1320,7 +1322,68 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       // The intake has already committed.
     }
   }
+  static std::string rpcHoldFile(const core::TorrentHash& hash) {
+    return "BiglyBTC.rpc-intake." + hash.hex() + ".config";
+  }
+  bool incompleteRpcImport(const core::TorrentHash& hash) const {
+    const auto name = rpcHoldFile(hash);
+    for (const auto& leaf : {name, name + ".saving", name + ".bak"}) {
+      const auto stamp = storage::detail::stateStampAt(lease.directoryHandle(), leaf);
+      if (!stamp || *stamp) { return true; }
+    }
+    return false;
+  }
+  std::expected<void, storage::Error> setRpcImportHold(const core::TorrentHash& hash, bool hold) {
+    namespace state = storage::detail;
+    auto gate = lease.sourceAccess(true);
+    if (!gate) { return std::unexpected(gate.error()); }
+    const auto root = lease.directoryHandle();
+    const auto name = rpcHoldFile(hash);
+    const auto key = hash.hex();
+    const auto bytes = "d4:hash" + std::to_string(key.size()) + ":" + key + "e";
+    const auto current = state::captureProfileFile(root, name, bytes.size());
+    if (!current) { return std::unexpected(current.error()); }
+    const auto backup = state::stateStampAt(root, name + ".bak");
+    const auto staging = state::captureProfileFile(root, name + ".saving", bytes.size());
+    if (!backup || *backup || !staging || (staging->stamp && (current->stamp || staging->bytes != bytes))) {
+      return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Review the RPC intake recovery candidates"});
+    }
+    if (staging->stamp) {
+      // A crash before the first rename cannot have published this torrent.
+      // Only retire the exact owned staging file and repeat first creation.
+      const auto removed = state::retireStateFile(root, name + ".saving", *staging->stamp);
+      if (!removed) { return std::unexpected(removed.error()); }
+      const auto synced = state::syncStateDirectory(root);
+      if (!synced || !hold) { return synced; }
+    }
+    if (current->stamp) {
+      if (current->bytes != bytes) {
+        return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Review the incomplete RPC intake record"});
+      }
+      if (!hold) {
+        const auto removed = state::retireStateFile(root, name, *current->stamp);
+        if (!removed) { return std::unexpected(removed.error()); }
+      }
+    } else if (hold) {
+      const auto created = storage::ConfigFile::createMissing(lease, name, bytes, core::Limits{});
+      if (!created) { return std::unexpected(created.error()); }
+    } else { return {}; }
+    return state::syncStateDirectory(root);
+  }
+  void discardRetiredTagActions(const core::TorrentHash& hash) noexcept {
+    std::erase_if(tagAssignmentWork, [&](const auto& work) {
+      return work.receipt.targets(hash) || (work.current && work.current->hash == hash);
+    });
+  }
   void noteFreshIntake(const core::TorrentHash& hash) noexcept {
+    discardRetiredTagActions(hash);
+    // Only a confirmed fresh owner can supersede an orphan from an interrupted
+    // RPC attempt. A reopened or duplicate row never enters this path.
+    try {
+      if (incompleteRpcImport(hash) && !setRpcImportHold(hash, false)) {
+        qWarning("Could not retire the previous RPC intake record");
+      }
+    } catch (...) { qWarning("Could not inspect a prior RPC intake record"); }
     noteDonationIntake(hash);
     noteConstraintIntake(hash);
     try{const auto key=hash.hex();missingLowNoiseSeen.erase(key);missingLowNoiseCandidates.erase(key);missingLowNoiseRetry.erase(key);}catch(const std::bad_alloc&){}
@@ -1352,7 +1415,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     manualTagSource=holder->missing()?nullptr:manualTagEditorSource;
     manualTagReadState=holder->missing()?ui::ManualTagReadState::Missing:ui::ManualTagReadState::Ready;
     manualTagFailure.clear();manualJoinFailure.clear();manualMembership.reset();
-    schedulerTagsLoaded=false;schedulerTagsAvailable=false;
+    schedulerMemberships.clear();schedulerTagsLoaded=false;schedulerTagsAvailable=false;
   }
   void reloadManualTags(std::stop_token stop,const SavedSubscriptionAcquisition::TagMembership* membership=nullptr) {
     auto holder=std::make_shared<storage::ManualTagSnapshot>();beginManualTagRead();
@@ -1543,7 +1606,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       if(manual!=manualRevisions.end()&&manual->second!=0){continue;}
       const auto raw=hash.bytes();const auto present=ownership->contains({reinterpret_cast<const std::uint8_t*>(raw.data()),raw.size()});
       if(!present){throw Failure{{storage::ErrorCode::InvalidFormat,"Invalid imported Scheduler hash"}};}
-      if(!*present){continue;}
+      if(!*present||incompleteRpcImport(hash)){continue;}
       const auto route=this->route(hash);
       if(route==Route::Unsupported||(route==Route::I2p&&!privateRouteReady)
           ||(route!=Route::I2p&&(!engine||privateOnly()))||(route==Route::Mixed&&!mixedCapable())){
@@ -1814,6 +1877,27 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     }
   }
 
+  bool canAllocateOrdinaryRpcId() const {
+    // Partially published rows disappear from pendingTargets before the
+    // reserved number is released. Recheck the durable map as well.
+    return pendingSourceCurrent && pendingIntents.empty() && pendingTargets.empty() &&
+        engine::pendingMagnetMapEmpty(lease);
+  }
+  bool magnetSchedulerDirty = false;
+  void refreshMagnetScheduler() {
+    magnetSchedulerDirty = false;
+    if (!scheduler) { return; }
+    const auto refreshed = scheduler->reload(lease);
+    if (!refreshed) {
+      magnetSchedulerDirty = true;
+      schedulerFailure = text(refreshed.error().message);
+      return;
+    }
+    schedulerMemberships.clear();
+    schedulerTagsLoaded = false;
+    schedulerTagsAvailable = false;
+    schedulerLastTick.reset();
+  }
   void readMagnets() {
     auto read = engine::readPendingMagnets(lease, networkPolicy,magnetContext());
     pendingSourceCurrent = read.has_value();
@@ -1883,8 +1967,10 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       else { admissionFailures.erase(hash); }
     }
     readMagnets();
+    if (!pending.empty()) { refreshMagnetScheduler(); }
   }
-  ui::Presentation query(std::stop_token stop, const std::function<void(std::size_t,std::size_t)>& opening = {}) {
+  ui::Presentation query(std::stop_token stop, const std::function<void(std::size_t,std::size_t)>& opening = {},
+      qint64 idleThreshold = 0, QSet<QString>* idleSeeds = nullptr) {
     loadVerifiedSeedIntents();
     checkpoint(stop);
     auto librarySource = take(storage::readLibrarySource(lease));
@@ -2290,7 +2376,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
         if(activeI2p){state=i2pPackets.at(hash).state;}
 
       }
-      if(guardedFileReview){actions=0;}
+      const bool pendingImport = pendingIntents.contains(hash) || (!pendingSourceCurrent && !retained);
+      if (guardedFileReview || pendingImport) { actions = 0; }
       auto completed = saved.completedBytes && *saved.completedBytes >= 0 ? saved.completedBytes : std::nullopt;
       if (retained) { completed = active->second.completed; size = active->second.bytes; }
       if(i2pRow&&i2p&&i2pPackets.contains(hash)){completed=i2pPackets.at(hash).verifiedBytes;}
@@ -2356,7 +2443,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       result->items.push_back({.key = text(key), .hash = text(hash), .name = name, .state = state,
           .bytes = size, .completed = completed,
           .received = received, .sent = sent,
-          .canContinue = !guardedFileReview && peerPort != 0 && unique && saved.persistent && !stopped && !paused && !retained && !magnetRetained && !i2pOptions && selectedRoute==Route::Public,
+          .canContinue = !guardedFileReview && !pendingImport && peerPort != 0 && unique && saved.persistent && !stopped && !paused && !retained && !magnetRetained && !i2pOptions && selectedRoute==Route::Public,
           .savedPosition = saved.position, .savedSelected = std::move(savedSelected), .actionMask = actions,
           .savePath=std::move(savePath),
           .assumedComplete=assumedComplete, .trackerName=trackerName,.originalValues=std::move(originalValues),.goodReceived=goodReceived,
@@ -2364,6 +2451,23 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
               && saved.startup == core::StartupState::Stopped && assumedComplete.value_or(false) && !retained && !paused
               && !guardedFileReview && !i2p && !mixed,
           .restoredTransfer=restoredTransfer, .restoredBadPayload=restoredBadPayload});
+      auto& item = result->items.back();
+      item.downloadError = admissionFailures.contains(hash) || managedError || restoredError;
+      if (retained) {
+        using Phase = engine::ManagedPhase;
+        const auto phase = active->second.phase;
+        item.downloadError |= phase == Phase::Failed;
+        item.activeDownload = !item.downloadError && (phase == Phase::Checking || phase == Phase::Allocating ||
+            phase == Phase::Downloading || phase == Phase::Seeding);
+      }
+      // Withdrawal leaves the last observation cached after the owner closes.
+      if (i2pRow && i2p && i2pFacts.contains(hash)) {
+        using Phase = OwnedI2pService::Phase;
+        const auto& current = i2pFacts.at(hash);
+        item.downloadError |= !current.failure.empty() || current.phase == Phase::Withdrawn;
+        item.activeDownload = !item.downloadError && !current.queued &&
+            (current.phase == Phase::Prepared || current.phase == Phase::Starting || current.phase == Phase::Active);
+      }
       if (unique) {
         const auto observeLocalError = [&](const std::string& message) {
           if (!message.empty()) {
@@ -2386,6 +2490,38 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
         else if (retained) { activity = publicActivity(active->second); }
         else if (paused || stopped) { activity = State::Stopped; }
         else { activity = saved.startup == core::StartupState::Queued ? State::Queued : State::Waiting; }
+      }
+      // Show.java uses accumulated seeding uptime and upload-idle seconds,
+      // never wall time since adding or completing the download.
+      if (idleSeeds && inventoryDocument && !recheckTargets.contains(hash)) {
+        using State = core::QueueTorrentState;
+        const auto& item = result->items.back();
+        const bool eligible = item.publicActivity == State::Seeding ||
+            ((item.publicActivity == State::Stopped || item.publicActivity == State::Queued ||
+              (!retained && item.publicActivity == State::Waiting)) && item.assumedComplete == true);
+        if (eligible) {
+          const auto* entries = inventoryDocument->find("downloads");
+          const auto* savedRow = entries && saved.sourceIndex < entries->children.size()
+              ? &entries->children[saved.sourceIndex] : saved.legacyKey ? inventoryDocument->find(*saved.legacyKey) : nullptr;
+          const auto* duration = savedRow ? savedRow->find("secondsOnlySeeding") : nullptr;
+          const qint64 seeded = duration && duration->type == core::Node::Type::Integer ? duration->integer : 0;
+          qint64 extra = 0;
+          bool known = false;
+          qint64 idle = item.originalValues[11].toLongLong(&known);
+          if (retained) {
+            const auto& status = active->second;
+            const auto& facts = status.queueSourceFacts;
+            if (facts && facts->durations) { extra = facts->durations->seeding; }
+            if (status.queueIdleUploadSeconds) { known = true; idle = *status.queueIdleUploadSeconds; }
+            else if (item.publicActivity == State::Seeding || status.sent != 0 || !facts || facts->idleEpoch) {
+              // A paused/queued peer manager may have lost the last live
+              // upload sample. Its pre-admission age is no longer reliable.
+              known = false;
+            }
+          }
+          if (known && (idle == -1 || idle >= idleThreshold) && seeded >= 0 && extra >= 0 &&
+              seeded >= idleThreshold - extra) { idleSeeds->insert(item.hash); }
+        }
       }
       if(active!=live.end()){result->items.back().resumeStatus=text(active->second.originalResumeDecision);}
       result->items.back().canRecheck=normalNetwork&&!coexistence()&&!privateOnly()&&engine&&engine->managedAvailable()&&unique&&saved.persistent&&saved.hash->bytes().size()==20&&selectedRoute==Route::Public&&!fileRecoveryRequired&&!recoveryDrainStarted&&!pendingTargets.contains(hash)&&!pendingIntents.contains(hash)&&!verifiedSeedPending.contains(hash)&&!allocationPending.contains(hash)&&!recheckTargets.contains(hash)
@@ -2496,7 +2632,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       currentHashes.insert(hash);
       pendingTargets.insert(hash);
       result->items.push_back({.key = text(hash), .hash = text(hash), .name = text(name), .state = state,
-          .actionMask = magnetActions(intent, liveMagnet)});
+          .actionMask = magnetActions(intent, liveMagnet),
+          .downloadError = !pendingSourceCurrent || (liveMagnet && liveMagnet->failure) || admissionFailures.contains(hash)});
       if (liveMagnet && liveMagnet->failure) {
         result->items.back().networkStatus = text(liveMagnet->failure->message);
       } else if (const auto failure = admissionFailures.find(hash); failure != admissionFailures.end()) {
@@ -2506,6 +2643,14 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
     if(chats){static_cast<void>(chats->updateRatingDownloads(std::move(ratingHints)));}
 #endif
+    if (localRpc && localRpc->pendingMagnet() && pendingSourceCurrent) {
+      const auto& pending = *localRpc->pendingMagnet();
+      const auto key = pending.receipt.hash.toStdString();
+      const auto intent = pendingIntents.find(key);
+      if (!pendingTargets.contains(key) || intent == pendingIntents.end() || intent->second.sourceEntry != pending.source) {
+        localRpc->forgetPendingMagnet();
+      }
+    }
     finishTagStrip(result,stripTags,stripSourceFailure,stop);
     lastSnapshot = result;
     if(collectMissingLowNoise){
@@ -2785,6 +2930,18 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
               host_->dormantSeeds.insert_or_assign(key,std::move(seed));
               host_->lastManagedPhases.erase(key);
               releasedQueuedSeed=true;
+            }
+          }
+          // Metadata completion and cancellation can both rewrite the
+          // scheduler's saved configuration baseline inside poll().
+          for (const auto& item : host_->pendingMagnets()) {
+            if (item.phase != engine::MagnetPhase::Imported && item.phase != engine::MagnetPhase::Cancelled &&
+                item.phase != engine::MagnetPhase::Failed) { continue; }
+            const auto prior = host_->lastMagnetPhases.find(item.hash.hex());
+            if (prior == host_->lastMagnetPhases.end() || std::get<0>(prior->second) != item.admission ||
+                std::get<1>(prior->second) != item.phase) {
+              host_->magnetSchedulerDirty = true;
+              break;
             }
           }
           host_->scheduleCoexistence();tickScheduler();tickAccounting();pollPublications(stop);
@@ -3188,6 +3345,9 @@ bool SessionBridge::openNormal(std::filesystem::path profile, StartupListener li
     checkpoint(stop);
     initializePersistentOwner(stop);
     if (!host_->engine && (!host_->i2pOptions||host_->coexistence())) { throw Failure{{storage::ErrorCode::Unsupported, "This build lacks a qualified runtime for the requested networks"}}; }
+    // Finish pending ID publication before either immediate or deferred
+    // startup can capture the torrent's state for live checkpoints.
+    host_->bootstrapMagnets(stop);
     const auto source = take(storage::readLibraryView(host_->lease));
     std::set<std::string> paused;
     for (const auto& pause : source.pauses) { paused.insert(pause.hash.hex()); }
@@ -3195,6 +3355,7 @@ bool SessionBridge::openNormal(std::filesystem::path profile, StartupListener li
       checkpoint(stop);
       const auto& saved = item.saved;
       if (!saved.hash || !saved.persistent || saved.startup == core::StartupState::Stopped
+          || !host_->pendingSourceCurrent || host_->pendingIntents.contains(saved.hash->hex())
           || paused.contains(saved.hash->hex()) || !host_->currentHashes.contains(saved.hash->hex())) { continue; }
       if(!host_->i2pOptions){host_->startupQueue.push_back(*saved.hash);continue;}
       auto started = host_->startSaved(*saved.hash,saved.forceStart,saved.startup==core::StartupState::Queued);
@@ -3217,7 +3378,6 @@ bool SessionBridge::openNormal(std::filesystem::path profile, StartupListener li
       while(incomplete<endIncomplete||complete<sorted.size()){if(incomplete<endIncomplete){host_->startupQueue.push_back(sorted[incomplete++]);}if(complete<sorted.size()){host_->startupQueue.push_back(sorted[complete++]);}}
       host_->startupTotal=host_->startupQueue.size();host_->startupDone=0;
     }
-    host_->bootstrapMagnets(stop);
     QString trackerFailure;
     if (!host_->privateOnly() && !host_->coexistence()) {
       std::error_code error;
@@ -3299,6 +3459,8 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
         throw Failure{{storage::ErrorCode::Conflict, "Pending magnet changed; refresh the library"}};
       }
       pendingSelection.emplace(hash.hex(), fresh->second);
+    } else if (host_->pendingIntents.contains(hash.hex())) {
+      throw Failure{{storage::ErrorCode::Conflict, "Finish pending magnet recovery before changing this download"}};
     }
     hashes.push_back(std::move(hash));
   }
@@ -3332,6 +3494,7 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
         // The engine owns retirement whenever an exact handle is retained.
         // Adapter-only cancellation is safe solely without a metadata handle.
         (void)live;controlled = host_->cancelPending(pending->second);
+        host_->refreshMagnetScheduler();
       }
       if (!controlled) {
         host_->admissionFailures.insert_or_assign(hash.hex(), controlled.error());
@@ -3347,7 +3510,23 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
     auto beforeControl=host_->engine->managedDownloads();
     const bool wasChecking=cancelledVerification.contains(hash.hex());
     const bool manual=static_cast<unsigned>(action)<=static_cast<unsigned>(core::DownloadAction::ForceStart)||action==core::DownloadAction::CancelForceStart||wasChecking;
+    const bool starting = action == core::DownloadAction::Start || action == core::DownloadAction::Resume ||
+        action == core::DownloadAction::ForceStart || action == core::DownloadAction::Queue;
+    const bool held = starting && host_->incompleteRpcImport(hash);
+    if (held && targets.size() != 1) {
+      failures.push_back(tr("Review and start the incomplete RPC import individually."));
+      continue;
+    }
     if(manual){host_->revokeSchedulerForManualCommand(hash,failures);}
+    if (held) {
+      const auto ownership = storage::SchedulerService::hasSavedOwnership(host_->lease, hash);
+      if (!ownership || *ownership) {
+        failures.push_back(tr("RPC intake remains on hold. Review the saved scheduler restart permission."));
+        continue;
+      }
+      const auto released = host_->setRpcImportHold(hash, false);
+      if (!released) { failures.push_back(text(released.error().message)); continue; }
+    }
     const auto allocation=take(storage::readAllocationIntent(host_->lease,hash));
     if(allocation&&allocation->state!=storage::AllocationState::Complete){
       const bool active=std::ranges::any_of(beforeControl,[&](const auto& item){return item.hash==hash&&item.retained;});
@@ -3379,7 +3558,9 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
     const auto controlled=host_->executePublicLibraryCommand(hash,action);
     if(!controlled){failures.push_back(text(hash.hex())+QStringLiteral(": ")+text(controlled.error().message));}
     else if(action==core::DownloadAction::Start||action==core::DownloadAction::Resume
-        ||action==core::DownloadAction::ForceStart||action==core::DownloadAction::Queue){host_->startupWithdrawn.erase(hash.hex());}
+        ||action==core::DownloadAction::ForceStart||action==core::DownloadAction::Queue){
+      host_->startupWithdrawn.erase(hash.hex());
+    }
   }
   host_->coexistQueue.invalidatePositions();host_->scheduleCoexistence();publishI2p();
   qInfo("BiglyBTC torrent.action stage=applied action=%d targets=%lld failures=%lld",static_cast<int>(action),static_cast<long long>(hashes.size()),static_cast<long long>(failures.size()));
@@ -4384,6 +4565,9 @@ bool SessionBridge::archiveStoppedDownload(quint64 session, ui::Target target) {
     auto& owner = *host_;
     owner.accepts(target);
     const auto hash = identity(target);
+    if (owner.incompleteRpcImport(hash)) {
+      throw Failure{{storage::ErrorCode::Conflict, "Review the incomplete RPC import before archiving"}};
+    }
     if (!owner.targetDetached(hash, true)) {
       throw Failure{{storage::ErrorCode::Conflict, "Stop the selected download and wait for active work to finish before archiving"}};
     }
@@ -4595,6 +4779,10 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
             return storage::removeArchivedDownload(owner.lease, hash, stop, nullptr, deleteMetainfo,
                 deletePayload, recycleArchivedPayload, confirmedRow);
           }
+          if (owner.incompleteRpcImport(hash)) {
+            return std::expected<void, storage::Error>(std::unexpected(storage::Error{
+                storage::ErrorCode::Conflict, "Review the incomplete RPC import before restoring"}));
+          }
           return storage::restoreArchivedDownload(owner.lease, hash, stop, nullptr,
               owner.tagManagerAtOpen ? &*owner.tagManagerAtOpen : nullptr, true, replayLifecycle ? &lifecycleStart : nullptr,
               &tagWarnings, &trackerChange,&notifications);
@@ -4648,6 +4836,10 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
     }
     if (!owner.fileRecoveryRequired) {
       for (const auto& [hash, start] : lifecycleStarts) {
+        if (owner.incompleteRpcImport(hash)) {
+          problems.push_back(tr("Review the incomplete RPC import %1 before starting it.").arg(text(hash.hex())));
+          continue;
+        }
         const auto result = owner.startSaved(hash, start.forceStart, start.queued);
         if (!result) {
           owner.admissionFailures.insert_or_assign(hash.hex(), result.error());
@@ -4946,6 +5138,66 @@ bool SessionBridge::saveColumnLayout(ui::ColumnLayoutSaveSubmission submission) 
     }, Qt::QueuedConnection);
   }, false);
 }
+bool SessionBridge::consoleIdleSeeds(qint64 seconds, std::function<void(quint64, const QSet<QString>&)> deliver) {
+  if (profileClosed_ || closingSession_ || seconds <= 0 || !deliver) { return false; }
+  return dispatch([this, seconds, deliver = std::move(deliver)](std::stop_token stop) {
+    if (!host_) { throw Failure{{storage::ErrorCode::Missing, "No current torrent owner"}}; }
+    QSet<QString> matches;
+    auto snapshot = host_->query(stop, {}, seconds, &matches);
+    const auto session = host_->columnLayoutSession;
+    QMetaObject::invokeMethod(this, [this, session, deliver = std::move(deliver), snapshot, matches = std::move(matches)] {
+      QPointer<SessionBridge> guard(this);
+      completionMonitor_->stop();
+      busy_ = false;
+      emit busyChanged(false);
+      if (!guard || profileClosed_ || closingSession_ || session != publishedColumnLayoutSession_) { return; }
+      emit snapshotReady(snapshot);
+      if (guard && !profileClosed_ && !closingSession_ && session == publishedColumnLayoutSession_) {
+        deliver(snapshot->revision, matches);
+      }
+    }, Qt::QueuedConnection);
+  });
+}
+
+bool SessionBridge::consoleDetails(ui::Target target, bool includePeers, bool includePieces,
+    std::function<void(const engine::TorrentDetails&, const engine::PeerSnapshot*, const engine::ConsolePieces*)> deliver) {
+  if (profileClosed_ || closingSession_ || !deliver) { return false; }
+  return dispatch([this, includePeers, includePieces, target = std::move(target), deliver = std::move(deliver)](std::stop_token stop) {
+    if (!host_) { throw Failure{{storage::ErrorCode::Missing, "No current torrent owner"}}; }
+    host_->accepts(target);
+    const auto hash = identity(target);
+    if (host_->pendingTargets.contains(hash.hex())) {
+      throw Failure{{storage::ErrorCode::Unsupported, "File details require resolved torrent metadata"}};
+    }
+    auto current = host_->engine ?
+        take(engine::queryCurrentTorrent(*host_->engine, host_->lease, hash,
+            {.fileStatistics = true, .fileRowsLimit = 4096, .absoluteFilePaths = true})).details :
+        take(engine::queryTorrent(host_->lease, hash,
+            {.fileStatistics = true, .fileRowsLimit = 4096, .absoluteFilePaths = true}));
+    std::optional<engine::PeerSnapshot> peers;
+    std::optional<engine::ConsolePieces> pieces;
+    if (host_->engine && !host_->fileRecoveryRequired && !host_->recoveryDrainStarted) {
+      if (includePeers) {
+        auto snapshot = host_->engine->inspectPeers(1024, hash.hex());
+        if (snapshot) { peers = std::move(*snapshot); }
+      }
+      if (includePieces) { pieces = host_->engine->inspectConsolePieces(hash); }
+    }
+    checkpoint(stop);
+    const auto session = host_->columnLayoutSession;
+    QMetaObject::invokeMethod(this, [this, session, peers = std::move(peers), pieces = std::move(pieces),
+        deliver = std::move(deliver), value = std::move(current)] {
+      QPointer<SessionBridge> guard(this);
+      completionMonitor_->stop();
+      busy_ = false;
+      emit busyChanged(false);
+      if (guard && !profileClosed_ && !closingSession_ && session == publishedColumnLayoutSession_) {
+        deliver(value, peers ? &*peers : nullptr, pieces ? &*pieces : nullptr);
+      }
+    }, Qt::QueuedConnection);
+  }, false);
+}
+
 bool SessionBridge::details(ui::Target target) {
   if (profileClosed_) { return false; }
   return dispatch([this, target = std::move(target)](std::stop_token stop) {
@@ -5137,6 +5389,105 @@ bool SessionBridge::startSavedSimpleApi() {
               {.fileStatistics = true, .fileRowsLimit = 4096, .absoluteFilePaths = true});
           if (!details) { return std::unexpected(details.error()); }
           return std::move(details->details);
+        }, [owner = host_.get()](const core::TorrentHash& hash, const QString& name, bool add)
+            -> std::expected<void, storage::Error> {
+          auto& host = *owner;
+          using Code = storage::ErrorCode;
+          const auto conflict = [] {
+            return std::unexpected(storage::Error{Code::Conflict, "Refresh manual tag membership before retrying"});
+          };
+          std::unique_ptr<storage::ManualTagStore> opened;
+          try {
+            if (!host.simpleApiAssignmentAvailable(hash) || hash.bytes().size() != 20 ||
+                !host.tagManagerAtOpen || !host.tagManagerAtOpen->enabled() ||
+                !host.tagManagerAtOpen->matches(host.lease) || host.manualTagEnded ||
+                host.manualTagRevision == std::numeric_limits<quint64>::max() ||
+                (host.manualTagStore && host.manualTagStore->recoveryRequired()) ||
+                guardedLibraryRecovery(host.lease)) { return conflict(); }
+            take(storage::requireNoPendingSubscriptionAcquisition(host.lease));
+            opened = take(storage::ManualTagStore::open(host.lease));
+            auto basis = take(opened->snapshot());
+            if (host.manualTagStore) {
+              auto current = take(host.manualTagStore->snapshot());
+              if (!current.sameSource(basis)) { return conflict(); }
+              basis = std::move(current);
+              opened.reset();
+            }
+            auto& store = opened ? *opened : *host.manualTagStore;
+            const auto* tags = basis.tags();
+            if (!basis.writable() || !tags || !tags->issues.empty()) { return conflict(); }
+            const auto display = [&](const QString& raw) {
+              const auto& locale = host.tagManagerAtOpen->stockTagLocale();
+              if (locale && raw.startsWith(u"tag.")) {
+                if (const auto stock = core::tags::stockTagName(*locale, raw.toStdU16String())) {
+                  return QString::fromUtf16(stock->data(), static_cast<qsizetype>(stock->size()));
+                }
+              }
+              return ui::originalTagDisplayName(raw);
+            };
+            const auto localized = display(name);
+            const auto listed = ui::originalTagDisplayName(name);
+            const core::SavedDownloadTag* selected = nullptr;
+            for (const auto& row : tags->tags) {
+              if (!row.rawName) { continue; }
+              const auto raw = text(*row.rawName);
+              if (display(raw) != localized && ui::originalTagDisplayName(raw) != listed) { continue; }
+              if (selected || !row.id || row.duplicateId || row.membersMalformed) { return conflict(); }
+              selected = &row;
+            }
+            std::vector<core::SavedTagEdit> edits;
+            std::int32_t id;
+            if (selected) {
+              id = *selected->id;
+              const auto* type = tags->source->find("3");
+              const auto* record = type ? type->find(selected->idKey) : nullptr;
+              if (!record || !core::ordinarySavedTagMembershipEffects(*tags, *record)) { return conflict(); }
+              const auto policy = classifyManualTagMembership(*record);
+              if (add ? !policy.addAllowed() : !policy.removeAllowed()) { return conflict(); }
+            } else {
+              if (!add) { return std::unexpected(storage::Error{Code::Missing, "Tag not found"}); }
+              const auto created = core::editSavedDownloadTags(tags->source->originalBytes(),
+                  core::SavedTagCreate{name.toStdString(), store.counter_});
+              if (!created || !created->createdId) { return conflict(); }
+              id = *created->createdId;
+              edits.emplace_back(core::SavedTagCreate{name.toStdString(), {}});
+            }
+            if (add) { edits.emplace_back(core::SavedTagAddMember{id, hash, QDateTime::currentSecsSinceEpoch()}); }
+            else { edits.emplace_back(core::SavedTagRemoveMember{id, hash}); }
+            auto holder = std::make_shared<storage::ManualTagSnapshot>();
+            auto committed = take(host.publishTagChange([&]() -> std::expected<storage::ManualTagCommit, storage::Error> {
+              const auto access = host.lease.sourceAccess();
+              if (!access) { return std::unexpected(access.error()); }
+              const auto binding = storage::bindManualTagIdentity(store, host.lease, basis, hash);
+              if (!binding || binding->canonicalHash() != hash || !binding->matchesOriginalDownloadKey() ||
+                  !host.tagManagerAtOpen->matches(host.lease)) { return conflict(); }
+              // SimpleAPIPlugin checks hasTaggable before invoking the tag.
+              // Replaying a no-op membership event could change seed priority.
+              if (selected && std::ranges::contains(selected->uniqueHashes, hash) == add) {
+                return storage::ManualTagCommit{basis, false, {}, {}};
+              }
+              return store.applySequence(basis, edits, {});
+            }));
+            if (committed.changed || opened) {
+              if (opened) { host.manualTagStore = std::move(opened); }
+              host.manualTagsEnabled = true;
+              ++host.manualTagRevision;
+              auto diagnostic = host.manualTagFailure;
+              host.acceptManualTagSnapshot(std::move(committed.snapshot), holder);
+              if (host.constraintPaused) { host.manualTagFailure = std::move(diagnostic); }
+              host.schedulerLastTick.reset();
+              try { host.query({}); }
+              catch (...) { qWarning("Simple API tag library refresh failed"); }
+            }
+            if (host.tagSourcePublicationFailure) { return conflict(); }
+            return {};
+          } catch (const Failure& failure) {
+            if (opened && opened->recoveryRequired()) { host.manualTagStore = std::move(opened); }
+            if (host.manualTagStore && host.manualTagStore->recoveryRequired()) { host.beginManualTagRead(); }
+            return std::unexpected(failure.error);
+          }
+        }, [owner = host_.get()](const core::TorrentHash& hash, const std::optional<std::string>& name) {
+          return owner->setSimpleApiCategory(hash, name);
         }, [this](QStringView id, const QSet<QString>& results) {
           return markLocalSubscriptionResultsRead(id, results);
         }, [this, session = host_->columnLayoutSession](bool restart) {
@@ -5469,6 +5820,16 @@ void SessionBridge::openLocalRpc(quint16 port, plugins::rpc::HttpCredentials cre
     throw Failure{{Code::Io, "Cannot start the local RPC server"}};
   }
   const auto endpoint = rpc->port();
+  for (const auto& [hash, intent] : host_->pendingIntents) {
+    if (!host_->pendingTargets.contains(hash)) { continue; }
+    const auto marker = engine::pendingRpcIdentity(intent);
+    if (!marker || !*marker || (**marker).directory != rpc->originalPluginDirectory_) { continue; }
+    const auto& identity = **marker;
+    RpcTorrentAddReceipt receipt{text(hash), text(identity.name), identity.id, false, {}};
+    rpc->lastMagnetId_ = identity.id;
+    rpc->pendingMagnet_ = LocalRpcService::PendingMagnet{receipt, intent.sourceEntry, intent.addedMillis.value_or(0) / 1000};
+    break;
+  }
   host_->localRpc = std::move(rpc);
   finishLocalRpc(host_->columnLayoutSession, endpoint);
 }
@@ -5492,7 +5853,7 @@ std::expected<qint64, storage::Error> SessionBridge::allocateLocalRpcIdentity(
     } else if (target.generation != host_->revision) {
       return std::unexpected(storage::Error{Code::Conflict, "The current archive selection is stale"});
     }
-    if (!host_->pendingTargets.empty() || storage::hasPendingCategoryDeletion(host_->lease) ||
+    if (!host_->canAllocateOrdinaryRpcId() || storage::hasPendingCategoryDeletion(host_->lease) ||
         storage::hasPendingFileOperation(host_->lease) || storage::hasPendingOriginalCompaction(host_->lease)) {
       return std::unexpected(storage::Error{Code::Conflict, "Resolve the pending profile or magnet work before allocating an RPC ID"});
     }
@@ -5575,7 +5936,8 @@ std::expected<void, storage::Error> SessionBridge::controlLocalRpcDownloads(
       host_->accepts(target);
       const auto hash = identity(target);
       const bool pending = host_->pendingTargets.contains(hash.hex());
-      if (all && pending) {
+      if (pending && (all || (action == Action::Stop && targets.size() == 1 && host_->localRpc &&
+          host_->localRpc->pendingMagnet() && host_->localRpc->pendingMagnet()->receipt.hash == target.hash))) {
         actionable.push_back(target);
         continue;
       }
@@ -5589,6 +5951,10 @@ std::expected<void, storage::Error> SessionBridge::controlLocalRpcDownloads(
       const auto original = std::ranges::find_if(saved.items, [&](const auto& value) { return value.saved.hash == hash; });
       const bool paused = std::ranges::any_of(saved.pauses, [&](const auto& pause) { return pause.hash == hash; });
       const auto live = std::ranges::find_if(managed, [&](const auto& value) { return value.hash == hash && value.retained; });
+      if ((all || targets.size() > 1) && (starting || forcing) && host_->incompleteRpcImport(hash)) {
+        if (all) { continue; }
+        return std::unexpected(storage::Error{Code::Unsupported, "Review and start the incomplete RPC import individually"});
+      }
       if (all && starting && (original->saved.startup != core::StartupState::Stopped || original->saved.restoredError ||
           paused || original->saved.forceStart || (live != managed.end() && (live->forceStart || live->failure)))) {
         continue;
@@ -7388,6 +7754,10 @@ void SessionBridge::tickScheduler() noexcept {
   try{
     if(host_->fileRecoveryRequired||guardedLibraryRecovery(host_->lease)||storage::hasPendingOriginalCompaction(host_->lease)){return;}
     ensureScheduler();if(!host_->scheduler){return;}
+    if (host_->magnetSchedulerDirty) {
+      host_->refreshMagnetScheduler();
+      if (host_->magnetSchedulerDirty) { return; }
+    }
     if(!host_->scheduler->snapshot().settings.enabled&&host_->schedulerPaused.empty()&&!host_->schedulerRestoreDefaults
         &&host_->scheduler->snapshot().ownershipBytes.empty()){return;}
     const auto now=std::chrono::steady_clock::now();

@@ -215,6 +215,64 @@ def check_simple_api(app, scratch, env, port, peer_port):
         ], records
         assert all(path.read_bytes() == contents for path, contents in saved_sources.items())
         assert not (scratch / name).exists() and data_path.read_bytes() == payload
+        category = "/?apikey=isolated-profile-token&method=setcategory&hash="
+        assign = category + info_hash
+        original = state.read_bytes()
+        definitions = profile / "categories.config"
+        previous = definitions.read_bytes() if definitions.exists() else None
+        assert simple_api(port, assign.replace("isolated-profile-token", "wrong") + "&category=News")[0] == 403
+        assert simple_api(port, category + extended_hash.hex() + "&category=Books")[0] == 404
+        assert simple_api(port, assign)[0] == 500
+        for invalid in ("__all__", "x%00", "%FF", "%GG", "x&category=y", "%20"):
+            assert simple_api(port, assign + "&category=" + invalid)[0] == 400
+        assert state.read_bytes() == original
+        assert (definitions.read_bytes() if definitions.exists() else None) == previous
+        alternate = category.replace("setcategory", "AddCategory") + base64.b32encode(hash_bytes).decode().lower()
+        code, _, body = simple_api(port, alternate + "&tag=Caf%C3%A9+News&category=Other")
+        assert code == 200 and body == b"", (code, body)
+        encoded = bencode("Café News")
+        assigned = state.read_bytes()
+        assert b"8:category" + encoded in assigned and encoded in definitions.read_bytes()
+        assert b"Other" not in definitions.read_bytes()
+        prior = state.stat().st_ino, definitions.stat().st_ino
+        assert simple_api(port, assign + "&category=Caf%C3%A9+News")[0] == 200
+        assert prior == (state.stat().st_ino, definitions.stat().st_ino)
+        assert simple_api(port, assign + "&category=Books")[0] == 200
+        assert b"8:category5:Books" in state.read_bytes()
+        assert simple_api(port, assign + "&category=")[0] == 200
+        assert state.read_bytes() == original
+        assert encoded in definitions.read_bytes() and b"5:Books" in definitions.read_bytes()
+        assert data_path.read_bytes() == payload
+        add_tag = assign.replace("setcategory", "addtag")
+        remove_tag = assign.replace("setcategory", "removetag")
+        tag_path = profile / "tag.config"
+        original_tags = tag_path.read_bytes()
+        assert simple_api(port, add_tag.replace("isolated-profile-token", "wrong") + "&tag=New")[0] == 403
+        assert simple_api(port, remove_tag + "&category=Simple+API+tag")[0] == 500
+        assert simple_api(port, remove_tag + "&tag=not-found")[0] == 500
+        for bad in ("", "%00", "%0A", "%ff", "Hi&tag=Other"):
+            assert simple_api(port, add_tag + "&tag=" + bad)[0] == 400
+        assert tag_path.read_bytes() == original_tags
+
+        def current_tags():
+            status, _, raw = simple_api(port, "/?apikey=isolated-profile-token&method=listdownloads")
+            assert status == 200, raw
+            return sorted(json.loads(raw)[0]["Tags"])
+
+        label = "&tag=Caf%C3%A9+tag"
+        code, _, body = simple_api(port, add_tag + label + "&category=Ignored")
+        assert code == 200 and body == b"", (code, body)
+        assert current_tags() == ["Café tag", "Simple API tag"], current_tags()
+        assert b"Ignored" not in tag_path.read_bytes()
+        for url, expected in ((add_tag + label, ["Café tag", "Simple API tag"]),
+                              (remove_tag + label, ["Simple API tag"]),
+                              (add_tag + "&category=Caf%C3%A9+tag", ["Café tag", "Simple API tag"])):
+            assert simple_api(port, url)[0] == 200
+            assert current_tags() == expected, current_tags()
+            saved_tag_file = tag_path.stat().st_ino, tag_path.read_bytes()
+            assert simple_api(port, url)[0] == 200
+            assert saved_tag_file == (tag_path.stat().st_ino, tag_path.read_bytes())
+        assert state.read_bytes() == original and data_path.read_bytes() == payload
         mark = "/?method=markresultsread&apikey="
         authorized = mark + "isolated-profile-token"
         subscription = "&subscription_id=" + subscription_id
@@ -241,7 +299,359 @@ def check_simple_api(app, scratch, env, port, peer_port):
         assert code == 200 and body == b"", (code, body)
         assert process.wait(timeout=15) == 0
     assert result_path.read_bytes() == expected_results
-    print("Simple API read its saved profile, saved subscription results and acknowledged shutdown")
+    # Wait for actual ownership so the test cannot pass in the window
+    # between opening the listener and admitting a non-stopped download.
+    live = scratch / "simple-api-live"
+    (live / "active").mkdir(parents=True, mode=0o700)
+    (live / "biglybt.config").write_bytes(bencode(settings))
+    live_state = live / "active" / (info_hash + ".dat")
+    (scratch / name).write_bytes(payload)
+    live_state.write_bytes(bencode({
+        "info": info, "attributes": {"networks": ["Public"], "storetypes": ["L"]},
+        "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01"}},
+    }))
+    (live / "downloads.config").write_bytes(bencode({"downloads": [{
+        "torrent_hash": hash_bytes, "torrent": str(live_state), "save_dir": str(scratch), "save_file": name,
+        "persistent": 1, "state": 0, "forceStart": 1, "position": 1, "file_priorities": [1],
+        "completedbytes": len(payload),
+    }]}))
+    log_path = scratch / "live-category.log"
+    with running([app, "--headless-simple-api", str(live)], env, log_path) as process:
+        end = time.monotonic() + 15
+        while time.monotonic() < end and process.poll() is None:
+            if b"torrent.admitted" in log_path.read_bytes():
+                try:
+                    if simple_api(port, query)[0] == 200:
+                        break
+                except OSError:
+                    pass
+            time.sleep(0.05)
+        else:
+            raise AssertionError("No active Simple API torrent")
+        for request, category_name in ((alternate, "Live"), (assign, "Saved")):
+            code, _, body = simple_api(port, request + "&category=" + category_name)
+            assert code == 200 and not body, (code, body)
+            assert b"8:category" + bencode(category_name) in live_state.read_bytes()
+        assert simple_api(port, add_tag + "&tag=Live+tag")[0] == 200
+        assert current_tags() == ["Live tag"], current_tags()
+        assert simple_api(port, "/?apikey=isolated-profile-token&method=shutdown")[0] == 200
+        assert process.wait(timeout=15) == 0
+    assert b"8:category5:Saved" in live_state.read_bytes()
+    assert b"8:Live tag" in (live / "tag.config").read_bytes()
+    assert (scratch / name).read_bytes() == payload and b"checkpoint_failure=0" in log_path.read_bytes()
+    print("Simple API checked saved results, manual tags and categories through shutdown")
+
+
+def serve_metadata(peer, info):
+    def receive(size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = peer.recv(size - len(data))
+            assert chunk, "metadata peer closed early"
+            data.extend(chunk)
+        return data
+
+    def send(payload):
+        peer.sendall(len(payload).to_bytes(4, "big") + payload)
+
+    peer.settimeout(10)
+    handshake = receive(68)
+    assert handshake[:20] == b"\x13BitTorrent protocol" and handshake[28:48] == hashlib.sha1(info).digest()
+    handshake[20:28] = b"\0" * 5 + b"\x10\0\0"
+    handshake[48:] = b"-BCMETA-012345678901"
+    peer.sendall(handshake)
+    send(b"\x14\0" + bencode({"m": {"ut_metadata": 1}, "metadata_size": len(info)}))
+    receiver = None
+    for _ in range(64):
+        length = int.from_bytes(receive(4), "big")
+        assert length <= 256 * 1024
+        body = receive(length)
+        assert body[:1] != b"\x06", "unexpected payload request"
+        if body[:2] == b"\x14\0":
+            receiver = int(body.split(b"11:ut_metadatai", 1)[1].split(b"e", 1)[0])
+        elif body[:2] == b"\x14\x01":
+            assert receiver and b"8:msg_typei0e" in body and b"5:piecei0e" in body
+            send(bytes([20, receiver]) + bencode({"msg_type": 1, "piece": 0, "total_size": len(info)}) + info)
+            return
+    raise AssertionError("no metadata request")
+
+
+def check_magnet(app, scratch, env, port, peer_port, auto_pause=False):
+    profile = scratch / "magnet-profile"
+    profile.mkdir(mode=0o700)
+    destination = scratch / "magnet-payload"
+    destination.mkdir()
+    settings = profile_settings(port, peer_port)
+    settings.update({"Plugin.xmwebui.Password Enable": 1, "Default Start Torrents Stopped Auto Pause": int(auto_pause)})
+    config = profile / "biglybt.config"
+    config.write_bytes(bencode(settings))
+    inventory = profile / "downloads.config"
+    inventory.write_bytes(bencode({"downloads": []}))
+    info = bencode({"length": 4, "name": "finished.bin", "piece length": 16384, "pieces": hashlib.sha1(b"test").digest()})
+    key = hashlib.sha1(info).hexdigest().upper()
+    command = [app, "--headless-rpc", str(profile)]
+    disabled = dict(settings)
+    disabled["Plugin.Magnet URI Handler.MagnetPlugin.recover.magnets"] = 0
+    config.write_bytes(bencode(disabled))
+    with running(command, env) as process:
+        token = wait_for_token(process, port)
+        args = {"filename": f"magnet:?xt=urn:btih:{key}", "paused": True, "download-dir": str(destination)}
+        status, _, reply = rpc(port, {"method": "torrent-add", "arguments": args}, token)
+        assert status == 200 and json.loads(reply)["result"] != "success", reply
+        assert b"xmui.next.id" not in config.read_bytes()
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    config.write_bytes(bencode(settings))
+    with socket.socket() as listener, running(command, env) as process:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(12)
+        token = wait_for_token(process, port)
+
+        def call(method, args):
+            status, _, reply = rpc(port, {"method": method, "arguments": args}, token)
+            assert status == 200, reply
+            return json.loads(reply)
+
+        uri = f"magnet:?xt=urn:btih:{key}&dn=Fixture&x.pe=127.0.0.1%3A{listener.getsockname()[1]}"
+        args = {"filename": uri, "download-dir": str(destination), "paused": True}
+        before = inventory.read_bytes()
+        for rejected in (dict(args, paused="false"), dict(args, vuze_tags=["Test"]), dict(args, filename="magnet:?xt=bad")):
+            assert call("torrent-add", rejected)["result"] != "success"
+            assert inventory.read_bytes() == before
+        reply = call("torrent-add", args)
+        assert reply["result"] == "success", reply
+        pending = reply["arguments"]["torrent-added"]
+        assert pending["name"] == "Magnet download for 'Fixture'" and pending["hashString"] == key, pending
+        assert pending["id"] > 0 and "warning" not in pending, pending
+        assert call("torrent-add", args)["arguments"]["torrent-duplicate"] == pending
+        assert call("torrent-add", dict(args, paused=False))["arguments"]["torrent-duplicate"] == pending
+        assert inventory.read_bytes() == before
+        status, _, body = rpc(port, {"jsonrpc": "2.0", "id": 9, "method": "torrent_get",
+                                   "params": {"ids": [pending["id"]], "fields": ["id", "metadata_percent_complete", "status"]}}, token)
+        assert status == 200 and json.loads(body)["result"]["torrents"] == [
+            {"id": pending["id"], "metadata_percent_complete": 0, "status": 4, "status.biglybt": 50}], body
+        pending_config = config.read_bytes()
+        peer, _ = listener.accept()
+        with peer:
+            serve_metadata(peer, info)
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                current = call("torrent-get", {"fields": ["id", "name", "status"]})
+                rows = current.get("arguments", {}).get("torrents", [])
+                if rows and rows[0].get("name") == "finished.bin":
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(current)
+        completed = current["arguments"]["torrents"][0]
+        stopped = profile / "active" / (key + ".dat")
+        assert completed["id"] > pending["id"] and completed["status"] == 0, completed
+        recent = {"fields": ["id"], "ids": "recently-active"}
+        assert call("torrent-get", recent)["arguments"]["removed"] == [pending["id"]]
+        assert "removed" not in call("torrent-get", recent)["arguments"]
+        assert not list(destination.iterdir())
+        if auto_pause:
+            process.terminate()
+            assert process.wait(timeout=15) == 0
+            pause = b"4:hash" + bencode(bytes.fromhex(key)) + b"5:forcei0e5:owneri1e"
+            assert inventory.read_bytes().count(pause) == 1
+            # Replay a crash after saving the pause but before retiring the pending entry.
+            marker = bencode("BiglyBTC.pending.rpc.autopause") + bencode(1)
+            assert bencode("BiglyBTC.pending.version") + bencode(2) in pending_config
+            assert marker in pending_config and marker not in config.read_bytes()
+            counter = bencode("Plugin.xmwebui.xmui.next.id")
+            previous = counter + bencode(completed["id"])
+            assert pending_config.count(previous) == 1
+            config.write_bytes(pending_config.replace(previous, counter + bencode(completed["id"] + 1)))
+            with running(command, env) as recovered:
+                token = wait_for_token(recovered, port)
+                rows = call("torrent-get", {"fields": ["id", "status"]})["arguments"]["torrents"]
+                assert rows == [{"id": completed["id"], "status": 0, "status.biglybt": 70}], rows
+                assert marker not in config.read_bytes()
+                recovered.terminate()
+                assert recovered.wait(timeout=15) == 0
+            assert inventory.read_bytes().count(pause) == 1 and not list(destination.iterdir())
+            print("Auto-paused RPC magnet retained one pause and the saved ID across recovery")
+            return
+        assert b"BiglyBTC.pending.rpc.autopause" not in pending_config
+        cancel = dict(args, filename="magnet:?xt=urn:btih:" + "b" * 40, paused=False)
+        reply = call("torrent-add", cancel)
+        assert reply["result"] == "success", reply
+        temporary = reply["arguments"]["torrent-added"]
+        assert temporary["id"] > completed["id"] and "warning" not in temporary, temporary
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    with running(command, env) as process:
+        token = wait_for_token(process, port)
+        restored = call("torrent-get", {"fields": ["id", "name"]})
+        assert sorted(restored["arguments"]["torrents"], key=lambda row: row["id"]) == [
+            {"id": row["id"], "name": row["name"]} for row in (completed, temporary)
+        ], restored
+        assert call("torrent-add", cancel)["arguments"]["torrent-duplicate"] == temporary
+        assert call("torrent-stop", {"ids": [temporary["id"]]})["result"] == "success"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            latest = call("torrent-get", recent)
+            if latest.get("arguments", {}).get("removed") == [temporary["id"]]:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(latest)
+        assert call("torrent-get", {"fields": ["id"]})["arguments"]["torrents"] == [{"id": completed["id"]}]
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    # A non-paused magnet starts only after the final identity is persisted.
+    with socket.socket() as listener, running(command, env) as process:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(12)
+        token = wait_for_token(process, port)
+        info = bencode({"length": 4, "name": "started.bin", "piece length": 16384, "pieces": hashlib.sha1(b"test").digest()})
+        key = hashlib.sha1(info).hexdigest().upper()
+        uri = f"magnet:?xt=urn:btih:{key}&dn=Start&x.pe=127.0.0.1%3A{listener.getsockname()[1]}"
+        args = {"filename": uri, "download-dir": str(destination), "paused": False}
+        reply = call("torrent-add", args)
+        assert reply["result"] == "success", reply
+        pending = reply["arguments"]["torrent-added"]
+        assert pending["id"] > temporary["id"] and "warning" not in pending, pending
+        assert call("torrent-add", dict(args, paused=True))["arguments"]["torrent-duplicate"] == pending
+        pending_config = config.read_bytes()
+        peer, _ = listener.accept()
+        with peer:
+            serve_metadata(peer, info)
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                current = call("torrent-get", {"fields": ["id", "name", "status"]})
+                rows = current.get("arguments", {}).get("torrents", [])
+                active = [row for row in rows if row.get("name") == "started.bin" and row.get("status") == 4]
+                if active:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(current)
+        assert len(active) == 1 and active[0]["id"] > pending["id"], active
+        assert call("torrent-get", recent)["arguments"]["removed"] == [pending["id"]]
+        waiting = inventory.read_bytes()
+        assert call("torrent-stop", {"ids": [active[0]["id"]]})["result"] == "success"
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    # Recreate an interrupted import with Waiting already published but no
+    # saved ID. A stale sequence must block both startup and manual commands.
+    state = profile / "active" / (key + ".dat")
+    assigned = bencode("Plugin.xmwebui.xmui.dl.id") + bencode(active[0]["id"])
+    assert state.read_bytes().count(assigned) == 1 and b"5:statei0e" in waiting
+    state.write_bytes(state.read_bytes().replace(assigned, b""))
+    inventory.write_bytes(waiting)
+    counter = bencode("Plugin.xmwebui.xmui.next.id")
+    assert counter + bencode(active[0]["id"]) in pending_config
+    config.write_bytes(pending_config.replace(counter + bencode(active[0]["id"]), counter + bencode(pending["id"])))
+    held = subprocess.run([app, "--console", str(profile)], env=env, capture_output=True, text=True,
+                          input="sh t started*\nstart 1\nstop 1\nsh t active\nquit\n", timeout=20)
+    output = held.stdout + held.stderr
+    assert held.returncode == 0 and "stage=applied" not in output and "torrent.admitted" not in output, output
+    assert b"5:statei0e" in inventory.read_bytes() and assigned not in state.read_bytes(), output
+    # The waiting row is already visible in the library, so its pending
+    # magnet is no longer a separate displayed target. Keep its ID reserved.
+    original = stopped.read_bytes()
+    stopped_id = bencode("Plugin.xmwebui.xmui.dl.id") + bencode(completed["id"])
+    assert original.count(stopped_id) == 1
+    stopped.write_bytes(original.replace(stopped_id, b""))
+    before = [path.read_bytes() for path in (config, inventory, stopped)]
+    with running(command, env) as process:
+        token = wait_for_token(process, port)
+        lookup = call("torrent-get", {"ids": [stopped.stem], "fields": ["id"]})
+        assert lookup["result"] != "success", lookup
+        other = bencode({"info": {"length": 4, "name": "other.bin", "piece length": 16384,
+                                  "pieces": hashlib.sha1(b"test").digest()}})
+        added = call("torrent-add", {"metainfo": base64.b64encode(other).decode(),
+                                     "download-dir": str(destination), "paused": True})
+        assert added["result"] != "success", added
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    assert before == [path.read_bytes() for path in (config, inventory, stopped)]
+    stopped.write_bytes(original)
+    config.write_bytes(pending_config)
+    recovery_log = scratch / "recovered-magnet.log"
+    with running(command, env, recovery_log) as process:
+        token = wait_for_token(process, port)
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            current = call("torrent-get", {"ids": [active[0]["id"]], "fields": ["id", "name", "status"]})
+            if current.get("arguments", {}).get("torrents") == active:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(current)
+        assert assigned in state.read_bytes() and b"BiglyBTC.pending.rpc.id" not in config.read_bytes()
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    assert b"checkpoint_failure=0" in recovery_log.read_bytes()
+    print("Stopped and starting RPC magnets resolved over loopback with distinct pending and saved IDs")
+
+
+def check_idle_seeds(app, scratch, env, port, peer_port):
+    profile = scratch / "idle-seed-profile"
+    (profile / "active").mkdir(parents=True, mode=0o700)
+    settings = {key: value for key, value in profile_settings(port, peer_port).items() if "xmwebui" not in key}
+    (profile / "biglybt.config").write_bytes(bencode(settings))
+    day = 86400
+    downloads = []
+    cases = [
+        ("never.bin", 7 * day, -1, True),
+        ("quiet.bin", 10 * day, 7 * day, True),
+        ("recent.bin", 9 * day, 7 * day - 1, True),
+        ("young.bin", 7 * day - 1, -1, True),
+        ("incomplete.bin", 10 * day, -1, False),
+        ("current.bin", 14 * day, 0, True),
+    ]
+    for index, (name, seeded, idle, complete) in enumerate(cases, 1):
+        info = {"length": 4, "name": name, "piece length": 16384, "pieces": hashlib.sha1(b"test").digest()}
+        digest = hashlib.sha1(bencode(info)).digest()
+        state = profile / "active" / (digest.hex().upper() + ".dat")
+        state.write_bytes(bencode({"info": info, "attributes": {
+            "networks": ["Public"], "storetypes": ["L"], "timesinceul": idle,
+        }}))
+        downloads.append({"torrent_hash": digest, "torrent": str(state), "save_dir": str(scratch),
+                          "save_file": name, "persistent": 1, "state": 70, "position": index,
+                          "file_priorities": [1], "completedbytes": 4 if complete else 0,
+                          "secondsOnlySeeding": seeded})
+    inventory = profile / "downloads.config"
+    inventory.write_bytes(bencode({"downloads": downloads}))
+    commands = ("show t dead\nsh t d 6 *ent.bin\nsh t c D 1 young*\n"
+                "sh t d 0\nstart all\nshow t dead -1\nstart all\nsh t d 9999999999999\nstart all\n"
+                "show t dead 7 d 0\nstart all\nshow t dead 8\nstart all\nquit\n")
+    result = subprocess.run([app, "--console", str(profile)], input=commands, env=env,
+                            capture_output=True, text=True, timeout=20)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0 and "storage_released=1" in output, output
+    assert [line.split()[:2] for line in result.stdout.splitlines() if ".bin  " in line] == [
+        ["1", "never.bin"], ["2", "quiet.bin"], ["1", "recent.bin"], ["1", "young.bin"],
+    ], output
+    assert "No torrents." in output and "No matching torrent." in output and "stage=applied" not in output, output
+    assert output.count("Invalid dead day count.") == 4, output
+
+    # Interrupted category deletion leaves a readable inventory without a live engine.
+    downloads[0]["state"] = 0
+    inventory.write_bytes(bencode({"downloads": downloads}))
+    compact = next(row for row in downloads if row["save_file"] == "current.bin")
+    state = Path(compact["torrent"])
+    info = {"length": 4, "name": compact["save_file"], "piece length": 16384, "pieces": hashlib.sha1(b"test").digest()}
+    state.write_bytes(bencode({"info": info, "attributes": {
+        "networks": ["Public"], "storetypes": ["C"], "timesinceul": 0,
+        "filedownloaded": {"downloaded": [0]},
+    }}))
+    journal = profile / "BiglyBTC.category-delete.config"
+    journal.write_bytes(b"pending")
+    before = [path.read_bytes() for path in (journal, inventory, state)]
+    result = subprocess.run([app, "--console", str(profile)], input="sh t d never*\nsh t current*\nsh 1 PEE pie\nquit\n",
+                            env=env, capture_output=True, text=True, timeout=20)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0 and "1  never.bin" in output and "- Files Info -" in output, output
+    assert "1 (!) 000.0%  current.bin" in output and "Peers\nPeer details unavailable." in output, output
+    assert "Pieces\nPiece details unavailable." in output, output
+    assert before == [path.read_bytes() for path in (journal, inventory, state)]
+    print("Console dead filters use seeding uptime and upload idle time at exact day boundaries")
 
 
 def check_console(app, scratch, env, port, peer_port):
@@ -250,41 +660,248 @@ def check_console(app, scratch, env, port, peer_port):
     settings = {key: value for key, value in profile_settings(port, peer_port).items() if "xmwebui" not in key}
     (profile / "biglybt.config").write_bytes(bencode(settings))
     data = bytes(index % 251 for index in range(16384))
-    name = "owned-console.bin"
-    payload = scratch / name
-    payload.write_bytes(data)
-    info = {"length": len(data), "name": name, "piece length": 16384, "pieces": hashlib.sha1(data).digest()}
-    raw_hash = hashlib.sha1(bencode(info)).digest()
-    info_hash = raw_hash.hex().upper()
     (profile / "active").mkdir()
-    state = profile / "active" / (info_hash + ".dat")
-    state.write_bytes(bencode({
-        "info": info, "attributes": {"networks": ["Public"], "storetypes": ["L"]},
-        "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01"}},
-    }))
+    downloads = []
+    # The public-only console cannot act on the I2P row. It must not block
+    # bulk operations on the Public torrent or receive its commands.
+    for position, (name, network) in enumerate((("owned-console.bin", "Public"), ("private-console.bin", "I2P")), 1):
+        (scratch / name).write_bytes(data)
+        info = {"length": len(data), "name": name, "piece length": 16384, "pieces": hashlib.sha1(data).digest()}
+        raw_hash = hashlib.sha1(bencode(info)).digest()
+        state = profile / "active" / (raw_hash.hex().upper() + ".dat")
+        state.write_bytes(bencode({
+            "info": info, "created by": "Fixture", "comment": "first\nsecond",
+            "attributes": {"networks": [network], "storetypes": ["L"],
+                           "filedownloaded": {"downloaded": [len(data) if position == 1 else len(data) // 4]}},
+            "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01"}},
+        }))
+        downloads.append({
+            "torrent_hash": raw_hash, "torrent": str(state), "save_dir": str(scratch), "save_file": name,
+            "persistent": 1, "state": 70, "position": position, "file_priorities": [1],
+            "completedbytes": len(data) if position == 1 else 0,
+        })
+    info_hash = downloads[0]["torrent_hash"].hex().upper()
     inventory = profile / "downloads.config"
-    inventory.write_bytes(bencode({"downloads": [{
-        "torrent_hash": raw_hash, "torrent": str(state), "save_dir": str(scratch), "save_file": name,
-        "persistent": 1, "state": 70, "position": 1, "file_priorities": [1],
-    }]}))
+    inventory.write_bytes(bencode({"downloads": downloads}))
     command = [app, "--console", str(profile)]
-    commands = f"show torrents\nstart 1\nshow t\nstop hash {info_hash}\nshow torrents\nquit\n"
-    result = subprocess.run(command, input=commands, env=env, capture_output=True, text=True, timeout=20)
-    output = result.stdout + result.stderr
-    assert result.returncode == 0, output
-    assert result.stdout.count("1  owned-console.bin") == 3, output
-    assert "stage=applied action=0 targets=1 failures=0" in output, output
-    assert "stage=applied action=1 targets=1 failures=0" in output, output
-    assert "storage_released=1" in output and b"5:statei70e" in inventory.read_bytes(), output
-    assert payload.read_bytes() == data
+    # The displayed number must follow the filtered list. An empty or
+    # invalid selection must clear the previous command targets.
+    queries = (
+        "sh t COMPLETE\nshow t i\nsh t c 1\n"
+        "sh t 1-1\nqueue all\nshow torrents 2-8\nshow t 2\n"
+        "show t c incomplete PRIV?TE-*.BIN\nsh t [op]*\nstart 1\n"
+        "sh t 1-1\nshow t 2-1\nstart 1\nshow t 0\nshow t 9999999999999\n"
+        "show t active\nsh t X\nsh t error\nshow t dead\nquit\n"
+    )
+    filtered = subprocess.run(command, input=queries, env=env, capture_output=True, text=True, timeout=20)
+    output = filtered.stdout + filtered.stderr
+    assert filtered.returncode == 0 and "storage_released=1" in output, output
+    assert filtered.stdout.count("1  private-console.bin") == 4, output
+    assert filtered.stdout.count("1  owned-console.bin") == 3, output
+    assert filtered.stdout.count("No torrents.") == 6, output
+    assert filtered.stdout.count("Invalid torrent range.") == 3, output
+    assert filtered.stdout.count("No matching torrent.") == 2, output
+    assert "No displayed torrent is eligible" in output, output
+    assert "stage=applied" not in output and inventory.read_bytes().count(b"5:statei70e") == 2, output
+    # Keep overlaps and argument order for numbering. A bad trailing
+    # range must clear both the preceding display and partial matches.
+    selectors = ("sh t 1 own* 1-1\nqueue 1\nshow torrents priv* c 2\n"
+                 "sh t 1 3\nstart 1\nsh t " + "1 " * 65 + "\nstop all\nquit\n")
+    multiple = subprocess.run(command, input=selectors, env=env, capture_output=True, text=True, timeout=20)
+    output = multiple.stdout + multiple.stderr
+    assert multiple.returncode == 0 and "stage=applied" not in output, output
+    rows = [line.split()[:2] for line in multiple.stdout.splitlines() if "-console.bin" in line]
+    assert rows == [["1", "private-console.bin"], ["2", "owned-console.bin"],
+                    ["3", "private-console.bin"], ["1", "owned-console.bin"]], output
+    assert "Invalid torrent range." in output and "Too many torrent filters." in output, output
+    assert output.count("No matching torrent.") == 2, output
+    # Java numbers incomplete rows first, then orders each group by position.
+    # Details use the selected hash even when filters renumber the display.
+    details = subprocess.run(command, input="show 1\nsh t 2-\nsh 1 peers\nshow 0\nshow 2\nshow t i\nshow 1\nquit\n",
+                             env=env, capture_output=True, text=True, timeout=20)
+    assert details.returncode == 0 and details.stdout.count("No matching torrent.") == 3, details
+    assert details.stdout.count("Info on Torrent #1") == 2, details
+    assert "Info on Torrent #1 (owned-console.bin)" in details.stdout and f"Hash: {info_hash}" in details.stdout, details
+    assert "Size (bytes): 16384" in details.stdout and f"Saving to: {scratch / 'owned-console.bin'}" in details.stdout, details
+    assert "Info on Torrent #1 (private-console.bin)" in details.stdout, details
+    assert f"Hash: {downloads[1]['torrent_hash'].hex().upper()}" in details.stdout, details
+    assert details.stdout.count("- Files Info -") == 2, details
+    assert details.stdout.count("Peers\nPeer details unavailable.") == 1, details
+    assert details.stdout.count("Created by: Fixture") == 2 and "Comment: first second" in details.stdout, details
+    assert "1 (+) 100.0%  owned-console.bin" in details.stdout, details
+    assert "1 (+) 025.0%  private-console.bin" in details.stdout, details
+    # With both downloads incomplete, queue position takes precedence over file order.
+    first = dict(downloads[0], position=2, completedbytes=0)
+    second = dict(downloads[1], position=1)
+    inventory.write_bytes(bencode({"downloads": [first, second]}))
+    ordered = subprocess.run(command, input="sh t\nsh 2\nquit\n", env=env,
+                             capture_output=True, text=True, timeout=20)
+    assert ordered.returncode == 0 and "1  private-console.bin" in ordered.stdout, ordered
+    assert "Info on Torrent #2 (owned-console.bin)" in ordered.stdout, ordered
+    first["position"] = -1
+    inventory.write_bytes(bencode({"downloads": [first, second]}))
+    unassigned = subprocess.run(command, input="sh t 1\nquit\n", env=env,
+                                capture_output=True, text=True, timeout=20)
+    assert unassigned.returncode == 0 and "1  private-console.bin" in unassigned.stdout, unassigned
+    # Java tries a comma-joined glob before interpreting individual ranges.
+    joined = dict(downloads[1], save_file="2,3")
+    inventory.write_bytes(bencode({"downloads": [downloads[0], joined]}))
+    combined = subprocess.run(command, input="sh t 2 3\nquit\n", env=env, capture_output=True, text=True, timeout=20)
+    assert combined.returncode == 0 and "1  2,3  " in combined.stdout, combined
+    assert "Invalid torrent range." not in combined.stdout, combined
+    # Restored errors need no errorDetails and can be on private rows.
+    downloads[1]["errorType"] = 1
+    inventory.write_bytes(bencode({"downloads": downloads}))
+    failed = subprocess.run(command, input="sh t e\nquit\n", env=env, capture_output=True, text=True, timeout=20)
+    assert failed.returncode == 0 and "1  private-console.bin  Error" in failed.stdout, failed
+    assert "owned-console.bin" not in failed.stdout, failed
+    del downloads[1]["errorType"]
+    inventory.write_bytes(bencode({"downloads": downloads}))
+    # Serial input and EOF must wait for the checked piece map to be saved.
+    # Bulk checks ignore ineligible private rows and repeated selectors.
+    for commands in ("show t 1 2 2\ncheck 1\nc all\nquit\n", f"check hash {info_hash}\n", "sh t c\ncheck 1\n"):
+        checked = subprocess.run(command, input=commands, env=env, capture_output=True, text=True, timeout=30)
+        output = checked.stdout + checked.stderr
+        assert checked.returncode == 0 and "storage_released=1" in output, output
+        assert checked.stdout.count(f"Recheck {info_hash} saved") == 1, output
+        assert checked.stdout.count("Recheck ") == 1, output
+        if "c all" in commands:
+            assert "This torrent is ineligible for recheck." in checked.stdout, output
+        assert inventory.read_bytes().count(b"5:statei70e") == 2, output
+        for entry in downloads:
+            assert (scratch / entry["save_file"]).read_bytes() == data
+    # The terminal event can arrive before the worker has rebuilt the library.
+    # Follow-up selection and actions must see the new revision and action mask.
+    chained = subprocess.run(command, input="sh t c\ncheck 1\nshow 1\nc all\nshow t c\nstart all\nstop 1\nquit\n",
+                             env=env, capture_output=True, text=True, timeout=30)
+    output = chained.stdout + chained.stderr
+    assert chained.returncode == 0 and chained.stdout.count(f"Recheck {info_hash} saved") == 2, output
+    assert "State: Stopped" in chained.stdout and "State: Force Recheck" not in chained.stdout, output
+    for action in (0, 1):
+        assert f"stage=applied action={action} targets=1 failures=0" in output, output
+    assert "storage_released=1" in output and inventory.read_bytes().count(b"5:statei70e") == 2, output
+    # Reopen the stopped profile between cases. A stopped admission can still
+    # be retiring when the next line of piped input arrives.
+    for commands, action, listings in (
+        (f"show torrents\nstart 2\nshow t active\nstop hash {info_hash}\nshow torrents", 0, 3),
+        ("sh T\nqueue all\nstop all", 4, 1),
+        (f"q hash {info_hash}\nshow t\nh 2", 4, 1),
+        ("show torrents\nforcestart all\nstop all", 5, 1),
+    ):
+        result = subprocess.run(command, input=f"help\n{commands}\nstop all\nquit\n", env=env,
+                                capture_output=True, text=True, timeout=20)
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, output
+        assert result.stdout.count("  owned-console.bin  ") == listings, output
+        assert result.stdout.count("  private-console.bin  ") == listings - (action == 0), output
+        assert "No displayed torrent is eligible" in result.stdout, output
+        assert "queue" in result.stdout and "forcestart" in result.stdout, output
+        assert "Unknown command" not in output, output
+        assert f"stage=applied action={action} targets=1 failures=0" in output, output
+        assert "stage=applied action=1 targets=1 failures=0" in output, output
+        assert "storage_released=1" in output and inventory.read_bytes().count(b"5:statei70e") == 2, output
+        for entry in downloads:
+            assert (scratch / entry["save_file"]).read_bytes() == data
+    for selector in (["-u", "console"], ["--ui", "console"], ["--ui=console"]):
+        selected = subprocess.run([app, *selector, "--profile", str(profile)], input="show torrents\nquit\n",
+                                  env=env, capture_output=True, text=True, timeout=15)
+        assert selected.returncode == 0 and "owned-console.bin" in selected.stdout, selected
+        assert "storage_released=1" in selected.stdout + selected.stderr, selected
     eof = subprocess.run(command, input="", env=env, capture_output=True, text=True, timeout=15)
     assert eof.returncode == 0 and "storage_released=1" in eof.stdout + eof.stderr, eof
-    print("Console started and stopped a saved torrent and released the profile on quit and EOF")
+    print("Console started, queued, force-started and stopped a saved torrent and released the profile on quit and EOF")
+
+
+def check_console_peers(app, scratch, env, rpc_port, port):
+    # Filter both seeds to ordinal 1 in turn. Only the first hash has a peer.
+    scratch = scratch / "loopback"
+    profile = scratch / "peer-console-profile"
+    (profile / "active").mkdir(parents=True, mode=0o700)
+    settings = {k: v for k, v in profile_settings(rpc_port, port).items() if "xmwebui" not in k}
+    (profile / "biglybt.config").write_bytes(bencode(settings))
+    seeds = []
+    for position, name in enumerate(("owned-console.bin", "other-console.bin"), 1):
+        count = 1 if position == 1 else 11
+        data = bytes(16384 * count)
+        (scratch / name).write_bytes(data)
+        info = {"name": name, "length": len(data), "piece length": 16384, "pieces": hashlib.sha1(data[:16384]).digest() * count}
+        digest = hashlib.sha1(bencode(info)).digest()
+        state = profile / "active" / (digest.hex().upper() + ".dat")
+        state.write_bytes(bencode({
+            "info": info, "attributes": {"networks": ["Public"], "storetypes": ["L"], "timesinceul": -1,
+                                         "filedownloaded": {"downloaded": [len(data)]}},
+            "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01" * count}},
+        }))
+        seeds.append({"torrent_hash": digest, "torrent": str(state), "save_dir": str(scratch), "save_file": name,
+                      "persistent": 1, "state": 0, "forceStart": 1, "position": position, "file_priorities": [1],
+                      "completedbytes": len(data), "secondsOnlySeeding": 604800})
+    (profile / "downloads.config").write_bytes(bencode({"downloads": seeds}))
+    command = [app, "--console", str(profile)]
+    digest = seeds[0]["torrent_hash"]
+    output = scratch / "peers.log"
+    with output.open("wb") as log, subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=log,
+                                                   stderr=subprocess.STDOUT) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                process.stdin.write(b"sh t active\n")
+                process.stdin.flush()
+                time.sleep(0.2)
+                rows = output.read_bytes()
+                if b"owned-console.bin  Forced Seeding" in rows and b"other-console.bin  Forced Seeding" in rows:
+                    break
+            else:
+                raise AssertionError(output.read_text())
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as peer:
+                peer.sendall(b"\x13BitTorrent protocol" + bytes(8) + digest + b"-BCPEER-012345678901")
+                with peer.makefile("rb") as stream:
+                    handshake = stream.read(68)
+                    assert len(handshake) == 68 and handshake[28:48] == digest
+                    peer.sendall(b"\x00\x00\x00\x01\x02")
+                    # One piped request immediately after handshake, without a polling delay.
+                    process.stdin.write(b"sh t owned*\nshow 1 PEE PIE\nsh t other*\nsh 1 pieces peers\n"
+                                        b"sh t owned*\n")
+                    process.stdin.flush()
+                    # The peer inspection above is immediate. Listing totals follow periodic telemetry.
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        if b"Total Connected Peers (seeds/peers): 0 / 1" in output.read_bytes():
+                            break
+                        process.stdin.write(b"sh t owned*\n")
+                        process.stdin.flush()
+                        time.sleep(0.2)
+                    else:
+                        raise AssertionError(output.read_text())
+                    process.stdin.write(b"sh t other*\nsh t owned*\nstop 1\nshow 1 peers\nquit\n")
+                    process.stdin.flush()
+                    assert process.wait(timeout=20) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+    rows = output.read_text()
+    sections = rows.split("Info on Torrent #1 ")[1:]
+    assert len(sections) == 3, rows
+    totals = [line for line in sections[1].splitlines() if line.startswith("Total Connected Peers")]
+    assert totals[-2:] == ["Total Connected Peers (seeds/peers): 0 / 0",
+                           "Total Connected Peers (seeds/peers): 0 / 1"], rows
+    assert sections[0].startswith("(owned-console.bin)") and "127.0.0.1, in=Y, prot=TCP" in sections[0], rows
+    assert sections[1].startswith("(other-console.bin)") and "Connected to 0 peers" in sections[1], rows
+    assert sections[0].index("Peers\n") < sections[0].index("Pieces\n")
+    assert sections[1].index("Pieces\n") < sections[1].index("Peers\n")
+    assert "(1 of 1)" in sections[0] and sections[0].count("pri=") == 1, rows
+    assert "(11 of 11)" in sections[1] and sections[1].count("pri=") == 11, rows
+    assert "pri=?" not in sections[0] and "pri=?" not in sections[1], rows
+    assert "\n0 pri=" in sections[1] and "\n10 pri=" in sections[1] and sections[1].count("avail=") == 11, rows
+    assert sections[2].startswith("(owned-console.bin)") and "Connected to" not in sections[2], rows
+    assert "Peer details unavailable." in sections[2] or "Current file owner is retiring" in sections[2], rows
+    assert all("127.0.0.1, in=" not in part for part in sections[1:]), rows
+    assert "storage_released=1" in rows, rows
+    print("Console peers followed the selected torrent across filtered lists")
 
 
 @contextmanager
-def running(command, env):
-    with tempfile.TemporaryFile() as log:
+def running(command, env, log_path=None):
+    with (log_path.open("w+b") if log_path else tempfile.TemporaryFile()) as log:
         process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
             yield process
@@ -314,6 +931,17 @@ def main(app):
             directory = scratch / key.lower()
             directory.mkdir(mode=0o700)
             env[key] = str(directory)
+        for selector in (["-u", "telnet"], ["--ui", "telnet"], ["--ui=console,telnet"],
+                         ["--ui", "telnet,console"], ["--ui", "none"]):
+            refused = subprocess.run([app, *selector, "--profile", str(profile)], input="", env=env,
+                                     capture_output=True, text=True, timeout=5)
+            assert refused.returncode == 2 and "Only the local console" in refused.stderr, refused
+        for selector in (["-u", "console"], ["--ui=console", "--profile"],
+                         ["--ui", "console", "--profile", str(profile), "--ui", "telnet"]):
+            refused = subprocess.run([app, *selector], input="", env=env, capture_output=True,
+                                     text=True, timeout=5)
+            assert refused.returncode == 2 and "Usage:" in refused.stderr, refused
+        assert not list(profile.iterdir())
         command = [app, "--headless-rpc", str(profile)]
         rpc_port, peer_port = reserve_port(), reserve_port()
         while peer_port == rpc_port:
@@ -365,11 +993,19 @@ def main(app):
                 "jsonrpc": "2.0", "id": 3, "method": "vuze_lifecycle", "params": {"cmd": "close"},
             }, token)
             assert status == 403
+            blocked = {"filename": "magnet:?xt=urn:btih:" + "c" * 40, "paused": True, "download-dir": str(scratch)}
+            assert rpc(rpc_port, {"method": "torrent-add", "arguments": blocked}, token)[0] == 403
             process.terminate()
             assert process.wait(timeout=15) == 0
         print("View rejected RPC close and SIGTERM checkpointed and released the profile")
         check_simple_api(app, scratch, env, rpc_port, peer_port)
+        check_idle_seeds(app, scratch, env, rpc_port, peer_port)
         check_console(app, scratch, env, rpc_port, peer_port)
+        check_console_peers(app, scratch, env, rpc_port, peer_port)
+        check_magnet(app, scratch, env, rpc_port, peer_port)
+        paused = scratch / "auto-pause"
+        paused.mkdir()
+        check_magnet(app, paused, env, rpc_port, peer_port, auto_pause=True)
 
 
 if __name__ == "__main__":

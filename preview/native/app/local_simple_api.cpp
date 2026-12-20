@@ -2,6 +2,7 @@
 #include "local_simple_api.hpp"
 
 #include "application_settings.hpp"
+#include "biglybtc/saved_categories.hpp"
 #include "download_archive.hpp"
 #include "download_history_store.hpp"
 #include "plugin_settings.hpp"
@@ -75,9 +76,15 @@ std::optional<QHash<QByteArray, QByteArray>> query(QByteArrayView target) {
     if (separator < 0) { continue; }
     const auto name = field.first(separator).toLower();
     if (name != "apikey" && name != "method" && name != "hash" && name != "calc_root_hashes" &&
-        name != "subscription_id" && name != "subscription_result_id" && name != "subscription_result_ids") { continue; }
+        name != "tag" && name != "category" && name != "subscription_id" && name != "subscription_result_id" && name != "subscription_result_ids") { continue; }
     if (result.contains(name)) { return {}; }
     auto value = field.sliced(separator + 1);
+    for (qsizetype i = 0; i < value.size(); ++i) {
+      if (value.at(i) != '%') { continue; }
+      const auto hex = [](char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'); };
+      if (i + 2 >= value.size() || !hex(value.at(i + 1)) || !hex(value.at(i + 2))) { return {}; }
+      i += 2;
+    }
     value.replace('+', ' ');
     result.insert(name, QByteArray::fromPercentEncoding(value));
   }
@@ -134,9 +141,9 @@ std::expected<void, storage::Error> LocalSimpleApi::checkSettings(const storage:
 }
 
 LocalSimpleApi::LocalSimpleApi(const storage::ProfileLease& lease, Library library, TorrentFiles torrentFiles,
-    MarkResultsRead markResultsRead, LocalRpcLifecycle::Request lifecycle)
+    EditTag editTag, SetCategory setCategory, MarkResultsRead markResultsRead, LocalRpcLifecycle::Request lifecycle)
     : lease_(lease), library_(std::move(library)), torrentFiles_(std::move(torrentFiles)),
-      markResultsRead_(std::move(markResultsRead)), lifecycle_(std::move(lifecycle)) {}
+      editTag_(std::move(editTag)), setCategory_(std::move(setCategory)), markResultsRead_(std::move(markResultsRead)), lifecycle_(std::move(lifecycle)) {}
 
 std::expected<quint16, storage::Error> LocalSimpleApi::start() {
   const auto settings = readSettings(lease_);
@@ -167,6 +174,50 @@ rpc::LocalGetReply LocalSimpleApi::get(QByteArrayView target) {
   if (method == "listdownloadhistory") { return listHistory(); }
   if (method == "restart" || method == "shutdown") {
     return {.status = 200, .commit = lifecycle_.prepare(method == "restart")};
+  }
+  const bool manualTag = method == "addtag" || method == "removetag";
+  if (manualTag || method == "setcategory" || method == "addcategory") {
+    const auto raw = args->value("hash").trimmed();
+    const auto bytes = decodeHash(raw);
+    if (bytes.size() != 20 && bytes.size() != 32) { return {400, "Invalid torrent hash."}; }
+    if (raw.size() == 52 && !QByteArray("AQ").contains(raw.toUpper().back())) {
+      return {400, "Invalid torrent hash."};
+    }
+    const auto hash = core::TorrentHash::parse(std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+    if (!hash) { return {400, "Invalid torrent hash."}; }
+    const auto library = library_();
+    if (!library) { return {503, "The current library is unavailable."}; }
+    const auto count = std::ranges::count(library->items, QString::fromStdString(hash->hex()), &ui::LibraryItem::hash);
+    if (!count) { return {404, "Download not found."}; }
+    if (count != 1) { return {409, "Ambiguous download."}; }
+    // removetag requires tag. The other methods also accept category.
+    const auto category = args->constFind(method == "removetag" || args->contains("tag") ? "tag" : "category");
+    if (category == args->cend()) { return {500, "missing parameter"}; }
+    if (manualTag) {
+      const auto name = QString::fromUtf8(*category);
+      if (name.toUtf8() != *category || name.trimmed().isEmpty() ||
+          std::ranges::any_of(name, [](QChar c) { return c.category() == QChar::Other_Control; })) {
+        return {400, "Invalid manual tag."};
+      }
+      const auto saved = editTag_(*hash, name, method == "addtag");
+      if (!saved) {
+        if (saved.error().code == Code::Missing) { return {500, "Tag not found."}; }
+        return {503, "Review the manual tag membership before retrying."};
+      }
+      return {200};
+    }
+    std::optional<std::string> name;
+    if (!category->isEmpty()) {
+      const auto decoded = QString::fromUtf8(*category);
+      if (decoded.toUtf8() != *category || decoded.trimmed().isEmpty() || category->contains(char(0)) ||
+          !core::editSavedCategories("de", core::SavedCategoryCreate{category->toStdString()})) {
+        return {400, "Invalid category."};
+      }
+      name = category->toStdString();
+    }
+    const auto result = setCategory_(*hash, name);
+    if (!result) { return {503, "Check the category definition and download assignment before retrying."}; }
+    return {200};
   }
   if (method == "markresultsread") {
     const auto subscription = args->constFind("subscription_id");
