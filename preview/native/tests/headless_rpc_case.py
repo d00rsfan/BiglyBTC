@@ -243,6 +243,36 @@ def check_simple_api(app, scratch, env, port, peer_port):
         assert state.read_bytes() == original
         assert encoded in definitions.read_bytes() and b"5:Books" in definitions.read_bytes()
         assert data_path.read_bytes() == payload
+        add_tag = assign.replace("setcategory", "addtag")
+        remove_tag = assign.replace("setcategory", "removetag")
+        tag_path = profile / "tag.config"
+        original_tags = tag_path.read_bytes()
+        assert simple_api(port, add_tag.replace("isolated-profile-token", "wrong") + "&tag=New")[0] == 403
+        assert simple_api(port, remove_tag + "&category=Simple+API+tag")[0] == 500
+        assert simple_api(port, remove_tag + "&tag=not-found")[0] == 500
+        for bad in ("", "%00", "%0A", "%ff", "Hi&tag=Other"):
+            assert simple_api(port, add_tag + "&tag=" + bad)[0] == 400
+        assert tag_path.read_bytes() == original_tags
+
+        def current_tags():
+            status, _, raw = simple_api(port, "/?apikey=isolated-profile-token&method=listdownloads")
+            assert status == 200, raw
+            return sorted(json.loads(raw)[0]["Tags"])
+
+        label = "&tag=Caf%C3%A9+tag"
+        code, _, body = simple_api(port, add_tag + label + "&category=Ignored")
+        assert code == 200 and body == b"", (code, body)
+        assert current_tags() == ["Café tag", "Simple API tag"], current_tags()
+        assert b"Ignored" not in tag_path.read_bytes()
+        for url, expected in ((add_tag + label, ["Café tag", "Simple API tag"]),
+                              (remove_tag + label, ["Simple API tag"]),
+                              (add_tag + "&category=Caf%C3%A9+tag", ["Café tag", "Simple API tag"])):
+            assert simple_api(port, url)[0] == 200
+            assert current_tags() == expected, current_tags()
+            saved_tag_file = tag_path.stat().st_ino, tag_path.read_bytes()
+            assert simple_api(port, url)[0] == 200
+            assert saved_tag_file == (tag_path.stat().st_ino, tag_path.read_bytes())
+        assert state.read_bytes() == original and data_path.read_bytes() == payload
         mark = "/?method=markresultsread&apikey="
         authorized = mark + "isolated-profile-token"
         subscription = "&subscription_id=" + subscription_id
@@ -302,11 +332,14 @@ def check_simple_api(app, scratch, env, port, peer_port):
             code, _, body = simple_api(port, request + "&category=" + category_name)
             assert code == 200 and not body, (code, body)
             assert b"8:category" + bencode(category_name) in live_state.read_bytes()
+        assert simple_api(port, add_tag + "&tag=Live+tag")[0] == 200
+        assert current_tags() == ["Live tag"], current_tags()
         assert simple_api(port, "/?apikey=isolated-profile-token&method=shutdown")[0] == 200
         assert process.wait(timeout=15) == 0
     assert b"8:category5:Saved" in live_state.read_bytes()
+    assert b"8:Live tag" in (live / "tag.config").read_bytes()
     assert (scratch / name).read_bytes() == payload and b"checkpoint_failure=0" in log_path.read_bytes()
-    print("Simple API checked saved results and stopped and active categories through shutdown")
+    print("Simple API checked saved results, manual tags and categories through shutdown")
 
 
 def serve_metadata(peer, info):

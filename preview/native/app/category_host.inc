@@ -101,6 +101,28 @@
     if(i2p){auto rebased=i2p->rebaseCategory(lease,hash);if(!rebased){return std::unexpected(rebased.error());}}
     return {};
   }
+  bool simpleApiAssignmentAvailable(const core::TorrentHash& hash) const {
+    const auto key = hash.hex();
+    if (!normalNetwork || !engine || !lastSnapshot || replacementReviewOnly || !engine->managedAvailable() ||
+        fileRecoveryRequired || recoveryDrainStarted || i2p || mixed || recheckTargets.contains(key) ||
+        pendingIntents.contains(key) || pendingTargets.contains(key) || privateImports.contains(key) ||
+        allocationPending.contains(key) || verifiedSeedPending.contains(key) ||
+        incompleteRpcImport(hash) ||
+        storage::hasPendingCategoryDeletion(lease) || storage::hasPendingFileOperation(lease) ||
+        storage::hasPendingOriginalCompaction(lease) || storage::hasPendingTorrentIntake(lease)) {
+      return false;
+    }
+    for (const auto& pending : engine->pendingMagnets()) {
+      if (pending.hash == hash) { return false; }
+    }
+    for (const auto& row : engine->managedDownloads()) {
+      using Phase = engine::ManagedPhase;
+      if (row.hash == hash && (row.failure || row.recheck || row.verificationHeld ||
+          row.allocationMode != core::TorrentAllocationMode::None || row.phase == Phase::Stopping ||
+          row.phase == Phase::Failed || row.phase == Phase::Allocating)) { return false; }
+    }
+    return lastSnapshot->revision == revision && currentHashes.contains(key);
+  }
   std::expected<void, storage::Error> setSimpleApiCategory(
       const core::TorrentHash& hash, const std::optional<std::string>& name) {
     using Code = storage::ErrorCode;
@@ -109,26 +131,9 @@
     };
     std::unique_ptr<storage::CategoryStore> store;
     try {
-      const auto key = hash.hex();
-      if (!normalNetwork || !engine || !lastSnapshot || replacementReviewOnly || !engine->managedAvailable() ||
-          fileRecoveryRequired || recoveryDrainStarted || i2p || mixed || recheckTargets.contains(key) ||
-          pendingIntents.contains(key) || pendingTargets.contains(key) || privateImports.contains(key) ||
-          allocationPending.contains(key) || verifiedSeedPending.contains(key) ||
-          incompleteRpcImport(hash) || (categoryStore && categoryStore->recoveryRequired()) ||
-          storage::hasPendingCategoryDeletion(lease) || storage::hasPendingFileOperation(lease) ||
-          storage::hasPendingOriginalCompaction(lease) || storage::hasPendingTorrentIntake(lease)) {
+      if (!simpleApiAssignmentAvailable(hash) || (categoryStore && categoryStore->recoveryRequired())) {
         return conflict();
       }
-      for (const auto& pending : engine->pendingMagnets()) {
-        if (pending.hash == hash) { return conflict(); }
-      }
-      for (const auto& row : engine->managedDownloads()) {
-        using Phase = engine::ManagedPhase;
-        if (row.hash == hash && (row.failure || row.recheck || row.verificationHeld ||
-            row.allocationMode != core::TorrentAllocationMode::None || row.phase == Phase::Stopping ||
-            row.phase == Phase::Failed || row.phase == Phase::Allocating)) { return conflict(); }
-      }
-      accepts({text(key), lastSnapshot->revision});
       store = take(storage::CategoryStore::open(lease));
       auto definitions = take(store->snapshot());
       auto target = take(store->readTarget(definitions, hash));

@@ -5255,6 +5255,103 @@ bool SessionBridge::startSavedSimpleApi() {
               {.fileStatistics = true, .fileRowsLimit = 4096, .absoluteFilePaths = true});
           if (!details) { return std::unexpected(details.error()); }
           return std::move(details->details);
+        }, [owner = host_.get()](const core::TorrentHash& hash, const QString& name, bool add)
+            -> std::expected<void, storage::Error> {
+          auto& host = *owner;
+          using Code = storage::ErrorCode;
+          const auto conflict = [] {
+            return std::unexpected(storage::Error{Code::Conflict, "Refresh manual tag membership before retrying"});
+          };
+          std::unique_ptr<storage::ManualTagStore> opened;
+          try {
+            if (!host.simpleApiAssignmentAvailable(hash) || hash.bytes().size() != 20 ||
+                !host.tagManagerAtOpen || !host.tagManagerAtOpen->enabled() ||
+                !host.tagManagerAtOpen->matches(host.lease) || host.manualTagEnded ||
+                host.manualTagRevision == std::numeric_limits<quint64>::max() ||
+                (host.manualTagStore && host.manualTagStore->recoveryRequired()) ||
+                guardedLibraryRecovery(host.lease)) { return conflict(); }
+            take(storage::requireNoPendingSubscriptionAcquisition(host.lease));
+            opened = take(storage::ManualTagStore::open(host.lease));
+            auto basis = take(opened->snapshot());
+            if (host.manualTagStore) {
+              auto current = take(host.manualTagStore->snapshot());
+              if (!current.sameSource(basis)) { return conflict(); }
+              basis = std::move(current);
+              opened.reset();
+            }
+            auto& store = opened ? *opened : *host.manualTagStore;
+            const auto* tags = basis.tags();
+            if (!basis.writable() || !tags || !tags->issues.empty()) { return conflict(); }
+            const auto display = [&](const QString& raw) {
+              const auto& locale = host.tagManagerAtOpen->stockTagLocale();
+              if (locale && raw.startsWith(u"tag.")) {
+                if (const auto stock = core::tags::stockTagName(*locale, raw.toStdU16String())) {
+                  return QString::fromUtf16(stock->data(), static_cast<qsizetype>(stock->size()));
+                }
+              }
+              return ui::originalTagDisplayName(raw);
+            };
+            const auto localized = display(name);
+            const auto listed = ui::originalTagDisplayName(name);
+            const core::SavedDownloadTag* selected = nullptr;
+            for (const auto& row : tags->tags) {
+              if (!row.rawName) { continue; }
+              const auto raw = text(*row.rawName);
+              if (display(raw) != localized && ui::originalTagDisplayName(raw) != listed) { continue; }
+              if (selected || !row.id || row.duplicateId || row.membersMalformed) { return conflict(); }
+              selected = &row;
+            }
+            std::vector<core::SavedTagEdit> edits;
+            std::int32_t id;
+            if (selected) {
+              id = *selected->id;
+              const auto* type = tags->source->find("3");
+              const auto* record = type ? type->find(selected->idKey) : nullptr;
+              if (!record || !core::ordinarySavedTagMembershipEffects(*tags, *record)) { return conflict(); }
+              const auto policy = classifyManualTagMembership(*record);
+              if (add ? !policy.addAllowed() : !policy.removeAllowed()) { return conflict(); }
+            } else {
+              if (!add) { return std::unexpected(storage::Error{Code::Missing, "Tag not found"}); }
+              const auto created = core::editSavedDownloadTags(tags->source->originalBytes(),
+                  core::SavedTagCreate{name.toStdString(), store.counter_});
+              if (!created || !created->createdId) { return conflict(); }
+              id = *created->createdId;
+              edits.emplace_back(core::SavedTagCreate{name.toStdString(), {}});
+            }
+            if (add) { edits.emplace_back(core::SavedTagAddMember{id, hash, QDateTime::currentSecsSinceEpoch()}); }
+            else { edits.emplace_back(core::SavedTagRemoveMember{id, hash}); }
+            auto holder = std::make_shared<storage::ManualTagSnapshot>();
+            auto committed = take(host.publishTagChange([&]() -> std::expected<storage::ManualTagCommit, storage::Error> {
+              const auto access = host.lease.sourceAccess();
+              if (!access) { return std::unexpected(access.error()); }
+              const auto binding = storage::bindManualTagIdentity(store, host.lease, basis, hash);
+              if (!binding || binding->canonicalHash() != hash || !binding->matchesOriginalDownloadKey() ||
+                  !host.tagManagerAtOpen->matches(host.lease)) { return conflict(); }
+              // SimpleAPIPlugin checks hasTaggable before invoking the tag.
+              // Replaying a no-op membership event could change seed priority.
+              if (selected && std::ranges::contains(selected->uniqueHashes, hash) == add) {
+                return storage::ManualTagCommit{basis, false, {}, {}};
+              }
+              return store.applySequence(basis, edits, {});
+            }));
+            if (committed.changed || opened) {
+              if (opened) { host.manualTagStore = std::move(opened); }
+              host.manualTagsEnabled = true;
+              ++host.manualTagRevision;
+              auto diagnostic = host.manualTagFailure;
+              host.acceptManualTagSnapshot(std::move(committed.snapshot), holder);
+              if (host.constraintPaused) { host.manualTagFailure = std::move(diagnostic); }
+              host.schedulerLastTick.reset();
+              try { host.query({}); }
+              catch (...) { qWarning("Simple API tag library refresh failed"); }
+            }
+            if (host.tagSourcePublicationFailure) { return conflict(); }
+            return {};
+          } catch (const Failure& failure) {
+            if (opened && opened->recoveryRequired()) { host.manualTagStore = std::move(opened); }
+            if (host.manualTagStore && host.manualTagStore->recoveryRequired()) { host.beginManualTagRead(); }
+            return std::unexpected(failure.error);
+          }
         }, [owner = host_.get()](const core::TorrentHash& hash, const std::optional<std::string>& name) {
           return owner->setSimpleApiCategory(hash, name);
         }, [this](QStringView id, const QSet<QString>& results) {

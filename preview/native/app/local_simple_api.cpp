@@ -141,9 +141,9 @@ std::expected<void, storage::Error> LocalSimpleApi::checkSettings(const storage:
 }
 
 LocalSimpleApi::LocalSimpleApi(const storage::ProfileLease& lease, Library library, TorrentFiles torrentFiles,
-    SetCategory setCategory, MarkResultsRead markResultsRead, LocalRpcLifecycle::Request lifecycle)
+    EditTag editTag, SetCategory setCategory, MarkResultsRead markResultsRead, LocalRpcLifecycle::Request lifecycle)
     : lease_(lease), library_(std::move(library)), torrentFiles_(std::move(torrentFiles)),
-      setCategory_(std::move(setCategory)), markResultsRead_(std::move(markResultsRead)), lifecycle_(std::move(lifecycle)) {}
+      editTag_(std::move(editTag)), setCategory_(std::move(setCategory)), markResultsRead_(std::move(markResultsRead)), lifecycle_(std::move(lifecycle)) {}
 
 std::expected<quint16, storage::Error> LocalSimpleApi::start() {
   const auto settings = readSettings(lease_);
@@ -175,7 +175,8 @@ rpc::LocalGetReply LocalSimpleApi::get(QByteArrayView target) {
   if (method == "restart" || method == "shutdown") {
     return {.status = 200, .commit = lifecycle_.prepare(method == "restart")};
   }
-  if (method == "setcategory" || method == "addcategory") {
+  const bool manualTag = method == "addtag" || method == "removetag";
+  if (manualTag || method == "setcategory" || method == "addcategory") {
     const auto raw = args->value("hash").trimmed();
     const auto bytes = decodeHash(raw);
     if (bytes.size() != 20 && bytes.size() != 32) { return {400, "Invalid torrent hash."}; }
@@ -189,9 +190,22 @@ rpc::LocalGetReply LocalSimpleApi::get(QByteArrayView target) {
     const auto count = std::ranges::count(library->items, QString::fromStdString(hash->hex()), &ui::LibraryItem::hash);
     if (!count) { return {404, "Download not found."}; }
     if (count != 1) { return {409, "Ambiguous download."}; }
-    // Java accepts either spelling, with tag taking precedence even when empty.
-    const auto category = args->constFind(args->contains("tag") ? "tag" : "category");
+    // removetag requires tag. The other methods also accept category.
+    const auto category = args->constFind(method == "removetag" || args->contains("tag") ? "tag" : "category");
     if (category == args->cend()) { return {500, "missing parameter"}; }
+    if (manualTag) {
+      const auto name = QString::fromUtf8(*category);
+      if (name.toUtf8() != *category || name.trimmed().isEmpty() ||
+          std::ranges::any_of(name, [](QChar c) { return c.category() == QChar::Other_Control; })) {
+        return {400, "Invalid manual tag."};
+      }
+      const auto saved = editTag_(*hash, name, method == "addtag");
+      if (!saved) {
+        if (saved.error().code == Code::Missing) { return {500, "Tag not found."}; }
+        return {503, "Review the manual tag membership before retrying."};
+      }
+      return {200};
+    }
     std::optional<std::string> name;
     if (!category->isEmpty()) {
       const auto decoded = QString::fromUtf8(*category);
