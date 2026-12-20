@@ -244,6 +244,141 @@ def check_simple_api(app, scratch, env, port, peer_port):
     print("Simple API read its saved profile, saved subscription results and acknowledged shutdown")
 
 
+def serve_metadata(peer, info):
+    def receive(size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = peer.recv(size - len(data))
+            assert chunk, "metadata peer closed early"
+            data.extend(chunk)
+        return data
+
+    def send(payload):
+        peer.sendall(len(payload).to_bytes(4, "big") + payload)
+
+    peer.settimeout(10)
+    handshake = receive(68)
+    assert handshake[:20] == b"\x13BitTorrent protocol" and handshake[28:48] == hashlib.sha1(info).digest()
+    handshake[20:28] = b"\0" * 5 + b"\x10\0\0"
+    handshake[48:] = b"-BCMETA-012345678901"
+    peer.sendall(handshake)
+    send(b"\x14\0" + bencode({"m": {"ut_metadata": 1}, "metadata_size": len(info)}))
+    receiver = None
+    for _ in range(64):
+        length = int.from_bytes(receive(4), "big")
+        assert length <= 256 * 1024
+        body = receive(length)
+        assert body[:1] != b"\x06", "unexpected payload request"
+        if body[:2] == b"\x14\0":
+            receiver = int(body.split(b"11:ut_metadatai", 1)[1].split(b"e", 1)[0])
+        elif body[:2] == b"\x14\x01":
+            assert receiver and b"8:msg_typei0e" in body and b"5:piecei0e" in body
+            send(bytes([20, receiver]) + bencode({"msg_type": 1, "piece": 0, "total_size": len(info)}) + info)
+            return
+    raise AssertionError("no metadata request")
+
+
+def check_magnet(app, scratch, env, port, peer_port):
+    profile = scratch / "magnet-profile"
+    profile.mkdir(mode=0o700)
+    destination = scratch / "magnet-payload"
+    destination.mkdir()
+    settings = profile_settings(port, peer_port)
+    settings.update({"Plugin.xmwebui.Password Enable": 1, "Default Start Torrents Stopped Auto Pause": 0})
+    config = profile / "biglybt.config"
+    config.write_bytes(bencode(settings))
+    inventory = profile / "downloads.config"
+    inventory.write_bytes(bencode({"downloads": []}))
+    info = bencode({"length": 4, "name": "finished.bin", "piece length": 16384, "pieces": hashlib.sha1(b"test").digest()})
+    key = hashlib.sha1(info).hexdigest().upper()
+    command = [app, "--headless-rpc", str(profile)]
+    disabled = dict(settings)
+    disabled["Plugin.Magnet URI Handler.MagnetPlugin.recover.magnets"] = 0
+    config.write_bytes(bencode(disabled))
+    with running(command, env) as process:
+        token = wait_for_token(process, port)
+        args = {"filename": f"magnet:?xt=urn:btih:{key}", "paused": True, "download-dir": str(destination)}
+        status, _, reply = rpc(port, {"method": "torrent-add", "arguments": args}, token)
+        assert status == 200 and json.loads(reply)["result"] != "success", reply
+        assert b"xmui.next.id" not in config.read_bytes()
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    config.write_bytes(bencode(settings))
+    with socket.socket() as listener, running(command, env) as process:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(12)
+        token = wait_for_token(process, port)
+
+        def call(method, args):
+            status, _, reply = rpc(port, {"method": method, "arguments": args}, token)
+            assert status == 200, reply
+            return json.loads(reply)
+
+        uri = f"magnet:?xt=urn:btih:{key}&dn=Fixture&x.pe=127.0.0.1%3A{listener.getsockname()[1]}"
+        args = {"filename": uri, "download-dir": str(destination), "paused": True}
+        before = inventory.read_bytes()
+        for rejected in (dict(args, paused=False), dict(args, vuze_tags=["Test"]), dict(args, filename="magnet:?xt=bad")):
+            assert call("torrent-add", rejected)["result"] != "success"
+            assert inventory.read_bytes() == before
+        reply = call("torrent-add", args)
+        assert reply["result"] == "success", reply
+        pending = reply["arguments"]["torrent-added"]
+        assert pending["name"] == "Magnet download for 'Fixture'" and pending["hashString"] == key, pending
+        assert pending["id"] > 0 and "warning" not in pending, pending
+        assert call("torrent-add", args)["arguments"]["torrent-duplicate"] == pending
+        assert inventory.read_bytes() == before
+        status, _, body = rpc(port, {"jsonrpc": "2.0", "id": 9, "method": "torrent_get",
+                                   "params": {"ids": [pending["id"]], "fields": ["id", "metadata_percent_complete", "status"]}}, token)
+        assert status == 200 and json.loads(body)["result"]["torrents"] == [
+            {"id": pending["id"], "metadata_percent_complete": 0, "status": 4, "status.biglybt": 50}], body
+        peer, _ = listener.accept()
+        with peer:
+            serve_metadata(peer, info)
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                current = call("torrent-get", {"fields": ["id", "name", "status"]})
+                rows = current.get("arguments", {}).get("torrents", [])
+                if rows and rows[0].get("name") == "finished.bin":
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(current)
+        completed = current["arguments"]["torrents"][0]
+        assert completed["id"] > pending["id"] and completed["status"] == 0, completed
+        recent = {"fields": ["id"], "ids": "recently-active"}
+        assert call("torrent-get", recent)["arguments"]["removed"] == [pending["id"]]
+        assert "removed" not in call("torrent-get", recent)["arguments"]
+        assert not list(destination.iterdir())
+        cancel = dict(args, filename="magnet:?xt=urn:btih:" + "b" * 40)
+        reply = call("torrent-add", cancel)
+        assert reply["result"] == "success", reply
+        temporary = reply["arguments"]["torrent-added"]
+        assert temporary["id"] > completed["id"] and "warning" not in temporary, temporary
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    with running(command, env) as process:
+        token = wait_for_token(process, port)
+        restored = call("torrent-get", {"fields": ["id", "name"]})
+        assert sorted(restored["arguments"]["torrents"], key=lambda row: row["id"]) == [
+            {"id": row["id"], "name": row["name"]} for row in (completed, temporary)
+        ], restored
+        assert call("torrent-add", cancel)["arguments"]["torrent-duplicate"] == temporary
+        assert call("torrent-stop", {"ids": [temporary["id"]]})["result"] == "success"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            latest = call("torrent-get", recent)
+            if latest.get("arguments", {}).get("removed") == [temporary["id"]]:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(latest)
+        assert call("torrent-get", {"fields": ["id"]})["arguments"]["torrents"] == [{"id": completed["id"]}]
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    print("Stopped RPC magnet resolved over loopback with distinct pending and saved IDs")
+
+
 def check_console(app, scratch, env, port, peer_port):
     profile = scratch / "console-profile"
     profile.mkdir(mode=0o700)
@@ -425,11 +560,14 @@ def main(app):
                 "jsonrpc": "2.0", "id": 3, "method": "vuze_lifecycle", "params": {"cmd": "close"},
             }, token)
             assert status == 403
+            blocked = {"filename": "magnet:?xt=urn:btih:" + "c" * 40, "paused": True, "download-dir": str(scratch)}
+            assert rpc(rpc_port, {"method": "torrent-add", "arguments": blocked}, token)[0] == 403
             process.terminate()
             assert process.wait(timeout=15) == 0
         print("View rejected RPC close and SIGTERM checkpointed and released the profile")
         check_simple_api(app, scratch, env, rpc_port, peer_port)
         check_console(app, scratch, env, rpc_port, peer_port)
+        check_magnet(app, scratch, env, rpc_port, peer_port)
 
 
 if __name__ == "__main__":

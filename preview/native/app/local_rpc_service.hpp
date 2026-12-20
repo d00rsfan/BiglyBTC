@@ -29,6 +29,7 @@ QString localRpcResultSize(QStringView formatted);
 
 struct RpcTorrentAddRequest {
   QByteArray metainfo;
+  QString magnet, friendlyName;
   QString directory;
   std::optional<std::string> category;
   QStringList tags;
@@ -44,6 +45,21 @@ struct RpcTorrentAddReceipt {
 };
 
 class LocalRpcService final {
+  friend class SessionBridge;
+  struct PendingMagnet {
+    RpcTorrentAddReceipt receipt;
+    std::string source;
+    qint64 added = 0;
+  };
+  const auto& pendingMagnet() const noexcept { return pendingMagnet_; }
+  void forgetPendingMagnet() noexcept {
+    if (pendingMagnet_) {
+      noteRemovedTorrent(*pendingMagnet_->receipt.id);
+      pendingMagnet_.reset();
+      revision_ = 0;
+    }
+  }
+
 public:
   using Library = std::function<ui::Presentation()>;
   struct TransferStatistics {
@@ -180,6 +196,8 @@ private:
   std::size_t pendingRemovalCount_ = 0;
   quint64 removalSequence_ = 0;
   std::vector<storage::PersistedRpcIdentity> archived_;
+  std::optional<PendingMagnet> pendingMagnet_;
+  qint64 lastMagnetId_ = 0;
 };
 
 } // namespace biglybtc::app

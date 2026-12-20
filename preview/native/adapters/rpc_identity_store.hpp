@@ -5,6 +5,10 @@
 
 namespace biglybtc::storage {
 
+// Stage the sequence change in the same primary document as the pending row.
+std::expected<std::int64_t, Error> prepareMagnetRpcIdentity(const ProfileLease&, core::Document&,
+    std::string originalPluginDirectory, const core::TorrentHash&, std::int64_t lastTemporaryId);
+
 // Like xmwebui MagnetDownload, a pending magnet owns an in-memory ID.
 // Reserve its number durably without assigning it to the eventual download.
 // The owner supplies the greatest temporary ID issued in this session.

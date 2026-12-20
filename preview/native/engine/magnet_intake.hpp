@@ -41,6 +41,16 @@ struct PendingMagnet {
   // Owned raw original row for stale-intent detection. Empty before queue.
   std::string sourceEntry;
 };
+struct PendingRpcIdentity {
+  std::int64_t id;
+  std::string directory, name;
+};
+std::expected<std::optional<PendingRpcIdentity>, storage::Error> pendingRpcIdentity(const PendingMagnet&);
+std::expected<PendingMagnet, storage::Error> queuePendingRpcMagnet(storage::ProfileLease&,
+    const PendingMagnet&, const NetworkPolicy&, PendingRpcIdentity&);
+
+// Original Base32 recovery key, also the xmwebui fallback display name.
+std::string pendingMagnetKey(const core::TorrentHash&);
 bool magnetMatchesOriginalTorrentIdentity(const PendingMagnet&,const storage::OriginalTorrentIdentity&) noexcept;
 std::expected<bool,storage::Error> hasSavedPendingMagnetIdentity(
     const storage::ProfileLease&,const storage::OriginalTorrentIdentity&);

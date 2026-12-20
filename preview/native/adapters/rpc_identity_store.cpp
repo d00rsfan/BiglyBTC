@@ -91,10 +91,9 @@ std::expected<void, Error> prepareArchiveIdentities(ConfigFile& archive, const s
   return {};
 }
 
-std::expected<void, Error> prepareCounter(ConfigFile& configuration, const OriginalPluginBinding& binding,
+std::expected<void, Error> prepareCounter(core::Document& document, const OriginalPluginBinding& binding,
     std::int64_t next) {
   const auto key = detail::originalKeyBytes(binding.configPrefix + std::string(counter));
-  auto& document = configuration.document();
   if (!key || !uniqueKey(document.root(), *key) || !document.replaceValue(*key, "i" + std::to_string(next) + "e")) {
     return conflict("The original RPC sequence is ambiguous or unrepresentable");
   }
@@ -113,15 +112,24 @@ std::expected<void, Error> requireSequence(const RpcProfileSnapshot& profile) {
 
 std::expected<std::int64_t, Error> reserveMagnetRpcIdentity(const ProfileLease& lease,
     std::string originalPluginDirectory, const core::TorrentHash& hash, std::int64_t lastTemporaryId) {
-  const auto bytes = hash.bytes();
-  if (bytes.size() != 20 && bytes.size() != 32) {
-    return std::unexpected(Error{ErrorCode::InvalidFormat, "Invalid magnet identity"});
-  }
   const auto access = lease.sourceAccess(true);
   if (!access) { return std::unexpected(access.error()); }
   auto configuration = ConfigFile::load(lease, "biglybt.config");
   if (!configuration || configuration->recoverySource() != RecoverySource::Primary) {
     return conflict("A primary configuration is required for magnet RPC identities");
+  }
+  auto next = prepareMagnetRpcIdentity(lease, configuration->document(), std::move(originalPluginDirectory), hash, lastTemporaryId);
+  if (!next) { return next; }
+  const auto saved = configuration->save(lease);
+  if (!saved) { return std::unexpected(saved.error()); }
+  return next;
+}
+
+std::expected<std::int64_t, Error> prepareMagnetRpcIdentity(const ProfileLease& lease, core::Document& document,
+    std::string originalPluginDirectory, const core::TorrentHash& hash, std::int64_t lastTemporaryId) {
+  const auto bytes = hash.bytes();
+  if (bytes.size() != 20 && bytes.size() != 32) {
+    return std::unexpected(Error{ErrorCode::InvalidFormat, "Invalid magnet identity"});
   }
   for (const auto* file : {"downloads.config", "dlarchive.config"}) {
     const auto staging = detail::stateStampAt(lease.directoryHandle(), std::string(file) + ".saving");
@@ -154,10 +162,8 @@ std::expected<std::int64_t, Error> reserveMagnetRpcIdentity(const ProfileLease& 
   }
   // Leave a representable successor for the completed torrent and its counter.
   if (next >= limit - 1) { return conflict("The original RPC identity sequence is exhausted"); }
-  const auto prepared = prepareCounter(*configuration, profile->binding, next + 1);
+  const auto prepared = prepareCounter(document, profile->binding, next + 1);
   if (!prepared) { return std::unexpected(prepared.error()); }
-  const auto saved = configuration->save(lease);
-  if (!saved) { return std::unexpected(saved.error()); }
   return next;
 }
 
@@ -242,7 +248,7 @@ std::expected<std::int64_t, Error> allocateRpcIdentity(const ProfileLease& lease
       (archive && archive->recoverySource() != RecoverySource::Primary)) {
     return conflict("The original RPC archive inventory is in recovery");
   }
-  const auto counterEdit = prepareCounter(*configuration, profile->binding, next);
+  const auto counterEdit = prepareCounter(configuration->document(), profile->binding, next);
   if (!counterEdit) { return std::unexpected(counterEdit.error()); }
 
   // Publish the reservation first so a failed member write leaves a gap.

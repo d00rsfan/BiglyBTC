@@ -1512,6 +1512,15 @@ std::expected<void, storage::Error> LocalRpcService::refreshInventory(quint64 re
   if (!force && revision_ == revision) { return {}; }
   auto saved = storage::readRpcProfileSnapshot(lease_, originalPluginDirectory_);
   if (!saved) { return std::unexpected(saved.error()); }
+  if (pendingMagnet_) {
+    const auto& pending = pendingMagnet_->receipt;
+    if (!saved->nextId || *saved->nextId <= *pending.id || !saved->issues.empty() ||
+        std::ranges::any_of(saved->identities, [&](const auto& row) {
+          return row.id == *pending.id || !row.hash || QString::fromStdString(row.hash->hex()).startsWith(pending.hash);
+        })) {
+      return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Refresh the pending magnet inventory"});
+    }
+  }
   clearAmbiguousIds(saved->identities);
   persistedIds_.clear();
   hiddenLowNoise_.clear();
@@ -1541,6 +1550,10 @@ std::expected<void, storage::Error> LocalRpcService::refreshInventory(quint64 re
     if (!row.saved.hash) { continue; }
     const auto hash = QString::fromStdString(row.saved.hash->hex());
     if (persistedIds_.contains(hash)) { persistedForce_.insert(hash, row.saved.forceStart); }
+  }
+  if (pendingMagnet_) {
+    const auto& pending = pendingMagnet_->receipt;
+    persistedIds_.insert(pending.hash, *pending.id);
   }
   revision_ = revision;
   return {};
@@ -1952,11 +1965,35 @@ rpc::DispatchResult LocalRpcService::addTorrent(const rpc::Call& call) const {
   const auto settings = authorizedSettings();
   if (!settings) { return permission(); }
   const auto metainfo = call.arguments.value(QStringLiteral("metainfo"));
-  if (!metainfo.isString() || metainfo.toString().size() > 1024 * 1024) {
-    return failure(QStringLiteral("Supply base64 torrent metainfo."));
+  const auto filename = call.arguments.value(QStringLiteral("filename"));
+  RpcTorrentAddRequest request;
+  if (!filename.isUndefined() && metainfo.isUndefined()) {
+    const auto uri = filename.toString();
+    if (!uri.startsWith(u"magnet:?") || uri.size() > 8192 || uri.contains(QChar::Null) ||
+        QString::fromUtf8(uri.toUtf8()) != uri) {
+      return failure(QStringLiteral("Supply a valid magnet URI or base64 torrent metainfo."));
+    }
+    for (const auto& key : call.arguments.keys()) {
+      if (key != u"filename" && key != u"paused" && key != u"name" && key != u"download-dir" &&
+          !(call.jsonrpc2 && key == u"download_dir")) {
+        return failure(QStringLiteral("Unsupported magnet intake option."));
+      }
+    }
+    const auto name = call.arguments.value(QStringLiteral("name"));
+    if ((!name.isUndefined() && !name.isString()) || name.toString().toUtf8().size() > 512 ||
+        name.toString().contains(QChar::Null) || QString::fromUtf8(name.toString().toUtf8()) != name.toString()) {
+      return failure(QStringLiteral("Invalid magnet name."));
+    }
+    request.magnet = uri;
+    request.friendlyName = name.toString();
+  } else {
+    if (!metainfo.isString() || metainfo.toString().size() > 1024 * 1024) {
+      return failure(QStringLiteral("Supply base64 torrent metainfo."));
+    }
+    const auto decoded = QByteArray::fromBase64Encoding(metainfo.toString().toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+    if (!decoded || decoded.decoded.isEmpty()) { return failure(QStringLiteral("Torrent metainfo is invalid base64.")); }
+    request.metainfo = decoded.decoded;
   }
-  const auto decoded = QByteArray::fromBase64Encoding(metainfo.toString().toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
-  if (!decoded || decoded.decoded.isEmpty()) { return failure(QStringLiteral("Torrent metainfo is invalid base64.")); }
   const auto argument = [&](QString name) {
     auto value = call.arguments.value(name);
     if (call.jsonrpc2 && value.isUndefined()) { value = call.arguments.value(name.replace(u'-', u'_')); }
@@ -1970,7 +2007,6 @@ rpc::DispatchResult LocalRpcService::addTorrent(const rpc::Call& call) const {
   const auto defaultStopped = originalInteger(settings->document(), startStopped, 0);
   const auto autoPause = originalInteger(settings->document(), autoPauseStopped, 0);
   if (!defaultStopped || !autoPause) { return failure(QStringLiteral("The saved torrent start settings are invalid.")); }
-  RpcTorrentAddRequest request;
   const auto intakeName = [](QString name) -> std::optional<QString> {
     // Java String.trim() removes only leading and trailing units through U+0020.
     auto view = QStringView(name);
@@ -1999,7 +2035,6 @@ rpc::DispatchResult LocalRpcService::addTorrent(const rpc::Call& call) const {
       if (!name->isEmpty() && !request.tags.contains(*name)) { request.tags.push_back(*name); }
     }
   }
-  request.metainfo = decoded.decoded;
   request.stopped = paused.toBool() || *defaultStopped != 0;
   request.sequential = sequential.toBool();
   request.pauseAfterImport = request.stopped && *autoPause != 0;
@@ -2261,6 +2296,43 @@ rpc::DispatchResult LocalRpcService::dispatch(const rpc::Call& call) {
     const auto id = persistedIds_.value(torrent.hash, 0);
     if (!selected->matches(torrent.hash, id)) { continue; }
     if (id <= 0) { return failure(QStringLiteral("A selected torrent needs a unique current RPC ID.")); }
+    if (pendingMagnet_ && pendingMagnet_->receipt.hash == torrent.hash) {
+      const auto& pending = *pendingMagnet_;
+      if (requested->files || requested->fileStats || requested->directory || requested->tagUids ||
+          requested->seedRatioLimit || requested->seedRatioMode || !requested->transfers.isEmpty() ||
+          !requested->rateLimits.isEmpty() || !requested->peerCounts.isEmpty() || !requested->peerActivity.isEmpty()) {
+        return failure(QStringLiteral("The requested fields are unavailable until magnet metadata arrives."));
+      }
+      const bool failed = torrent.downloadError;
+      auto item = torrentFields(*requested, call.jsonrpc2, id, torrent.hash, pending.receipt.name, -1);
+      if (requested->status) { addTorrentStatus(item, {failed ? 0 : 4, 50}); }
+      if (wantsErrors) { addError(item, failed ? 3 : 0, failed ? QStringLiteral("Magnet metadata unavailable") : QString{}); }
+      if (requested->selectedPercent) { item.insert(selectedPercentName, 0.0); }
+      if (requested->selectedSize) { item.insert(selectedSizeName, -1); }
+      if (requested->selectedRemaining) { item.insert(selectedRemainingName, -1); }
+      if (requested->added) { item.insert(addedName, pending.added); }
+      if (requested->started) { item.insert(startedName, pending.added); }
+      if (requested->activity) { item.insert(activityName, 0); }
+      if (requested->activityRelative) { item.insert(relativeActivityName, 0); }
+      if (requested->position) { item.insert(positionName, 0); }
+      if (requested->force) { item.insert(forceName, false); }
+      if (requested->haveValid) { item.insert(haveValidName, 0); }
+      if (requested->haveUnchecked) { item.insert(haveUncheckedName, 0); }
+      if (requested->desiredAvailable) { item.insert(desiredAvailableName, 0); }
+      if (requested->finished) { item.insert(finishedName, false); }
+      if (requested->corrupt) { item.insert(corruptName, 0); }
+      if (requested->eta) { item.insert(QStringLiteral("eta"), -1); }
+      if (requested->uploadRatio) { item.insert(ratioName, 0); }
+      if (requested->stalled) { item.insert(stalledName, false); }
+      if (requested->recheckProgress) { item.insert(recheckName, 0.0); }
+      if (requested->trackers) { item.insert(QStringLiteral("trackers"), QJsonArray{}); }
+      if (requested->trackerStats) { item.insert(trackerStatsName, QJsonArray{}); }
+      if (requested->peers) { item.insert(QStringLiteral("peers"), QJsonArray{}); }
+      addMetadata(item, {QString{}, QString{}, pending.added, 0, false, 0, 0, failed ? 1.0 : 0.0},
+          requested->metadata, call.jsonrpc2);
+      rows.emplace_back(id, std::move(item));
+      continue;
+    }
     const bool savedMetadataDownload = metadataDownloads_.contains(torrent.hash);
     if (requested->size && !savedMetadataDownload && (!torrent.bytes || *torrent.bytes < 0)) {
       return failure(QStringLiteral("A selected torrent size is unavailable."));

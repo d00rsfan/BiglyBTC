@@ -2587,6 +2587,14 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
     if(chats){static_cast<void>(chats->updateRatingDownloads(std::move(ratingHints)));}
 #endif
+    if (localRpc && localRpc->pendingMagnet() && pendingSourceCurrent) {
+      const auto& pending = *localRpc->pendingMagnet();
+      const auto key = pending.receipt.hash.toStdString();
+      const auto intent = pendingIntents.find(key);
+      if (!pendingTargets.contains(key) || intent == pendingIntents.end() || intent->second.sourceEntry != pending.source) {
+        localRpc->forgetPendingMagnet();
+      }
+    }
     finishTagStrip(result,stripTags,stripSourceFailure,stop);
     lastSnapshot = result;
     if(collectMissingLowNoise){
@@ -5579,6 +5587,15 @@ void SessionBridge::openLocalRpc(quint16 port, plugins::rpc::HttpCredentials cre
     throw Failure{{Code::Io, "Cannot start the local RPC server"}};
   }
   const auto endpoint = rpc->port();
+  for (const auto& [hash, intent] : host_->pendingIntents) {
+    const auto marker = engine::pendingRpcIdentity(intent);
+    if (!marker || !*marker || (**marker).directory != rpc->originalPluginDirectory_) { continue; }
+    const auto& identity = **marker;
+    RpcTorrentAddReceipt receipt{text(hash), text(identity.name), identity.id, false, {}};
+    rpc->lastMagnetId_ = identity.id;
+    rpc->pendingMagnet_ = LocalRpcService::PendingMagnet{receipt, intent.sourceEntry, intent.addedMillis.value_or(0) / 1000};
+    break;
+  }
   host_->localRpc = std::move(rpc);
   finishLocalRpc(host_->columnLayoutSession, endpoint);
 }
@@ -5685,7 +5702,8 @@ std::expected<void, storage::Error> SessionBridge::controlLocalRpcDownloads(
       host_->accepts(target);
       const auto hash = identity(target);
       const bool pending = host_->pendingTargets.contains(hash.hex());
-      if (all && pending) {
+      if (pending && (all || (action == Action::Stop && targets.size() == 1 && host_->localRpc &&
+          host_->localRpc->pendingMagnet() && host_->localRpc->pendingMagnet()->receipt.hash == target.hash))) {
         actionable.push_back(target);
         continue;
       }

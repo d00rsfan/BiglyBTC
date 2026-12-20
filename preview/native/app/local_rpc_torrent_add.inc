@@ -10,7 +10,7 @@ std::expected<RpcTorrentAddReceipt, storage::Error> SessionBridge::addLocalRpcTo
   auto& host = *host_;
   try {
     const auto control = take(host.lease.prioritizeControls());
-    if (guardedLibraryRecovery(host.lease) || !host.pendingTargets.empty() ||
+    if (guardedLibraryRecovery(host.lease) || (request.magnet.isEmpty() && !host.pendingTargets.empty()) ||
         storage::hasPendingOriginalCompaction(host.lease) || storage::hasPendingTorrentIntake(host.lease)) {
       return error(Code::Conflict, "Resolve the pending profile or torrent work before adding a new torrent");
     }
@@ -19,6 +19,72 @@ std::expected<RpcTorrentAddReceipt, storage::Error> SessionBridge::addLocalRpcTo
     if (!profile.nextId || *profile.nextId <= 0 || !profile.issues.empty() || !profile.counterWrongTypes.empty() ||
         !profile.library.inventoryIssues.empty() || profile.library.cacheWarning || !profile.library.cacheIssues.empty()) {
       return error(Code::Conflict, "Current RPC identity inventory and sequence are required");
+    }
+
+    if (!request.magnet.isEmpty()) {
+      if (!host.localRpc || request.directory.isEmpty() || !request.stopped || request.pauseAfterImport) {
+        return error(Code::Unsupported, "Select a save directory and stopped import without automatic pause for magnets");
+      }
+      auto& rpc = *host.localRpc;
+      auto intent = take(engine::parseMagnetIntent(request.magnet.toStdString(),
+          platform::pathFromUtf8(request.directory.toStdString()), true, host.networkPolicy));
+      const auto& hash = intent.hash;
+      const auto key = text(hash.hex());
+      const auto pending = take(engine::readPendingMagnets(host.lease, host.networkPolicy));
+      if (rpc.pendingMagnet_ && pending.size() == 1 && pending.front().hash == hash &&
+          pending.front().uri == intent.uri && pending.front().destination == intent.destination &&
+          rpc.pendingMagnet_->receipt.hash == key && pending.front().sourceEntry == rpc.pendingMagnet_->source) {
+        if (std::ranges::any_of(host.pendingMagnets(), [&](const auto& row) {
+              return row.hash == hash && row.phase == engine::MagnetPhase::Retiring;
+            })) {
+          return error(Code::Conflict, "Wait for magnet cancellation to finish");
+        }
+        auto duplicate = rpc.pendingMagnet_->receipt;
+        duplicate.duplicate = true;
+        return duplicate;
+      }
+      if (rpc.pendingMagnet_ || !host.pendingTargets.empty() || !pending.empty() || host.incompleteRpcImport(hash) ||
+          take(storage::SchedulerService::hasSavedOwnership(host.lease, hash))) {
+        return error(Code::Conflict, "Resolve pending metadata or saved ownership before adding a magnet");
+      }
+      for (const auto& row : profile.identities) {
+        if (!row.archived && row.hash == hash && !row.metadataDownload && row.id && *row.id > 0 &&
+            std::ranges::count(profile.identities, row.id, &storage::PersistedRpcIdentity::id) == 1 &&
+            std::ranges::count(profile.identities, row.hash, &storage::PersistedRpcIdentity::hash) == 1) {
+          const auto details = take(engine::queryTorrent(host.lease, hash));
+          return RpcTorrentAddReceipt{key, text(details.name), *row.id, true, {}};
+        }
+      }
+      auto name = intent.displayName.empty() ? request.friendlyName : text(intent.displayName);
+      if (name.isEmpty()) { name = text(engine::pendingMagnetKey(hash)); }
+      RpcTorrentAddReceipt receipt{key, QStringLiteral("Magnet download for '%1'").arg(name), {}, false, {}};
+      intent.addedMillis = wallMillis();
+      engine::PendingRpcIdentity identity{rpc.lastMagnetId_, originalPluginDirectory, receipt.name.toStdString()};
+      engine::PendingMagnet saved;
+      take(host.publishPending(hash, [&]() -> std::expected<void, storage::Error> {
+        auto queued = engine::queuePendingRpcMagnet(host.lease, intent, host.networkPolicy, identity);
+        if (!queued) { return std::unexpected(queued.error()); }
+        saved = std::move(*queued);
+        return {};
+      }));
+      receipt.id = rpc.lastMagnetId_ = identity.id;
+      rpc.revision_ = 0;
+      rpc.pendingMagnet_ = LocalRpcService::PendingMagnet{receipt, saved.sourceEntry, *intent.addedMillis / 1000};
+      try {
+        const auto started = host.startPending(saved);
+        if (!started) {
+          host.admissionFailures.insert_or_assign(hash.hex(), started.error());
+          receipt.warning = tr("Magnet saved. Metadata resolution could not start.");
+        } else { host.admissionFailures.erase(hash.hex()); }
+        const auto snapshot = host.query({});
+        QMetaObject::invokeMethod(this, [this, snapshot, session = host.columnLayoutSession] {
+          if (!profileClosed_ && session == publishedColumnLayoutSession_) { emit snapshotReady(snapshot); }
+        }, Qt::QueuedConnection);
+      } catch (...) {
+        receipt.warning = tr("Magnet saved. Reload to check metadata resolution.");
+      }
+      if (rpc.pendingMagnet_) { rpc.pendingMagnet_->receipt.warning = receipt.warning; }
+      return receipt;
     }
 
     QTemporaryDir temporary;

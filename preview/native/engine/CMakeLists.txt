@@ -34,6 +34,7 @@ target_sources(biglybtc_profile PRIVATE ../adapters/torrent_intake.cpp)
 target_link_libraries(biglybtc_profile PRIVATE LibtorrentRasterbar::torrent-rasterbar)
 
 target_sources(biglybtc_local_engine PRIVATE magnet_intake.cpp metadata_disk_router.cpp)
+target_link_libraries(biglybtc_local_engine PRIVATE biglybtc_rpc_profile)
 
 # The reviewed provider owns all private layout/stat reads. This TU uses only
 # public handles and a fixed supported export: keep ALL sanitizer checks enabled.
