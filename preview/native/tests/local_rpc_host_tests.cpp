@@ -2855,12 +2855,15 @@ private slots:
 
   void trackerHistoryAcrossRestart_data() {
     QTest::addColumn<bool>("scrape");
-    QTest::newRow("announce-counts-only") << false;
-    QTest::newRow("regular-scrape") << true;
+    QTest::addColumn<bool>("proxy");
+    QTest::newRow("announce-counts-only") << false << false;
+    QTest::newRow("http-proxy-no-scrape-deadline") << false << true;
+    QTest::newRow("regular-scrape") << true << false;
   }
 
   void trackerHistoryAcrossRestart() {
     QFETCH(bool, scrape);
+    QFETCH(bool, proxy);
     existing_controls_fixture::Profile fixture(true, false, false);
     const auto bytes = fixture.hash.bytes();
     const QByteArray hash(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -2869,6 +2872,10 @@ private slots:
     QTcpServer tracker;
     tracker.setProxy(QNetworkProxy::NoProxy);
     QVERIFY(tracker.listen(QHostAddress::LocalHost, 0));
+    const auto url = "http://127.0.0.1:" + std::to_string(tracker.serverPort()) + "/announce";
+    // The owned server answers proxy requests itself. Absolute-form targets
+    // prove that the tracker client actually used the configured proxy.
+    const auto announcePrefix = proxy ? "GET " + QByteArray::fromStdString(url) + "?" : QByteArray("GET /announce?");
     connect(&tracker, &QTcpServer::newConnection, &tracker, [&] {
       while (auto* socket = tracker.nextPendingConnection()) {
         const auto input = std::make_shared<QByteArray>();
@@ -2882,7 +2889,7 @@ private slots:
             ++scrapes;
             body = "d5:filesd20:" + hash + "d" + counts + "eee";
           } else {
-            QVERIFY(input->startsWith("GET /announce?"));
+            QVERIFY(input->startsWith(announcePrefix));
             if (!input->contains("event=stopped")) { ++announces; }
             body = "d";
             if (!scrape && !restarted && !input->contains("event=stopped")) { body += counts; }
@@ -2894,7 +2901,6 @@ private slots:
         });
       }
     });
-    const auto url = "http://127.0.0.1:" + std::to_string(tracker.serverPort()) + "/announce";
     auto torrent = core::Document::parse(test::read(fixture.state).toStdString());
     QVERIFY(torrent && torrent->replaceValue("announce", existing_controls_fixture::b(url)));
     libtorrent::entry resume;
@@ -2910,6 +2916,13 @@ private slots:
     const auto configPath = fixture.path + "/biglybt.config";
     auto config = core::Document::parse(test::read(configPath).toStdString());
     QVERIFY(config && config->replaceValue("Peer Source Selection Default.Tracker", "i1e"));
+    if (proxy) {
+      QVERIFY(config->replaceValue("Enable.Proxy", "i1e"));
+      QVERIFY(config->replaceValue("Enable.SOCKS", "i0e"));
+      QVERIFY(config->replaceValue("Server Enable UDP", "i0e"));
+      QVERIFY(config->replaceValue("Proxy.Host", existing_controls_fixture::b("127.0.0.1")));
+      QVERIFY(config->replaceValue("Proxy.Port", existing_controls_fixture::b(std::to_string(tracker.serverPort()))));
+    }
     const auto port = reserveRpcPort();
     setListenerFields(*config, port, false);
     test::write(configPath, QByteArray::fromStdString(config->serialize()));
@@ -2955,7 +2968,11 @@ private slots:
         QCOMPARE(fields.value(modern ? "download_count" : "downloadCount"), QJsonValue(9));
         const auto last = fields.value(modern ? "last_announce_time" : "lastAnnounceTime").toInteger();
         QVERIFY(last > 0);
-        if (!active) { QVERIFY(fields.value(modern ? "next_announce_time" : "nextAnnounceTime").toInteger() > last); }
+        if (!active) {
+          const auto next = fields.value(modern ? "next_announce_time" : "nextAnnounceTime");
+          if (proxy) { QCOMPARE(next, QJsonValue(0)); }
+          else { QVERIFY(next.toInteger() > last); }
+        }
       }
     };
     const QByteArray start = R"({"method":"torrent-start","arguments":{"ids":[37]}})";
