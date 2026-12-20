@@ -30,7 +30,9 @@ private:
   void execute(const QByteArray& line);
   void showTorrent(const QString&);
   void showTorrents(const QStringList&);
-  void changeTorrents(const QStringList&, core::DownloadAction);
+  void changeTorrents(const QStringList&, std::optional<core::DownloadAction>);
+  quint64 session_ = 0, checkRequest_ = 0;
+  bool checking_ = false, refreshAfterCheck_ = false, interactive_ = false;
 
   SessionBridge& bridge_;
   std::function<bool()> close_;

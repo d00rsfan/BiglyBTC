@@ -33,11 +33,28 @@ QString terminalText(QString text) {
 HeadlessConsole::HeadlessConsole(SessionBridge& bridge, std::function<bool()> close)
     : bridge_(bridge), close_(std::move(close)) {
 #ifndef _WIN32
+  interactive_ = ::isatty(STDIN_FILENO) != 0;
   input_ = new QSocketNotifier(STDIN_FILENO, QSocketNotifier::Read, this);
   input_->setEnabled(false);
   connect(input_, &QSocketNotifier::activated, this, [this] { readInput(); });
+  connect(&bridge_, &SessionBridge::columnLayoutSessionReady, this, [this](quint64 session) {
+    session_ = session;
+  });
+  connect(&bridge_, &SessionBridge::recheckReady, this, [this](const ui::RecheckPresentation& packet) {
+    if (!checking_ || !packet || packet->key.session != session_ || packet->key.request != checkRequest_) { return; }
+    if (packet->targetFinished || packet->terminal) {
+      const bool saved = packet->stage == ui::RecheckStage::Finished && packet->pieceMapSaved && !packet->saveUncertain;
+      print(QStringLiteral("Recheck %1 %2  %3").arg(terminalText(packet->target.hash),
+          saved ? QStringLiteral("saved") : QStringLiteral("incomplete"), terminalText(packet->message)));
+    }
+    if (packet->terminal) {
+      checking_ = false;
+      refreshAfterCheck_ = true;
+      QTimer::singleShot(0, this, [this] { drain(); });
+    }
+  });
   connect(&bridge_, &SessionBridge::snapshotReady, this, [this](ui::Presentation value) {
-    if (bridge_.busy()) { return; }
+    if ((!ready_ && bridge_.busy()) || (value && library_ && value->revision < library_->revision)) { return; }
     library_ = std::move(value);
     progress_.clear();
     if (!library_) { return; }
@@ -86,7 +103,16 @@ void HeadlessConsole::readInput() {
 
 void HeadlessConsole::drain() {
   if (!input_) { return; }
-  while (!closing_ && !bridge_.busy()) {
+  while (!closing_ && (!checking_ || interactive_) && !bridge_.busy()) {
+    if (refreshAfterCheck_) {
+      // Terminal progress can precede the worker's final library query.
+      // Queue a refresh behind it before accepting any more commands.
+      refreshAfterCheck_ = false;
+      library_.reset();
+      progress_.clear();
+      if (bridge_.refresh()) { return; }
+      print(QStringLiteral("Library refresh unavailable after recheck."));
+    }
     auto newline = pending_.indexOf('\n');
     if (newline < 0) {
       if (eof_ && !pending_.isEmpty()) { newline = pending_.size(); }
@@ -102,7 +128,7 @@ void HeadlessConsole::drain() {
     pending_.remove(0, std::min(newline + 1, pending_.size()));
     execute(line);
   }
-  input_->setEnabled(!eof_ && !closing_ && !bridge_.busy());
+  input_->setEnabled(!eof_ && !closing_ && (!checking_ || interactive_) && !bridge_.busy());
 }
 
 void HeadlessConsole::execute(const QByteArray& line) {
@@ -111,13 +137,15 @@ void HeadlessConsole::execute(const QByteArray& line) {
   const auto parts = command.split(u' ');
   const auto method = parts.first().toLower();
   if (method == u"help" || method == u"?") {
-    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER\nstart|s|stop|h|queue|q|forcestart NUMBER|all|hash HASH\nquit"));
+    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER\nstart|s|stop|h|queue|q|forcestart|check|c NUMBER|all|hash HASH\nquit"));
   } else if ((method == u"show" || method == u"sh") && parts.size() >= 2 &&
       (parts[1].compare(u"torrents", Qt::CaseInsensitive) == 0 || parts[1].compare(u"t", Qt::CaseInsensitive) == 0)) {
     showTorrents(parts);
   } else if ((method == u"show" || method == u"sh") && parts.size() == 2 &&
       QRegularExpression(QStringLiteral("^[0-9]+$")).match(parts[1]).hasMatch()) {
     showTorrent(parts[1]);
+  } else if (method == u"check" || method == u"c") {
+    changeTorrents(parts, std::nullopt);
   } else if (method == u"start" || method == u"s") {
     changeTorrents(parts, core::DownloadAction::Start);
   } else if (method == u"stop" || method == u"h") {
@@ -270,8 +298,12 @@ void HeadlessConsole::showTorrents(const QStringList& parts) {
   if (displayed_.isEmpty()) { print(QStringLiteral("No torrents.")); }
 }
 
-void HeadlessConsole::changeTorrents(const QStringList& parts, core::DownloadAction action) {
+void HeadlessConsole::changeTorrents(const QStringList& parts, std::optional<core::DownloadAction> action) {
   if (!library_) { return; }
+  if (!action && checking_) {
+    print(QStringLiteral("A recheck is already running."));
+    return;
+  }
   QSet<QString> selected;
   bool all = false;
   if (parts.size() == 3 && parts[1].compare(u"hash", Qt::CaseInsensitive) == 0) {
@@ -289,7 +321,12 @@ void HeadlessConsole::changeTorrents(const QStringList& parts, core::DownloadAct
   ui::DownloadTargets targets;
   for (const auto& item : library_->items) {
     if (item.hash.isEmpty() || !selected.remove(item.hash)) { continue; }
-    if (all && !(item.actionMask & ui::downloadActionBit(action))) { continue; }
+    if (!action && !item.canRecheck) {
+      if (all) { continue; }
+      print(QStringLiteral("This torrent is ineligible for recheck."));
+      return;
+    }
+    if (all && action && !(item.actionMask & ui::downloadActionBit(*action))) { continue; }
     targets.push_back({item.hash, library_->revision});
   }
   if (all && targets.empty()) {
@@ -300,7 +337,15 @@ void HeadlessConsole::changeTorrents(const QStringList& parts, core::DownloadAct
     print(QStringLiteral("No matching torrent. Enter show torrents to select a number."));
     return;
   }
-  if (!bridge_.downloadAction(std::move(targets), action)) {
+  if (!action) {
+    // Serialize piped commands and EOF. A terminal can still inspect or quit.
+    checking_ = true;
+    if (!bridge_.forceRecheck({{session_, ++checkRequest_, library_->revision}, std::move(targets),
+            std::make_shared<std::stop_source>()})) {
+      checking_ = false;
+      print(QStringLiteral("Recheck unavailable. Refresh with show torrents."));
+    }
+  } else if (!bridge_.downloadAction(std::move(targets), *action)) {
     print(QStringLiteral("The profile is busy. Retry the torrent command."));
   }
 }

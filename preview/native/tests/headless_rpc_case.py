@@ -475,6 +475,29 @@ def check_console(app, scratch, env, port, peer_port):
     assert "owned-console.bin" not in failed.stdout, failed
     del downloads[1]["errorType"]
     inventory.write_bytes(bencode({"downloads": downloads}))
+    # Serial input and EOF must wait for the checked piece map to be saved.
+    # Bulk checks ignore ineligible private rows and repeated selectors.
+    for commands in ("show t 1 2 2\ncheck 1\nc all\nquit\n", f"check hash {info_hash}\n", "sh t c\ncheck 1\n"):
+        checked = subprocess.run(command, input=commands, env=env, capture_output=True, text=True, timeout=30)
+        output = checked.stdout + checked.stderr
+        assert checked.returncode == 0 and "storage_released=1" in output, output
+        assert checked.stdout.count(f"Recheck {info_hash} saved") == 1, output
+        assert checked.stdout.count("Recheck ") == 1, output
+        if "c all" in commands:
+            assert "This torrent is ineligible for recheck." in checked.stdout, output
+        assert inventory.read_bytes().count(b"5:statei70e") == 2, output
+        for entry in downloads:
+            assert (scratch / entry["save_file"]).read_bytes() == data
+    # The terminal event can arrive before the worker has rebuilt the library.
+    # Follow-up selection and actions must see the new revision and action mask.
+    chained = subprocess.run(command, input="sh t c\ncheck 1\nshow 1\nc all\nshow t c\nstart all\nstop 1\nquit\n",
+                             env=env, capture_output=True, text=True, timeout=30)
+    output = chained.stdout + chained.stderr
+    assert chained.returncode == 0 and chained.stdout.count(f"Recheck {info_hash} saved") == 2, output
+    assert "State: Stopped" in chained.stdout and "State: Force Recheck" not in chained.stdout, output
+    for action in (0, 1):
+        assert f"stage=applied action={action} targets=1 failures=0" in output, output
+    assert "storage_released=1" in output and inventory.read_bytes().count(b"5:statei70e") == 2, output
     # Reopen the stopped profile between cases. A stopped admission can still
     # be retiring when the next line of piped input arrives.
     for commands, action, listings in (
