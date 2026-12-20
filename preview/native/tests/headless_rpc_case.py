@@ -835,7 +835,19 @@ def check_console_peers(app, scratch, env, rpc_port, port):
                     peer.sendall(b"\x00\x00\x00\x01\x02")
                     # One piped request immediately after handshake, without a polling delay.
                     process.stdin.write(b"sh t owned*\nshow 1 PEE PIE\nsh t other*\nsh 1 pieces peers\n"
-                                        b"sh t owned*\nstop 1\nshow 1 peers\nquit\n")
+                                        b"sh t owned*\n")
+                    process.stdin.flush()
+                    # The peer inspection above is immediate. Listing totals follow periodic telemetry.
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        if b"Total Connected Peers (seeds/peers): 0 / 1" in output.read_bytes():
+                            break
+                        process.stdin.write(b"sh t owned*\n")
+                        process.stdin.flush()
+                        time.sleep(0.2)
+                    else:
+                        raise AssertionError(output.read_text())
+                    process.stdin.write(b"sh t other*\nsh t owned*\nstop 1\nshow 1 peers\nquit\n")
                     process.stdin.flush()
                     assert process.wait(timeout=20) == 0
         finally:
@@ -844,6 +856,9 @@ def check_console_peers(app, scratch, env, rpc_port, port):
     rows = output.read_text()
     sections = rows.split("Info on Torrent #1 ")[1:]
     assert len(sections) == 3, rows
+    totals = [line for line in sections[1].splitlines() if line.startswith("Total Connected Peers")]
+    assert totals[-2:] == ["Total Connected Peers (seeds/peers): 0 / 0",
+                           "Total Connected Peers (seeds/peers): 0 / 1"], rows
     assert sections[0].startswith("(owned-console.bin)") and "127.0.0.1, in=Y, prot=TCP" in sections[0], rows
     assert sections[1].startswith("(other-console.bin)") and "Connected to 0 peers" in sections[1], rows
     assert sections[0].index("Peers\n") < sections[0].index("Pieces\n")

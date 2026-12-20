@@ -416,6 +416,9 @@ void HeadlessConsole::showTorrents(const QStringList& parts, const QSet<QString>
       }
     }
   }
+  // Overlapping selectors keep their row numbers but share one swarm.
+  std::vector<bool> counted(items.size());
+  qint64 seeds = 0, peers = 0;
   for (const auto i : matches) {
     const auto& torrent = *items[i];
     if (idleSeeds && !idleSeeds->contains(torrent.hash)) { continue; }
@@ -424,10 +427,17 @@ void HeadlessConsole::showTorrents(const QStringList& parts, const QSet<QString>
     if (error && !torrent.downloadError) { continue; }
     const auto live = progress_.value(torrent.hash);
     if (transferring && !live.transferring) { continue; }
+    const auto& connections = live.update ? live.update->swarmConnections : torrent.swarmConnections;
+    if (connections && !counted[i]) {
+      counted[i] = true;
+      seeds += (*connections)[0];
+      peers += (*connections)[1];
+    }
     displayed_.push_back(torrent.hash);
     print(QStringLiteral("%1  %2  %3").arg(displayed_.size()).arg(terminalText(torrent.name), terminalText(live.update ? live.update->state : torrent.state)));
   }
-  if (displayed_.isEmpty()) { print(QStringLiteral("No torrents.")); }
+  if (displayed_.isEmpty()) { print(QStringLiteral("No torrents.")); return; }
+  print(QStringLiteral("Total Connected Peers (seeds/peers): %1 / %2").arg(seeds).arg(peers));
 }
 
 void HeadlessConsole::changeTorrents(const QStringList& parts, std::optional<core::DownloadAction> action) {

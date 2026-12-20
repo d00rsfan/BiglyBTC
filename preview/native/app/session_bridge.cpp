@@ -21,7 +21,6 @@
 #include "automatic_speed_control.hpp"
 #include "chat_notifications.hpp"
 #include "swarm_discovery_controller.hpp"
-#include "manual_tag_identity.hpp"
 #endif
 #include "subscription_acquisition.hpp"
 #include "original_filename_policy.hpp"
@@ -121,6 +120,7 @@
 #include "statistics_view.hpp"
 #include "saved_download_tags_view.hpp"
 #include "biglybtc/stock_tag_names.hpp"
+#include "manual_tag_identity.hpp"
 #include "manual_tag_store.hpp"
 #include "tag_assignment_owner.hpp"
 #include "library_controller_stop.hpp"

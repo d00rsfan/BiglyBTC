@@ -25,14 +25,16 @@ int main(int argc, char** argv) {
   row.state = QStringLiteral("Seeding");
   row.activeDownload = true;
   bridge.snapshotReady(library);
-  const auto shown = [&](bool expected) {
-    constexpr char command[] = "sh t x\n";
-    if (write(input[1], command, sizeof(command) - 1) != sizeof(command) - 1) { return false; }
+  const auto listing = [&](const std::string& command, const std::string& expected) {
+    if (write(input[1], command.data(), command.size()) != static_cast<ssize_t>(command.size())) { return false; }
     std::ostringstream output;
     auto* original = std::cout.rdbuf(output.rdbuf());
     QCoreApplication::processEvents();
     std::cout.rdbuf(original);
-    return output.str() == (expected ? "1  example  Seeding\n" : "No torrents.\n");
+    return output.str() == expected;
+  };
+  const auto shown = [&](bool expected) {
+    return listing("sh t x\n", expected ? "1  example  Seeding\nTotal Connected Peers (seeds/peers): 0 / 0\n" : "No torrents.\n");
   };
   if (!shown(false)) { return 2; }
   bridge.progressReady({{row.hash, 5}, 0, 0, 128, row.state});
@@ -45,6 +47,12 @@ int main(int argc, char** argv) {
   if (!shown(true)) { return 6; }
   bridge.snapshotReady(library);
   if (!shown(false)) { return 7; }
+  row.swarmConnections = std::array{2, 3};
+  bridge.snapshotReady(library);
+  if (!listing("sh t 1 1\n", "1  example  Seeding\n2  example  Seeding\nTotal Connected Peers (seeds/peers): 2 / 3\n")) { return 10; }
+  bridge.progressReady({{row.hash, 5}, 0, 0, 128, row.state, std::array{1, 4}});
+  bridge.progressReady({{row.hash, 4}, 0, 0, 128, row.state});
+  if (!listing("sh t x\n", "1  example  Seeding\nTotal Connected Peers (seeds/peers): 1 / 4\n")) { return 11; }
   row.localError = QString{};
   bridge.snapshotReady(library);
   bridge.progressReady({{row.hash, 5}, 123, 10, 0, QStringLiteral("Checking 74.5%")});
@@ -56,7 +64,7 @@ int main(int argc, char** argv) {
   auto* original = std::cout.rdbuf(output.rdbuf());
   QCoreApplication::processEvents();
   std::cout.rdbuf(original);
-  if (output.str() != "1  example  Checking 74.5%\nInfo on Torrent #1 (example)\n"
+  if (output.str() != "1  example  Checking 74.5%\nTotal Connected Peers (seeds/peers): 0 / 0\nInfo on Torrent #1 (example)\n"
       "State: Checking 74.5%\nHash: A\nCompleted (bytes): 123\n"
       "Unknown command. Enter help for commands.\nUnknown command. Enter help for commands.\n") { return 9; }
   close(input[1]);
