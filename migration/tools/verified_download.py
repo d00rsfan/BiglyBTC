@@ -42,14 +42,22 @@ def verified_download(output, expected, download, algorithm="sha256"):
 
 
 def fetch(url, path, expected, algorithm="sha256"):
-    def download():
-        compressed = algorithm == "gzip"
-        target = path + ".gz" if compressed else path
+    def transfer(target):
         subprocess.run(["curl", "--fail", "--location", "--retry", "3", "--proto", "=https",
                         "--tlsv1.2", "-o", target, url], check=True)
-        if compressed:
-            with gzip.open(target) as source, open(path, "wb") as output:
+
+    def download():
+        if algorithm != "gzip":
+            transfer(path)
+            return
+        # The GeoIP output directory is archived in full by the platform jobs.
+        with tempfile.TemporaryDirectory(dir=Path(path).parent) as work:
+            archive = Path(work, "download.gz")
+            database = Path(work, "database")
+            transfer(str(archive))
+            with gzip.open(archive) as source, database.open("wb") as output:
                 shutil.copyfileobj(source, output)
+            os.replace(database, path)
 
     verified_download(path, expected, download, "sha256" if algorithm == "gzip" else algorithm.lower())
 

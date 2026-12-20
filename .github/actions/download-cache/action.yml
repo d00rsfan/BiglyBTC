@@ -2,7 +2,7 @@ name: Cache dependency downloads
 description: Keep downloaded packages separate from fresh build and release directories
 inputs:
   group:
-    description: Dependency set (compiler-only, bundled-qt, system-qt, runtime, sdk, desktop, tools)
+    description: Dependency set (compiler-only, bundled-qt, system-qt, runtime, sdk, desktop, tools, boost-only)
     required: true
 runs:
   using: composite
