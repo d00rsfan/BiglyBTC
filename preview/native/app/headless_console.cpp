@@ -3,6 +3,7 @@
 
 #include "session_bridge.hpp"
 
+#include <QSet>
 #include <QSocketNotifier>
 #include <QTimer>
 #include <algorithm>
@@ -94,11 +95,18 @@ void HeadlessConsole::execute(const QByteArray& line) {
   const auto parts = command.split(u' ');
   const auto method = parts.first().toLower();
   if (method == u"help" || method == u"?") {
-    print(QStringLiteral("show torrents\nstart|stop NUMBER|all|hash HASH\nquit"));
-  } else if (method == u"show" && parts.size() == 2 && (parts[1] == u"torrents" || parts[1] == u"t")) {
+    print(QStringLiteral("show|sh torrents|t\nstart|s|stop|h|queue|q|forcestart NUMBER|all|hash HASH\nquit"));
+  } else if ((method == u"show" || method == u"sh") && parts.size() == 2 &&
+      (parts[1].compare(u"torrents", Qt::CaseInsensitive) == 0 || parts[1].compare(u"t", Qt::CaseInsensitive) == 0)) {
     showTorrents();
-  } else if (method == u"start" || method == u"s" || method == u"stop" || method == u"h") {
-    changeTorrents(parts, method == u"start" || method == u"s");
+  } else if (method == u"start" || method == u"s") {
+    changeTorrents(parts, core::DownloadAction::Start);
+  } else if (method == u"stop" || method == u"h") {
+    changeTorrents(parts, core::DownloadAction::Stop);
+  } else if (method == u"queue" || method == u"q") {
+    changeTorrents(parts, core::DownloadAction::Queue);
+  } else if (method == u"forcestart") {
+    changeTorrents(parts, core::DownloadAction::ForceStart);
   } else if (method == u"quit" && parts.size() == 1) {
     closing_ = close_();
     if (closing_) { pending_.clear(); }
@@ -120,31 +128,37 @@ void HeadlessConsole::showTorrents() {
   }
 }
 
-void HeadlessConsole::changeTorrents(const QStringList& parts, bool start) {
+void HeadlessConsole::changeTorrents(const QStringList& parts, core::DownloadAction action) {
   if (!library_) { return; }
-  QStringList selected;
+  QSet<QString> selected;
+  bool all = false;
   if (parts.size() == 3 && parts[1].compare(u"hash", Qt::CaseInsensitive) == 0) {
-    selected.push_back(parts[2].toUpper());
+    selected.insert(parts[2].toUpper());
   } else if (parts.size() == 2 && !displayed_.isEmpty()) {
     if (parts[1].compare(u"all", Qt::CaseInsensitive) == 0) {
-      selected = displayed_;
+      all = true;
+      selected = QSet<QString>(displayed_.cbegin(), displayed_.cend());
     } else {
       bool valid = false;
       const auto ordinal = parts[1].toLongLong(&valid);
-      if (valid && ordinal >= 1 && ordinal <= displayed_.size()) { selected.push_back(displayed_[ordinal - 1]); }
+      if (valid && ordinal >= 1 && ordinal <= displayed_.size()) { selected.insert(displayed_[ordinal - 1]); }
     }
   }
   ui::DownloadTargets targets;
-  for (const auto& hash : selected) {
-    if (!hash.isEmpty() && std::ranges::find(library_->items, hash, &ui::LibraryItem::hash) != library_->items.end()) {
-      targets.push_back({hash, library_->revision});
-    }
+  for (const auto& item : library_->items) {
+    if (item.hash.isEmpty() || !selected.remove(item.hash)) { continue; }
+    if (all && !(item.actionMask & ui::downloadActionBit(action))) { continue; }
+    targets.push_back({item.hash, library_->revision});
+  }
+  if (all && targets.empty()) {
+    print(QStringLiteral("No displayed torrent is eligible for this command."));
+    return;
   }
   if (targets.empty()) {
     print(QStringLiteral("No matching torrent. Enter show torrents to select a number."));
     return;
   }
-  if (!bridge_.downloadAction(std::move(targets), start ? core::DownloadAction::Start : core::DownloadAction::Stop)) {
+  if (!bridge_.downloadAction(std::move(targets), action)) {
     print(QStringLiteral("The profile is busy. Retry the torrent command."));
   }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include "biglybtc/download_action.hpp"
 #include "library_model.hpp"
 
 #include <QByteArray>
@@ -27,7 +28,7 @@ private:
   void drain();
   void execute(const QByteArray& line);
   void showTorrents();
-  void changeTorrents(const QStringList&, bool start);
+  void changeTorrents(const QStringList&, core::DownloadAction);
 
   SessionBridge& bridge_;
   std::function<bool()> close_;

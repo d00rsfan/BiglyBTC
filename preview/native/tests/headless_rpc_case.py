@@ -250,36 +250,52 @@ def check_console(app, scratch, env, port, peer_port):
     settings = {key: value for key, value in profile_settings(port, peer_port).items() if "xmwebui" not in key}
     (profile / "biglybt.config").write_bytes(bencode(settings))
     data = bytes(index % 251 for index in range(16384))
-    name = "owned-console.bin"
-    payload = scratch / name
-    payload.write_bytes(data)
-    info = {"length": len(data), "name": name, "piece length": 16384, "pieces": hashlib.sha1(data).digest()}
-    raw_hash = hashlib.sha1(bencode(info)).digest()
-    info_hash = raw_hash.hex().upper()
     (profile / "active").mkdir()
-    state = profile / "active" / (info_hash + ".dat")
-    state.write_bytes(bencode({
-        "info": info, "attributes": {"networks": ["Public"], "storetypes": ["L"]},
-        "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01"}},
-    }))
+    downloads = []
+    # The public-only console cannot act on the I2P row. It must not block
+    # bulk operations on the Public torrent or receive its commands.
+    for position, (name, network) in enumerate((("owned-console.bin", "Public"), ("private-console.bin", "I2P")), 1):
+        (scratch / name).write_bytes(data)
+        info = {"length": len(data), "name": name, "piece length": 16384, "pieces": hashlib.sha1(data).digest()}
+        raw_hash = hashlib.sha1(bencode(info)).digest()
+        state = profile / "active" / (raw_hash.hex().upper() + ".dat")
+        state.write_bytes(bencode({
+            "info": info, "attributes": {"networks": [network], "storetypes": ["L"]},
+            "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01"}},
+        }))
+        downloads.append({
+            "torrent_hash": raw_hash, "torrent": str(state), "save_dir": str(scratch), "save_file": name,
+            "persistent": 1, "state": 70, "position": position, "file_priorities": [1],
+        })
+    info_hash = downloads[0]["torrent_hash"].hex().upper()
     inventory = profile / "downloads.config"
-    inventory.write_bytes(bencode({"downloads": [{
-        "torrent_hash": raw_hash, "torrent": str(state), "save_dir": str(scratch), "save_file": name,
-        "persistent": 1, "state": 70, "position": 1, "file_priorities": [1],
-    }]}))
+    inventory.write_bytes(bencode({"downloads": downloads}))
     command = [app, "--console", str(profile)]
-    commands = f"show torrents\nstart 1\nshow t\nstop hash {info_hash}\nshow torrents\nquit\n"
-    result = subprocess.run(command, input=commands, env=env, capture_output=True, text=True, timeout=20)
-    output = result.stdout + result.stderr
-    assert result.returncode == 0, output
-    assert result.stdout.count("1  owned-console.bin") == 3, output
-    assert "stage=applied action=0 targets=1 failures=0" in output, output
-    assert "stage=applied action=1 targets=1 failures=0" in output, output
-    assert "storage_released=1" in output and b"5:statei70e" in inventory.read_bytes(), output
-    assert payload.read_bytes() == data
+    # Reopen the stopped profile between cases. A stopped admission can still
+    # be retiring when the next line of piped input arrives.
+    for commands, action, listings in (
+        (f"show torrents\nstart 1\nshow t\nstop hash {info_hash}\nshow torrents", 0, 3),
+        ("sh T\nqueue all\nstop all", 4, 1),
+        (f"q hash {info_hash}\nshow t\nh 1", 4, 1),
+        ("show torrents\nforcestart all\nstop all", 5, 1),
+    ):
+        result = subprocess.run(command, input=f"help\n{commands}\nstop all\nquit\n", env=env,
+                                capture_output=True, text=True, timeout=20)
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, output
+        assert result.stdout.count("1  owned-console.bin") == listings, output
+        assert result.stdout.count("2  private-console.bin") == listings, output
+        assert "No displayed torrent is eligible" in result.stdout, output
+        assert "queue" in result.stdout and "forcestart" in result.stdout, output
+        assert "Unknown command" not in output, output
+        assert f"stage=applied action={action} targets=1 failures=0" in output, output
+        assert "stage=applied action=1 targets=1 failures=0" in output, output
+        assert "storage_released=1" in output and inventory.read_bytes().count(b"5:statei70e") == 2, output
+        for entry in downloads:
+            assert (scratch / entry["save_file"]).read_bytes() == data
     eof = subprocess.run(command, input="", env=env, capture_output=True, text=True, timeout=15)
     assert eof.returncode == 0 and "storage_released=1" in eof.stdout + eof.stderr, eof
-    print("Console started and stopped a saved torrent and released the profile on quit and EOF")
+    print("Console started, queued, force-started and stopped a saved torrent and released the profile on quit and EOF")
 
 
 @contextmanager
