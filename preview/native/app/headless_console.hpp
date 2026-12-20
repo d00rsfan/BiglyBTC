@@ -28,7 +28,7 @@ private:
   void readInput();
   void drain();
   void execute(const QByteArray& line);
-  void showTorrent(const QString&);
+  void showTorrent(const QString&, bool includePeers);
   void showTorrents(const QStringList&, const QSet<QString>* idleSeeds = nullptr);
   void changeTorrents(const QStringList&, std::optional<core::DownloadAction>);
   quint64 session_ = 0, checkRequest_ = 0;

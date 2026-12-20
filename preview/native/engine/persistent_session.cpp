@@ -4437,9 +4437,21 @@ std::expected<PeerSnapshot,storage::Error> PersistentSession::inspectPeers(std::
   for(const auto& [key,entry]:impl_->managed){if(!selectedHash.empty()&&key!=selectedHash){continue;}const auto& value=*entry;if(!value.status.retained){continue;}++out.admitted;
    if(value.status.failure){++out.failed;}
    else{switch(value.status.phase){case ManagedPhase::Downloading:++out.downloading;break;case ManagedPhase::Seeding:++out.seeding;break;case ManagedPhase::Checking:++out.checking;break;case ManagedPhase::Queued:++out.queued;break;case ManagedPhase::Paused:++out.paused;break;default:break;}}
-   if(!value.handle.is_valid()||value.stop||value.removing||!value.observedPeerCount){continue;}
+   if(!value.handle.is_valid()||value.stop||value.removing){
+    if(!selectedHash.empty()){++out.unavailable;}
+    continue;
+   }
+   int peerCount=value.observedPeerCount;
+   if(!selectedHash.empty()){
+    // A single-torrent request may arrive between polling ticks, including
+    // immediately after the first handshake. Keep bulk snapshots cache-only.
+    try{peerCount=value.handle.status(lt::torrent_handle::status_flags_t{}).num_peers;}
+    catch(...){++out.unavailable;continue;}
+    if(peerCount<0){++out.unavailable;continue;}
+   }
+   if(!peerCount){continue;}
    if(out.peers.size()>=maximum){out.truncated=true;continue;}
-   if(std::uint64_t(std::max(0,value.status.totalPieces))/8*std::uint64_t(value.observedPeerCount)>32*1024*1024){out.truncated=true;++out.unavailable;continue;}
+   if((std::uint64_t(std::max(0,value.status.totalPieces))+7)/8*std::uint64_t(peerCount)>32*1024*1024){out.truncated=true;++out.unavailable;continue;}
    std::vector<lt::peer_info> peers;try{value.handle.get_peer_info(peers);}catch(...){++out.unavailable;continue;}
    for(const auto& peer:peers){if(out.peers.size()>=maximum){out.truncated=true;break;}
     LivePeer row;row.hash=key;row.admission=value.status.admission;row.address=peer.ip.address().to_string();row.port=peer.ip.port();row.localAddress=peer.local_endpoint.address().to_string();row.localPort=peer.local_endpoint.port();row.client=peer.client;row.peerId=peer.pid.to_string();

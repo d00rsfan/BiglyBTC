@@ -531,11 +531,11 @@ def check_idle_seeds(app, scratch, env, port, peer_port):
     journal = profile / "BiglyBTC.category-delete.config"
     journal.write_bytes(b"pending")
     before = [path.read_bytes() for path in (journal, inventory, state)]
-    result = subprocess.run([app, "--console", str(profile)], input="sh t d never*\nsh t current*\nsh 1\nquit\n",
+    result = subprocess.run([app, "--console", str(profile)], input="sh t d never*\nsh t current*\nsh 1 PEE\nquit\n",
                             env=env, capture_output=True, text=True, timeout=20)
     output = result.stdout + result.stderr
     assert result.returncode == 0 and "1  never.bin" in output and "- Files Info -" in output, output
-    assert "1 (!) 000.0%  current.bin" in output, output
+    assert "1 (!) 000.0%  current.bin" in output and "Peers\nPeer details unavailable." in output, output
     assert before == [path.read_bytes() for path in (journal, inventory, state)]
     print("Console dead filters use seeding uptime and upload idle time at exact day boundaries")
 
@@ -603,7 +603,7 @@ def check_console(app, scratch, env, port, peer_port):
     assert output.count("No matching torrent.") == 2, output
     # Java numbers incomplete rows first, then orders each group by position.
     # Details use the selected hash even when filters renumber the display.
-    details = subprocess.run(command, input="show 1\nsh t 2-\nsh 1\nshow 0\nshow 2\nshow t i\nshow 1\nquit\n",
+    details = subprocess.run(command, input="show 1\nsh t 2-\nsh 1 peers\nshow 0\nshow 2\nshow t i\nshow 1\nquit\n",
                              env=env, capture_output=True, text=True, timeout=20)
     assert details.returncode == 0 and details.stdout.count("No matching torrent.") == 3, details
     assert details.stdout.count("Info on Torrent #1") == 2, details
@@ -612,6 +612,7 @@ def check_console(app, scratch, env, port, peer_port):
     assert "Info on Torrent #1 (private-console.bin)" in details.stdout, details
     assert f"Hash: {downloads[1]['torrent_hash'].hex().upper()}" in details.stdout, details
     assert details.stdout.count("- Files Info -") == 2, details
+    assert details.stdout.count("Peers\nPeer details unavailable.") == 1, details
     assert details.stdout.count("Created by: Fixture") == 2 and "Comment: first second" in details.stdout, details
     assert "1 (+) 100.0%  owned-console.bin" in details.stdout, details
     assert "1 (+) 025.0%  private-console.bin" in details.stdout, details
@@ -695,6 +696,71 @@ def check_console(app, scratch, env, port, peer_port):
     eof = subprocess.run(command, input="", env=env, capture_output=True, text=True, timeout=15)
     assert eof.returncode == 0 and "storage_released=1" in eof.stdout + eof.stderr, eof
     print("Console started, queued, force-started and stopped a saved torrent and released the profile on quit and EOF")
+
+
+def check_console_peers(app, scratch, env, rpc_port, port):
+    # Filter both seeds to ordinal 1 in turn. Only the first hash has a peer.
+    scratch = scratch / "loopback"
+    profile = scratch / "peer-console-profile"
+    (profile / "active").mkdir(parents=True, mode=0o700)
+    settings = {k: v for k, v in profile_settings(rpc_port, port).items() if "xmwebui" not in k}
+    (profile / "biglybt.config").write_bytes(bencode(settings))
+    data = bytes(16384)
+    seeds = []
+    for position, name in enumerate(("owned-console.bin", "other-console.bin"), 1):
+        (scratch / name).write_bytes(data)
+        info = {"name": name, "length": len(data), "piece length": 16384, "pieces": hashlib.sha1(data).digest()}
+        digest = hashlib.sha1(bencode(info)).digest()
+        state = profile / "active" / (digest.hex().upper() + ".dat")
+        state.write_bytes(bencode({
+            "info": info, "attributes": {"networks": ["Public"], "storetypes": ["L"], "timesinceul": -1,
+                                         "filedownloaded": {"downloaded": [len(data)]}},
+            "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01"}},
+        }))
+        seeds.append({"torrent_hash": digest, "torrent": str(state), "save_dir": str(scratch), "save_file": name,
+                      "persistent": 1, "state": 0, "forceStart": 1, "position": position, "file_priorities": [1],
+                      "completedbytes": len(data), "secondsOnlySeeding": 604800})
+    (profile / "downloads.config").write_bytes(bencode({"downloads": seeds}))
+    command = [app, "--console", str(profile)]
+    digest = seeds[0]["torrent_hash"]
+    output = scratch / "peers.log"
+    with output.open("wb") as log, subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=log,
+                                                   stderr=subprocess.STDOUT) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                process.stdin.write(b"sh t active\n")
+                process.stdin.flush()
+                time.sleep(0.2)
+                rows = output.read_bytes()
+                if b"owned-console.bin  Forced Seeding" in rows and b"other-console.bin  Forced Seeding" in rows:
+                    break
+            else:
+                raise AssertionError(output.read_text())
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as peer:
+                peer.sendall(b"\x13BitTorrent protocol" + bytes(8) + digest + b"-BCPEER-012345678901")
+                with peer.makefile("rb") as stream:
+                    handshake = stream.read(68)
+                    assert len(handshake) == 68 and handshake[28:48] == digest
+                    peer.sendall(b"\x00\x00\x00\x01\x02")
+                    # One piped request immediately after handshake, without a polling delay.
+                    process.stdin.write(b"sh t owned*\nshow 1 PEE\nsh t other*\nsh 1 peers\n"
+                                        b"sh t owned*\nstop 1\nshow 1 peers\nquit\n")
+                    process.stdin.flush()
+                    assert process.wait(timeout=20) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+    rows = output.read_text()
+    sections = rows.split("Info on Torrent #1 ")[1:]
+    assert len(sections) == 3, rows
+    assert sections[0].startswith("(owned-console.bin)") and "127.0.0.1, in=Y, prot=TCP" in sections[0], rows
+    assert sections[1].startswith("(other-console.bin)") and "Connected to 0 peers" in sections[1], rows
+    assert sections[2].startswith("(owned-console.bin)") and "Connected to" not in sections[2], rows
+    assert "Peer details unavailable." in sections[2] or "Current file owner is retiring" in sections[2], rows
+    assert all("127.0.0.1, in=" not in part for part in sections[1:]), rows
+    assert "storage_released=1" in rows, rows
+    print("Console peers followed the selected torrent across filtered lists")
 
 
 @contextmanager
@@ -799,6 +865,7 @@ def main(app):
         check_simple_api(app, scratch, env, rpc_port, peer_port)
         check_idle_seeds(app, scratch, env, rpc_port, peer_port)
         check_console(app, scratch, env, rpc_port, peer_port)
+        check_console_peers(app, scratch, env, rpc_port, peer_port)
         check_magnet(app, scratch, env, rpc_port, peer_port)
 
 

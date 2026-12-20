@@ -5118,9 +5118,10 @@ bool SessionBridge::consoleIdleSeeds(qint64 seconds, std::function<void(quint64,
   });
 }
 
-bool SessionBridge::consoleDetails(ui::Target target, std::function<void(const engine::TorrentDetails&)> deliver) {
+bool SessionBridge::consoleDetails(ui::Target target, bool includePeers,
+    std::function<void(const engine::TorrentDetails&, const engine::PeerSnapshot*)> deliver) {
   if (profileClosed_ || closingSession_ || !deliver) { return false; }
-  return dispatch([this, target = std::move(target), deliver = std::move(deliver)](std::stop_token stop) {
+  return dispatch([this, includePeers, target = std::move(target), deliver = std::move(deliver)](std::stop_token stop) {
     if (!host_) { throw Failure{{storage::ErrorCode::Missing, "No current torrent owner"}}; }
     host_->accepts(target);
     const auto hash = identity(target);
@@ -5132,14 +5133,21 @@ bool SessionBridge::consoleDetails(ui::Target target, std::function<void(const e
             {.fileStatistics = true, .fileRowsLimit = 4096, .absoluteFilePaths = true})).details :
         take(engine::queryTorrent(host_->lease, hash,
             {.fileStatistics = true, .fileRowsLimit = 4096, .absoluteFilePaths = true}));
+    std::optional<engine::PeerSnapshot> peers;
+    if (includePeers && host_->engine && !host_->fileRecoveryRequired && !host_->recoveryDrainStarted) {
+      auto snapshot = host_->engine->inspectPeers(1024, hash.hex());
+      if (snapshot) { peers = std::move(*snapshot); }
+    }
     checkpoint(stop);
     const auto session = host_->columnLayoutSession;
-    QMetaObject::invokeMethod(this, [this, session, deliver = std::move(deliver), value = std::move(current)] {
+    QMetaObject::invokeMethod(this, [this, session, peers = std::move(peers), deliver = std::move(deliver), value = std::move(current)] {
       QPointer<SessionBridge> guard(this);
       completionMonitor_->stop();
       busy_ = false;
       emit busyChanged(false);
-      if (guard && !profileClosed_ && !closingSession_ && session == publishedColumnLayoutSession_) { deliver(value); }
+      if (guard && !profileClosed_ && !closingSession_ && session == publishedColumnLayoutSession_) {
+        deliver(value, peers ? &*peers : nullptr);
+      }
     }, Qt::QueuedConnection);
   }, false);
 }

@@ -3,6 +3,7 @@
 
 #include "session_bridge.hpp"
 #include "../engine/local_session.hpp"
+#include "../engine/peer_snapshot.hpp"
 
 #include <QFileInfo>
 #include <QPointer>
@@ -31,6 +32,30 @@ QString terminalText(QString text) {
     if (!text.at(index).isPrint()) { text[index] = QLatin1Char(' '); }
   }
   return text;
+}
+void printPeers(const engine::PeerSnapshot* snapshot) {
+  print(QStringLiteral("Peers"));
+  if (!snapshot || snapshot->unavailable || snapshot->failed || !snapshot->admitted ||
+      (!snapshot->downloading && !snapshot->seeding)) {
+    print(QStringLiteral("Peer details unavailable."));
+    return;
+  }
+  const auto connected = std::count_if(snapshot->peers.begin(), snapshot->peers.end(),
+      [](const auto& peer) { return peer.state == 3; });
+  print(snapshot->truncated ? QStringLiteral("Showing %1 connected peers (truncated).").arg(connected)
+                            : QStringLiteral("Connected to %1 peers").arg(connected));
+  for (const auto& peer : snapshot->peers) {
+    if (peer.state != 3) { continue; }
+    const auto protocol = peer.webSeed ? QStringLiteral("HTTP") :
+        peer.utp ? QStringLiteral("uTP") : QStringLiteral("TCP");
+    const auto up = qint64{peer.upRate} + peer.protocolUpRate;
+    const auto down = qint64{peer.downRate} + peer.protocolDownRate;
+    print(QStringLiteral("%1, in=%2, prot=%3, choked=%4, up=%5 B/s, down=%6 B/s, in_req=%7, out_req=%8")
+        .arg(terminalText(QString::fromUtf8(peer.address)), peer.incoming ? QStringLiteral("Y") : QStringLiteral("N"),
+            protocol, peer.remoteChoked ? QStringLiteral("Y") : QStringLiteral("N"),
+            QString::number(up), QString::number(down), QString::number(peer.uploadRequests),
+            QString::number(peer.downloadRequests)));
+  }
 }
 void printFiles(const engine::TorrentDetails& torrent) {
   if (!torrent.creator.empty()) { print(QStringLiteral("Created by: ") + terminalText(QString::fromUtf8(torrent.creator))); }
@@ -166,13 +191,14 @@ void HeadlessConsole::execute(const QByteArray& line) {
   const auto parts = command.split(u' ');
   const auto method = parts.first().toLower();
   if (method == u"help" || method == u"?") {
-    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [dead|d [DAYS]] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER\nstart|s|stop|h|queue|q|forcestart|check|c NUMBER|all|hash HASH\nquit"));
+    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [dead|d [DAYS]] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER [peers]\nstart|s|stop|h|queue|q|forcestart|check|c NUMBER|all|hash HASH\nquit"));
   } else if ((method == u"show" || method == u"sh") && parts.size() >= 2 &&
       (parts[1].compare(u"torrents", Qt::CaseInsensitive) == 0 || parts[1].compare(u"t", Qt::CaseInsensitive) == 0)) {
     showTorrents(parts);
-  } else if ((method == u"show" || method == u"sh") && parts.size() == 2 &&
+  } else if ((method == u"show" || method == u"sh") &&
+      (parts.size() == 2 || (parts.size() == 3 && parts[2].startsWith(u"pee", Qt::CaseInsensitive))) &&
       QRegularExpression(QStringLiteral("^[0-9]+$")).match(parts[1]).hasMatch()) {
-    showTorrent(parts[1]);
+    showTorrent(parts[1], parts.size() == 3);
   } else if (method == u"check" || method == u"c") {
     changeTorrents(parts, std::nullopt);
   } else if (method == u"start" || method == u"s") {
@@ -192,7 +218,7 @@ void HeadlessConsole::execute(const QByteArray& line) {
   }
 }
 
-void HeadlessConsole::showTorrent(const QString& number) {
+void HeadlessConsole::showTorrent(const QString& number, bool includePeers) {
   bool valid = false;
   const auto ordinal = number.toInt(&valid);
   if (!valid || !library_ || ordinal < 1 || ordinal > displayed_.size()) {
@@ -230,13 +256,15 @@ void HeadlessConsole::showTorrent(const QString& number) {
   if (!session_) { return; }
   const ui::Target target{hash, library_->revision};
   const QPointer<HeadlessConsole> guard(this);
-  if (!bridge_.consoleDetails(target, [guard, target](const engine::TorrentDetails& torrent) {
+  if (!bridge_.consoleDetails(target, includePeers, [guard, target, includePeers](
+          const engine::TorrentDetails& torrent, const engine::PeerSnapshot* peers) {
         if (!guard || guard->closing_) { return; }
         if (!guard->library_ || guard->library_->revision != target.generation) {
           print(QStringLiteral("File details changed. Refresh with show torrents."));
           return;
         }
         printFiles(torrent);
+        if (includePeers) { printPeers(peers); }
       })) {
     print(QStringLiteral("File details unavailable."));
   }
