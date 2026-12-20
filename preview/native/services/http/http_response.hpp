@@ -3,10 +3,9 @@
 #include <QByteArray>
 
 namespace biglybtc::services::http {
-// Closed pure-decoder profiles. Neither profile grants a route or performs IO.
-// Tracker preserves the existing128KiB contract. RSS and binary metainfo have
-// separate closed4MiB profiles. Transport aggregate quotas are separate.
-enum class ResponseProfile {Tracker,RssDocument,TorrentMetainfo};
+// Decoding grants no network access. Body limits are 128 KiB for trackers,
+// 1 MiB for pairing and 4 MiB for RSS and metainfo. Callers bound wire bytes.
+enum class ResponseProfile {Tracker,RssDocument,TorrentMetainfo,Pairing};
 struct Response {
   bool complete=false,unsupported=false;
   QByteArray bytes;

@@ -33,6 +33,9 @@ void owningPartialBodies(){
   check(h::decodeResponse("HTTP/1.1 200 OK\r\n\r\nclose",true).bytes=="close","Close-delimited EOF body lost");
 }
 void closedBodyProfiles(){
+  const QByteArray pairing(1024*1024,'p');
+  check(h::decodeResponse(fixed(pairing),true,h::ResponseProfile::Pairing).bytes==pairing,"Pairing 1 MiB boundary refused");
+  check(h::decodeResponse(gzipWire(compressed(pairing+"x")),true,h::ResponseProfile::Pairing).unsupported,"Pairing gzip cap widened");
   const QByteArray tracker(TrackerBytes,'t');check(h::decodeResponse(fixed(tracker),true).bytes==tracker,"Default tracker128KiB boundary changed");
   const QByteArray larger(TrackerBytes+1,'t');check(h::decodeResponse(fixed(larger),true).unsupported,"Default tracker limit widened");
   check(h::decodeResponse(fixed(larger),true,h::ResponseProfile::RssDocument).bytes==larger,"RSS profile borrowed tracker cap");
