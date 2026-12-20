@@ -503,11 +503,14 @@ std::expected<ManualTagCommit,Error> ManualTagStore::applySequence(const ManualT
     std::optional<core::SavedTagEditResult> edited;
     RuntimeTagPriorityUpdates priorityEdits;
     const auto* before=&loaded->tags;
+    // Consecutive creates share the session counter, including when the last
+    // edit only assigns membership. Publish it only after verified persistence.
+    auto nextCounter=counter_;
     for(const auto& requested:requests){
       auto action=requested;
       if(auto* create=std::get_if<core::SavedTagCreate>(&action)){
         if(create->counter){return std::unexpected(Error{ErrorCode::Unsupported,"Manual-tag allocation counter is store-owned"});}
-        create->counter=counter_;
+        create->counter=nextCounter;
       }
       auto candidate=core::editSavedDownloadTags(before->source->originalBytes(),action);
       if(!candidate){return std::unexpected(editError(candidate.error()));}
@@ -550,6 +553,10 @@ std::expected<ManualTagCommit,Error> ManualTagStore::applySequence(const ManualT
       if (const auto* remove = std::get_if<core::SavedTagRemove>(&action)) {
         clearRemovedTagSeedPriority(priorityEdits, *before, remove->id);
       }
+      if (const auto* retired = std::get_if<core::SavedTagRetireSubject>(&action)) {
+        priorityEdits.subjects[retired->hash.hex()] = {};
+      }
+      if(std::holds_alternative<core::SavedTagCreate>(action)){nextCounter=candidate->allocationCounter;}
       edited=std::move(*candidate);before=&edited->value;
     }
     if(prepared&&*prepared!=before->source->originalBytes()){
@@ -606,7 +613,8 @@ std::expected<ManualTagCommit,Error> ManualTagStore::applySequence(const ManualT
     next->preimage=std::move(actual->candidates);next->tags=std::move(actual->tags);
     latest_=std::move(next);++generation_;
     lease_->ownership_->tagPriority = std::move(priorities);
-    if(edited->allocationCounter){(swarm?swarmCounter_:counter_)=edited->allocationCounter;}
+    if(swarm){if(edited->allocationCounter){swarmCounter_=edited->allocationCounter;}}
+    else{counter_=nextCounter;}
     return ManualTagCommit{ManualTagSnapshot(latest_),true,edited->createdId,edited->createdUid};
   }catch(const std::bad_alloc&){if(attempted){poison();}return std::unexpected(Error{ErrorCode::Io,"Insufficient memory; manual-tag save may require explicit recovery"});}
 }

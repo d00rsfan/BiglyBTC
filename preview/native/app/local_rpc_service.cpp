@@ -3,6 +3,7 @@
 #include "local_tunnel.hpp"
 #include "biglybtc/queue_observations.hpp"
 #include "biglybtc/saved_dnd.hpp"
+#include "biglybtc/saved_categories.hpp"
 #include "biglybtc/saved_download_tag_edits.hpp"
 
 #include "application_settings.hpp"
@@ -1956,11 +1957,6 @@ rpc::DispatchResult LocalRpcService::addTorrent(const rpc::Call& call) const {
   }
   const auto decoded = QByteArray::fromBase64Encoding(metainfo.toString().toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
   if (!decoded || decoded.decoded.isEmpty()) { return failure(QStringLiteral("Torrent metainfo is invalid base64.")); }
-  if ((call.arguments.contains(QStringLiteral("vuze_category")) && !call.arguments.value(QStringLiteral("vuze_category")).toString().isEmpty()) ||
-      (call.arguments.contains(QStringLiteral("vuze_tags")) && !call.arguments.value(QStringLiteral("vuze_tags")).toArray().isEmpty())) {
-    return failure(QStringLiteral("The selected category or tags cannot be applied during RPC intake."));
-  }
-
   const auto argument = [&](QString name) {
     auto value = call.arguments.value(name);
     if (call.jsonrpc2 && value.isUndefined()) { value = call.arguments.value(name.replace(u'-', u'_')); }
@@ -1975,6 +1971,34 @@ rpc::DispatchResult LocalRpcService::addTorrent(const rpc::Call& call) const {
   const auto autoPause = originalInteger(settings->document(), autoPauseStopped, 0);
   if (!defaultStopped || !autoPause) { return failure(QStringLiteral("The saved torrent start settings are invalid.")); }
   RpcTorrentAddRequest request;
+  const auto intakeName = [](QString name) -> std::optional<QString> {
+    // Java String.trim() removes only leading and trailing units through U+0020.
+    auto view = QStringView(name);
+    while (!view.isEmpty() && view.front().unicode() <= 32) { view = view.sliced(1); }
+    while (!view.isEmpty() && view.back().unicode() <= 32) { view = view.chopped(1); }
+    const auto encoded = view.toUtf8();
+    if (encoded.size() > 4096 || encoded.contains('\0') || encoded.contains('\r') || encoded.contains('\n') ||
+        QString::fromUtf8(encoded) != view) { return {}; }
+    return view.toString();
+  };
+  const auto category = call.arguments.value(QStringLiteral("vuze_category"));
+  if (!category.isUndefined() && !category.isNull()) {
+    const auto name = intakeName(category.toString());
+    if (!category.isString() || !name || (!name->isEmpty() &&
+        !core::editSavedCategories("de", core::SavedCategoryCreate{name->toStdString()}))) {
+      return failure(QStringLiteral("Invalid torrent category."));
+    }
+    if (!name->isEmpty()) { request.category = name->toStdString(); }
+  }
+  const auto tags = call.arguments.value(QStringLiteral("vuze_tags"));
+  if (!tags.isUndefined() && !tags.isNull()) {
+    if (!tags.isArray() || tags.toArray().size() > 32) { return failure(QStringLiteral("Invalid torrent tag list.")); }
+    for (const auto& row : tags.toArray()) {
+      const auto name = intakeName(row.toString());
+      if (!row.isString() || !name) { return failure(QStringLiteral("Invalid torrent tag name.")); }
+      if (!name->isEmpty() && !request.tags.contains(*name)) { request.tags.push_back(*name); }
+    }
+  }
   request.metainfo = decoded.decoded;
   request.stopped = paused.toBool() || *defaultStopped != 0;
   request.sequential = sequential.toBool();

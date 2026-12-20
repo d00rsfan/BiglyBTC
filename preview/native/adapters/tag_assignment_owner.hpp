@@ -21,6 +21,7 @@ public:
   TagAssignmentReceipt(const TagAssignmentReceipt&)=delete;
   TagAssignmentReceipt& operator=(const TagAssignmentReceipt&)=delete;
   bool done()const noexcept;
+  bool targets(const core::TorrentHash&)const noexcept;
 private:
   struct Data;std::shared_ptr<Data> data_;
   friend class TagAssignmentOwner;

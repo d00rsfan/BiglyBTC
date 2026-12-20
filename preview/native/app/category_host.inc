@@ -64,7 +64,9 @@
     invalidateCategoryCaches();
     categoryAssignment={};categorySelection={};
     if(!outcome.categoryCreation){return;}
-    const auto& creation=*outcome.categoryCreation;
+    noteCategoryCreation(*outcome.categoryCreation);
+  }
+  void noteCategoryCreation(const SavedSubscriptionAcquisition::CategoryCreation& creation){
     if(categoryStore){
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
       const auto before=categorySnapshot;

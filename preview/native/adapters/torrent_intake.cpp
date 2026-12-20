@@ -1237,12 +1237,15 @@ struct HistoryPostimages {
   bool cachedSwarmTags=false;
 };
 
+struct IntakeCategoryCheck {
+  std::string definitions, name;
+};
 static std::expected<core::TorrentHash, Error> importImpl(ProfileLease& lease,
     const fs::path& metadata, const fs::path& destination, bool stopped,
     void (*observer)(TorrentIntakeStage), bool forceStart,TorrentIntakeNetwork network=TorrentIntakeNetwork::Public,HistoryPostimages* historyExpected=nullptr,
     std::optional<std::span<const compat::FilePolicy>> policies = {},const File* expected = nullptr, std::stop_token stop = {},
     core::TorrentIntakeLimits limits = {},bool sequentialDownload = false,bool queued = false,bool paused = false,std::optional<core::TorrentIntakeTrackerTiers> trackers = {},std::optional<std::string> saveName = {},bool verifyExisting = false,const std::string* expectedConversions=nullptr,std::optional<core::TorrentIntakeFileDestinations> fileDestinations={},core::ExistingVerificationGoal goal=core::ExistingVerificationGoal::FullTorrent,const bool* expectedDecoderShowAll=nullptr,core::TorrentAllocationMode allocation=core::TorrentAllocationMode::None,std::optional<Plan>* preparedPlan=nullptr,std::optional<std::int64_t> initialScrapeCache={},
-    const TagManagerStartupMode* tagMode=nullptr) {
+    const TagManagerStartupMode* tagMode=nullptr, const IntakeCategoryCheck* category=nullptr) {
   try {
     noAcquisitionIntent(lease);
     require(network==TorrentIntakeNetwork::Public||network==TorrentIntakeNetwork::I2p||network==TorrentIntakeNetwork::Mixed,ErrorCode::InvalidFormat,"Invalid intake network context");
@@ -1292,6 +1295,16 @@ static std::expected<core::TorrentHash, Error> importImpl(ProfileLease& lease,
         && !cachedSwarmTagNames(subject.torrent).empty();
     auto p = plan(std::move(source->bytes), pathToUtf8(effectiveDestination), profile, contents(before), contents(backup),
         stopped, before ? detail::stateWriteMode(before->info) : 0600, forceStart,std::move(options),{},conversions,context.decoderShowAll,network,intakeAddedTime(),preparedPlan!=nullptr,initialScrapeCache,false,useTagCache);
+    if (category) {
+      // RPC reserves its ID before assignment. Include the widest possible
+      // saved integer in the category reader's byte and node budgets.
+      auto projected = parse(p.state);
+      auto attributes = section(projected.find("attributes"));
+      put(attributes, "Plugin.xmwebui.xmui.dl.id", "i9223372036854775807e");
+      put(projected, "attributes", attributes.serialize());
+      require(core::assignSavedCategory(category->definitions, projected.serialize(), category->name).has_value(),
+          ErrorCode::InvalidFormat, "The generated torrent state cannot accept the requested category");
+    }
     if(preparedPlan){preparedPlan->emplace(std::move(p));return preparedPlan->value().hash;}
     auto imported=commitIntakePlan(lease,p,observer,stop);
     if(historyExpected){*historyExpected={std::move(p.inventory),std::move(p.state),std::move(p.archive),p.cachedSwarmTags};}
@@ -1302,7 +1315,13 @@ static std::expected<core::TorrentHash, Error> importImpl(ProfileLease& lease,
 
 struct TorrentIntakeMetadata::Data {
   fs::path path;File input;compat::OriginalLayout layout;OriginalTorrentIdentity identity;std::optional<core::TorrentIntakeTrackerFields> trackers;std::string filenameConversions;core::TorrentIntakeFileDestinations initialDestinations;bool decoderShowAll=false;
+  std::optional<IntakeCategoryCheck> category = std::nullopt;
 };
+TorrentIntakeMetadata TorrentIntakeMetadata::checkingCategory(std::string definitions, std::string name) const {
+  auto checked = std::make_shared<Data>(*data_);
+  checked->category.emplace(std::move(definitions), std::move(name));
+  return TorrentIntakeMetadata(std::move(checked));
+}
 TorrentIntakeMetadata::TorrentIntakeMetadata(std::shared_ptr<const Data> data):data_(std::move(data)){}
 const core::TorrentHash& TorrentIntakeMetadata::hash()const noexcept{return data_->identity.originalKey;}
 const OriginalTorrentIdentity& TorrentIntakeMetadata::identity()const noexcept{return data_->identity;}
@@ -1790,7 +1809,7 @@ std::expected<core::TorrentHash,Error> importTorrentWithFileOptions(ProfileLease
     auto held=lease.sourceAccess(true);if(!held){return std::unexpected(held.error());}historySource.emplace(std::move(*held));
   }
   HistoryPostimages expected;
-  auto imported=importImpl(lease,metadata.data_->path,destination,stopped,observer,forceStart,network,history?&expected:nullptr,policies,&metadata.data_->input,stop,limits,sequentialDownload,queued,paused,std::move(trackers),std::move(saveName),verifyExisting,&metadata.data_->filenameConversions,std::move(fileDestinations),goal,&metadata.data_->decoderShowAll,allocation,nullptr,{},tagMode);
+  auto imported=importImpl(lease,metadata.data_->path,destination,stopped,observer,forceStart,network,history?&expected:nullptr,policies,&metadata.data_->input,stop,limits,sequentialDownload,queued,paused,std::move(trackers),std::move(saveName),verifyExisting,&metadata.data_->filenameConversions,std::move(fileDestinations),goal,&metadata.data_->decoderShowAll,allocation,nullptr,{},tagMode,metadata.data_->category ? &*metadata.data_->category : nullptr);
   if(imported&&history){auto issued=DurableIntakeReceipt::issue(lease,*imported,expected.inventory,expected.state,expected.archive,expected.cachedSwarmTags);if(issued){history->receipt.emplace(std::move(*issued));}else{history->warning=std::move(issued.error());}}
   return imported;
 }

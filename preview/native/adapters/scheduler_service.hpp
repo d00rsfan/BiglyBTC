@@ -108,6 +108,9 @@ struct ImportedSchedulerPlan {
 // Borrowed held profile; no new lock, engine, timer, GUI or network owner.
 class SchedulerService final {
 public:
+  // Read only the saved permission, even when the scheduler XML or module
+  // cannot be loaded. No module, controller, or schedule evaluation is needed.
+  static std::expected<bool, Error> hasSavedOwnership(const ProfileLease&, const core::TorrentHash&);
   static std::expected<std::unique_ptr<SchedulerService>, Error> open(
       const ProfileLease&, plugins::Module&& alreadyAuthenticatedModule, std::stop_token = {});
   ~SchedulerService();

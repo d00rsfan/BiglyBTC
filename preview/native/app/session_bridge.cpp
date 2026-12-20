@@ -6,6 +6,7 @@
 #include "torrent_options.hpp"
 #include "runtime_console.hpp"
 #include "original_tag_names.hpp"
+#include "plugin_attributes.hpp"
 #include "original_plugin_inventory.hpp"
 #include "network_identity_controller.hpp"
 #include "tracker_status_text.hpp"
@@ -648,6 +649,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     };
     const bool publishing=allowPrivateSession&&subscriptionPublicationTarget==identity.originalKey;
     const auto available=[&](const core::TorrentHash& key){
+      if (incompleteRpcImport(key)) { return false; }
       return publishing?libraryTargetDetached(key,false):targetDetached(key,false,allowPrivateSession);
     };
     if(!available(identity.originalKey)||(engine&&engine->retainsSubscriptionIdentity(identity))){return conflict();}
@@ -1320,7 +1322,68 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       // The intake has already committed.
     }
   }
+  static std::string rpcHoldFile(const core::TorrentHash& hash) {
+    return "BiglyBTC.rpc-intake." + hash.hex() + ".config";
+  }
+  bool incompleteRpcImport(const core::TorrentHash& hash) const {
+    const auto name = rpcHoldFile(hash);
+    for (const auto& leaf : {name, name + ".saving", name + ".bak"}) {
+      const auto stamp = storage::detail::stateStampAt(lease.directoryHandle(), leaf);
+      if (!stamp || *stamp) { return true; }
+    }
+    return false;
+  }
+  std::expected<void, storage::Error> setRpcImportHold(const core::TorrentHash& hash, bool hold) {
+    namespace state = storage::detail;
+    auto gate = lease.sourceAccess(true);
+    if (!gate) { return std::unexpected(gate.error()); }
+    const auto root = lease.directoryHandle();
+    const auto name = rpcHoldFile(hash);
+    const auto key = hash.hex();
+    const auto bytes = "d4:hash" + std::to_string(key.size()) + ":" + key + "e";
+    const auto current = state::captureProfileFile(root, name, bytes.size());
+    if (!current) { return std::unexpected(current.error()); }
+    const auto backup = state::stateStampAt(root, name + ".bak");
+    const auto staging = state::captureProfileFile(root, name + ".saving", bytes.size());
+    if (!backup || *backup || !staging || (staging->stamp && (current->stamp || staging->bytes != bytes))) {
+      return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Review the RPC intake recovery candidates"});
+    }
+    if (staging->stamp) {
+      // A crash before the first rename cannot have published this torrent.
+      // Only retire the exact owned staging file and repeat first creation.
+      const auto removed = state::retireStateFile(root, name + ".saving", *staging->stamp);
+      if (!removed) { return std::unexpected(removed.error()); }
+      const auto synced = state::syncStateDirectory(root);
+      if (!synced || !hold) { return synced; }
+    }
+    if (current->stamp) {
+      if (current->bytes != bytes) {
+        return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Review the incomplete RPC intake record"});
+      }
+      if (!hold) {
+        const auto removed = state::retireStateFile(root, name, *current->stamp);
+        if (!removed) { return std::unexpected(removed.error()); }
+      }
+    } else if (hold) {
+      const auto created = storage::ConfigFile::createMissing(lease, name, bytes, core::Limits{});
+      if (!created) { return std::unexpected(created.error()); }
+    } else { return {}; }
+    return state::syncStateDirectory(root);
+  }
+  void discardRetiredTagActions(const core::TorrentHash& hash) noexcept {
+    std::erase_if(tagAssignmentWork, [&](const auto& work) {
+      return work.receipt.targets(hash) || (work.current && work.current->hash == hash);
+    });
+  }
   void noteFreshIntake(const core::TorrentHash& hash) noexcept {
+    discardRetiredTagActions(hash);
+    // Only a confirmed fresh owner can supersede an orphan from an interrupted
+    // RPC attempt. A reopened or duplicate row never enters this path.
+    try {
+      if (incompleteRpcImport(hash) && !setRpcImportHold(hash, false)) {
+        qWarning("Could not retire the previous RPC intake record");
+      }
+    } catch (...) { qWarning("Could not inspect a prior RPC intake record"); }
     noteDonationIntake(hash);
     noteConstraintIntake(hash);
     try{const auto key=hash.hex();missingLowNoiseSeen.erase(key);missingLowNoiseCandidates.erase(key);missingLowNoiseRetry.erase(key);}catch(const std::bad_alloc&){}
@@ -1352,7 +1415,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     manualTagSource=holder->missing()?nullptr:manualTagEditorSource;
     manualTagReadState=holder->missing()?ui::ManualTagReadState::Missing:ui::ManualTagReadState::Ready;
     manualTagFailure.clear();manualJoinFailure.clear();manualMembership.reset();
-    schedulerTagsLoaded=false;schedulerTagsAvailable=false;
+    schedulerMemberships.clear();schedulerTagsLoaded=false;schedulerTagsAvailable=false;
   }
   void reloadManualTags(std::stop_token stop,const SavedSubscriptionAcquisition::TagMembership* membership=nullptr) {
     auto holder=std::make_shared<storage::ManualTagSnapshot>();beginManualTagRead();
@@ -1543,7 +1606,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       if(manual!=manualRevisions.end()&&manual->second!=0){continue;}
       const auto raw=hash.bytes();const auto present=ownership->contains({reinterpret_cast<const std::uint8_t*>(raw.data()),raw.size()});
       if(!present){throw Failure{{storage::ErrorCode::InvalidFormat,"Invalid imported Scheduler hash"}};}
-      if(!*present){continue;}
+      if(!*present||incompleteRpcImport(hash)){continue;}
       const auto route=this->route(hash);
       if(route==Route::Unsupported||(route==Route::I2p&&!privateRouteReady)
           ||(route!=Route::I2p&&(!engine||privateOnly()))||(route==Route::Mixed&&!mixedCapable())){
@@ -3347,7 +3410,23 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
     auto beforeControl=host_->engine->managedDownloads();
     const bool wasChecking=cancelledVerification.contains(hash.hex());
     const bool manual=static_cast<unsigned>(action)<=static_cast<unsigned>(core::DownloadAction::ForceStart)||action==core::DownloadAction::CancelForceStart||wasChecking;
+    const bool starting = action == core::DownloadAction::Start || action == core::DownloadAction::Resume ||
+        action == core::DownloadAction::ForceStart || action == core::DownloadAction::Queue;
+    const bool held = starting && host_->incompleteRpcImport(hash);
+    if (held && targets.size() != 1) {
+      failures.push_back(tr("Review and start the incomplete RPC import individually."));
+      continue;
+    }
     if(manual){host_->revokeSchedulerForManualCommand(hash,failures);}
+    if (held) {
+      const auto ownership = storage::SchedulerService::hasSavedOwnership(host_->lease, hash);
+      if (!ownership || *ownership) {
+        failures.push_back(tr("RPC intake remains on hold. Review the saved scheduler restart permission."));
+        continue;
+      }
+      const auto released = host_->setRpcImportHold(hash, false);
+      if (!released) { failures.push_back(text(released.error().message)); continue; }
+    }
     const auto allocation=take(storage::readAllocationIntent(host_->lease,hash));
     if(allocation&&allocation->state!=storage::AllocationState::Complete){
       const bool active=std::ranges::any_of(beforeControl,[&](const auto& item){return item.hash==hash&&item.retained;});
@@ -3379,7 +3458,9 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
     const auto controlled=host_->executePublicLibraryCommand(hash,action);
     if(!controlled){failures.push_back(text(hash.hex())+QStringLiteral(": ")+text(controlled.error().message));}
     else if(action==core::DownloadAction::Start||action==core::DownloadAction::Resume
-        ||action==core::DownloadAction::ForceStart||action==core::DownloadAction::Queue){host_->startupWithdrawn.erase(hash.hex());}
+        ||action==core::DownloadAction::ForceStart||action==core::DownloadAction::Queue){
+      host_->startupWithdrawn.erase(hash.hex());
+    }
   }
   host_->coexistQueue.invalidatePositions();host_->scheduleCoexistence();publishI2p();
   qInfo("BiglyBTC torrent.action stage=applied action=%d targets=%lld failures=%lld",static_cast<int>(action),static_cast<long long>(hashes.size()),static_cast<long long>(failures.size()));
@@ -4384,6 +4465,9 @@ bool SessionBridge::archiveStoppedDownload(quint64 session, ui::Target target) {
     auto& owner = *host_;
     owner.accepts(target);
     const auto hash = identity(target);
+    if (owner.incompleteRpcImport(hash)) {
+      throw Failure{{storage::ErrorCode::Conflict, "Review the incomplete RPC import before archiving"}};
+    }
     if (!owner.targetDetached(hash, true)) {
       throw Failure{{storage::ErrorCode::Conflict, "Stop the selected download and wait for active work to finish before archiving"}};
     }
@@ -4595,6 +4679,10 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
             return storage::removeArchivedDownload(owner.lease, hash, stop, nullptr, deleteMetainfo,
                 deletePayload, recycleArchivedPayload, confirmedRow);
           }
+          if (owner.incompleteRpcImport(hash)) {
+            return std::expected<void, storage::Error>(std::unexpected(storage::Error{
+                storage::ErrorCode::Conflict, "Review the incomplete RPC import before restoring"}));
+          }
           return storage::restoreArchivedDownload(owner.lease, hash, stop, nullptr,
               owner.tagManagerAtOpen ? &*owner.tagManagerAtOpen : nullptr, true, replayLifecycle ? &lifecycleStart : nullptr,
               &tagWarnings, &trackerChange,&notifications);
@@ -4648,6 +4736,10 @@ bool SessionBridge::archiveDownloads(quint64 session, QStringList hashes, Archiv
     }
     if (!owner.fileRecoveryRequired) {
       for (const auto& [hash, start] : lifecycleStarts) {
+        if (owner.incompleteRpcImport(hash)) {
+          problems.push_back(tr("Review the incomplete RPC import %1 before starting it.").arg(text(hash.hex())));
+          continue;
+        }
         const auto result = owner.startSaved(hash, start.forceStart, start.queued);
         if (!result) {
           owner.admissionFailures.insert_or_assign(hash.hex(), result.error());
@@ -5589,6 +5681,10 @@ std::expected<void, storage::Error> SessionBridge::controlLocalRpcDownloads(
       const auto original = std::ranges::find_if(saved.items, [&](const auto& value) { return value.saved.hash == hash; });
       const bool paused = std::ranges::any_of(saved.pauses, [&](const auto& pause) { return pause.hash == hash; });
       const auto live = std::ranges::find_if(managed, [&](const auto& value) { return value.hash == hash && value.retained; });
+      if ((all || targets.size() > 1) && (starting || forcing) && host_->incompleteRpcImport(hash)) {
+        if (all) { continue; }
+        return std::unexpected(storage::Error{Code::Unsupported, "Review and start the incomplete RPC import individually"});
+      }
       if (all && starting && (original->saved.startup != core::StartupState::Stopped || original->saved.restoredError ||
           paused || original->saved.forceStart || (live != managed.end() && (live->forceStart || live->failure)))) {
         continue;

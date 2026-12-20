@@ -60,6 +60,9 @@ public:
   const std::string& filenameConversions() const noexcept;
   bool decoderShowAll() const noexcept;
   const std::filesystem::path& source() const noexcept;
+  // Require that the generated state supports the requested assignment before
+  // journal creation. This does not authorize or publish any category edit.
+  TorrentIntakeMetadata checkingCategory(std::string definitions, std::string name) const;
 private:
   struct Data;
   std::shared_ptr<const Data> data_;

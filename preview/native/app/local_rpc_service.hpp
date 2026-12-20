@@ -30,6 +30,8 @@ QString localRpcResultSize(QStringView formatted);
 struct RpcTorrentAddRequest {
   QByteArray metainfo;
   QString directory;
+  std::optional<std::string> category;
+  QStringList tags;
   std::vector<std::size_t> wanted, unwanted, high, low;
   bool stopped = false, sequential = false, pauseAfterImport = false;
 };
