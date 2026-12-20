@@ -22,8 +22,8 @@ std::expected<RpcTorrentAddReceipt, storage::Error> SessionBridge::addLocalRpcTo
     }
 
     if (!request.magnet.isEmpty()) {
-      if (!host.localRpc || request.directory.isEmpty() || request.pauseAfterImport) {
-        return error(Code::Unsupported, "Select a save directory without automatic pause for magnets");
+      if (!host.localRpc || request.directory.isEmpty()) {
+        return error(Code::Unsupported, "Select a save directory for magnets");
       }
       auto& rpc = *host.localRpc;
       auto intent = take(engine::parseMagnetIntent(request.magnet.toStdString(),
@@ -59,7 +59,7 @@ std::expected<RpcTorrentAddReceipt, storage::Error> SessionBridge::addLocalRpcTo
       if (name.isEmpty()) { name = text(engine::pendingMagnetKey(hash)); }
       RpcTorrentAddReceipt receipt{key, QStringLiteral("Magnet download for '%1'").arg(name), {}, false, {}};
       intent.addedMillis = wallMillis();
-      engine::PendingRpcIdentity identity{rpc.lastMagnetId_, originalPluginDirectory, receipt.name.toStdString()};
+      engine::PendingRpcIdentity identity{rpc.lastMagnetId_, originalPluginDirectory, receipt.name.toStdString(), request.pauseAfterImport};
       engine::PendingMagnet saved;
       take(host.publishPending(hash, [&]() -> std::expected<void, storage::Error> {
         auto queued = engine::queuePendingRpcMagnet(host.lease, intent, host.networkPolicy, identity);

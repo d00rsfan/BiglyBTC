@@ -189,7 +189,7 @@ std::expected<void, Error> checkMagnetRpcCompletion(const ProfileLease& lease,
 }
 
 static std::expected<std::int64_t, Error> allocateIdentity(const ProfileLease& lease,
-    std::string originalPluginDirectory, const core::TorrentHash& hash, bool archived, std::optional<std::int64_t> pendingId) {
+    std::string originalPluginDirectory, const core::TorrentHash& hash, bool archived, std::optional<std::int64_t> pendingId, bool autoPause = false) {
   const auto access = lease.sourceAccess(true);
   if (!access) { return std::unexpected(access.error()); }
   const auto profile = readRpcProfileSnapshot(lease, std::move(originalPluginDirectory));
@@ -234,11 +234,16 @@ static std::expected<std::int64_t, Error> allocateIdentity(const ProfileLease& l
   }
   if (!archived) {
     const auto bound = std::ranges::find_if(profile->library.items, [&](const auto& item) { return item.saved.hash == hash; });
-    if (bound == profile->library.items.end() || !bound->saved.persistent ||
-        (pendingId ? bound->saved.startup != core::StartupState::Waiting || bound->saved.forceStart
-                   : bound->saved.startup != core::StartupState::Stopped) ||
-        std::ranges::any_of(profile->library.pauses, [&](const auto& pause) { return pause.hash == hash; })) {
-      return conflict(pendingId ? "Select the waiting magnet import" : "Select a current stopped persistent download");
+    unsigned pauses = 0;
+    for (const auto& pause : profile->library.pauses) {
+      if (pause.hash != hash) { continue; }
+      if (!autoPause || pause.owner != 1 || pause.forceStart) { return conflict("Unexpected pause for RPC identity"); }
+      ++pauses;
+    }
+    if (pauses != (autoPause ? 1U : 0U) || bound == profile->library.items.end() || !bound->saved.persistent ||
+        bound->saved.startup != (pendingId && !autoPause ? core::StartupState::Waiting : core::StartupState::Stopped) ||
+        (pendingId && bound->saved.forceStart)) {
+      return conflict(pendingId ? "Select the matching magnet import" : "Select a current stopped persistent download");
     }
   }
   if (*selected->id > 0 && duplicates.empty()) { return *selected->id; }
@@ -306,6 +311,11 @@ static std::expected<std::int64_t, Error> allocateIdentity(const ProfileLease& l
 std::expected<std::int64_t, Error> allocateRpcIdentity(const ProfileLease& lease,
     std::string directory, const core::TorrentHash& hash, RpcIdentityMember member) {
   return allocateIdentity(lease, std::move(directory), hash, member == RpcIdentityMember::Archived, {});
+}
+
+std::expected<std::int64_t, Error> allocateAutoPausedMagnetRpcIdentity(const ProfileLease& lease,
+    std::string directory, const core::TorrentHash& hash, std::int64_t pendingId) {
+  return allocateIdentity(lease, std::move(directory), hash, false, pendingId, true);
 }
 
 std::expected<std::int64_t, Error> allocateWaitingMagnetRpcIdentity(const ProfileLease& lease,

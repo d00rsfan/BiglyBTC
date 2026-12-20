@@ -376,13 +376,13 @@ def serve_metadata(peer, info):
     raise AssertionError("no metadata request")
 
 
-def check_magnet(app, scratch, env, port, peer_port):
+def check_magnet(app, scratch, env, port, peer_port, auto_pause=False):
     profile = scratch / "magnet-profile"
     profile.mkdir(mode=0o700)
     destination = scratch / "magnet-payload"
     destination.mkdir()
     settings = profile_settings(port, peer_port)
-    settings.update({"Plugin.xmwebui.Password Enable": 1, "Default Start Torrents Stopped Auto Pause": 0})
+    settings.update({"Plugin.xmwebui.Password Enable": 1, "Default Start Torrents Stopped Auto Pause": int(auto_pause)})
     config = profile / "biglybt.config"
     config.write_bytes(bencode(settings))
     inventory = profile / "downloads.config"
@@ -431,6 +431,7 @@ def check_magnet(app, scratch, env, port, peer_port):
                                    "params": {"ids": [pending["id"]], "fields": ["id", "metadata_percent_complete", "status"]}}, token)
         assert status == 200 and json.loads(body)["result"]["torrents"] == [
             {"id": pending["id"], "metadata_percent_complete": 0, "status": 4, "status.biglybt": 50}], body
+        pending_config = config.read_bytes()
         peer, _ = listener.accept()
         with peer:
             serve_metadata(peer, info)
@@ -450,6 +451,30 @@ def check_magnet(app, scratch, env, port, peer_port):
         assert call("torrent-get", recent)["arguments"]["removed"] == [pending["id"]]
         assert "removed" not in call("torrent-get", recent)["arguments"]
         assert not list(destination.iterdir())
+        if auto_pause:
+            process.terminate()
+            assert process.wait(timeout=15) == 0
+            pause = b"4:hash" + bencode(bytes.fromhex(key)) + b"5:forcei0e5:owneri1e"
+            assert inventory.read_bytes().count(pause) == 1
+            # Replay a crash after saving the pause but before retiring the pending entry.
+            marker = bencode("BiglyBTC.pending.rpc.autopause") + bencode(1)
+            assert bencode("BiglyBTC.pending.version") + bencode(2) in pending_config
+            assert marker in pending_config and marker not in config.read_bytes()
+            counter = bencode("Plugin.xmwebui.xmui.next.id")
+            previous = counter + bencode(completed["id"])
+            assert pending_config.count(previous) == 1
+            config.write_bytes(pending_config.replace(previous, counter + bencode(completed["id"] + 1)))
+            with running(command, env) as recovered:
+                token = wait_for_token(recovered, port)
+                rows = call("torrent-get", {"fields": ["id", "status"]})["arguments"]["torrents"]
+                assert rows == [{"id": completed["id"], "status": 0, "status.biglybt": 70}], rows
+                assert marker not in config.read_bytes()
+                recovered.terminate()
+                assert recovered.wait(timeout=15) == 0
+            assert inventory.read_bytes().count(pause) == 1 and not list(destination.iterdir())
+            print("Auto-paused RPC magnet retained one pause and the saved ID across recovery")
+            return
+        assert b"BiglyBTC.pending.rpc.autopause" not in pending_config
         cancel = dict(args, filename="magnet:?xt=urn:btih:" + "b" * 40, paused=False)
         reply = call("torrent-add", cancel)
         assert reply["result"] == "success", reply
@@ -978,6 +1003,9 @@ def main(app):
         check_console(app, scratch, env, rpc_port, peer_port)
         check_console_peers(app, scratch, env, rpc_port, peer_port)
         check_magnet(app, scratch, env, rpc_port, peer_port)
+        paused = scratch / "auto-pause"
+        paused.mkdir()
+        check_magnet(app, paused, env, rpc_port, peer_port, auto_pause=True)
 
 
 if __name__ == "__main__":

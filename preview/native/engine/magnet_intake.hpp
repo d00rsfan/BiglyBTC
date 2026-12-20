@@ -44,6 +44,7 @@ struct PendingMagnet {
 struct PendingRpcIdentity {
   std::int64_t id;
   std::string directory, name;
+  bool autoPause = false;
 };
 std::expected<std::optional<PendingRpcIdentity>, storage::Error> pendingRpcIdentity(const PendingMagnet&);
 std::expected<PendingMagnet, storage::Error> queuePendingRpcMagnet(storage::ProfileLease&,

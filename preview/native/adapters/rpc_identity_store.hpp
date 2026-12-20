@@ -24,6 +24,10 @@ std::expected<void, Error> checkMagnetRpcCompletion(const ProfileLease&,
 std::expected<std::int64_t, Error> allocateWaitingMagnetRpcIdentity(const ProfileLease&,
     std::string originalPluginDirectory, const core::TorrentHash&, std::int64_t pendingId);
 
+// Require the single PS_GENERAL pause published with the stopped row.
+std::expected<std::int64_t, Error> allocateAutoPausedMagnetRpcIdentity(const ProfileLease&,
+    std::string originalPluginDirectory, const core::TorrentHash&, std::int64_t pendingId);
+
 enum class RpcIdentityMember { Stopped, Archived };
 
 // Worker-only publication for one selected identity. An archive selection can
