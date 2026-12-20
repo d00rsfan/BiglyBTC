@@ -1,8 +1,7 @@
-name: Native plugin SDK contract
+name: Core and plugin SDK
 on:
-  push:
-    branches: [master]
   pull_request:
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,17 +10,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-26.04
-            arguments: -G Ninja -DCMAKE_C_COMPILER=/usr/bin/gcc-16 -DCMAKE_CXX_COMPILER=/usr/bin/g++-16
-          - runner: xcode-27
-            arguments: -G Ninja
-          - runner: windows-2025
-            arguments: -A x64
-          - runner: windows-11-arm
-            arguments: -A ARM64
+        # Keep pull requests to one fast Linux job. Releases check all toolchains.
+        runner: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-26.04"]' || '["ubuntu-26.04","xcode-27","windows-2025","windows-11-arm"]') }}
     runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: core-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}-${{ matrix.runner }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 20
+    env:
+      CMAKE_ARGUMENTS: >-
+        ${{ matrix.runner == 'windows-2025' && '-A x64' ||
+            matrix.runner == 'windows-11-arm' && '-A ARM64' ||
+            matrix.runner == 'ubuntu-26.04' && '-G Ninja -DCMAKE_C_COMPILER=/usr/bin/gcc-16 -DCMAKE_CXX_COMPILER=/usr/bin/g++-16' ||
+            '-G Ninja' }}
     defaults:
       run:
         shell: bash
@@ -53,8 +54,6 @@ jobs:
           /usr/bin/clang++ --version
           printf 'CC=/usr/bin/clang\nCXX=/usr/bin/clang++\n' >> "$GITHUB_ENV"
       - name: Build the SDK contract
-        env:
-          CMAKE_ARGUMENTS: ${{ matrix.arguments }}
         run: |
           read -r -a arguments <<< "$CMAKE_ARGUMENTS"
           # Use a checkout-relative build path on both Linux and Windows.
@@ -62,9 +61,6 @@ jobs:
           cmake --build sdk-build --config Release --parallel 2
           ctest --test-dir sdk-build -C Release --no-tests=error --output-on-failure
       - name: Build and test the application core
-        if: runner.os != 'Linux'
-        env:
-          CMAKE_ARGUMENTS: ${{ matrix.arguments }}
         run: |
           set -euo pipefail
           read -r -a arguments <<< "$CMAKE_ARGUMENTS"

@@ -3,7 +3,6 @@ name: Desktop release packages
 on:
   push:
     branches: [master]
-  pull_request:
   workflow_dispatch:
     inputs:
       publish:
@@ -19,7 +18,58 @@ permissions:
   contents: read
 
 jobs:
+  preview:
+    uses: ./.github/workflows/native-preview.yml
+  profile-lock:
+    uses: ./.github/workflows/platform-profile-lock.yml
+  plugin-sdk:
+    uses: ./.github/workflows/plugin-sdk.yml
+  torrent-sdk:
+    uses: ./.github/workflows/portable-torrent-sdk.yml
+
+  # Qt is only needed by the consumers. Preserve SDK symlinks inside the tar.
+  linux-runtime:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/download-cache
+        with:
+          group: linux-sdk
+      - name: Install the native compiler and Boost
+        run: |
+          test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
+          bash migration/tools/hosted_preview_dependencies.sh --install linux-sdk "$RUNNER_TEMP/sdk-deps"
+      - uses: ./.github/actions/download-cache
+        with:
+          group: runtime
+      - name: Build the release runtime once per architecture
+        run: |
+          bash migration/tools/build_release_runtime.sh "$RUNNER_TEMP/runtime"
+          cd "$RUNNER_TEMP/runtime"
+          printf '%s\n' "$GITHUB_SHA" > revision
+          tar -czf "$RUNNER_TEMP/runtime.tar.gz" revision sdk geoip libtorrent-*/ BiglyBTC-plugin-*/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-runtime-${{ matrix.arch }}
+          path: ${{ runner.temp }}/runtime.tar.gz
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
   package:
+    needs: linux-runtime
     # Explicit GA label: https://github.com/actions/runner-images/issues/14747
     runs-on: ${{ matrix.runner }}
     # Include the bounded cold-cache APT install in the packaging budget.
@@ -80,14 +130,17 @@ jobs:
           group: ${{ matrix.qt }}
       - name: Provision hosted dependencies
         run: bash migration/tools/hosted_preview_dependencies.sh --install "$BIGLYBTC_QT_VARIANT" "$BIGLYBTC_DEPENDENCY_ROOT"
-      - uses: ./.github/actions/download-cache
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          group: runtime
-      - name: Build the daily's torrent SDK for the runner architecture
+          name: linux-runtime-${{ matrix.arch }}
+          path: ${{ runner.temp }}
+      - name: Restore this revision's native SDK and verified sources
         run: |
-          set -o pipefail
-          bash migration/tools/build_release_runtime.sh "$BIGLYBTC_DEPENDENCY_ROOT/release-runtime" \
-            2>&1 | tee "$BIGLYBTC_PACKAGE_OUTPUT/release-sdk-build.log"
+          runtime="$BIGLYBTC_DEPENDENCY_ROOT/release-runtime"
+          mkdir "$runtime"
+          tar -xzf "$RUNNER_TEMP/runtime.tar.gz" -C "$runtime"
+          test "$(cat "$runtime/revision")" = "$GITHUB_SHA"
+          bash migration/tools/build_release_runtime.sh "$runtime" --export-installed
       - name: Check packaging policies
         run: python3 "$BIGLYBTC_PREVIEW_ROOT/native/packaging/test_packaging.py"
       - name: Check private Qt relocation
@@ -131,6 +184,13 @@ jobs:
             targets+=(biglybtc-plugin-release-bundle-tests biglybtc-native-plugin-desktop-tests)
             tests+='|desktop-native-signed-plugin-updates|native-plugin-signed-release-bundle|native-signed-plugin-(release-trial|version-slot|atomic-activation)'
           fi
+          rpc_tests=()
+          if [[ $BIGLYBTC_PACKAGE_ARCH == amd64 && $BIGLYBTC_QT_VARIANT == bundled-qt ]]; then
+            targets+=(biglybtc-console-progress-tests biglybtc-rpc-magnet-id-tests
+              biglybtc-pairing-transport-tests biglybtc-pairing-registration-tests biglybtc-pairing-srp-tests)
+            rpc_tests+=(owned-xmwebui-rpc-headless-host owned-console-transfer-filter rpc-magnet-identity
+              pairing-registration-transport pairing-registration-wire pairing-srp-java-verifier)
+          fi
           nice -n 5 cmake --build "$BIGLYBTC_PACKAGE_BUILD" --parallel "$(nproc)" --target "${targets[@]}" \
             2>&1 | tee "$BIGLYBTC_PACKAGE_OUTPUT/build.log"
           ctest --test-dir "$BIGLYBTC_PACKAGE_BUILD" --no-tests=error --output-on-failure \
@@ -140,7 +200,7 @@ jobs:
             persistent-native-peer-session ordinary-normal-daily-discovery mainline-single-udp \
             chat-shared-sdk-udp general-chat-relocated-sdk general-chat-profile-publication \
             actual-sdk-shared-tag-rate-upload actual-sdk-shared-tag-rate-download \
-            owned-media-transcode-child owned-xmwebui-rpc-desktop-host; do
+            owned-media-transcode-child owned-xmwebui-rpc-desktop-host "${rpc_tests[@]}"; do
             ctest --test-dir "$BIGLYBTC_PACKAGE_BUILD" --no-tests=error --output-on-failure \
               -R "^$test$" 2>&1 | tee -a "$BIGLYBTC_PACKAGE_OUTPUT/release-runtime-tests.log" || status=1
           done
@@ -276,7 +336,7 @@ jobs:
     uses: ./.github/workflows/biglybtc-windows-zip.yml
 
   publish:
-    needs: [package, macos, windows]
+    needs: [linux-runtime, package, macos, windows, preview, profile-lock, plugin-sdk, torrent-sdk]
     if: >-
       github.ref == 'refs/heads/master' &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
@@ -348,6 +408,12 @@ jobs:
           done
           (cd downloads && sha256sum -- *.deb *.tar.gz *.dmg *.zip source-revision.txt > SHA256SUMS)
 
+          # A later merge may have superseded this run during the builds.
+          master=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)
+          if [[ "$master" != "$GITHUB_SHA" ]]; then
+            echo "::notice::Skipping publication because master has moved"
+            exit 0
+          fi
           tag="preview-$GITHUB_RUN_NUMBER"
           if release=$(gh release view "$tag" --json targetCommitish,isDraft,url); then
             jq -e --arg sha "$GITHUB_SHA" '.targetCommitish == $sha' <<< "$release" >/dev/null

@@ -28,6 +28,7 @@ jobs:
             libtorrent-*/ BiglyBTC-plugin-azmsgsync-*/ BiglyBTC-plugin-mlDHT-*/ geoip/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: macos-desktop-inputs
           path: ${{ runner.temp }}/macos-desktop-inputs.tar.gz
           if-no-files-found: error
@@ -58,12 +59,14 @@ jobs:
             2>&1 | tee "$work/macos-desktop.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: macos-release-arm64
           path: ${{ runner.temp }}/macos-build/downloads/
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          overwrite: true
           name: macos-arm64-build-log
           path: ${{ runner.temp }}/macos-build/macos-desktop.log
           if-no-files-found: ignore

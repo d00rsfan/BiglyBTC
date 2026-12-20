@@ -2,7 +2,7 @@ name: Native daily torrent SDK
 
 on:
   push:
-    branches: [master, port/profile-lock]
+    branches: [port/profile-lock]
     paths:
       - .github/workflows/portable-torrent-sdk.yml
       - .github/actions/download-cache/**
@@ -110,114 +110,7 @@ on:
       - preview/native/adapters/original_control*
       - preview/native/tests/original_control_tests.cpp
       - preview/native/adapters/category_state_rebase.inc
-  pull_request:
-    paths:
-      - .github/workflows/portable-torrent-sdk.yml
-      - .github/actions/download-cache/**
-      - migration/tools/verified_download.py
-      - migration/tools/build_release_runtime.sh
-      - preview/migration/dependencies/libtorrent/**
-      - preview/native/platform/torrent_sdk/**
-      - preview/native/engine/persistent_runtime_guard.cpp
-      - preview/native/engine/runtime-binding/verify_release_sdk.py
-      - preview/native/engine/runtime-binding/sdk-subscription-seed-method.inc
-      - preview/native/engine/runtime-binding/sdk-tracker-peer-source.patch
-      - preview/native/engine/runtime-binding/pe_exports.py
-      - preview/native/engine/runtime-binding/test_pe_exports.py
-      - preview/native/services/i2p_provider/owner_runtime_guard.cpp
-      - preview/native/platform/windows/**
-      - preview/native/platform/existing_payload_scope_tests.cpp
-      - preview/native/adapters/existing_payload_scope.cpp
-      - preview/native/adapters/file_operation_digest*
-      - preview/native/adapters/file_operation_io*
-      - preview/native/adapters/file_operations.cpp
-      - preview/native/adapters/file_replacement.inc
-      - preview/native/adapters/file_selection_effects.inc
-      - preview/native/adapters/file_policy_commands*
-      - preview/native/adapters/original_storage_conversion*
-      - preview/native/tests/linear_to_compact_tests.cpp
-      - preview/native/tests/manual_tag_store_tests.cpp
-      - preview/native/adapters/linear_to_compact.cpp
-      - preview/native/adapters/durable_removal_receipt.cpp
-      - preview/native/adapters/durable_completion_receipt*
-      - preview/native/adapters/durable_intake_receipt*
-      - preview/native/adapters/torrent_intake*
-      - preview/native/adapters/intake_file_destinations.inc
-      - preview/native/adapters/hybrid_alias_intake.inc
-      - preview/native/adapters/existing_subscription_target.inc
-      - preview/native/adapters/subscription_automatic_intake.inc
-      - preview/native/adapters/subscription_state_images.inc
-      - preview/native/core/include/biglybtc/torrent_intake_options.hpp
-      - preview/native/services/search/subscription_automatic_values.cpp
-      - preview/native/services/search/subscription_download_values.cpp
-      - preview/native/tests/torrent_intake_tests.cpp
-      - preview/native/tests/PortableProfileTests.cmake
-      - preview/native/app/profile_preflight*
-      - preview/native/app/ProfilePreflight.cmake
-      - preview/native/tests/profile_preflight_tests.cpp
-      - preview/native/adapters/history*view*
-      - preview/native/adapters/minute_history_writer*
-      - preview/native/tests/portable_minute_history_tests.cpp
-      - preview/native/adapters/mainline_checkpoint*
-      - preview/native/adapters/mainline_storage.cmake
-      - preview/native/adapters/mainline_identity*
-      - preview/native/platform/system_entropy.hpp
-      - preview/native/platform/ip_socket.hpp
-      - preview/native/platform/network_interfaces.*
-      - preview/native/platform/CMakeLists.txt
-      - preview/native/adapters/azureus_public_policy.*
-      - preview/native/adapters/profile_storage.cmake
-      - preview/native/adapters/saved_speed_manager_view.*
-      - preview/native/engine/azureus_torrent*.cpp
-      - preview/native/tests/azureus_torrent_policy_tests.cpp
-      - preview/native/tests/saved_speed_manager_tests.cpp
-      - preview/native/engine/network_*.cpp
-      - preview/native/engine/network_*.hpp
-      - preview/native/engine/live_settings.*
-      - preview/native/engine/mainline_bind_plan.*
-      - preview/native/tests/PortableNetworkTests.cmake
-      - preview/native/tests/portable_network_binding_tests.cpp
-      - preview/native/engine/magnet_intake.*
-      - preview/native/tests/magnet_intake_tests.cpp
-      - preview/native/engine/torrent_creator.*
-      - preview/native/engine/virtual_creator.inc
-      - preview/native/platform/udp_socket.hpp
-      - preview/native/platform/module_symbols.hpp
-      - preview/native/tests/portable_torrent_creator_tests.cpp
-      - preview/native/tests/network_policy_tests.cpp
-      - preview/native/tests/portable_mainline_checkpoint_tests.cpp
-      - preview/native/adapters/history_reconstruction_receipt*
-      - preview/native/adapters/download_history_store*
-      - preview/native/adapters/profile_file_snapshot*
-      - preview/native/adapters/category_store*
-      - preview/native/adapters/azureus_contacts*
-      - preview/native/adapters/azureus_value_versions*
-      - preview/native/adapters/azureus_remote_diversification*
-      - preview/native/adapters/azureus_profile_files.hpp
-      - preview/native/tests/azureus_profile_storage_tests.cpp
-      - preview/native/adapters/category_delete_journal.inc
-      - preview/native/tests/category_store_tests.cpp
-      - preview/native/tests/category_delete_journal_tests.inc
-      - preview/native/tests/download_history_store_tests.cpp
-      - preview/native/adapters/profile_transaction_pending*
-      - preview/native/adapters/manual_tag_store*
-      - preview/native/adapters/manual_tag_identity*
-      - preview/native/adapters/original_identity_digest*
-      - preview/native/tests/manual_tag_identity_tests.cpp
-      - preview/native/adapters/prepared_tag_rate_source*
-      - preview/native/adapters/state_directory_listing*
-      - preview/native/adapters/original_selection_group.cpp
-      - preview/native/adapters/selection_group_handoff.inc
-      - preview/native/platform/windows_relative_file.hpp
-      - preview/native/platform/torrent_state_tests.cpp
-      - preview/native/adapters/torrent_state*
-      - preview/native/adapters/state_file_io*
-      - preview/native/adapters/profile_metadata.cpp
-      - preview/native/adapters/application_settings.cpp
-      - preview/native/adapters/library_view.cpp
-      - preview/native/adapters/original_control*
-      - preview/native/tests/original_control_tests.cpp
-      - preview/native/adapters/category_state_rebase.inc
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -247,6 +140,7 @@ jobs:
           tar -C "${identity[0]}" -czf "$RUNNER_TEMP/mainline-identity-source.tar.gz" identity.cpp identity.hpp
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: torrent-sdk-source
           path: |
             ${{ runner.temp }}/torrent-sdk-source.tar.gz

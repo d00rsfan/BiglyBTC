@@ -2,7 +2,7 @@ name: Profile lock compatibility
 
 on:
   push:
-    branches: [master, port/profile-lock]
+    branches: [port/profile-lock]
     paths:
       - .github/actions/download-cache/**
       - .github/workflows/platform-profile-lock.yml
@@ -10,14 +10,7 @@ on:
       - preview/native/platform/**
       - preview/native/adapters/**
       - preview/native/tests/original_control_tests.cpp
-  pull_request:
-    paths:
-      - .github/actions/download-cache/**
-      - .github/workflows/platform-profile-lock.yml
-      - preview/native/CMakeLists.txt
-      - preview/native/platform/**
-      - preview/native/adapters/**
-      - preview/native/tests/original_control_tests.cpp
+  workflow_call:
   workflow_dispatch:
 
 permissions:

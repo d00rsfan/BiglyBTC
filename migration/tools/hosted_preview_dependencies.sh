@@ -6,14 +6,14 @@
 # https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6120/qt6_6120/
 set -euo pipefail
 if [[ $# == 0 ]]; then
-  echo "Usage: $0 --install {compiler-only|qt-core|bundled-qt|system-qt} FRESH_DIRECTORY"
+  echo "Usage: $0 --install {compiler-only|linux-sdk|qt-core|bundled-qt|system-qt} FRESH_DIRECTORY"
   echo "Hosted Ubuntu 26.04 amd64 and arm64 installation only."
   exit 0
 fi
 [[ $# == 3 && $1 == --install ]] || exit 2
 variant=$2
 destination=$3
-case "$variant" in compiler-only|qt-core|bundled-qt|system-qt) ;; *) exit 2 ;; esac
+case "$variant" in compiler-only|linux-sdk|qt-core|bundled-qt|system-qt) ;; *) exit 2 ;; esac
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_OS:-} == Linux ]] || exit 2
 case "${RUNNER_ARCH:-}" in
   X64)
@@ -49,7 +49,10 @@ if [[ $variant == bundled-qt || $variant == system-qt ]]; then
   download_timeout=20m
   packages+=(libboost1.90-dev=1.90.0-6ubuntu1 libtorrent-rasterbar-dev=2.0.12-1 libtorrent-rasterbar2.0t64=2.0.12-1 libmaxminddb-dev libarchive-dev libmpv-dev)
 fi
-if [[ $variant != compiler-only ]]; then
+if [[ $variant == linux-sdk ]]; then
+  packages+=(libboost1.90-dev=1.90.0-6ubuntu1)
+fi
+if [[ $variant != compiler-only && $variant != linux-sdk ]]; then
   packages+=(bubblewrap iproute2 util-linux libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
     libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0
     libxcb-xkb1 libxcb-shape0 libx11-xcb1 libfontconfig1 libfreetype6 libdbus-1-3

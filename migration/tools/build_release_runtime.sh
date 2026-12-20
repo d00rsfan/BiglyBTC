@@ -2,8 +2,31 @@
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
-work=${1:?Provide a fresh absolute build directory}
+work=${1:?Provide an absolute runtime directory}
 mode=${2:-build}
+lt=740a0b9aeabe00e762cc0efe4a0f27593db2550b
+signal=105cce59972f925a33aa6b1c3109e4cd3caf583d
+simulator=94dc46cccb6fec42072cb193b8a92a1dc84efca0
+azmsgsync=28e5671de2f9a953fa2578ce17cdb9f6ee2516ca
+mldht=9c2508f5af85f3215380cf267742a7f7f70ead19
+
+export_runtime() {
+  local source="$work/libtorrent-$lt" sdk_library
+  sdk_library=$(realpath -e "$work/sdk/lib/libtorrent-rasterbar.so.2.0")
+  {
+    printf 'BIGLYBTC_RELEASE_SDK_SOURCE=%s\n' "$source"
+    printf 'BIGLYBTC_RELEASE_SDK_INSTALL=%s\n' "$work/sdk"
+    printf 'BIGLYBTC_RELEASE_SDK_LIBRARY=%s\n' "$sdk_library"
+    printf 'BIGLYBTC_RELEASE_MSGSYNC_SOURCE=%s\n' "$work/BiglyBTC-plugin-azmsgsync-$azmsgsync"
+    printf 'BIGLYBTC_RELEASE_MLDHT_SOURCE=%s\n' "$work/BiglyBTC-plugin-mlDHT-$mldht"
+    printf 'BIGLYBTC_RELEASE_GEOIP=%s\n' "$work/geoip"
+  } >> "${GITHUB_ENV:-$work/runtime.env}"
+}
+
+if [[ $# == 2 && $mode == --export-installed && $work == /* ]]; then
+  export_runtime
+  exit 0
+fi
 [[ $# -le 2 && ( $mode == build || $mode == --source-only || $mode == --sdk-test-inputs-only || $mode == --desktop-inputs-only ) ]]
 [[ $work == /* && ! -e $work ]]
 mkdir -m 700 "$work"
@@ -16,11 +39,6 @@ archive() {
   tar --extract --gzip --no-same-owner --no-same-permissions --file "$path" --directory "$work"
 }
 
-lt=740a0b9aeabe00e762cc0efe4a0f27593db2550b
-signal=105cce59972f925a33aa6b1c3109e4cd3caf583d
-simulator=94dc46cccb6fec42072cb193b8a92a1dc84efca0
-azmsgsync=28e5671de2f9a953fa2578ce17cdb9f6ee2516ca
-mldht=9c2508f5af85f3215380cf267742a7f7f70ead19
 archive arvidn/libtorrent "$lt" fa8e1544712fa3d24c4b345c120d6a85e2f36367877c34d500d355ed2a0d9e11
 archive arvidn/try_signal "$signal" 6f111b0d77429a8051be4faed06cf23fb03cf6ee233967c84fdd9d8d3b42ba8e
 archive arvidn/libsimulator "$simulator" 3ad4f0938e75d122fadc3468edaa15c8ca61554c67f170fb8a122e742648ce3e
@@ -69,12 +87,4 @@ cmake -S "$source" -B "$work/sdk-build" -G Ninja \
 cmake --build "$work/sdk-build" --target torrent-rasterbar --parallel "${BIGLYBTC_SDK_BUILD_JOBS:-$(nproc)}"
 cmake --install "$work/sdk-build"
 
-sdk_library=$(realpath "$work/sdk/lib/libtorrent-rasterbar.so.2.0")
-{
-  printf 'BIGLYBTC_RELEASE_SDK_SOURCE=%s\n' "$source"
-  printf 'BIGLYBTC_RELEASE_SDK_INSTALL=%s\n' "$work/sdk"
-  printf 'BIGLYBTC_RELEASE_SDK_LIBRARY=%s\n' "$sdk_library"
-  printf 'BIGLYBTC_RELEASE_MSGSYNC_SOURCE=%s\n' "$work/BiglyBTC-plugin-azmsgsync-$azmsgsync"
-  printf 'BIGLYBTC_RELEASE_MLDHT_SOURCE=%s\n' "$work/BiglyBTC-plugin-mlDHT-$mldht"
-  printf 'BIGLYBTC_RELEASE_GEOIP=%s\n' "$work/geoip"
-} >> "${GITHUB_ENV:-$work/runtime.env}"
+export_runtime

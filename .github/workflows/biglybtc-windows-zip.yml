@@ -28,6 +28,7 @@ jobs:
             libtorrent-*/ BiglyBTC-plugin-azmsgsync-*/ BiglyBTC-plugin-mlDHT-*/ geoip/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: windows-desktop-inputs
           path: ${{ runner.temp }}/windows-desktop-inputs.tar.gz
           if-no-files-found: error
@@ -74,12 +75,14 @@ jobs:
             Tee-Object -FilePath "$work/windows-desktop.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: windows-release-${{ matrix.architecture }}
           path: ${{ runner.temp }}/biglybtc-windows/downloads/
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          overwrite: true
           name: windows-${{ matrix.architecture }}-build-log
           path: ${{ runner.temp }}/biglybtc-windows/windows-desktop.log
           if-no-files-found: ignore
