@@ -5,6 +5,12 @@
 
 namespace biglybtc::storage {
 
+// Like xmwebui MagnetDownload, a pending magnet owns an in-memory ID.
+// Reserve its number durably without assigning it to the eventual download.
+// The owner supplies the greatest temporary ID issued in this session.
+std::expected<std::int64_t, Error> reserveMagnetRpcIdentity(const ProfileLease&,
+    std::string originalPluginDirectory, const core::TorrentHash&, std::int64_t lastTemporaryId);
+
 enum class RpcIdentityMember { Stopped, Archived };
 
 // Worker-only publication for one selected identity. An archive selection can

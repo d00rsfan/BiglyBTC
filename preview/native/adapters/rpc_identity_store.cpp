@@ -2,6 +2,8 @@
 #include "rpc_identity_store.hpp"
 
 #include "plugin_attributes.hpp"
+#include "plugin_keys.hpp"
+#include "state_file_io.hpp"
 #include "torrent_state.hpp"
 
 #include <algorithm>
@@ -88,7 +90,76 @@ std::expected<void, Error> prepareArchiveIdentities(ConfigFile& archive, const s
   if (!document.replaceValue("stubs", std::move(encoded))) { return conflict("Cannot prepare the original archive inventory"); }
   return {};
 }
+
+std::expected<void, Error> prepareCounter(ConfigFile& configuration, const OriginalPluginBinding& binding,
+    std::int64_t next) {
+  const auto key = detail::originalKeyBytes(binding.configPrefix + std::string(counter));
+  auto& document = configuration.document();
+  if (!key || !uniqueKey(document.root(), *key) || !document.replaceValue(*key, "i" + std::to_string(next) + "e")) {
+    return conflict("The original RPC sequence is ambiguous or unrepresentable");
+  }
+  return {};
+}
+
+std::expected<void, Error> requireSequence(const RpcProfileSnapshot& profile) {
+  if (!profile.nextId || *profile.nextId <= 0 || !profile.issues.empty() ||
+      !profile.counterWrongTypes.empty() || !profile.library.inventoryIssues.empty() ||
+      profile.library.cacheWarning || !profile.library.cacheIssues.empty()) {
+    return conflict("Current RPC identity inventory and sequence are required");
+  }
+  return {};
+}
 } // namespace
+
+std::expected<std::int64_t, Error> reserveMagnetRpcIdentity(const ProfileLease& lease,
+    std::string originalPluginDirectory, const core::TorrentHash& hash, std::int64_t lastTemporaryId) {
+  const auto bytes = hash.bytes();
+  if (bytes.size() != 20 && bytes.size() != 32) {
+    return std::unexpected(Error{ErrorCode::InvalidFormat, "Invalid magnet identity"});
+  }
+  const auto access = lease.sourceAccess(true);
+  if (!access) { return std::unexpected(access.error()); }
+  auto configuration = ConfigFile::load(lease, "biglybt.config");
+  if (!configuration || configuration->recoverySource() != RecoverySource::Primary) {
+    return conflict("A primary configuration is required for magnet RPC identities");
+  }
+  for (const auto* file : {"downloads.config", "dlarchive.config"}) {
+    const auto staging = detail::stateStampAt(lease.directoryHandle(), std::string(file) + ".saving");
+    if (!staging || *staging) { return conflict("Resolve staged RPC inventory before adding magnets"); }
+    const auto current = ConfigFile::load(lease, file);
+    if (!current && current.error().code == ErrorCode::Missing && std::string_view(file) == "dlarchive.config") { continue; }
+    if (!current || current->recoverySource() != RecoverySource::Primary) {
+      return conflict("Resolve original RPC inventory recovery before adding magnets");
+    }
+  }
+  const auto profile = readRpcProfileSnapshot(lease, std::move(originalPluginDirectory));
+  if (!profile) { return std::unexpected(profile.error()); }
+  const auto sequence = requireSequence(*profile);
+  if (!sequence) { return std::unexpected(sequence.error()); }
+  if (lastTemporaryId < 0 || *profile->nextId <= lastTemporaryId || profile->identities.size() >= 100000) {
+    return conflict("The magnet RPC sequence is stale or unavailable");
+  }
+  const auto limit = std::numeric_limits<std::int64_t>::max();
+  auto next = *profile->nextId;
+  std::unordered_set<std::int64_t> issued;
+  for (const auto& row : profile->identities) {
+    // Original pending keys use the first 20 bytes of a full v2 hash.
+    if (!row.hash || row.hash->bytes().size() < 20 || std::ranges::equal(row.hash->bytes().first(20), bytes.first(20)) ||
+        !row.id || *row.id < 0 || row.origin == RpcIdOrigin::Backup ||
+        (*row.id && !issued.insert(*row.id).second)) {
+      return conflict("Resolve existing or ambiguous RPC identities before adding magnets");
+    }
+    if (*row.id == limit) { return conflict("The original RPC identity sequence is exhausted"); }
+    next = std::max(next, *row.id + 1);
+  }
+  // Leave a representable successor for the completed torrent and its counter.
+  if (next >= limit - 1) { return conflict("The original RPC identity sequence is exhausted"); }
+  const auto prepared = prepareCounter(*configuration, profile->binding, next + 1);
+  if (!prepared) { return std::unexpected(prepared.error()); }
+  const auto saved = configuration->save(lease);
+  if (!saved) { return std::unexpected(saved.error()); }
+  return next;
+}
 
 std::expected<std::int64_t, Error> allocateRpcIdentity(const ProfileLease& lease,
     std::string originalPluginDirectory, const core::TorrentHash& hash, RpcIdentityMember member) {
@@ -97,11 +168,8 @@ std::expected<std::int64_t, Error> allocateRpcIdentity(const ProfileLease& lease
   if (!access) { return std::unexpected(access.error()); }
   const auto profile = readRpcProfileSnapshot(lease, std::move(originalPluginDirectory));
   if (!profile) { return std::unexpected(profile.error()); }
-  if (!profile->nextId || *profile->nextId <= 0 || !profile->issues.empty() ||
-      !profile->counterWrongTypes.empty() || !profile->library.inventoryIssues.empty() ||
-      profile->library.cacheWarning || !profile->library.cacheIssues.empty()) {
-    return conflict("Current RPC identity inventory and sequence are required");
-  }
+  const auto sequence = requireSequence(*profile);
+  if (!sequence) { return std::unexpected(sequence.error()); }
   const PersistedRpcIdentity* selected = nullptr;
   std::int64_t maximum = 0;
   std::vector<const PersistedRpcIdentity*> duplicates;
@@ -174,11 +242,8 @@ std::expected<std::int64_t, Error> allocateRpcIdentity(const ProfileLease& lease
       (archive && archive->recoverySource() != RecoverySource::Primary)) {
     return conflict("The original RPC archive inventory is in recovery");
   }
-  const auto counterKey = profile->binding.configPrefix + std::string(counter);
-  if (!uniqueKey(configuration->document().root(), counterKey) ||
-      !configuration->document().replaceValue(counterKey, "i" + std::to_string(next) + "e")) {
-    return conflict("The original RPC sequence is ambiguous");
-  }
+  const auto counterEdit = prepareCounter(*configuration, profile->binding, next);
+  if (!counterEdit) { return std::unexpected(counterEdit.error()); }
 
   // Publish the reservation first so a failed member write leaves a gap.
   if (archived) {
