@@ -504,6 +504,7 @@ public:
   std::expected<PeerSetCensus,storage::Error> inspectPeerSetCensus(
       const storage::ProfileLease&,std::size_t maximum=512)const;
   std::expected<void,storage::Error> requestTorrentTracker(const core::TorrentHash&,std::uint64_t admission,bool scrape);
+  std::optional<ConsolePieces> inspectConsolePieces(const core::TorrentHash&) const;
   std::expected<TorrentInspection,storage::Error> inspectTorrent(const core::TorrentHash&,InspectionSection,int firstPiece=0) const;
 
   std::optional<ApplicationPeerObservation> latest() const;

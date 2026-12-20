@@ -5118,10 +5118,10 @@ bool SessionBridge::consoleIdleSeeds(qint64 seconds, std::function<void(quint64,
   });
 }
 
-bool SessionBridge::consoleDetails(ui::Target target, bool includePeers,
-    std::function<void(const engine::TorrentDetails&, const engine::PeerSnapshot*)> deliver) {
+bool SessionBridge::consoleDetails(ui::Target target, bool includePeers, bool includePieces,
+    std::function<void(const engine::TorrentDetails&, const engine::PeerSnapshot*, const engine::ConsolePieces*)> deliver) {
   if (profileClosed_ || closingSession_ || !deliver) { return false; }
-  return dispatch([this, includePeers, target = std::move(target), deliver = std::move(deliver)](std::stop_token stop) {
+  return dispatch([this, includePeers, includePieces, target = std::move(target), deliver = std::move(deliver)](std::stop_token stop) {
     if (!host_) { throw Failure{{storage::ErrorCode::Missing, "No current torrent owner"}}; }
     host_->accepts(target);
     const auto hash = identity(target);
@@ -5134,19 +5134,24 @@ bool SessionBridge::consoleDetails(ui::Target target, bool includePeers,
         take(engine::queryTorrent(host_->lease, hash,
             {.fileStatistics = true, .fileRowsLimit = 4096, .absoluteFilePaths = true}));
     std::optional<engine::PeerSnapshot> peers;
-    if (includePeers && host_->engine && !host_->fileRecoveryRequired && !host_->recoveryDrainStarted) {
-      auto snapshot = host_->engine->inspectPeers(1024, hash.hex());
-      if (snapshot) { peers = std::move(*snapshot); }
+    std::optional<engine::ConsolePieces> pieces;
+    if (host_->engine && !host_->fileRecoveryRequired && !host_->recoveryDrainStarted) {
+      if (includePeers) {
+        auto snapshot = host_->engine->inspectPeers(1024, hash.hex());
+        if (snapshot) { peers = std::move(*snapshot); }
+      }
+      if (includePieces) { pieces = host_->engine->inspectConsolePieces(hash); }
     }
     checkpoint(stop);
     const auto session = host_->columnLayoutSession;
-    QMetaObject::invokeMethod(this, [this, session, peers = std::move(peers), deliver = std::move(deliver), value = std::move(current)] {
+    QMetaObject::invokeMethod(this, [this, session, peers = std::move(peers), pieces = std::move(pieces),
+        deliver = std::move(deliver), value = std::move(current)] {
       QPointer<SessionBridge> guard(this);
       completionMonitor_->stop();
       busy_ = false;
       emit busyChanged(false);
       if (guard && !profileClosed_ && !closingSession_ && session == publishedColumnLayoutSession_) {
-        deliver(value, peers ? &*peers : nullptr);
+        deliver(value, peers ? &*peers : nullptr, pieces ? &*pieces : nullptr);
       }
     }, Qt::QueuedConnection);
   }, false);

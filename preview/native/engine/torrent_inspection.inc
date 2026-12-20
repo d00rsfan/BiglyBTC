@@ -68,6 +68,42 @@ std::expected<TorrentInspection,storage::Error> PersistentSession::inspectTorren
  }catch(...){return std::unexpected(storage::Error{storage::ErrorCode::Io,"Cannot inspect the retained torrent"});}
 }
 
+std::optional<ConsolePieces> PersistentSession::inspectConsolePieces(const core::TorrentHash& hash) const {
+  if (!impl_->onWorker() || impl_->closed || impl_->poisoned || impl_->call || impl_->closingAdmission) {
+    return {};
+  }
+  const auto found = impl_->managed.find(hash.hex());
+  if (found == impl_->managed.end()) { return {}; }
+  const auto& value = *found->second;
+  const auto& status = value.status;
+  // The SDK returns whole-torrent priority and availability arrays.
+  if (!status.retained || status.failure || value.stop || value.removing || value.manualPaused ||
+      !value.handle.is_valid() || status.totalPieces <= 0 || status.totalPieces > 1000000 ||
+      (status.phase != ManagedPhase::Downloading && status.phase != ManagedPhase::Seeding)) {
+    return {};
+  }
+  try {
+    const auto sample = inspectTorrent(hash, InspectionSection::Pieces);
+    if (!sample) { return {}; }
+    const auto priorities = value.handle.get_piece_priorities();
+    ConsolePieces result;
+    result.total = status.totalPieces;
+    const int count = std::min(result.total, 4096);
+    result.truncated = sample->truncated || count < result.total;
+    result.rows.resize(count);
+    for (const auto& active : sample->activePieces) {
+      if (active.index >= 0 && active.index < count) { result.rows[active.index] = active; }
+    }
+    for (int i = 0; i < count; ++i) {
+      auto& row = result.rows[i];
+      row.index = i;
+      if (priorities.size() == std::size_t(result.total)) { row.priority = static_cast<int>(priorities[i]); }
+      if (std::size_t(i) < sample->pieceAvailability.size()) { row.availability = sample->pieceAvailability[i]; }
+    }
+    return result;
+  } catch (...) { return {}; }
+}
+
 std::expected<void,storage::Error> PersistentSession::requestTorrentTracker(const core::TorrentHash& hash,std::uint64_t admission,bool scrape){
  if(!impl_->onWorker()||impl_->closed||impl_->poisoned||impl_->call||impl_->closingAdmission||!admission){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Tracker request is unavailable"});}
  const auto found=impl_->managed.find(hash.hex());if(found==impl_->managed.end()){return std::unexpected(storage::Error{storage::ErrorCode::Missing,"No retained torrent"});}

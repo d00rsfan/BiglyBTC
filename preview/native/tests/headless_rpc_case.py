@@ -531,11 +531,12 @@ def check_idle_seeds(app, scratch, env, port, peer_port):
     journal = profile / "BiglyBTC.category-delete.config"
     journal.write_bytes(b"pending")
     before = [path.read_bytes() for path in (journal, inventory, state)]
-    result = subprocess.run([app, "--console", str(profile)], input="sh t d never*\nsh t current*\nsh 1 PEE\nquit\n",
+    result = subprocess.run([app, "--console", str(profile)], input="sh t d never*\nsh t current*\nsh 1 PEE pie\nquit\n",
                             env=env, capture_output=True, text=True, timeout=20)
     output = result.stdout + result.stderr
     assert result.returncode == 0 and "1  never.bin" in output and "- Files Info -" in output, output
     assert "1 (!) 000.0%  current.bin" in output and "Peers\nPeer details unavailable." in output, output
+    assert "Pieces\nPiece details unavailable." in output, output
     assert before == [path.read_bytes() for path in (journal, inventory, state)]
     print("Console dead filters use seeding uptime and upload idle time at exact day boundaries")
 
@@ -705,17 +706,18 @@ def check_console_peers(app, scratch, env, rpc_port, port):
     (profile / "active").mkdir(parents=True, mode=0o700)
     settings = {k: v for k, v in profile_settings(rpc_port, port).items() if "xmwebui" not in k}
     (profile / "biglybt.config").write_bytes(bencode(settings))
-    data = bytes(16384)
     seeds = []
     for position, name in enumerate(("owned-console.bin", "other-console.bin"), 1):
+        count = 1 if position == 1 else 11
+        data = bytes(16384 * count)
         (scratch / name).write_bytes(data)
-        info = {"name": name, "length": len(data), "piece length": 16384, "pieces": hashlib.sha1(data).digest()}
+        info = {"name": name, "length": len(data), "piece length": 16384, "pieces": hashlib.sha1(data[:16384]).digest() * count}
         digest = hashlib.sha1(bencode(info)).digest()
         state = profile / "active" / (digest.hex().upper() + ".dat")
         state.write_bytes(bencode({
             "info": info, "attributes": {"networks": ["Public"], "storetypes": ["L"], "timesinceul": -1,
                                          "filedownloaded": {"downloaded": [len(data)]}},
-            "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01"}},
+            "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01" * count}},
         }))
         seeds.append({"torrent_hash": digest, "torrent": str(state), "save_dir": str(scratch), "save_file": name,
                       "persistent": 1, "state": 0, "forceStart": 1, "position": position, "file_priorities": [1],
@@ -744,7 +746,7 @@ def check_console_peers(app, scratch, env, rpc_port, port):
                     assert len(handshake) == 68 and handshake[28:48] == digest
                     peer.sendall(b"\x00\x00\x00\x01\x02")
                     # One piped request immediately after handshake, without a polling delay.
-                    process.stdin.write(b"sh t owned*\nshow 1 PEE\nsh t other*\nsh 1 peers\n"
+                    process.stdin.write(b"sh t owned*\nshow 1 PEE PIE\nsh t other*\nsh 1 pieces peers\n"
                                         b"sh t owned*\nstop 1\nshow 1 peers\nquit\n")
                     process.stdin.flush()
                     assert process.wait(timeout=20) == 0
@@ -756,6 +758,12 @@ def check_console_peers(app, scratch, env, rpc_port, port):
     assert len(sections) == 3, rows
     assert sections[0].startswith("(owned-console.bin)") and "127.0.0.1, in=Y, prot=TCP" in sections[0], rows
     assert sections[1].startswith("(other-console.bin)") and "Connected to 0 peers" in sections[1], rows
+    assert sections[0].index("Peers\n") < sections[0].index("Pieces\n")
+    assert sections[1].index("Pieces\n") < sections[1].index("Peers\n")
+    assert "(1 of 1)" in sections[0] and sections[0].count("pri=") == 1, rows
+    assert "(11 of 11)" in sections[1] and sections[1].count("pri=") == 11, rows
+    assert "pri=?" not in sections[0] and "pri=?" not in sections[1], rows
+    assert "\n0 pri=" in sections[1] and "\n10 pri=" in sections[1] and sections[1].count("avail=") == 11, rows
     assert sections[2].startswith("(owned-console.bin)") and "Connected to" not in sections[2], rows
     assert "Peer details unavailable." in sections[2] or "Current file owner is retiring" in sections[2], rows
     assert all("127.0.0.1, in=" not in part for part in sections[1:]), rows
