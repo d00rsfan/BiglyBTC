@@ -2427,6 +2427,23 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
               && saved.startup == core::StartupState::Stopped && assumedComplete.value_or(false) && !retained && !paused
               && !guardedFileReview && !i2p && !mixed,
           .restoredTransfer=restoredTransfer, .restoredBadPayload=restoredBadPayload});
+      auto& item = result->items.back();
+      item.downloadError = admissionFailures.contains(hash) || managedError || restoredError;
+      if (retained) {
+        using Phase = engine::ManagedPhase;
+        const auto phase = active->second.phase;
+        item.downloadError |= phase == Phase::Failed;
+        item.activeDownload = !item.downloadError && (phase == Phase::Checking || phase == Phase::Allocating ||
+            phase == Phase::Downloading || phase == Phase::Seeding);
+      }
+      // Withdrawal leaves the last observation cached after the owner closes.
+      if (i2pRow && i2p && i2pFacts.contains(hash)) {
+        using Phase = OwnedI2pService::Phase;
+        const auto& current = i2pFacts.at(hash);
+        item.downloadError |= !current.failure.empty() || current.phase == Phase::Withdrawn;
+        item.activeDownload = !item.downloadError && !current.queued &&
+            (current.phase == Phase::Prepared || current.phase == Phase::Starting || current.phase == Phase::Active);
+      }
       if (unique) {
         const auto observeLocalError = [&](const std::string& message) {
           if (!message.empty()) {
@@ -2559,7 +2576,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       currentHashes.insert(hash);
       pendingTargets.insert(hash);
       result->items.push_back({.key = text(hash), .hash = text(hash), .name = text(name), .state = state,
-          .actionMask = magnetActions(intent, liveMagnet)});
+          .actionMask = magnetActions(intent, liveMagnet),
+          .downloadError = !pendingSourceCurrent || (liveMagnet && liveMagnet->failure) || admissionFailures.contains(hash)});
       if (liveMagnet && liveMagnet->failure) {
         result->items.back().networkStatus = text(liveMagnet->failure->message);
       } else if (const auto failure = admissionFailures.find(hash); failure != admissionFailures.end()) {

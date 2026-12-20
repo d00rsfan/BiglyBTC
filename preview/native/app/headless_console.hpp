@@ -5,6 +5,7 @@
 #include "library_model.hpp"
 
 #include <QByteArray>
+#include <QHash>
 #include <QObject>
 #include <QStringList>
 #include <functional>
@@ -27,12 +28,13 @@ private:
   void readInput();
   void drain();
   void execute(const QByteArray& line);
-  void showTorrents();
+  void showTorrents(const QStringList&);
   void changeTorrents(const QStringList&, core::DownloadAction);
 
   SessionBridge& bridge_;
   std::function<bool()> close_;
   ui::Presentation library_;
+  QHash<QString, bool> transferring_;
   QStringList displayed_;
   QSocketNotifier* input_ = nullptr;
   QByteArray pending_;

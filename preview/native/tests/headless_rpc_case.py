@@ -266,15 +266,43 @@ def check_console(app, scratch, env, port, peer_port):
         downloads.append({
             "torrent_hash": raw_hash, "torrent": str(state), "save_dir": str(scratch), "save_file": name,
             "persistent": 1, "state": 70, "position": position, "file_priorities": [1],
+            "completedbytes": len(data) if position == 1 else 0,
         })
     info_hash = downloads[0]["torrent_hash"].hex().upper()
     inventory = profile / "downloads.config"
     inventory.write_bytes(bencode({"downloads": downloads}))
     command = [app, "--console", str(profile)]
+    # The displayed number must follow the filtered list. An empty or
+    # invalid selection must clear the previous command targets.
+    queries = (
+        "sh t COMPLETE\nshow t i\nsh t c 2\n"
+        "sh t 2-\nqueue all\nshow torrents 2-8\nshow t 2\n"
+        "show t c incomplete PRIV?TE-*.BIN\nsh t [op]*\nstart 1\n"
+        "sh t 1-1\nshow t 2-1\nstart 1\nshow t 0\nshow t 9999999999999\n"
+        "show t active\nsh t X\nsh t error\nshow t dead\nquit\n"
+    )
+    filtered = subprocess.run(command, input=queries, env=env, capture_output=True, text=True, timeout=20)
+    output = filtered.stdout + filtered.stderr
+    assert filtered.returncode == 0 and "storage_released=1" in output, output
+    assert filtered.stdout.count("1  private-console.bin") == 5, output
+    assert filtered.stdout.count("1  owned-console.bin") == 2, output
+    assert filtered.stdout.count("No torrents.") == 5, output
+    assert filtered.stdout.count("Invalid torrent range.") == 3, output
+    assert filtered.stdout.count("No matching torrent.") == 2, output
+    assert "Unsupported torrent filter." in output and "No displayed torrent is eligible" in output, output
+    assert "stage=applied" not in output and inventory.read_bytes().count(b"5:statei70e") == 2, output
+    # Restored errors need no errorDetails and can be on private rows.
+    downloads[1]["errorType"] = 1
+    inventory.write_bytes(bencode({"downloads": downloads}))
+    failed = subprocess.run(command, input="sh t e\nquit\n", env=env, capture_output=True, text=True, timeout=20)
+    assert failed.returncode == 0 and "1  private-console.bin  Error" in failed.stdout, failed
+    assert "owned-console.bin" not in failed.stdout, failed
+    del downloads[1]["errorType"]
+    inventory.write_bytes(bencode({"downloads": downloads}))
     # Reopen the stopped profile between cases. A stopped admission can still
     # be retiring when the next line of piped input arrives.
     for commands, action, listings in (
-        (f"show torrents\nstart 1\nshow t\nstop hash {info_hash}\nshow torrents", 0, 3),
+        (f"show torrents\nstart 1\nshow t active\nstop hash {info_hash}\nshow torrents", 0, 3),
         ("sh T\nqueue all\nstop all", 4, 1),
         (f"q hash {info_hash}\nshow t\nh 1", 4, 1),
         ("show torrents\nforcestart all\nstop all", 5, 1),
@@ -284,7 +312,7 @@ def check_console(app, scratch, env, port, peer_port):
         output = result.stdout + result.stderr
         assert result.returncode == 0, output
         assert result.stdout.count("1  owned-console.bin") == listings, output
-        assert result.stdout.count("2  private-console.bin") == listings, output
+        assert result.stdout.count("2  private-console.bin") == listings - (action == 0), output
         assert "No displayed torrent is eligible" in result.stdout, output
         assert "queue" in result.stdout and "forcestart" in result.stdout, output
         assert "Unknown command" not in output, output

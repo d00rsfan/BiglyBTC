@@ -3,6 +3,7 @@
 
 #include "session_bridge.hpp"
 
+#include <QRegularExpression>
 #include <QSet>
 #include <QSocketNotifier>
 #include <QTimer>
@@ -34,7 +35,21 @@ HeadlessConsole::HeadlessConsole(SessionBridge& bridge, std::function<bool()> cl
   input_->setEnabled(false);
   connect(input_, &QSocketNotifier::activated, this, [this] { readInput(); });
   connect(&bridge_, &SessionBridge::snapshotReady, this, [this](ui::Presentation value) {
-    if (!bridge_.busy()) { library_ = std::move(value); }
+    if (bridge_.busy()) { return; }
+    library_ = std::move(value);
+    transferring_.clear();
+    if (!library_) { return; }
+    for (const auto& item : library_->items) {
+      if (item.activeDownload) {
+        transferring_.insert(item.hash, item.liveDownloadRate.value_or(0) > 0 || item.liveUploadRate.value_or(0) > 0);
+      }
+    }
+  });
+  connect(&bridge_, &SessionBridge::progressReady, this, [this](const ui::Telemetry& update) {
+    if (bridge_.busy() || !library_ || update.target.generation != library_->revision ||
+        update.down < 0 || update.up < 0) { return; }
+    const auto row = transferring_.find(update.target.hash);
+    if (row != transferring_.end()) { row.value() = update.down > 0 || update.up > 0; }
   });
   connect(&bridge_, &SessionBridge::busyChanged, this, [this](bool busy) {
     if (!ready_) { return; }
@@ -95,10 +110,10 @@ void HeadlessConsole::execute(const QByteArray& line) {
   const auto parts = command.split(u' ');
   const auto method = parts.first().toLower();
   if (method == u"help" || method == u"?") {
-    print(QStringLiteral("show|sh torrents|t\nstart|s|stop|h|queue|q|forcestart NUMBER|all|hash HASH\nquit"));
-  } else if ((method == u"show" || method == u"sh") && parts.size() == 2 &&
+    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [NUMBER|FIRST-LAST|FIRST-|GLOB]\nstart|s|stop|h|queue|q|forcestart NUMBER|all|hash HASH\nquit"));
+  } else if ((method == u"show" || method == u"sh") && parts.size() >= 2 &&
       (parts[1].compare(u"torrents", Qt::CaseInsensitive) == 0 || parts[1].compare(u"t", Qt::CaseInsensitive) == 0)) {
-    showTorrents();
+    showTorrents(parts);
   } else if (method == u"start" || method == u"s") {
     changeTorrents(parts, core::DownloadAction::Start);
   } else if (method == u"stop" || method == u"h") {
@@ -116,16 +131,68 @@ void HeadlessConsole::execute(const QByteArray& line) {
   }
 }
 
-void HeadlessConsole::showTorrents() {
+void HeadlessConsole::showTorrents(const QStringList& parts) {
   displayed_.clear();
   if (!library_ || library_->items.empty()) {
     print(QStringLiteral("No torrents."));
     return;
   }
-  for (const auto& torrent : library_->items) {
+  bool active = false, transferring = false, error = false, complete = false, incomplete = false;
+  QString expression;
+  for (qsizetype i = 2; i < parts.size(); ++i) {
+    const auto option = parts[i].toLower();
+    if (option == u"active" || option == u"a") { active = true; }
+    else if (option == u"transferring" || option == u"x") { transferring = active = true; }
+    else if (option == u"error" || option == u"e") { error = true; }
+    else if (option == u"complete" || option == u"c") { complete = true; }
+    else if (option == u"incomplete" || option == u"i") { incomplete = true; }
+    else if (!expression.isEmpty() || option == u"dead" || option == u"d") {
+      print(QStringLiteral("Unsupported torrent filter. Enter help for commands."));
+      return;
+    } else { expression = parts[i]; }
+  }
+
+  const auto& items = library_->items;
+  std::size_t first = 1, last = items.size();
+  QRegularExpression glob;
+  bool matchName = false;
+  if (!expression.isEmpty()) {
+    // TorrentFilter.getTorrents(List, List) tries display names before ranges.
+    // Java treats brackets and separators literally. Only * and ? are wildcards.
+    auto pattern = QRegularExpression::escape(expression);
+    pattern.replace(QStringLiteral("\\*"), QStringLiteral(".*"));
+    pattern.replace(QStringLiteral("\\?"), QStringLiteral("."));
+    glob = QRegularExpression(QRegularExpression::anchoredPattern(pattern), QRegularExpression::CaseInsensitiveOption);
+    if (!glob.isValid()) {
+      print(QStringLiteral("Invalid torrent name filter."));
+      return;
+    }
+    const auto bounds = QRegularExpression(QStringLiteral("^([0-9]+)(-([0-9]*))?$")).match(expression);
+    matchName = !bounds.hasMatch() || std::ranges::any_of(items, [&](const auto& torrent) {
+      return glob.match(torrent.name).hasMatch();
+    });
+    if (!matchName) {
+      first = bounds.captured(1).toInt();
+      if (bounds.captured(2).isEmpty()) { last = first; }
+      else if (!bounds.captured(3).isEmpty()) { last = bounds.captured(3).toInt(); }
+      if (!first || first > items.size() || last < first) {
+        print(QStringLiteral("Invalid torrent range."));
+        return;
+      }
+      last = std::min(last, items.size());
+    }
+  }
+  for (auto i = first - 1; i < last; ++i) {
+    const auto& torrent = items[i];
+    if (matchName && !glob.match(torrent.name).hasMatch()) { continue; }
+    if (complete != incomplete && torrent.assumedComplete != complete) { continue; }
+    if (active && !torrent.activeDownload) { continue; }
+    if (error && !torrent.downloadError) { continue; }
+    if (transferring && !transferring_.value(torrent.hash)) { continue; }
     displayed_.push_back(torrent.hash);
     print(QStringLiteral("%1  %2  %3").arg(displayed_.size()).arg(terminalText(torrent.name), terminalText(torrent.state)));
   }
+  if (displayed_.isEmpty()) { print(QStringLiteral("No torrents.")); }
 }
 
 void HeadlessConsole::changeTorrents(const QStringList& parts, core::DownloadAction action) {
