@@ -410,8 +410,8 @@ def check_console(app, scratch, env, port, peer_port):
     # The displayed number must follow the filtered list. An empty or
     # invalid selection must clear the previous command targets.
     queries = (
-        "sh t COMPLETE\nshow t i\nsh t c 2\n"
-        "sh t 2-\nqueue all\nshow torrents 2-8\nshow t 2\n"
+        "sh t COMPLETE\nshow t i\nsh t c 1\n"
+        "sh t 1-1\nqueue all\nshow torrents 2-8\nshow t 2\n"
         "show t c incomplete PRIV?TE-*.BIN\nsh t [op]*\nstart 1\n"
         "sh t 1-1\nshow t 2-1\nstart 1\nshow t 0\nshow t 9999999999999\n"
         "show t active\nsh t X\nsh t error\nshow t dead\nquit\n"
@@ -419,8 +419,8 @@ def check_console(app, scratch, env, port, peer_port):
     filtered = subprocess.run(command, input=queries, env=env, capture_output=True, text=True, timeout=20)
     output = filtered.stdout + filtered.stderr
     assert filtered.returncode == 0 and "storage_released=1" in output, output
-    assert filtered.stdout.count("1  private-console.bin") == 5, output
-    assert filtered.stdout.count("1  owned-console.bin") == 2, output
+    assert filtered.stdout.count("1  private-console.bin") == 4, output
+    assert filtered.stdout.count("1  owned-console.bin") == 3, output
     assert filtered.stdout.count("No torrents.") == 5, output
     assert filtered.stdout.count("Invalid torrent range.") == 3, output
     assert filtered.stdout.count("No matching torrent.") == 2, output
@@ -428,7 +428,7 @@ def check_console(app, scratch, env, port, peer_port):
     assert "stage=applied" not in output and inventory.read_bytes().count(b"5:statei70e") == 2, output
     # Keep overlaps and argument order for numbering. A bad trailing
     # range must clear both the preceding display and partial matches.
-    selectors = ("sh t 2 own* 2-\nqueue 1\nshow torrents priv* c 1\n"
+    selectors = ("sh t 1 own* 1-1\nqueue 1\nshow torrents priv* c 2\n"
                  "sh t 1 3\nstart 1\nsh t " + "1 " * 65 + "\nstop all\nquit\n")
     multiple = subprocess.run(command, input=selectors, env=env, capture_output=True, text=True, timeout=20)
     output = multiple.stdout + multiple.stderr
@@ -438,6 +438,29 @@ def check_console(app, scratch, env, port, peer_port):
                     ["3", "private-console.bin"], ["1", "owned-console.bin"]], output
     assert "Invalid torrent range." in output and "Too many torrent filters." in output, output
     assert output.count("No matching torrent.") == 2, output
+    # Java numbers incomplete rows first, then orders each group by position.
+    # Details use the selected hash even when filters renumber the display.
+    details = subprocess.run(command, input="show 1\nsh t 2-\nsh 1\nshow 0\nshow 2\nshow t i\nshow 1\nquit\n",
+                             env=env, capture_output=True, text=True, timeout=20)
+    assert details.returncode == 0 and details.stdout.count("No matching torrent.") == 3, details
+    assert details.stdout.count("Info on Torrent #1") == 2, details
+    assert "Info on Torrent #1 (owned-console.bin)" in details.stdout and f"Hash: {info_hash}" in details.stdout, details
+    assert "Size (bytes): 16384" in details.stdout and f"Saving to: {scratch / 'owned-console.bin'}" in details.stdout, details
+    assert "Info on Torrent #1 (private-console.bin)" in details.stdout, details
+    assert f"Hash: {downloads[1]['torrent_hash'].hex().upper()}" in details.stdout, details
+    # With both downloads incomplete, queue position takes precedence over file order.
+    first = dict(downloads[0], position=2, completedbytes=0)
+    second = dict(downloads[1], position=1)
+    inventory.write_bytes(bencode({"downloads": [first, second]}))
+    ordered = subprocess.run(command, input="sh t\nsh 2\nquit\n", env=env,
+                             capture_output=True, text=True, timeout=20)
+    assert ordered.returncode == 0 and "1  private-console.bin" in ordered.stdout, ordered
+    assert "Info on Torrent #2 (owned-console.bin)" in ordered.stdout, ordered
+    first["position"] = -1
+    inventory.write_bytes(bencode({"downloads": [first, second]}))
+    unassigned = subprocess.run(command, input="sh t 1\nquit\n", env=env,
+                                capture_output=True, text=True, timeout=20)
+    assert unassigned.returncode == 0 and "1  private-console.bin" in unassigned.stdout, unassigned
     # Java tries a comma-joined glob before interpreting individual ranges.
     joined = dict(downloads[1], save_file="2,3")
     inventory.write_bytes(bencode({"downloads": [downloads[0], joined]}))
@@ -455,17 +478,17 @@ def check_console(app, scratch, env, port, peer_port):
     # Reopen the stopped profile between cases. A stopped admission can still
     # be retiring when the next line of piped input arrives.
     for commands, action, listings in (
-        (f"show torrents\nstart 1\nshow t active\nstop hash {info_hash}\nshow torrents", 0, 3),
+        (f"show torrents\nstart 2\nshow t active\nstop hash {info_hash}\nshow torrents", 0, 3),
         ("sh T\nqueue all\nstop all", 4, 1),
-        (f"q hash {info_hash}\nshow t\nh 1", 4, 1),
+        (f"q hash {info_hash}\nshow t\nh 2", 4, 1),
         ("show torrents\nforcestart all\nstop all", 5, 1),
     ):
         result = subprocess.run(command, input=f"help\n{commands}\nstop all\nquit\n", env=env,
                                 capture_output=True, text=True, timeout=20)
         output = result.stdout + result.stderr
         assert result.returncode == 0, output
-        assert result.stdout.count("1  owned-console.bin") == listings, output
-        assert result.stdout.count("2  private-console.bin") == listings - (action == 0), output
+        assert result.stdout.count("  owned-console.bin  ") == listings, output
+        assert result.stdout.count("  private-console.bin  ") == listings - (action == 0), output
         assert "No displayed torrent is eligible" in result.stdout, output
         assert "queue" in result.stdout and "forcestart" in result.stdout, output
         assert "Unknown command" not in output, output

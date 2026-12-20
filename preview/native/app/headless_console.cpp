@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <iostream>
 #include <vector>
+#include <tuple>
 #ifndef _WIN32
 #include <cerrno>
 #include <unistd.h>
@@ -38,19 +39,18 @@ HeadlessConsole::HeadlessConsole(SessionBridge& bridge, std::function<bool()> cl
   connect(&bridge_, &SessionBridge::snapshotReady, this, [this](ui::Presentation value) {
     if (bridge_.busy()) { return; }
     library_ = std::move(value);
-    transferring_.clear();
+    progress_.clear();
     if (!library_) { return; }
     for (const auto& item : library_->items) {
-      if (item.activeDownload) {
-        transferring_.insert(item.hash, item.liveDownloadRate.value_or(0) > 0 || item.liveUploadRate.value_or(0) > 0);
-      }
+      progress_.insert(item.hash, LiveProgress{item.activeDownload &&
+          (item.liveDownloadRate.value_or(0) > 0 || item.liveUploadRate.value_or(0) > 0)});
     }
   });
   connect(&bridge_, &SessionBridge::progressReady, this, [this](const ui::Telemetry& update) {
     if (bridge_.busy() || !library_ || update.target.generation != library_->revision ||
-        update.down < 0 || update.up < 0) { return; }
-    const auto row = transferring_.find(update.target.hash);
-    if (row != transferring_.end()) { row.value() = update.down > 0 || update.up > 0; }
+        update.completed < 0 || update.down < 0 || update.up < 0) { return; }
+    const auto row = progress_.find(update.target.hash);
+    if (row != progress_.end()) { row.value() = LiveProgress{update.down > 0 || update.up > 0, update}; }
   });
   connect(&bridge_, &SessionBridge::busyChanged, this, [this](bool busy) {
     if (!ready_) { return; }
@@ -111,10 +111,13 @@ void HeadlessConsole::execute(const QByteArray& line) {
   const auto parts = command.split(u' ');
   const auto method = parts.first().toLower();
   if (method == u"help" || method == u"?") {
-    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nstart|s|stop|h|queue|q|forcestart NUMBER|all|hash HASH\nquit"));
+    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER\nstart|s|stop|h|queue|q|forcestart NUMBER|all|hash HASH\nquit"));
   } else if ((method == u"show" || method == u"sh") && parts.size() >= 2 &&
       (parts[1].compare(u"torrents", Qt::CaseInsensitive) == 0 || parts[1].compare(u"t", Qt::CaseInsensitive) == 0)) {
     showTorrents(parts);
+  } else if ((method == u"show" || method == u"sh") && parts.size() == 2 &&
+      QRegularExpression(QStringLiteral("^[0-9]+$")).match(parts[1]).hasMatch()) {
+    showTorrent(parts[1]);
   } else if (method == u"start" || method == u"s") {
     changeTorrents(parts, core::DownloadAction::Start);
   } else if (method == u"stop" || method == u"h") {
@@ -130,6 +133,39 @@ void HeadlessConsole::execute(const QByteArray& line) {
   } else {
     print(QStringLiteral("Unknown command. Enter help for commands."));
   }
+}
+
+void HeadlessConsole::showTorrent(const QString& number) {
+  bool valid = false;
+  const auto ordinal = number.toInt(&valid);
+  if (!valid || !library_ || ordinal < 1 || ordinal > displayed_.size()) {
+    print(QStringLiteral("No matching torrent. Enter show torrents to select a number."));
+    return;
+  }
+  const auto& hash = displayed_[ordinal - 1];
+  const ui::LibraryItem* match = nullptr;
+  for (const auto& row : library_->items) {
+    if (row.hash != hash) { continue; }
+    if (match) {
+      print(QStringLiteral("Ambiguous torrent identity."));
+      return;
+    }
+    match = &row;
+  }
+  if (!match || hash.isEmpty()) {
+    print(QStringLiteral("Torrent unavailable. Refresh with show torrents."));
+    return;
+  }
+  print(QStringLiteral("Info on Torrent #%1 (%2)").arg(ordinal).arg(terminalText(match->name)));
+  const auto live = progress_.value(hash).update;
+  const auto completed = live ? std::optional<qint64>{live->completed} : match->completed;
+  print(QStringLiteral("State: ") + terminalText(live ? live->state : match->state));
+  if (match->localError && !match->localError->isEmpty()) { print(QStringLiteral("Error: ") + terminalText(*match->localError)); }
+  print(QStringLiteral("Hash: ") + terminalText(hash));
+  if (!match->savePath.isEmpty()) { print(QStringLiteral("Saving to: ") + terminalText(match->savePath)); }
+  if (!match->trackerName.isEmpty()) { print(QStringLiteral("Tracker: ") + terminalText(match->trackerName)); }
+  if (match->bytes) { print(QStringLiteral("Size (bytes): %1").arg(*match->bytes)); }
+  if (completed) { print(QStringLiteral("Completed (bytes): %1").arg(*completed)); }
 }
 
 void HeadlessConsole::showTorrents(const QStringList& parts) {
@@ -153,7 +189,19 @@ void HeadlessConsole::showTorrents(const QStringList& parts) {
     } else { expressions.push_back(parts[i]); }
   }
 
-  const auto& items = library_->items;
+  // IConsoleCommand.TorrentComparator orders the full inventory before
+  // range selection. Keep presentation order for ties and unknown positions.
+  std::vector<const ui::LibraryItem*> items;
+  items.reserve(library_->items.size());
+  for (const auto& row : library_->items) { items.push_back(&row); }
+  std::stable_sort(items.begin(), items.end(), [](const auto* left, const auto* right) {
+    const auto order = [](const auto* row) {
+      const bool positioned = row->savedPosition && *row->savedPosition > 0;
+      return std::tuple{row->assumedComplete.value_or(false), !positioned,
+          positioned ? *row->savedPosition : qint64{0}};
+    };
+    return order(left) < order(right);
+  });
   // Java TorrentFilter tries the comma-joined name first. If it misses,
   // each argument contributes its range followed by its name matches.
   // Validate the whole selection before displaying any actionable numbers.
@@ -176,7 +224,7 @@ void HeadlessConsole::showTorrents(const QStringList& parts) {
       return false;
     }
     for (std::size_t i = 0; i < items.size(); ++i) {
-      if (glob.match(items[i].name).hasMatch() && !append(i)) { return false; }
+      if (glob.match(items[i]->name).hasMatch() && !append(i)) { return false; }
     }
     return true;
   };
@@ -210,13 +258,14 @@ void HeadlessConsole::showTorrents(const QStringList& parts) {
     }
   }
   for (const auto i : matches) {
-    const auto& torrent = items[i];
+    const auto& torrent = *items[i];
     if (complete != incomplete && torrent.assumedComplete != complete) { continue; }
     if (active && !torrent.activeDownload) { continue; }
     if (error && !torrent.downloadError) { continue; }
-    if (transferring && !transferring_.value(torrent.hash)) { continue; }
+    const auto live = progress_.value(torrent.hash);
+    if (transferring && !live.transferring) { continue; }
     displayed_.push_back(torrent.hash);
-    print(QStringLiteral("%1  %2  %3").arg(displayed_.size()).arg(terminalText(torrent.name), terminalText(torrent.state)));
+    print(QStringLiteral("%1  %2  %3").arg(displayed_.size()).arg(terminalText(torrent.name), terminalText(live.update ? live.update->state : torrent.state)));
   }
   if (displayed_.isEmpty()) { print(QStringLiteral("No torrents.")); }
 }

@@ -45,6 +45,20 @@ int main(int argc, char** argv) {
   if (!shown(true)) { return 6; }
   bridge.snapshotReady(library);
   if (!shown(false)) { return 7; }
+  row.localError = QString{};
+  bridge.snapshotReady(library);
+  bridge.progressReady({{row.hash, 5}, 123, 10, 0, QStringLiteral("Checking 74.5%")});
+  bridge.progressReady({{row.hash, 5}, -1, 0, 0, QStringLiteral("Invalid")});
+  bridge.progressReady({{row.hash, 4}, 456, 0, 0, QStringLiteral("Stale")});
+  constexpr char details[] = "sh t x\nshow 1\nshow typo\nsh +1\n";
+  if (write(input[1], details, sizeof(details) - 1) != sizeof(details) - 1) { return 8; }
+  std::ostringstream output;
+  auto* original = std::cout.rdbuf(output.rdbuf());
+  QCoreApplication::processEvents();
+  std::cout.rdbuf(original);
+  if (output.str() != "1  example  Checking 74.5%\nInfo on Torrent #1 (example)\n"
+      "State: Checking 74.5%\nHash: A\nCompleted (bytes): 123\n"
+      "Unknown command. Enter help for commands.\nUnknown command. Enter help for commands.\n") { return 9; }
   close(input[1]);
   return 0;
 }

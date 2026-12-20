@@ -28,13 +28,18 @@ private:
   void readInput();
   void drain();
   void execute(const QByteArray& line);
+  void showTorrent(const QString&);
   void showTorrents(const QStringList&);
   void changeTorrents(const QStringList&, core::DownloadAction);
 
   SessionBridge& bridge_;
   std::function<bool()> close_;
   ui::Presentation library_;
-  QHash<QString, bool> transferring_;
+  struct LiveProgress {
+    bool transferring = false;
+    std::optional<ui::Telemetry> update{};
+  };
+  QHash<QString, LiveProgress> progress_;
   QStringList displayed_;
   QSocketNotifier* input_ = nullptr;
   QByteArray pending_;
