@@ -426,6 +426,24 @@ def check_console(app, scratch, env, port, peer_port):
     assert filtered.stdout.count("No matching torrent.") == 2, output
     assert "Unsupported torrent filter." in output and "No displayed torrent is eligible" in output, output
     assert "stage=applied" not in output and inventory.read_bytes().count(b"5:statei70e") == 2, output
+    # Keep overlaps and argument order for numbering. A bad trailing
+    # range must clear both the preceding display and partial matches.
+    selectors = ("sh t 2 own* 2-\nqueue 1\nshow torrents priv* c 1\n"
+                 "sh t 1 3\nstart 1\nsh t " + "1 " * 65 + "\nstop all\nquit\n")
+    multiple = subprocess.run(command, input=selectors, env=env, capture_output=True, text=True, timeout=20)
+    output = multiple.stdout + multiple.stderr
+    assert multiple.returncode == 0 and "stage=applied" not in output, output
+    rows = [line.split()[:2] for line in multiple.stdout.splitlines() if "-console.bin" in line]
+    assert rows == [["1", "private-console.bin"], ["2", "owned-console.bin"],
+                    ["3", "private-console.bin"], ["1", "owned-console.bin"]], output
+    assert "Invalid torrent range." in output and "Too many torrent filters." in output, output
+    assert output.count("No matching torrent.") == 2, output
+    # Java tries a comma-joined glob before interpreting individual ranges.
+    joined = dict(downloads[1], save_file="2,3")
+    inventory.write_bytes(bencode({"downloads": [downloads[0], joined]}))
+    combined = subprocess.run(command, input="sh t 2 3\nquit\n", env=env, capture_output=True, text=True, timeout=20)
+    assert combined.returncode == 0 and "1  2,3  " in combined.stdout, combined
+    assert "Invalid torrent range." not in combined.stdout, combined
     # Restored errors need no errorDetails and can be on private rows.
     downloads[1]["errorType"] = 1
     inventory.write_bytes(bencode({"downloads": downloads}))

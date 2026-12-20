@@ -9,6 +9,7 @@
 #include <QTimer>
 #include <algorithm>
 #include <iostream>
+#include <vector>
 #ifndef _WIN32
 #include <cerrno>
 #include <unistd.h>
@@ -110,7 +111,7 @@ void HeadlessConsole::execute(const QByteArray& line) {
   const auto parts = command.split(u' ');
   const auto method = parts.first().toLower();
   if (method == u"help" || method == u"?") {
-    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [NUMBER|FIRST-LAST|FIRST-|GLOB]\nstart|s|stop|h|queue|q|forcestart NUMBER|all|hash HASH\nquit"));
+    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nstart|s|stop|h|queue|q|forcestart NUMBER|all|hash HASH\nquit"));
   } else if ((method == u"show" || method == u"sh") && parts.size() >= 2 &&
       (parts[1].compare(u"torrents", Qt::CaseInsensitive) == 0 || parts[1].compare(u"t", Qt::CaseInsensitive) == 0)) {
     showTorrents(parts);
@@ -138,7 +139,7 @@ void HeadlessConsole::showTorrents(const QStringList& parts) {
     return;
   }
   bool active = false, transferring = false, error = false, complete = false, incomplete = false;
-  QString expression;
+  QStringList expressions;
   for (qsizetype i = 2; i < parts.size(); ++i) {
     const auto option = parts[i].toLower();
     if (option == u"active" || option == u"a") { active = true; }
@@ -146,45 +147,70 @@ void HeadlessConsole::showTorrents(const QStringList& parts) {
     else if (option == u"error" || option == u"e") { error = true; }
     else if (option == u"complete" || option == u"c") { complete = true; }
     else if (option == u"incomplete" || option == u"i") { incomplete = true; }
-    else if (!expression.isEmpty() || option == u"dead" || option == u"d") {
+    else if (option == u"dead" || option == u"d") {
       print(QStringLiteral("Unsupported torrent filter. Enter help for commands."));
       return;
-    } else { expression = parts[i]; }
+    } else { expressions.push_back(parts[i]); }
   }
 
   const auto& items = library_->items;
-  std::size_t first = 1, last = items.size();
-  QRegularExpression glob;
-  bool matchName = false;
-  if (!expression.isEmpty()) {
-    // TorrentFilter.getTorrents(List, List) tries display names before ranges.
-    // Java treats brackets and separators literally. Only * and ? are wildcards.
+  // Java TorrentFilter tries the comma-joined name first. If it misses,
+  // each argument contributes its range followed by its name matches.
+  // Validate the whole selection before displaying any actionable numbers.
+  std::vector<std::size_t> matches;
+  const auto append = [&](std::size_t index) {
+    if (matches.size() >= std::max<std::size_t>(items.size(), 100000)) {
+      print(QStringLiteral("Too many torrent matches."));
+      return false;
+    }
+    matches.push_back(index);
+    return true;
+  };
+  const auto names = [&](const QString& expression) {
     auto pattern = QRegularExpression::escape(expression);
     pattern.replace(QStringLiteral("\\*"), QStringLiteral(".*"));
     pattern.replace(QStringLiteral("\\?"), QStringLiteral("."));
-    glob = QRegularExpression(QRegularExpression::anchoredPattern(pattern), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression glob(QRegularExpression::anchoredPattern(pattern), QRegularExpression::CaseInsensitiveOption);
     if (!glob.isValid()) {
       print(QStringLiteral("Invalid torrent name filter."));
+      return false;
+    }
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      if (glob.match(items[i].name).hasMatch() && !append(i)) { return false; }
+    }
+    return true;
+  };
+  if (expressions.empty()) {
+    for (std::size_t i = 0; i < items.size(); ++i) { matches.push_back(i); }
+  } else {
+    if (expressions.size() > 64) {
+      print(QStringLiteral("Too many torrent filters."));
       return;
     }
-    const auto bounds = QRegularExpression(QStringLiteral("^([0-9]+)(-([0-9]*))?$")).match(expression);
-    matchName = !bounds.hasMatch() || std::ranges::any_of(items, [&](const auto& torrent) {
-      return glob.match(torrent.name).hasMatch();
-    });
-    if (!matchName) {
-      first = bounds.captured(1).toInt();
-      if (bounds.captured(2).isEmpty()) { last = first; }
-      else if (!bounds.captured(3).isEmpty()) { last = bounds.captured(3).toInt(); }
-      if (!first || first > items.size() || last < first) {
-        print(QStringLiteral("Invalid torrent range."));
-        return;
+    if (!names(expressions.join(u','))) { return; }
+    if (matches.empty()) {
+      const QRegularExpression range(QStringLiteral("^([0-9]+)(-([0-9]*))?$"));
+      for (const auto& expression : expressions) {
+        const auto bounds = range.match(expression);
+        if (bounds.hasMatch()) {
+          const std::size_t first = bounds.captured(1).toInt();
+          std::size_t last = items.size();
+          if (bounds.captured(2).isEmpty()) { last = first; }
+          else if (!bounds.captured(3).isEmpty()) { last = bounds.captured(3).toInt(); }
+          if (!first || first > items.size() || last < first) {
+            print(QStringLiteral("Invalid torrent range."));
+            return;
+          }
+          for (auto i = first - 1; i < std::min(last, items.size()); ++i) {
+            if (!append(i)) { return; }
+          }
+        }
+        if (expressions.size() > 1 && !names(expression)) { return; }
       }
-      last = std::min(last, items.size());
     }
   }
-  for (auto i = first - 1; i < last; ++i) {
+  for (const auto i : matches) {
     const auto& torrent = items[i];
-    if (matchName && !glob.match(torrent.name).hasMatch()) { continue; }
     if (complete != incomplete && torrent.assumedComplete != complete) { continue; }
     if (active && !torrent.activeDownload) { continue; }
     if (error && !torrent.downloadError) { continue; }
