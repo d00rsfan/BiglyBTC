@@ -1947,7 +1947,8 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     }
     readMagnets();
   }
-  ui::Presentation query(std::stop_token stop, const std::function<void(std::size_t,std::size_t)>& opening = {}) {
+  ui::Presentation query(std::stop_token stop, const std::function<void(std::size_t,std::size_t)>& opening = {},
+      qint64 idleThreshold = 0, QSet<QString>* idleSeeds = nullptr) {
     loadVerifiedSeedIntents();
     checkpoint(stop);
     auto librarySource = take(storage::readLibrarySource(lease));
@@ -2466,6 +2467,38 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
         else if (retained) { activity = publicActivity(active->second); }
         else if (paused || stopped) { activity = State::Stopped; }
         else { activity = saved.startup == core::StartupState::Queued ? State::Queued : State::Waiting; }
+      }
+      // Show.java uses accumulated seeding uptime and upload-idle seconds,
+      // never wall time since adding or completing the download.
+      if (idleSeeds && inventoryDocument && !recheckTargets.contains(hash)) {
+        using State = core::QueueTorrentState;
+        const auto& item = result->items.back();
+        const bool eligible = item.publicActivity == State::Seeding ||
+            ((item.publicActivity == State::Stopped || item.publicActivity == State::Queued ||
+              (!retained && item.publicActivity == State::Waiting)) && item.assumedComplete == true);
+        if (eligible) {
+          const auto* entries = inventoryDocument->find("downloads");
+          const auto* savedRow = entries && saved.sourceIndex < entries->children.size()
+              ? &entries->children[saved.sourceIndex] : saved.legacyKey ? inventoryDocument->find(*saved.legacyKey) : nullptr;
+          const auto* duration = savedRow ? savedRow->find("secondsOnlySeeding") : nullptr;
+          const qint64 seeded = duration && duration->type == core::Node::Type::Integer ? duration->integer : 0;
+          qint64 extra = 0;
+          bool known = false;
+          qint64 idle = item.originalValues[11].toLongLong(&known);
+          if (retained) {
+            const auto& status = active->second;
+            const auto& facts = status.queueSourceFacts;
+            if (facts && facts->durations) { extra = facts->durations->seeding; }
+            if (status.queueIdleUploadSeconds) { known = true; idle = *status.queueIdleUploadSeconds; }
+            else if (item.publicActivity == State::Seeding || status.sent != 0 || !facts || facts->idleEpoch) {
+              // A paused/queued peer manager may have lost the last live
+              // upload sample. Its pre-admission age is no longer reliable.
+              known = false;
+            }
+          }
+          if (known && (idle == -1 || idle >= idleThreshold) && seeded >= 0 && extra >= 0 &&
+              seeded >= idleThreshold - extra) { idleSeeds->insert(item.hash); }
+        }
       }
       if(active!=live.end()){result->items.back().resumeStatus=text(active->second.originalResumeDecision);}
       result->items.back().canRecheck=normalNetwork&&!coexistence()&&!privateOnly()&&engine&&engine->managedAvailable()&&unique&&saved.persistent&&saved.hash->bytes().size()==20&&selectedRoute==Route::Public&&!fileRecoveryRequired&&!recoveryDrainStarted&&!pendingTargets.contains(hash)&&!pendingIntents.contains(hash)&&!verifiedSeedPending.contains(hash)&&!allocationPending.contains(hash)&&!recheckTargets.contains(hash)
@@ -5064,6 +5097,53 @@ bool SessionBridge::saveColumnLayout(ui::ColumnLayoutSaveSubmission submission) 
     }, Qt::QueuedConnection);
   }, false);
 }
+bool SessionBridge::consoleIdleSeeds(qint64 seconds, std::function<void(quint64, const QSet<QString>&)> deliver) {
+  if (profileClosed_ || closingSession_ || seconds <= 0 || !deliver) { return false; }
+  return dispatch([this, seconds, deliver = std::move(deliver)](std::stop_token stop) {
+    if (!host_) { throw Failure{{storage::ErrorCode::Missing, "No current torrent owner"}}; }
+    QSet<QString> matches;
+    auto snapshot = host_->query(stop, {}, seconds, &matches);
+    const auto session = host_->columnLayoutSession;
+    QMetaObject::invokeMethod(this, [this, session, deliver = std::move(deliver), snapshot, matches = std::move(matches)] {
+      QPointer<SessionBridge> guard(this);
+      completionMonitor_->stop();
+      busy_ = false;
+      emit busyChanged(false);
+      if (!guard || profileClosed_ || closingSession_ || session != publishedColumnLayoutSession_) { return; }
+      emit snapshotReady(snapshot);
+      if (guard && !profileClosed_ && !closingSession_ && session == publishedColumnLayoutSession_) {
+        deliver(snapshot->revision, matches);
+      }
+    }, Qt::QueuedConnection);
+  });
+}
+
+bool SessionBridge::consoleDetails(ui::Target target, std::function<void(const engine::TorrentDetails&)> deliver) {
+  if (profileClosed_ || closingSession_ || !deliver) { return false; }
+  return dispatch([this, target = std::move(target), deliver = std::move(deliver)](std::stop_token stop) {
+    if (!host_) { throw Failure{{storage::ErrorCode::Missing, "No current torrent owner"}}; }
+    host_->accepts(target);
+    const auto hash = identity(target);
+    if (host_->pendingTargets.contains(hash.hex())) {
+      throw Failure{{storage::ErrorCode::Unsupported, "File details require resolved torrent metadata"}};
+    }
+    auto current = host_->engine ?
+        take(engine::queryCurrentTorrent(*host_->engine, host_->lease, hash,
+            {.fileStatistics = true, .fileRowsLimit = 4096, .absoluteFilePaths = true})).details :
+        take(engine::queryTorrent(host_->lease, hash,
+            {.fileStatistics = true, .fileRowsLimit = 4096, .absoluteFilePaths = true}));
+    checkpoint(stop);
+    const auto session = host_->columnLayoutSession;
+    QMetaObject::invokeMethod(this, [this, session, deliver = std::move(deliver), value = std::move(current)] {
+      QPointer<SessionBridge> guard(this);
+      completionMonitor_->stop();
+      busy_ = false;
+      emit busyChanged(false);
+      if (guard && !profileClosed_ && !closingSession_ && session == publishedColumnLayoutSession_) { deliver(value); }
+    }, Qt::QueuedConnection);
+  }, false);
+}
+
 bool SessionBridge::details(ui::Target target) {
   if (profileClosed_) { return false; }
   return dispatch([this, target = std::move(target)](std::stop_token stop) {

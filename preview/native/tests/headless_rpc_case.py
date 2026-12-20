@@ -477,6 +477,69 @@ def check_magnet(app, scratch, env, port, peer_port):
     print("Stopped RPC magnet resolved over loopback with distinct pending and saved IDs")
 
 
+def check_idle_seeds(app, scratch, env, port, peer_port):
+    profile = scratch / "idle-seed-profile"
+    (profile / "active").mkdir(parents=True, mode=0o700)
+    settings = {key: value for key, value in profile_settings(port, peer_port).items() if "xmwebui" not in key}
+    (profile / "biglybt.config").write_bytes(bencode(settings))
+    day = 86400
+    downloads = []
+    cases = [
+        ("never.bin", 7 * day, -1, True),
+        ("quiet.bin", 10 * day, 7 * day, True),
+        ("recent.bin", 9 * day, 7 * day - 1, True),
+        ("young.bin", 7 * day - 1, -1, True),
+        ("incomplete.bin", 10 * day, -1, False),
+        ("current.bin", 14 * day, 0, True),
+    ]
+    for index, (name, seeded, idle, complete) in enumerate(cases, 1):
+        info = {"length": 4, "name": name, "piece length": 16384, "pieces": hashlib.sha1(b"test").digest()}
+        digest = hashlib.sha1(bencode(info)).digest()
+        state = profile / "active" / (digest.hex().upper() + ".dat")
+        state.write_bytes(bencode({"info": info, "attributes": {
+            "networks": ["Public"], "storetypes": ["L"], "timesinceul": idle,
+        }}))
+        downloads.append({"torrent_hash": digest, "torrent": str(state), "save_dir": str(scratch),
+                          "save_file": name, "persistent": 1, "state": 70, "position": index,
+                          "file_priorities": [1], "completedbytes": 4 if complete else 0,
+                          "secondsOnlySeeding": seeded})
+    inventory = profile / "downloads.config"
+    inventory.write_bytes(bencode({"downloads": downloads}))
+    commands = ("show t dead\nsh t d 6 *ent.bin\nsh t c D 1 young*\n"
+                "sh t d 0\nstart all\nshow t dead -1\nstart all\nsh t d 9999999999999\nstart all\n"
+                "show t dead 7 d 0\nstart all\nshow t dead 8\nstart all\nquit\n")
+    result = subprocess.run([app, "--console", str(profile)], input=commands, env=env,
+                            capture_output=True, text=True, timeout=20)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0 and "storage_released=1" in output, output
+    assert [line.split()[:2] for line in result.stdout.splitlines() if ".bin  " in line] == [
+        ["1", "never.bin"], ["2", "quiet.bin"], ["1", "recent.bin"], ["1", "young.bin"],
+    ], output
+    assert "No torrents." in output and "No matching torrent." in output and "stage=applied" not in output, output
+    assert output.count("Invalid dead day count.") == 4, output
+
+    # Interrupted category deletion leaves a readable inventory without a live engine.
+    downloads[0]["state"] = 0
+    inventory.write_bytes(bencode({"downloads": downloads}))
+    compact = next(row for row in downloads if row["save_file"] == "current.bin")
+    state = Path(compact["torrent"])
+    info = {"length": 4, "name": compact["save_file"], "piece length": 16384, "pieces": hashlib.sha1(b"test").digest()}
+    state.write_bytes(bencode({"info": info, "attributes": {
+        "networks": ["Public"], "storetypes": ["C"], "timesinceul": 0,
+        "filedownloaded": {"downloaded": [0]},
+    }}))
+    journal = profile / "BiglyBTC.category-delete.config"
+    journal.write_bytes(b"pending")
+    before = [path.read_bytes() for path in (journal, inventory, state)]
+    result = subprocess.run([app, "--console", str(profile)], input="sh t d never*\nsh t current*\nsh 1\nquit\n",
+                            env=env, capture_output=True, text=True, timeout=20)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0 and "1  never.bin" in output and "- Files Info -" in output, output
+    assert "1 (!) 000.0%  current.bin" in output, output
+    assert before == [path.read_bytes() for path in (journal, inventory, state)]
+    print("Console dead filters use seeding uptime and upload idle time at exact day boundaries")
+
+
 def check_console(app, scratch, env, port, peer_port):
     profile = scratch / "console-profile"
     profile.mkdir(mode=0o700)
@@ -493,7 +556,9 @@ def check_console(app, scratch, env, port, peer_port):
         raw_hash = hashlib.sha1(bencode(info)).digest()
         state = profile / "active" / (raw_hash.hex().upper() + ".dat")
         state.write_bytes(bencode({
-            "info": info, "attributes": {"networks": [network], "storetypes": ["L"]},
+            "info": info, "created by": "Fixture", "comment": "first\nsecond",
+            "attributes": {"networks": [network], "storetypes": ["L"],
+                           "filedownloaded": {"downloaded": [len(data) if position == 1 else len(data) // 4]}},
             "resume": {"data": {"valid": 1, "blocks": {}, "resume data": b"\x01"}},
         }))
         downloads.append({
@@ -519,10 +584,10 @@ def check_console(app, scratch, env, port, peer_port):
     assert filtered.returncode == 0 and "storage_released=1" in output, output
     assert filtered.stdout.count("1  private-console.bin") == 4, output
     assert filtered.stdout.count("1  owned-console.bin") == 3, output
-    assert filtered.stdout.count("No torrents.") == 5, output
+    assert filtered.stdout.count("No torrents.") == 6, output
     assert filtered.stdout.count("Invalid torrent range.") == 3, output
     assert filtered.stdout.count("No matching torrent.") == 2, output
-    assert "Unsupported torrent filter." in output and "No displayed torrent is eligible" in output, output
+    assert "No displayed torrent is eligible" in output, output
     assert "stage=applied" not in output and inventory.read_bytes().count(b"5:statei70e") == 2, output
     # Keep overlaps and argument order for numbering. A bad trailing
     # range must clear both the preceding display and partial matches.
@@ -546,6 +611,10 @@ def check_console(app, scratch, env, port, peer_port):
     assert "Size (bytes): 16384" in details.stdout and f"Saving to: {scratch / 'owned-console.bin'}" in details.stdout, details
     assert "Info on Torrent #1 (private-console.bin)" in details.stdout, details
     assert f"Hash: {downloads[1]['torrent_hash'].hex().upper()}" in details.stdout, details
+    assert details.stdout.count("- Files Info -") == 2, details
+    assert details.stdout.count("Created by: Fixture") == 2 and "Comment: first second" in details.stdout, details
+    assert "1 (+) 100.0%  owned-console.bin" in details.stdout, details
+    assert "1 (+) 025.0%  private-console.bin" in details.stdout, details
     # With both downloads incomplete, queue position takes precedence over file order.
     first = dict(downloads[0], position=2, completedbytes=0)
     second = dict(downloads[1], position=1)
@@ -728,6 +797,7 @@ def main(app):
             assert process.wait(timeout=15) == 0
         print("View rejected RPC close and SIGTERM checkpointed and released the profile")
         check_simple_api(app, scratch, env, rpc_port, peer_port)
+        check_idle_seeds(app, scratch, env, rpc_port, peer_port)
         check_console(app, scratch, env, rpc_port, peer_port)
         check_magnet(app, scratch, env, rpc_port, peer_port)
 

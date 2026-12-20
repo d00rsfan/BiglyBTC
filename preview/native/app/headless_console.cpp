@@ -2,6 +2,10 @@
 #include "headless_console.hpp"
 
 #include "session_bridge.hpp"
+#include "../engine/local_session.hpp"
+
+#include <QFileInfo>
+#include <QPointer>
 
 #include <QRegularExpression>
 #include <QSet>
@@ -27,6 +31,31 @@ QString terminalText(QString text) {
     if (!text.at(index).isPrint()) { text[index] = QLatin1Char(' '); }
   }
   return text;
+}
+void printFiles(const engine::TorrentDetails& torrent) {
+  if (!torrent.creator.empty()) { print(QStringLiteral("Created by: ") + terminalText(QString::fromUtf8(torrent.creator))); }
+  if (!torrent.comment.empty()) { print(QStringLiteral("Comment: ") + terminalText(QString::fromUtf8(torrent.comment))); }
+  print(QStringLiteral("- Files Info -"));
+  if (torrent.entries.empty()) { print(QStringLiteral("Info not available.")); }
+  const auto count = torrent.entries.size();
+  const bool stats = torrent.fileStatistics && torrent.fileStatistics->size() == count;
+  const bool links = torrent.absoluteFilePaths && torrent.absoluteFilePaths->size() == count;
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto& file = torrent.entries[i];
+    const auto name = QFileInfo(QString::fromUtf8(links ? (*torrent.absoluteFilePaths)[i] : file.path)).fileName();
+    const bool skipped = stats ? !(*torrent.fileStatistics)[i].wanted : file.skipped;
+    const auto priority = stats ? (*torrent.fileStatistics)[i].priority : file.priority;
+    const auto marker = skipped ? u'!' : priority > 0 ? u'+' : u'>';
+    auto percent = QStringLiteral("n/a");
+    if (stats && file.bytes > 0) {
+      const auto downloaded = (*torrent.fileStatistics)[i].downloaded;
+      if (downloaded >= 0 && downloaded <= file.bytes) {
+        percent = QStringLiteral("%1%").arg(100.0 * static_cast<double>(downloaded) /
+            static_cast<double>(file.bytes), 5, 'f', 1, QLatin1Char('0'));
+      }
+    }
+    print(QStringLiteral("%1 (%2) %3  %4").arg(i + 1).arg(QChar(marker)).arg(percent, terminalText(name)));
+  }
 }
 } // namespace
 
@@ -137,7 +166,7 @@ void HeadlessConsole::execute(const QByteArray& line) {
   const auto parts = command.split(u' ');
   const auto method = parts.first().toLower();
   if (method == u"help" || method == u"?") {
-    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER\nstart|s|stop|h|queue|q|forcestart|check|c NUMBER|all|hash HASH\nquit"));
+    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [dead|d [DAYS]] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER\nstart|s|stop|h|queue|q|forcestart|check|c NUMBER|all|hash HASH\nquit"));
   } else if ((method == u"show" || method == u"sh") && parts.size() >= 2 &&
       (parts[1].compare(u"torrents", Qt::CaseInsensitive) == 0 || parts[1].compare(u"t", Qt::CaseInsensitive) == 0)) {
     showTorrents(parts);
@@ -194,15 +223,33 @@ void HeadlessConsole::showTorrent(const QString& number) {
   if (!match->trackerName.isEmpty()) { print(QStringLiteral("Tracker: ") + terminalText(match->trackerName)); }
   if (match->bytes) { print(QStringLiteral("Size (bytes): %1").arg(*match->bytes)); }
   if (completed) { print(QStringLiteral("Completed (bytes): %1").arg(*completed)); }
+  const auto category = match->originalValues[5].toString();
+  const auto tags = match->originalValues[2].toString();
+  if (!category.isEmpty()) { print(QStringLiteral("Category: ") + terminalText(category)); }
+  if (!tags.isEmpty()) { print(QStringLiteral("Tags: ") + terminalText(tags)); }
+  if (!session_) { return; }
+  const ui::Target target{hash, library_->revision};
+  const QPointer<HeadlessConsole> guard(this);
+  if (!bridge_.consoleDetails(target, [guard, target](const engine::TorrentDetails& torrent) {
+        if (!guard || guard->closing_) { return; }
+        if (!guard->library_ || guard->library_->revision != target.generation) {
+          print(QStringLiteral("File details changed. Refresh with show torrents."));
+          return;
+        }
+        printFiles(torrent);
+      })) {
+    print(QStringLiteral("File details unavailable."));
+  }
 }
 
-void HeadlessConsole::showTorrents(const QStringList& parts) {
+void HeadlessConsole::showTorrents(const QStringList& parts, const QSet<QString>* idleSeeds) {
   displayed_.clear();
   if (!library_ || library_->items.empty()) {
     print(QStringLiteral("No torrents."));
     return;
   }
   bool active = false, transferring = false, error = false, complete = false, incomplete = false;
+  std::optional<int> days;
   QStringList expressions;
   for (qsizetype i = 2; i < parts.size(); ++i) {
     const auto option = parts[i].toLower();
@@ -212,9 +259,28 @@ void HeadlessConsole::showTorrents(const QStringList& parts) {
     else if (option == u"complete" || option == u"c") { complete = true; }
     else if (option == u"incomplete" || option == u"i") { incomplete = true; }
     else if (option == u"dead" || option == u"d") {
-      print(QStringLiteral("Unsupported torrent filter. Enter help for commands."));
-      return;
+      days = 7;
+      if (i + 1 < parts.size()) {
+        bool valid = false;
+        const auto argument = parts[i + 1].toInt(&valid);
+        if (valid && argument > 0) { days = argument; ++i; }
+        else if (valid || QRegularExpression(QStringLiteral("^[+-]?[0-9]+$")).match(parts[i + 1]).hasMatch()) {
+          print(QStringLiteral("Invalid dead day count."));
+          return;
+        }
+      }
     } else { expressions.push_back(parts[i]); }
+  }
+  if (days && !idleSeeds) {
+    const QPointer<HeadlessConsole> guard(this);
+    if (!bridge_.consoleIdleSeeds(qint64{*days} * 86400, [guard, parts](quint64 revision, const QSet<QString>& matches) {
+          if (guard && !guard->closing_ && guard->library_ && guard->library_->revision == revision) {
+            guard->showTorrents(parts, &matches);
+          }
+        })) {
+      print(QStringLiteral("Seeding history unavailable."));
+    }
+    return;
   }
 
   // IConsoleCommand.TorrentComparator orders the full inventory before
@@ -287,6 +353,7 @@ void HeadlessConsole::showTorrents(const QStringList& parts) {
   }
   for (const auto i : matches) {
     const auto& torrent = *items[i];
+    if (idleSeeds && !idleSeeds->contains(torrent.hash)) { continue; }
     if (complete != incomplete && torrent.assumedComplete != complete) { continue; }
     if (active && !torrent.activeDownload) { continue; }
     if (error && !torrent.downloadError) { continue; }

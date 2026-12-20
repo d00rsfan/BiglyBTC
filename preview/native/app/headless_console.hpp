@@ -29,7 +29,7 @@ private:
   void drain();
   void execute(const QByteArray& line);
   void showTorrent(const QString&);
-  void showTorrents(const QStringList&);
+  void showTorrents(const QStringList&, const QSet<QString>* idleSeeds = nullptr);
   void changeTorrents(const QStringList&, std::optional<core::DownloadAction>);
   quint64 session_ = 0, checkRequest_ = 0;
   bool checking_ = false, refreshAfterCheck_ = false, interactive_ = false;
