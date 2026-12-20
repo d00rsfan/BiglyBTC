@@ -5447,8 +5447,9 @@ if(TARGET biglybtc_desktop_host)
     biglybtc_lan_tracker LibtorrentRasterbar::torrent-rasterbar Qt6::Test Qt6::Network)
   target_compile_options(biglybtc-local-rpc-host-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME owned-xmwebui-rpc-desktop-host COMMAND biglybtc-local-rpc-host-tests)
-  # Allow the tracker cache startup guard, PEX refresh, transfers, and separate subscription profiles.
-  set_tests_properties(owned-xmwebui-rpc-desktop-host PROPERTIES TIMEOUT 240 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+  # The 90-result suite took 246 s on Linux with the proxy restart case.
+  # Allow for slower runners without changing individual operation deadlines.
+  set_tests_properties(owned-xmwebui-rpc-desktop-host PROPERTIES TIMEOUT 360 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
   find_program(BIGLYBTC_NODE_EXECUTABLE NAMES node nodejs)
   if(BIGLYBTC_NODE_EXECUTABLE)
     add_test(NAME xmwebui-missing-transfer-totals COMMAND "${BIGLYBTC_NODE_EXECUTABLE}"
