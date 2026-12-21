@@ -608,18 +608,16 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
   command(core::DownloadAction::CancelForceStart, tr("Cancel Force Start"), QStringLiteral("cancel-force-start"), QStyle::SP_MediaStop);
   forceRecheck_=torrent->addAction(style()->standardIcon(QStyle::SP_BrowserReload),tr("Force Recheck"));forceRecheck_->setObjectName("classic-force-recheck");forceRecheck_->setEnabled(false);connect(forceRecheck_,&QAction::triggered,this,&LibraryWindow::requestRecheck);
   toolbar->addSeparator();
-  startStop_ = torrent->addAction(style()->standardIcon(QStyle::SP_MediaPlay), tr("Start / Stop"));
+  startStop_ = toolbar->addAction(style()->standardIcon(QStyle::SP_MediaPlay), tr("Start / Stop"));
   startStop_->setObjectName(QStringLiteral("classic-start-stop"));
   startStop_->setEnabled(false);
   startStop_->setToolTip(tr("Start or stop every selected torrent when all permit the same action."));
   connect(startStop_.data(), &QAction::triggered, this, [this] { dispatchDownloadAlias(false); });
-  toolbar->addAction(startStop_.data());
-  pauseResume_ = torrent->addAction(style()->standardIcon(QStyle::SP_MediaPause), tr("Pause / Resume"));
+  pauseResume_ = toolbar->addAction(style()->standardIcon(QStyle::SP_MediaPause), tr("Pause / Resume"));
   pauseResume_->setObjectName(QStringLiteral("classic-pause-resume"));
   pauseResume_->setEnabled(false);
   pauseResume_->setToolTip(tr("Pause or resume every selected torrent when all permit the same action."));
   connect(pauseResume_.data(), &QAction::triggered, this, [this] { dispatchDownloadAlias(true); });
-  toolbar->addAction(pauseResume_.data());
   const std::array<QString,4> operationNames{tr("Remove Torrent…"),tr("Remove and Delete Data…"),tr("Move Data…"),tr("Set Data Location…")};
   const std::array<QString,4> operationIds{QStringLiteral("classic-remove"),QStringLiteral("classic-delete-data"),QStringLiteral("classic-move-data"),QStringLiteral("classic-set-data-location")};
   for(std::size_t index=0;index<operationNames.size();++index){

@@ -317,6 +317,15 @@ private slots:
     QTRY_VERIFY(alias->isEnabled());
     auto* toolbar = window.findChild<QToolBar*>(QStringLiteral("classic-toolbar"));
     QVERIFY(toolbar && toolbar->actions().contains(alias));
+    auto* pauseAlias = action(window, "classic-pause-resume");
+    QVERIFY(pauseAlias && toolbar->actions().contains(pauseAlias));
+    auto* torrent = window.findChild<QMenu*>(QStringLiteral("classic-torrent-menu"));
+    QVERIFY(torrent);
+    QVERIFY(!torrent->actions().contains(alias));
+    QVERIFY(!torrent->actions().contains(pauseAlias));
+    for (const auto* id : {"classic-start", "classic-stop", "classic-pause", "classic-resume"}) {
+      QCOMPARE(torrent->actions().count(action(window, id)), 1);
+    }
     auto* button = qobject_cast<QToolButton*>(toolbar->widgetForAction(alias));
     QVERIFY(button);
     QSignalSpy requests(&window, &ui::LibraryWindow::downloadActionRequested);
