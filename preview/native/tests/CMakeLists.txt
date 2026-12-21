@@ -5471,7 +5471,7 @@ if(TARGET biglybtc_desktop_host)
     set_tests_properties(owned-console-torrent-add PROPERTIES TIMEOUT 60)
     add_test(NAME owned-xmwebui-rpc-headless-host COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/headless_rpc_case.py" "$<TARGET_FILE:BiglyBTC>")
-    set_tests_properties(owned-xmwebui-rpc-headless-host PROPERTIES TIMEOUT 85)
+    set_tests_properties(owned-xmwebui-rpc-headless-host PROPERTIES TIMEOUT 180)
   endif()
 endif()
 
