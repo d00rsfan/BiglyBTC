@@ -146,7 +146,8 @@ public:
                 std::span<char>(block).first(static_cast<std::size_t>(length)),&failedFile), lt::operation_t::file_read);
             if(error.ec&&static_cast<int>(failedFile)>=0){error.file(failedFile);}
             if (!error.ec) {
-              if (length1) { h.update({block.data(), length1});readableBytes+=length1; }
+              if (length1) { h.update({block.data(), length1}); }
+              readableBytes += length;
               if (length2) { hashes[start / lt::default_block_size] = lt::hasher256(lt::span<const char>(block.data(), length2)).final(); }
             }
           }
@@ -164,10 +165,13 @@ public:
       const auto outcome=static_cast<std::uint8_t>(!error.ec?1:error.ec.value()==ENOENT?2:3);
       slot.files->recordRecheckHash(static_cast<int>(piece),outcome,readableBytes);
       if(outcome==2&&slot.files->access()==OriginalDiskAccess::RecheckReadOnly){
-        // ENOENT normally lets LT skip the remaining file. A local full check
-        // must also hash later readable compact/partial fragments. Preserve the
-        // actual missing witness, force a nonmatching v1 result and continue.
-        result=slot.files->metadata().hash_for_piece(piece);result[0]^=0xff;error={};
+        // ENOENT lets LT skip later readable fragments of a partial file.
+        // Keep the missing witness, clear the error and continue with the
+        // zeroed v2 block hashes. Publication also requires a successful read.
+        if (slot.files->metadata().info_hashes().has_v1()) {
+          result=slot.files->metadata().hash_for_piece(piece);result[0]^=0xff;
+        }
+        error={};
       }
       boost::asio::post(context_, [slot, handler = std::move(handler), piece, result, error] { handler(piece, result, error); });
     }, std::move(failed));

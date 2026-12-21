@@ -128,6 +128,52 @@ int main() {
         CHECK(read(area.source())==raw&&read(separate)=="bc"&&read(directory/"a.bin")=="a"&&fs::file_size(directory/"empty.bin")==0);
       }
     });
+    run("consecutive empty v2 leaves share one pad boundary and retain original linkage", [] {
+      for (const auto format : {CreateFormat::V2, CreateFormat::Hybrid}) {
+        Area area;
+        const auto folder = area.root / "physical";
+        fs::create_directory(folder);
+        for (const auto* leaf : {"00-empty", "02-empty", "03-empty", "05-empty"}) {
+          write(folder / leaf, "");
+        }
+        write(folder / "01-first", "a");
+        write(folder / "04-last", "bc");
+        write(area.source(), descriptor({{{"bundle", "files"}, folder}}));
+        auto options = area.options();
+        options.layoutDescriptor = true;
+        options.format = format;
+        options.pieceSize = 32768;
+        const auto result = createTorrent(options);
+        CHECK(result && result->fileCount == 6 && result->totalBytes == 3);
+        const auto document = biglybtc::core::Document::parse(read(area.output()));
+        CHECK(document);
+        const auto layout = biglybtc::compat::originalLayout(*document);
+        CHECK(layout);
+        const auto* properties = document->find("azureus_private_properties");
+        CHECK(properties);
+        const auto* links = properties->find("initial_linkage");
+        CHECK(links && links->children.size() == 12);
+        std::size_t empty = 0, realBytes = 0, between = 0;
+        for (std::size_t i = 0; i < layout->files.size(); ++i) {
+          const auto& file = layout->files[i];
+          const auto* target = links->find(std::to_string(i));
+          if (file.padding) {
+            CHECK(!target);
+            if (realBytes == 1) {
+              ++between;
+              CHECK(file.bytes == 32767);
+            }
+            continue;
+          }
+          realBytes += file.bytes;
+          CHECK(target && target->bytes == (folder / fs::path(file.path).filename()).string());
+          if (file.bytes == 0) { ++empty; }
+        }
+        CHECK(empty == 4 && between == 1 && realBytes == 3);
+        const auto info = load(area.output());
+        CHECK(biglybtc::engine::detail::projectOriginalLayout(*layout, info));
+      }
+    });
     run("one hundred original mapped leaves use actual gzip initial_linkage2", [] {
       Area area;const auto physical=area.root/"physical";fs::create_directory(physical);for(unsigned i=0;i<100;++i) write(physical/("file-"+std::to_string(i)),"x");write(area.source(),descriptor({{{"logical"},physical}}));auto options=area.options();options.layoutDescriptor=true;
       const auto result=createTorrent(options);CHECK(result&&result->fileCount==100);auto document=biglybtc::core::Document::parse(read(area.output()));CHECK(document);const auto* properties=document->find("azureus_private_properties");CHECK(properties&&!properties->find("initial_linkage"));const auto* compressed=properties->find("initial_linkage2");CHECK(compressed&&compressed->bytes.starts_with(std::string_view("\x1f\x8b",2)));

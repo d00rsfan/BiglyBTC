@@ -1285,7 +1285,13 @@ std::expected<ManagedStorage,Error> ManagedStorage::prepareImpl(const storage::P
       existingOnlyAttributes(attributes.root(),layout.multifile,layout.files.size(),approvedScope&&approvedScope->mapped());
     }
     if(rechecking){
-      require(identity.selected==storage::OriginalSelectedHash::V1,"Standalone recheck currently requires a full selected-v1 identity",ErrorCode::Unsupported);
+      if (identity.selected == storage::OriginalSelectedHash::V2) {
+        require(!identity.full.v1 && selectedV2PieceLayersReady(*info),
+            "Standalone v2 recheck requires a pure v2 torrent with complete piece layers", ErrorCode::Unsupported);
+      } else {
+        require(identity.selected == storage::OriginalSelectedHash::V1,
+            "Standalone recheck requires an authenticated torrent identity", ErrorCode::Unsupported);
+      }
       require(pending.empty(),"Recheck cannot recover pending completion controls",ErrorCode::Conflict);
       // Ordinary fmfile*.dat/.bak are authenticated physical C controls, not
       // pending conversion. The resolver already refuses .saving cuts; retain
