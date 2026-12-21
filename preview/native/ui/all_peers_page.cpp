@@ -78,7 +78,7 @@ QVariant AllPeersModel::data(const QModelIndex& index,int role)const{
    .arg(r->name,endpoint(r->address,r->port),endpoint(r->localAddress,r->localPort),stateText(*r),r->protocol,r->interesting?tr("Yes"):tr("No"),r->choked?tr("Yes"):tr("No"),r->remoteInterested?tr("Yes"):tr("No"),r->remoteChoked?tr("Yes"):tr("No"),amount(r->received),amount(r->sent),id=="as"?r->asnStatus:(!packet_->countryAvailable&&(countryCell||id=="Country")?tr("Country database is unavailable"):QString{}));
  }
  if(role==BinsRole){return id=="pieces"?r->availability:QVariant{};}if(role==ProgressRole){return r->progressPpm;}
- if(role==Qt::TextAlignmentRole){return (id=="name"||id=="ip"||id=="client"||id=="state"||id=="as"||id=="localintf")?int(Qt::AlignLeft|Qt::AlignVCenter):int(Qt::AlignRight|Qt::AlignVCenter);}
+ if(role==Qt::TextAlignmentRole){return (id=="name"||id=="ip"||id=="client"||id=="state"||id=="as"||id=="localintf"||id=="source")?int(Qt::AlignLeft|Qt::AlignVCenter):int(Qt::AlignRight|Qt::AlignVCenter);}
  if(role!=Qt::DisplayRole&&role!=SortRole){return {};}
  const bool sort=role==SortRole;
  if(id=="name"){return r->name;}if(id=="ip"){return sort?QVariant(addressOrder(r->address)):QVariant(r->address);}if(id=="localintf"){return sort?QVariant(addressOrder(r->localAddress)):QVariant(r->localInterface.isEmpty()?r->localAddress:r->localInterface);}

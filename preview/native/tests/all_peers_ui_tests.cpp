@@ -45,6 +45,21 @@ private slots:
   auto stale=std::make_shared<ui::PeerPacket>(*packet);stale->session=9;stale->sequence=999;page.setSnapshot(stale);QCOMPARE(model->packet()->session,quint64{10});page.setSnapshot(packet);QCOMPARE(model->packet()->sequence,quint64{2});
   auto* filter=page.findChild<QLineEdit*>();QVERIFY(filter);filter->setText("fixture b");QCOMPARE(proxy->rowCount(),1);page.invalidateSession();QCOMPARE(model->rowCount(),0);
  }
+ void alignsPeerSourceAsTextAndPortAsNumber(){
+  ui::AllPeersPage page(10);
+  auto packet=std::make_shared<ui::PeerPacket>();
+  packet->session=10;packet->sequence=1;packet->available=true;
+  auto remote=peer("remote","A","10.0.0.1",0);
+  remote.source="Tracker";
+  packet->rows={remote};
+  page.setSnapshot(packet);
+  const auto cell=[&](const char* column){
+   return page.model()->index(0,ui::AllPeersModel::columnFor(column));
+  };
+  QCOMPARE(cell("source").data().toString(),QStringLiteral("Tracker"));
+  QCOMPARE(cell("source").data(Qt::TextAlignmentRole).toInt(),int(Qt::AlignLeading|Qt::AlignVCenter));
+  QCOMPARE(cell("port").data(Qt::TextAlignmentRole).toInt(),int(Qt::AlignTrailing|Qt::AlignVCenter));
+ }
  void rendersPeerCountryAndAsn(){
   ui::AllPeersPage page(10);
   auto packet=std::make_shared<ui::PeerPacket>();
@@ -142,7 +157,11 @@ private slots:
  void completeLibraryRefreshIncludesObservedRates(){
   ui::LibraryModel model;auto first=std::make_shared<ui::LibraryPresentation>();first->revision=1;ui::LibraryItem row;row.key="fixture";row.hash="A";row.name="Fixture";row.state="Seeding";row.bytes=1024;row.completed=1024;row.providerAdmission=1;row.providerGeneration=1;row.liveDownloadRate=0;row.liveUploadRate=65536;first->items.push_back(row);QVERIFY(model.apply(first));QCOMPARE(model.data(model.index(0,5),Qt::UserRole).toLongLong(),qint64{65536});
   auto next=std::make_shared<ui::LibraryPresentation>(*first);next->revision=2;next->items[0].state="Forced Seeding";next->items[0].liveUploadRate=131072;QVERIFY(model.apply(next));QCOMPARE(model.data(model.index(0,5),Qt::UserRole).toLongLong(),qint64{131072});QVERIFY(model.data(model.index(0,5),Qt::DisplayRole).toString().contains("/s"));
-  auto stopped=std::make_shared<ui::LibraryPresentation>(*next);stopped->revision=3;stopped->items[0].state="Stopped";stopped->items[0].providerAdmission=0;stopped->items[0].liveUploadRate.reset();stopped->items[0].liveDownloadRate.reset();QVERIFY(model.apply(stopped));QVERIFY(!model.data(model.index(0,5),Qt::UserRole).isValid());
+  auto stopped=std::make_shared<ui::LibraryPresentation>(*next);stopped->revision=3;stopped->items[0].state="Stopped";stopped->items[0].providerAdmission=0;stopped->items[0].liveUploadRate.reset();stopped->items[0].liveDownloadRate.reset();QVERIFY(model.apply(stopped));
+  const auto upload=model.index(0,5);
+  QCOMPARE(upload.data(Qt::UserRole).metaType().id(),int(QMetaType::LongLong));
+  QCOMPARE(upload.data(Qt::UserRole).toLongLong(),qint64{0});
+  QCOMPARE(upload.data(Qt::DisplayRole).toString(),QString{});
   auto bad=std::make_shared<ui::LibraryPresentation>(*stopped);bad->revision=4;bad->items[0].liveUploadRate=-1;QVERIFY(!model.apply(bad));
  }
  void trackerStatusShowsActualReasonAndAnnounceOrScrapeData(){
