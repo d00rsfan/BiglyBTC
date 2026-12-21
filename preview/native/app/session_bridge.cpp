@@ -1998,6 +1998,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     }
     QStringList preferredTrackerHosts;
     ui::TransferDisplaySettings displayUnits;ui::ClassicStatusSettings statusBarSettings;ui::TagStripSettings stripSettings;
+    bool expandedTorrentMenu = true;
     bool inlineDetails=false,detailsOnDoubleClick=true,confirmExit=false,ratingPersonalSort=false,ratingPluginEnabled=true;
     std::optional<qint64> seedCopies;
     const auto settings=storage::ConfigFile::load(lease,"biglybt.config");
@@ -2012,6 +2013,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       if(const auto* sort=settings->document().find("ratingplugin.col.sort");sort&&sort->type==core::Node::Type::Integer){ratingPersonalSort=static_cast<std::uint32_t>(sort->integer)!=0;}
       ratingPluginEnabled=boolean("PluginInfo.azrating.enabled",true);
       statusBarSettings=ui::readClassicStatusSettings(&settings->document());stripSettings=ui::readTagStripSettings(&settings->document());
+      expandedTorrentMenu = boolean("Library.showFancyMenu", true);
       inlineDetails=boolean("Library.ShowTabsInTorrentView",false);
       confirmExit=boolean("confirmationOnExit",false);
       if(const auto* mode=settings->document().find("list.dm.dblclick");mode&&mode->type==core::Node::Type::Bytes&&!mode->bytes.empty()){detailsOnDoubleClick=mode->bytes=="1";}
@@ -2167,7 +2169,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     readMagnets();
     checkpoint(stop);
     const bool guardedFileReview=fileRecoveryRequired||guardedLibraryRecovery(lease);
-    auto result = std::make_shared<ui::LibraryPresentation>();result->ratingPersonalSort=ratingPersonalSort;result->units=displayUnits;result->statusBar=statusBarSettings;result->tagStripSettings=stripSettings;result->inlineDetails=inlineDetails;result->confirmExit=confirmExit;result->detailsOnDoubleClick=detailsOnDoubleClick;result->startupDone=startupDone;result->startupTotal=startupTotal;
+    auto result = std::make_shared<ui::LibraryPresentation>();result->ratingPersonalSort=ratingPersonalSort;result->units=displayUnits;result->statusBar=statusBarSettings;result->tagStripSettings=stripSettings;result->expandedTorrentMenu=expandedTorrentMenu;result->inlineDetails=inlineDetails;result->confirmExit=confirmExit;result->detailsOnDoubleClick=detailsOnDoubleClick;result->startupDone=startupDone;result->startupTotal=startupTotal;
     result->revision = revision = reserveLibraryRevision();
     std::map<std::string, int> counts;
     std::set<std::string> pauses;

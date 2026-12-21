@@ -664,6 +664,7 @@ private:
   quint64 startupProgressDone_ = 0, startupProgressTotal_ = 0;
   void updateStatusMessage();
   bool inlineDetails_=false,detailsOnDoubleClick_=true;
+  bool expandedTorrentMenu_ = false;
   bool confirmExit_=false,exitPromptOpen_=false;
   std::size_t activeChecks_=0;
   QLineEdit* filter_;

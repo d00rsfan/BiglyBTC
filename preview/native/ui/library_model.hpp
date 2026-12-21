@@ -117,6 +117,7 @@ struct LibraryPresentation {
   TransferDisplaySettings units{};
   ClassicStatusSettings statusBar{};
   bool inlineDetails=true,detailsOnDoubleClick=true;
+  bool expandedTorrentMenu = false;
   TagStripSettings tagStripSettings{};TagStripPresentation tagStrip{};QString tagStripFailure;
   bool ratingPersonalSort=false;
   bool confirmExit=false;

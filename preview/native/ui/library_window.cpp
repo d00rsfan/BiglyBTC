@@ -76,6 +76,8 @@
 #include <QStyle>
 #include <QTableView>
 #include <QTabBar>
+#include <QKeyEvent>
+#include <QScreen>
 #include <QTabWidget>
 #include <QTimer>
 #include <QToolBar>
@@ -2560,6 +2562,7 @@ void LibraryWindow::setPresentation(const Presentation& snapshot) {
   if (!applied) { return; }
   if(classicStatus_){classicStatus_->setSettings(snapshot->statusBar,snapshot->units);}if(azureusIndicator_){azureusIndicator_->setVisible(snapshot->statusBar.dht);}
   ratingPersonalSort_=snapshot->ratingPersonalSort;const QPointer<LibraryWindow> ratingGuard(this);if(incompleteColumns_){incompleteColumns_->setRatingPersonalSort(ratingPersonalSort_);}if(!ratingGuard){return;}if(completeColumns_){completeColumns_->setRatingPersonalSort(ratingPersonalSort_);}if(!ratingGuard){return;}
+  expandedTorrentMenu_ = snapshot->expandedTorrentMenu;
   inlineDetails_=snapshot->inlineDetails;detailsOnDoubleClick_=snapshot->detailsOnDoubleClick;
   confirmExit_=snapshot->confirmExit;activeChecks_=snapshot->activeChecks;
   QPointer<LibraryWindow> placementGuard(this);placeDetailTabs();if(!placementGuard){return;}
@@ -2890,6 +2893,70 @@ void LibraryWindow::closeEvent(QCloseEvent* event) {
   activeStatisticsRequest_.reset();
   QMainWindow::closeEvent(event);
 }
+namespace {
+// Switch the actions attached to this popup only. Their visibility in the
+// main menu and toolbar must be independent of the active category.
+class TorrentPopup final : public QMenu {
+public:
+  explicit TorrentPopup(QWidget* parent) : QMenu(parent) {}
+
+  void expand(const QStringList& labels, std::array<QList<QAction*>, 4> pages) {
+    pages_ = std::move(pages);
+    for (auto* action : actions()) { removeAction(action); }
+    tabs_ = new QTabBar(this);
+    tabs_->setObjectName(QStringLiteral("torrent-menu-tabs"));
+    tabs_->setExpanding(false);
+    tabs_->setUsesScrollButtons(false);
+    tabs_->setFocusPolicy(Qt::NoFocus);
+    for (const auto& label : labels) { tabs_->addTab(label); }
+    header_ = new QWidgetAction(this);
+    header_->setDefaultWidget(tabs_);
+    addAction(header_);
+    connect(tabs_, &QTabBar::currentChanged, this, [this](int index) { showPage(index); });
+    showPage(0);
+  }
+
+protected:
+  void keyPressEvent(QKeyEvent* event) override {
+    if (tabs_) {
+      const auto key = event->key();
+      const auto forward = isRightToLeft() ? Qt::Key_Left : Qt::Key_Right;
+      const auto back = isRightToLeft() ? Qt::Key_Right : Qt::Key_Left;
+      const bool next = key == Qt::Key_Tab || (key == forward && !(activeAction() && activeAction()->menu()));
+      if (next || key == Qt::Key_Backtab || key == back) {
+        const auto count = tabs_->count();
+        tabs_->setCurrentIndex((tabs_->currentIndex() + count + (next ? 1 : -1)) % count);
+        for (auto* action : actions()) {
+          if (action != header_ && action->isEnabled() && !action->isSeparator()) {
+            setActiveAction(action);
+            break;
+          }
+        }
+        event->accept();
+        return;
+      }
+    }
+    QMenu::keyPressEvent(event);
+  }
+
+private:
+  void showPage(int index) {
+    if (index < 0 || index >= static_cast<int>(pages_.size())) { return; }
+    for (auto* action : actions()) { if (action != header_) { removeAction(action); } }
+    for (const auto& action : pages_[index]) { if (action) { addAction(action); } }
+    if (!isVisible()) { return; }
+    adjustSize();
+    const auto area = screen()->availableGeometry();
+    move(std::max(area.left(), std::min(x(), area.right() - width() + 1)),
+         std::max(area.top(), std::min(y(), area.bottom() - height() + 1)));
+  }
+
+  QTabBar* tabs_ = nullptr;
+  QWidgetAction* header_ = nullptr;
+  std::array<QList<QAction*>, 4> pages_;
+};
+} // namespace
+
 void LibraryWindow::popup(QTableView* table, const QPoint& point) {
   activate(table);
   const auto index = table->indexAt(point);
@@ -2902,7 +2969,7 @@ void LibraryWindow::popup(QTableView* table, const QPoint& point) {
   contextSession_ = columnSession_;
   contextOpen_ = true;
   updateActions();
-  QPointer<QMenu> menu(new QMenu(this));
+  QPointer<TorrentPopup> menu(new TorrentPopup(this));
   menu->setObjectName(QStringLiteral("classic-torrent-context"));
   bindDownloadMenu(menu);
   menu->addAction(findChild<QAction*>(QStringLiteral("classic-launch")));
@@ -2961,6 +3028,22 @@ void LibraryWindow::popup(QTableView* table, const QPoint& point) {
   menu->addAction(files_);
   menu->addSeparator();
   menu->addAction(refresh_);
+  if (expandedTorrentMenu_ && !selectedHashes().isEmpty()) {
+    QList<QAction*> controls;
+    for (auto command : {Action::Start, Action::Queue, Action::ForceStart, Action::CancelForceStart,
+                         Action::Pause, Action::Resume, Action::Stop}) {
+      controls.append(downloadActions_[static_cast<std::size_t>(command)].data());
+    }
+    controls << forceRecheck_ << advanced->menuAction() << continue_ << cancel_ << refresh_;
+    QList<QAction*> content{findChild<QAction*>(QStringLiteral("classic-launch")), files_};
+    for (auto operation : {FileOperation::RemoveKeepData, FileOperation::RemoveDeleteData}) {
+      content.append(fileOperationActions_[static_cast<std::size_t>(operation)].data());
+    }
+    const QList<QAction*> organize{categories->menuAction(), tags->menuAction()};
+    const QList<QAction*> social{localRatingAction_, findSubscriptions_, related, findSwarmTags};
+    menu->expand({tr("Control"), tr("Content"), tr("Organize"), tr("Social")},
+                 {controls, content, organize, social});
+  }
   menu->exec(table->viewport()->mapToGlobal(point));
   if (!guard) { return; }
   if (menu) { menu->deleteLater(); }

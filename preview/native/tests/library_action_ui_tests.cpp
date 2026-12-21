@@ -11,6 +11,7 @@
 #include <QScopeGuard>
 #include <QSortFilterProxyModel>
 #include <QTableView>
+#include <QTabBar>
 #include <QToolBar>
 #include <QToolButton>
 #include <QTimer>
@@ -347,6 +348,75 @@ private slots:
     QVERIFY(shared);
     QCOMPARE(requests.count(), 2);
     QVERIFY(qvariant_cast<ui::DownloadTargets>(requests.at(1).at(0)) == targets(window, {0, 1}));
+  }
+
+  void expandedPopupKeepsSharedCommandsAndSelection_data() {
+    QTest::addColumn<bool>("rtl");
+    QTest::newRow("left-to-right") << false;
+    QTest::newRow("right-to-left") << true;
+  }
+  void expandedPopupKeepsSharedCommandsAndSelection() {
+    QFETCH(bool, rtl);
+    const auto original = QApplication::layoutDirection();
+    const auto restore = qScopeGuard([original] { QApplication::setLayoutDirection(original); });
+    QApplication::setLayoutDirection(rtl ? Qt::RightToLeft : Qt::LeftToRight);
+    ui::LibraryWindow window;
+    window.beginColumnLayoutSession(1);
+    const auto pause = ui::downloadActionBit(Action::Pause);
+    auto snapshot = sample(1, {pause, pause, 0, 0});
+    snapshot->expandedTorrentMenu = true;
+    window.setPresentation(snapshot);
+    window.resize(1000, 850);
+    window.show();
+    QVERIFY(selectRows(window, {0, 1}));
+    auto* command = action(window, "classic-pause");
+    auto* torrent = window.findChild<QMenu*>("classic-torrent-menu");
+    QVERIFY(torrent && command);
+    QTRY_VERIFY(command->isEnabled());
+    QSignalSpy requests(&window, &ui::LibraryWindow::downloadActionRequested);
+    const auto expected = targets(window, {0, 1});
+    auto& table = window.incompleteTable();
+    QTimer::singleShot(0, &window, [&] {
+      auto* menu = window.findChild<QMenu*>("classic-torrent-context");
+      QVERIFY(menu);
+      const auto close = qScopeGuard([&] { menu->close(); });
+      auto* tabs = menu->findChild<QTabBar*>("torrent-menu-tabs");
+      QVERIFY(tabs && tabs->isVisible());
+      QCOMPARE(tabs->count(), 4);
+      QCOMPARE(tabs->currentIndex(), 0);
+      QCOMPARE(menu->actions().count(command), 1);
+      const auto capture = qEnvironmentVariable("BIGLYBTC_EXPANDED_MENU_CAPTURE");
+      if (!rtl && !capture.isEmpty()) { QVERIFY(menu->grab().save(capture)); }
+      QTest::mouseClick(tabs, Qt::LeftButton, Qt::NoModifier, tabs->tabRect(1).center());
+      QCOMPARE(tabs->currentIndex(), 1);
+      QVERIFY(menu->actions().contains(&window.filesAction()));
+      QVERIFY(!menu->actions().contains(command));
+      QVERIFY(torrent->actions().contains(command) && command->isVisible());
+      QTest::keyClick(menu, Qt::Key_Tab);
+      QCOMPARE(tabs->currentIndex(), 2);
+      auto* categories = menu->findChild<QMenu*>("classic-context-category");
+      QVERIFY(categories && menu->actions().contains(categories->menuAction()));
+      menu->setActiveAction(categories->menuAction());
+      QTest::keyClick(menu, rtl ? Qt::Key_Left : Qt::Key_Right);
+      QCoreApplication::processEvents();
+      QVERIFY(categories->isVisible());
+      QCOMPARE(tabs->currentIndex(), 2);
+      QTest::keyClick(categories, Qt::Key_Escape);
+      QTest::keyClick(menu, Qt::Key_Tab);
+      QCOMPARE(tabs->currentIndex(), 3);
+      QVERIFY(menu->actions().contains(action(window, "classic-find-swarm-tags")));
+      QTest::keyClick(menu, Qt::Key_Tab);
+      QCOMPARE(tabs->currentIndex(), 0);
+      QCOMPARE(menu->actions().count(command), 1);
+      QVERIFY(menu->isVisible() && command->isEnabled());
+      const auto rect = menu->actionGeometry(command);
+      QVERIFY(rect.isValid() && menu->rect().contains(rect.center()));
+      QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, rect.center());
+    });
+    table.customContextMenuRequested(table.visualRect(table.currentIndex()).center());
+    QCOMPARE(requests.size(), 1);
+    QCOMPARE(qvariant_cast<Action>(requests.first().at(1)), Action::Pause);
+    QCOMPARE(qvariant_cast<ui::DownloadTargets>(requests.first().at(0)), expected);
   }
 
   void ordinaryPopupGroupsCommandsAndNavigatesCategories() {
