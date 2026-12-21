@@ -5326,9 +5326,15 @@ void SessionBridge::progress(ui::Telemetry update) {
       deliveryQueued_ = false;
     }
     QPointer<SessionBridge> guard(this);
-    for (const auto& [key, update] : updates) {
-      static_cast<void>(key); emit progressReady(update); if (!guard) { return; }
+    std::vector<ui::Telemetry> batch;
+    batch.reserve(updates.size());
+    for (auto& [key, update] : updates) {
+      static_cast<void>(key);
+      emit progressReady(update);
+      if (!guard) { return; }
+      batch.push_back(std::move(update));
     }
+    emit progressBatchReady(batch);
   }, Qt::QueuedConnection);
 }
 void SessionBridge::engineStatistics(ui::EngineStatisticsPresentation packet) {

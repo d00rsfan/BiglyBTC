@@ -488,7 +488,7 @@ int main(int argc, char** argv) {
     });
     QObject::connect(&bridge, &Bridge::snapshotReady, &window, &Window::setPresentation);
     QObject::connect(&bridge, &Bridge::i2pReady, &window, &Window::setI2p);
-    QObject::connect(&bridge, &Bridge::progressReady, &window, &Window::setTelemetry);
+    QObject::connect(&bridge, &Bridge::progressBatchReady, &window, &Window::setTelemetryBatch);
     QObject::connect(&bridge, &Bridge::detailsReady, &window, &Window::setDetails);
     QObject::connect(&bridge,&Bridge::publicationCatalogReady,&window,&Window::setPublicationCatalog);
     QObject::connect(&bridge,&Bridge::publicationReady,&window,&Window::setPublicationResult);

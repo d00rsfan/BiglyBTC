@@ -213,7 +213,7 @@ Stamp stamp(const QString& path) {
 void wire(ui::LibraryWindow& window, app::SessionBridge& bridge) {
   QObject::connect(&bridge, &app::SessionBridge::snapshotReady, &window, &ui::LibraryWindow::setPresentation);
   QObject::connect(&bridge, &app::SessionBridge::busyChanged, &window, &ui::LibraryWindow::setBusy);
-  QObject::connect(&bridge, &app::SessionBridge::progressReady, &window, &ui::LibraryWindow::setTelemetry);
+  QObject::connect(&bridge, &app::SessionBridge::progressBatchReady, &window, &ui::LibraryWindow::setTelemetryBatch);
   QObject::connect(&window, &ui::LibraryWindow::downloadActionRequested, &bridge, &app::SessionBridge::downloadAction);
 }
 void menuCases() {

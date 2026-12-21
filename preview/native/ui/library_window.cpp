@@ -1886,11 +1886,14 @@ QStringList LibraryWindow::selectedHashes() const {
 }
 void LibraryWindow::restoreSelection(const QStringList& hashes, bool initial) {
   const int selectedColumn=activeTable_->currentIndex().isValid()?activeTable_->currentIndex().column():0;
-  if (hashes.size() == 1) {
-    const auto source = model_->index(model_->rowFor(hashes.front()), 0);
-    for (auto* table : {incompleteTable_, completeTable_}) {
-      if (proxy(table)->mapFromSource(source).isValid()) { activate(table); break; }
-    }
+  // Follow a selection that moved together. If it split, retain the
+  // selected rows still visible in the active pane.
+  auto* other = activeTable_ == incompleteTable_ ? completeTable_ : incompleteTable_;
+  if (!hashes.isEmpty() && std::all_of(hashes.cbegin(), hashes.cend(), [&](const QString& hash) {
+        const auto source = model_->index(model_->rowFor(hash), 0);
+        return source.isValid() && proxy(other)->mapFromSource(source).isValid();
+      })) {
+    activate(other);
   }
   for (auto* table : {incompleteTable_, completeTable_}) { if(table!=activeTable_){table->selectionModel()->clear();} }
   QModelIndex first;
@@ -2571,26 +2574,36 @@ void LibraryWindow::setPresentation(const Presentation& snapshot) {
   if(guard&&fileOperationSequence_){fileOperationSequence_->setPresentation(snapshot);}
 }
 void LibraryWindow::setTelemetry(const Telemetry& update) {
+  setTelemetryBatch({update});
+}
+void LibraryWindow::setTelemetryBatch(const std::vector<Telemetry>& updates) {
+  if (updates.empty()) { return; }
   const TableViewportGuard viewport(incompleteTable_,completeTable_);
   QPointer<LibraryWindow> guard(this);
   const auto hashes = selectedHashes();
   updating_ = true;
-  const bool applied = model_->apply(update);
-  if (!guard) { return; }
-  if (applied) { restoreSelection(hashes); }
-  if (!guard) { return; }
-  updating_ = false;
-  if (applied) {
+  const Telemetry* last = nullptr;
+  // Keep per-target checks and samples, but reconcile the tables only once
+  // for the progress deliveries coalesced in this event loop turn.
+  for (const auto& update : updates) {
+    const bool applied = model_->apply(update);
+    if (!guard) { return; }
+    if (!applied) { continue; }
+    last = &update;
     if (statisticsPage_ && model_->accepts(update.target)) {
       const auto row = model_->rowFor(update.target.hash);
       statisticsPage_->recordPayload(update, model_->data(model_->index(row, 0), Qt::DisplayRole).toString());
       if (!guard) { return; }
     }
-    setMessage(update.state);
-    if (!guard) { return; }
-    selectionChanged();
-    if (guard) { updateCounts(); }
   }
+  if (last) { restoreSelection(hashes); }
+  if (!guard) { return; }
+  updating_ = false;
+  if (!last) { return; }
+  setMessage(last->state);
+  if (!guard) { return; }
+  selectionChanged();
+  if (guard) { updateCounts(); }
 }
 void LibraryWindow::setDetails(const Details& details) {
   const TableViewportGuard viewport(incompleteTable_,completeTable_);

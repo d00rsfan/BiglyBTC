@@ -243,6 +243,7 @@ signals:
   void snapshotReady(biglybtc::ui::Presentation);
   void i2pReady(biglybtc::ui::I2pPresentation);
   void progressReady(biglybtc::ui::Telemetry);
+  void progressBatchReady(const std::vector<biglybtc::ui::Telemetry>&);
   void detailsReady(biglybtc::ui::Details);
   void publicationCatalogReady(biglybtc::ui::PublicationCatalogPresentation);
   void publicationReady(biglybtc::ui::PublicationPresentation);

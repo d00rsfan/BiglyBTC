@@ -133,6 +133,7 @@ public:
   QTableView& filesTable() { return *filesTable_; }
   void setPresentation(const Presentation&);
   void setTelemetry(const Telemetry&);
+  void setTelemetryBatch(const std::vector<Telemetry>&);
   void setDetails(const Details&);
   SavedHostingPage* hostingPage() const { return hostingPage_.data(); }
   SavedSharesPage* sharesPage() const { return sharesPage_.data(); }

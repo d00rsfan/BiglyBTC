@@ -79,6 +79,49 @@ ui::DownloadTargets targets(ui::LibraryWindow& window, std::initializer_list<int
 class LibraryActionUiTests final : public QObject {
   Q_OBJECT
 private slots:
+  void progressBatchFollowsMultipleCompletedDownloads() {
+    ui::LibraryWindow window;
+    window.setPresentation(sample(7, {}));
+    QVERIFY(selectRows(window, {0, 1}));
+    const auto rows = targets(window, {0, 1});
+    QCOMPARE(rows.size(), 2u);
+    window.setTelemetryBatch({
+        {rows[0], 100, 0, 10, QStringLiteral("Seeding")},
+        {rows[1], 100, 0, 20, QStringLiteral("Seeding")}});
+    QCOMPARE(&window.table(), &window.completeTable());
+    QStringList selected;
+    for (const auto& row : window.table().selectionModel()->selectedRows()) {
+      selected.push_back(row.data(ui::LibraryModel::HashRole).toString());
+    }
+    selected.sort();
+    QCOMPARE(selected, QStringList({rows[0].hash, rows[1].hash}));
+  }
+
+  void progressBatchKeepsSelectionAcrossSortAndCompletion() {
+    ui::LibraryWindow window;
+    window.setPresentation(sample(7, {}));
+    window.incompleteTable().sortByColumn(4, Qt::DescendingOrder);
+    QVERIFY(selectRows(window, {1}));
+    const auto rows = targets(window, {0, 1, 2});
+    QCOMPARE(rows.size(), 3u);
+    auto stale = rows[1];
+    --stale.generation;
+    window.setTelemetryBatch({
+        {rows[0], 50, 123, 0, QStringLiteral("Downloading")},
+        {rows[1], 100, 0, 45, QStringLiteral("Seeding")},
+        {rows[2], 30, 456, 0, QStringLiteral("Downloading")},
+        {stale, 1, 1, 1, QStringLiteral("Stale")}});
+    QCOMPARE(window.incompleteTable().model()->rowCount(), 2);
+    QCOMPARE(window.completeTable().model()->rowCount(), 2);
+    QCOMPARE(&window.table(), &window.completeTable());
+    const auto selected = window.table().selectionModel()->selectedRows();
+    QCOMPARE(selected.size(), 1);
+    QCOMPARE(selected.front().data(ui::LibraryModel::HashRole).toString(), rows[1].hash);
+    QCOMPARE(window.incompleteTable().model()->index(0, 0).data(ui::LibraryModel::HashRole).toString(), rows[2].hash);
+    QCOMPARE(window.model().index(0, 4).data(Qt::UserRole).toLongLong(), 123);
+    QCOMPARE(window.model().index(1, 1).data().toString(), QStringLiteral("Seeding"));
+  }
+
   void zeroAndMissingSpeedsFollowOriginalCellsAndNumericSort(){
     auto view=std::make_shared<ui::LibraryPresentation>();view->revision=901;
     const std::array<std::optional<qint64>,4> upload{std::nullopt,qint64{0},qint64{9},qint64{2048}};
