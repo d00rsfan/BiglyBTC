@@ -188,6 +188,53 @@ private slots:
     auto noOp=storage::saveLocalRating(*p.lease,p.identity,loaded->attributesRevision,5,*loaded->local.value.comment); QVERIFY(noOp);
     QVERIFY(!noOp->changed); QVERIFY(!noOp->publicationSuggested); QCOMPARE(read(p.statePath()),unchanged);
   }
+  void indexedAttributesFollowTheCurrentStateCache() {
+    Profile p;
+    const auto bytes = p.identity.bytes();
+    const auto key = b(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    const auto attrs = dictionary({{"Plugin.azrating.rating", b("4")}});
+    const auto target = dictionary({{"attributes", attrs}, {"hash", key}});
+    std::string others;
+    for (int i = 99; i >= 0; --i) {
+      others += dictionary({{"hash", b(std::string(20, static_cast<char>(i)))}});
+    }
+    const auto save = [&](const std::string& rows) {
+      write(p.path()/"active/cache.dat", gzip(dictionary({{"state", "l" + rows + "e"}})));
+    };
+    const auto rating = [&] { return storage::readLocalRating(*p.lease, p.identity); };
+    save(target + others + others);
+    auto first = rating();
+    QVERIFY(first);
+    QCOMPARE(first->local.value.score, 4);
+    const auto cold = p.lease->configReadCacheStatistics().retainedBytes;
+    auto warm = rating();
+    QVERIFY(warm);
+    QCOMPARE(warm->local.value.score, 4);
+    QVERIFY(p.lease->configReadCacheStatistics().retainedBytes > cold);
+    // A second profile shares the same torrent identity, but has no override.
+    Profile other;
+    write(other.path()/"active/cache.dat", gzip(dictionary({{"state", "l" + others + "e"}})));
+    for (int i = 0; i < 2; ++i) {
+      auto value = storage::readLocalRating(*other.lease, other.identity);
+      QVERIFY(value);
+      QCOMPARE(value->local.value.score, 2);
+    }
+    auto original = rating();
+    QVERIFY(original);
+    QCOMPARE(original->local.value.score, 4);
+    save(target + others + target);
+    for (int i = 0; i < 2; ++i) {
+      auto duplicate = rating();
+      QVERIFY(!duplicate);
+      QCOMPARE(duplicate.error().code, storage::ErrorCode::Conflict);
+    }
+    save(others);
+    for (int i = 0; i < 2; ++i) {
+      auto value = rating();
+      QVERIFY(value);
+      QCOMPARE(value->local.value.score, 2);
+    }
+  }
   void cachedAttributesWinAndLeaveUnrelatedCacheRows() {
     Profile p; const auto bytes=p.identity.bytes();
     const auto key=b(std::string(reinterpret_cast<const char*>(bytes.data()),bytes.size()));

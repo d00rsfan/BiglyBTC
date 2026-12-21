@@ -1,4 +1,5 @@
 #include "checkpoint_batch.hpp"
+#include "parsed_config_cache.hpp"
 #include "biglybtc/console_history.hpp"
 #include "biglybtc/saved_tracker_url.hpp"
 #include "biglybtc/torrent_intake_trackers.hpp"
@@ -646,15 +647,9 @@ std::expected<TorrentStateFile, Error> TorrentStateStore::loadAttributes(
       if (entries->type != core::Node::Type::List) { return error(ErrorCode::InvalidFormat, "Invalid original state-cache list"); }
       const auto bytes = hash.bytes();
       const std::string_view key(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-      const core::Node* selected = nullptr;
-      for (const auto& entry : entries->children) {
-        const auto* identity = entry.find("hash");
-        if (identity && identity->type == core::Node::Type::Bytes && identity->bytes == key) {
-          if (selected) { return error(ErrorCode::Conflict, "The original state cache has duplicate entries for this torrent"); }
-          selected = &entry;
-        }
-      }
-      if (selected) {
+      const auto row = ParsedConfigCache::stateRow(*entries, key);
+      if (!row) { return std::unexpected(row.error()); }
+      if (const auto* selected = *row) {
         for (auto [from, to] : {std::pair{"attributes", "attributes"}, {"azp", "azureus_properties"}, {"azpp", "azureus_private_properties"}}) {
           if (const auto* value = selected->find(from)) {
             if (value->type != core::Node::Type::Dictionary) { return error(ErrorCode::InvalidFormat, "Invalid cached state properties"); }

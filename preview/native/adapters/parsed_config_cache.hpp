@@ -19,15 +19,19 @@ struct ParsedConfigCache {
   // separate from the ordinary budget so downloads.config stays hot too.
   static constexpr std::size_t MaximumStateBytes=128*1024*1024;
   static constexpr std::string_view StateName="active/cache.dat";
+  struct StateRows;
+  static std::expected<const core::Node*,Error> stateRow(const core::Node& stateList, std::string_view key);
   struct Entry {
     std::string name;
     core::Limits limits;
     std::variant<core::Document,EncodedDocument> document;
     std::size_t bytes;
+    std::shared_ptr<const StateRows> rows{};
     bool stateCache() const {
       return name==StateName&&std::holds_alternative<EncodedDocument>(document);
     }
   };
+  void prepareStateRows(Entry& entry);
   std::vector<Entry> entries;
   ConfigReadCacheStatistics statistics;
   static void increment(std::uint64_t& value)noexcept {if(value!=std::numeric_limits<std::uint64_t>::max()){++value;}}
@@ -38,6 +42,9 @@ struct ParsedConfigCache {
     for(auto it=entries.begin();it!=entries.end();++it){
       if(it->name!=name||!same(it->limits,limits)){continue;}
       const auto* document=std::get_if<Document>(&it->document);if(!document||document->originalBytes()!=bytes){continue;}
+      if constexpr (std::is_same_v<Document,EncodedDocument>) {
+        if (it->stateCache()) { prepareStateRows(*it); }
+      }
       Document result=*document;increment(statistics.hits);std::rotate(it,it+1,entries.end());return result;
     }return {};
   }
