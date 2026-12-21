@@ -11,6 +11,7 @@
 #include <QDirListing>
 #include <QFileInfo>
 #include <QPointer>
+#include <QLocale>
 
 #include <QRegularExpression>
 #include <QSet>
@@ -37,6 +38,43 @@ QString terminalText(QString text) {
   }
   return text;
 }
+
+#ifndef _WIN32
+void printArchive(const ui::DownloadArchivePacket& packet, qsizetype index) {
+  if (!packet.error.isEmpty()) { print(terminalText(packet.error)); return; }
+  if (packet.recovered) { print(QStringLiteral("Archive recovered from backup.")); }
+  const auto size = [](qint64 bytes) {
+    return bytes < 0 ? QStringLiteral("Not downloaded") : QLocale::c().formattedDataSize(bytes);
+  };
+  if (index == 0) {
+    print(QStringLiteral("> -----"));
+    qsizetype number = 0;
+    for (const auto& row : packet.rows) {
+      print(QString::number(++number) + u'\t' + terminalText(QString::fromStdString(row.metadata.name.value_or("?")))
+          + QStringLiteral(" (") + size(row.metadata.size) + u')');
+    }
+    print(QStringLiteral("> -----"));
+    return;
+  }
+  if (index < 1 || static_cast<std::size_t>(index) > packet.rows.size()) {
+    print(QStringLiteral("Invalid archive index: %1").arg(index));
+    return;
+  }
+  const auto& row = packet.rows[static_cast<std::size_t>(index - 1)];
+  const auto& data = row.metadata;
+  print(terminalText(QString::fromStdString(data.name.value_or("?"))) + QStringLiteral(" - hash=")
+      + (row.hash ? QString::fromStdString(row.hash->hex()).toUpper() : QStringLiteral("?")));
+  print(QStringLiteral("Files: %1").arg(data.fileEntries.size()));
+  for (const auto& file : data.fileEntries) {
+    auto path = QString::fromStdString(file.path.value_or("?"));
+    if (file.relative && data.savePath && !data.savePath->empty()) {
+      path = QDir(QString::fromStdString(*data.savePath)).filePath(path);
+    }
+    print(terminalText(path) + QStringLiteral(" - ") + (file.length ? size(*file.length) : QStringLiteral("?")));
+  }
+}
+#endif
+
 void printPieces(const engine::ConsolePieces* pieces) {
   print(QStringLiteral("Pieces"));
   if (!pieces) {
@@ -121,6 +159,11 @@ HeadlessConsole::HeadlessConsole(SessionBridge& bridge, std::function<bool()> cl
   connect(&bridge_, &SessionBridge::columnLayoutSessionReady, this, [this](quint64 session) {
     session_ = session;
   });
+  connect(&bridge_, &SessionBridge::downloadArchiveLoaded, this, [this](const ui::DownloadArchivePresentation& packet) {
+    if (!archiveIndex_ || !packet || packet->session != session_ || closing_) { return; }
+    printArchive(*packet, *archiveIndex_);
+    archiveIndex_.reset();
+  });
   connect(&bridge_, &SessionBridge::recheckReady, this, [this](const ui::RecheckPresentation& packet) {
     if (!checking_ || !packet || packet->key.session != session_ || packet->key.request != checkRequest_) { return; }
     if (packet->targetFinished || packet->terminal) {
@@ -152,6 +195,10 @@ HeadlessConsole::HeadlessConsole(SessionBridge& bridge, std::function<bool()> cl
   });
   connect(&bridge_, &SessionBridge::busyChanged, this, [this](bool busy) {
     if (!ready_) { return; }
+    if (!busy && archiveIndex_) {
+      archiveIndex_.reset();
+      print(QStringLiteral("Archive unavailable."));
+    }
     if (busy) { input_->setEnabled(false); }
     else { QTimer::singleShot(0, this, [this] { drain(); }); }
   });
@@ -233,8 +280,24 @@ void HeadlessConsole::execute(const QByteArray& line) {
   } else if ((method == u"show" || method == u"sh") && parts.size() == 2 &&
       (parts[1].compare(u"files", Qt::CaseInsensitive) == 0 || parts[1].compare(u"f", Qt::CaseInsensitive) == 0)) {
     listFiles();
+  } else if (method == u"archive" || method == u"ar") {
+    const auto action = parts.value(1).toLower();
+    qsizetype index = 0;
+    if ((action == u"show" || action == u"s") && parts.size() == 3) {
+      bool valid = false;
+      index = parts[2].toInt(&valid);
+      if (!valid || index < 1) {
+        print(QStringLiteral("Invalid archive index: ") + terminalText(parts[2]));
+        return;
+      }
+    } else if ((action != u"list" && action != u"l") || parts.size() != 2) {
+      print(QStringLiteral("archive|ar list|l or archive|ar show|s NUMBER"));
+      return;
+    }
+    if (checking_ || !bridge_.loadDownloadArchive(session_)) { print(QStringLiteral("Archive unavailable.")); }
+    else { archiveIndex_ = index; }
   } else if (method == u"help" || method == u"?") {
-    print(QStringLiteral("add|a [-o DIRECTORY] [-r] [-f] FILE|DIRECTORY|GLOB|ID|MAGNET ...\nadd -l | show files\nshow|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [dead|d [DAYS]] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER [peers] [pieces]\nstart|s|stop|h|queue|q|forcestart|check|c NUMBER|all|hash HASH\nquit"));
+    print(QStringLiteral("add|a [-o DIRECTORY] [-r] [-f] FILE|DIRECTORY|GLOB|ID|MAGNET ...\nadd -l | show files\narchive|ar list|l or archive|ar show|s NUMBER\nshow|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [dead|d [DAYS]] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER [peers] [pieces]\nstart|s|stop|h|queue|q|forcestart|check|c NUMBER|all|hash HASH\nquit"));
   } else if ((method == u"show" || method == u"sh") && parts.size() >= 2 &&
       (parts[1].compare(u"torrents", Qt::CaseInsensitive) == 0 || parts[1].compare(u"t", Qt::CaseInsensitive) == 0)) {
     showTorrents(parts);

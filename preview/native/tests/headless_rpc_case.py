@@ -686,6 +686,21 @@ def check_console_add(app, scratch, env, port, peer_port):
         assert result.returncode == 0 and "storage_released=1" in (result.stdout + result.stderr), result
         return result.stdout
 
+    archive = profile / "dlarchive.config"
+    archived = bencode({"stubs": [
+        {"hash": b"a" * 20, "name": "First", "s": 4, "l": str(default), "dt": 1},
+        {"hash": b"b" * 20, "name": "Second\nline", "s": 9, "l": str(default), "dt": 2,
+         "files": [{"rel": "nested/a", "len": 4}, {"file": str(override / "b"), "len": -5}]},
+    ]})
+    archive.write_bytes(archived)
+    shown = run("archive list\nar s 2\narchive show 0\nar show 3\nar l\nquit\n")
+    assert shown.count("1\tFirst (4 bytes)") == 2 and shown.count("2\tSecond line (9 bytes)") == 2, shown
+    assert "Second line - hash=" + "62" * 20 in shown and "Files: 2" in shown, shown
+    assert str(default / "nested/a") + " - 4 bytes" in shown, shown
+    assert str(override / "b") + " - Not downloaded" in shown, shown
+    assert "Invalid archive index: 0" in shown and "Invalid archive index: 3" in shown, shown
+    assert archive.read_bytes() == archived
+    print("Console archive list and details preserved the saved stubs")
     found = run(f'add -f "{source}"\nshow files\na -r --find "{source}"\na -l\nsh f\n'
                 f'a -f "{source}/missing*"\nadd 0\nshow t\nquit\n')
     assert found.count("a.torrent") == 5 and found.count("b.tor") == 3 and found.count("c.torrent") == 3, found

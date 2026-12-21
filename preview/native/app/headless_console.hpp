@@ -9,6 +9,7 @@
 #include <QObject>
 #include <QStringList>
 #include <functional>
+#include <optional>
 
 class QSocketNotifier;
 
@@ -32,6 +33,7 @@ private:
   void listFiles() const;
   QStringList found_, imports_;
   QString destination_;
+  std::optional<qsizetype> archiveIndex_;
   void showTorrent(const QString&, const QStringList& sections);
   void showTorrents(const QStringList&, const QSet<QString>* idleSeeds = nullptr);
   void changeTorrents(const QStringList&, std::optional<core::DownloadAction>);
