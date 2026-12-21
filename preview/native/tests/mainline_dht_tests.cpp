@@ -708,14 +708,18 @@ private slots:
     };
     save(both);
     QVERIFY(scan(false));
+    QCOMPARE(memo.indexHits(), std::size_t{0});
     QVERIFY(scan(false));
+    QCOMPARE(memo.indexHits(), std::size_t{1});
     QCOMPARE(hashes.size(), std::size_t{2});
     QVERIFY(hashes[0] < hashes[1]);
     QCOMPARE(memo.hits(), std::size_t{2});
     QVERIFY(scan(true));
+    QCOMPARE(memo.indexHits(), std::size_t{2});
     QCOMPARE(memo.misses(), std::size_t{4});
     save(*first);
     QVERIFY(scan(true));
+    QCOMPARE(memo.indexHits(), std::size_t{2});
     QCOMPARE(memo.size(), std::size_t{1});
     QCOMPARE(hashes, std::vector<std::string>{a.hash->hex()});
     save(both);
@@ -752,7 +756,62 @@ private slots:
     auto config=storage::ConfigFile::load(*lease,"biglybt.config");if(!config&&config.error().code==storage::ErrorCode::Missing){config=storage::ConfigFile::createMissing(*lease,"biglybt.config","de");}QVERIFY(config);QVERIFY(config->document().replaceValue("generated-option","i1e"));QVERIFY(config->save(*lease));QVERIFY(read());QVERIFY(opens()>0);
     auto otherLease=storage::ProfileLease::acquire(b.native());QVERIFY(otherLease);auto different=engine::readCurrentMainlineScrapeTargets(*otherLease,{},false,nullptr,engine::SavedTrackerPurpose::MainlineBackup,nullptr,&memo);QVERIFY(different);QCOMPARE(different->size(),std::size_t{1});QVERIFY(different->front().scope!=(*cold)[1].scope);QCOMPARE(memo.size(),std::size_t{1});
   }
+  void requestIndexRequiresFreshInventoryAndCacheBytes() {
+    test::OwnedEngineFixture a(false), b(true);
+    auto lease = storage::ProfileLease::acquire(a.native());
+    auto other = storage::ProfileLease::acquire(b.native());
+    QVERIFY(lease && other);
+    engine::SavedTrackerMetadataCache memo(1, std::chrono::seconds(1));
+    const auto read = [&](const storage::ProfileLease& profile, const core::TorrentHash& hash) {
+      return engine::readCurrentMainlineScrapeTargets(profile, {}, false, nullptr,
+          engine::SavedTrackerPurpose::MainlineBackup, &hash, &memo);
+    };
+    const auto path = a.profile + "/downloads.config";
+    const auto original = test::read(path);
+    const auto cachePath = a.profile + "/active/cache.dat";
+    auto first = read(*lease, *a.hash);
+    QVERIFY(first && first->size() == 1);
+    auto second = read(*lease, *a.hash);
+    QVERIFY(second && second->size() == 1);
+    QCOMPARE(second->front().scope, first->front().scope);
+    QCOMPARE(memo.indexHits(), std::size_t{1});
+    QCOMPARE(memo.hits(), std::size_t{0});
+    QCOMPARE(memo.misses(), std::size_t{0});
+    const auto key = a.hash->bytes();
+    const std::string raw(reinterpret_cast<const char*>(key.data()), key.size());
+    libtorrent::entry row(libtorrent::entry::dictionary_type{});
+    row["hash"] = raw;
+    row["attributes"]["networks"] = libtorrent::entry::list_type{libtorrent::entry("Public")};
+    row["attributes"]["peersourcesdenied"] = libtorrent::entry::list_type{libtorrent::entry("DHT")};
+    libtorrent::entry cache(libtorrent::entry::dictionary_type{});
+    cache["state"] = libtorrent::entry::list_type{row};
+    test::write(cachePath, gzipOwned(bytes(test::encoded(cache))));
+    auto denied = read(*lease, *a.hash);
+    QVERIFY(denied && denied->empty());
+    QCOMPARE(memo.indexHits(), std::size_t{1});
+    test::write(cachePath, "broken");
+    QVERIFY(!read(*lease, *a.hash));
+    QVERIFY(QFile::remove(cachePath));
+    auto restored = read(*lease, *a.hash);
+    QVERIFY(restored && restored->size() == 1);
+    auto doc = core::Document::parse(original.toStdString());
+    QVERIFY(doc && doc->replaceValue("pause_data", "l20:" + raw + "e"));
+    test::write(path, bytes(doc->serialize()));
+    auto paused = read(*lease, *a.hash);
+    QVERIFY(paused && paused->empty());
+    test::write(path + ".bak", original);
+    test::write(path, "broken");
+    QVERIFY(!read(*lease, *a.hash));
+    test::write(path, original);
+    auto unpaused = read(*lease, *a.hash);
+    QVERIFY(unpaused && unpaused->size() == 1);
+    auto different = read(*other, *a.hash);
+    QVERIFY(different && different->empty());
+    QCOMPARE(memo.indexHits(), std::size_t{1});
+    QCOMPARE(memo.size(), std::size_t{0});
+  }
   void perRequestAuthorityReadsOnlyItsStateAndStillChecksFreshPermissions(){
+    engine::SavedTrackerMetadataCache memo;
     test::OwnedEngineFixture a(false),b(true);auto lease=storage::ProfileLease::acquire(a.native());QVERIFY(lease);QVERIFY(a.hash!=b.hash);
     auto inventory=core::Document::parse(test::read(a.profile+"/downloads.config").toStdString());
     auto second=core::Document::parse(test::read(b.profile+"/downloads.config").toStdString());QVERIFY(inventory&&second);
@@ -760,16 +819,16 @@ private slots:
     QVERIFY(inventory->replaceValue("downloads","l"+*firstRow+*secondRow+"e"));test::write(a.profile+"/downloads.config",bytes(inventory->serialize()));
     const auto otherState=a.profile+"/active/"+QString::fromStdString(b.hash->hex())+".dat";test::write(otherState,test::read(b.stateFile));
     auto all=engine::readSavedMainlineScrapeTargets(*lease);QVERIFY(all);QCOMPARE(all->size(),std::size_t{2});
-    std::vector<std::string> authenticated;auto only=engine::readCurrentMainlineScrapeTargets(*lease,{},false,&authenticated,engine::SavedTrackerPurpose::MainlineBackup,&*a.hash);QVERIFY(only);QCOMPARE(only->size(),std::size_t{1});QCOMPARE(authenticated.size(),std::size_t{2});
+    std::vector<std::string> authenticated;auto only=engine::readCurrentMainlineScrapeTargets(*lease,{},false,&authenticated,engine::SavedTrackerPurpose::MainlineBackup,&*a.hash,&memo);QVERIFY(only);QCOMPARE(only->size(),std::size_t{1});QCOMPARE(authenticated.size(),std::size_t{2});
     const auto expected=std::ranges::find(*all,*a.hash,&engine::SavedMainlineScrapeTarget::hash);QVERIFY(expected!=all->end());QCOMPARE(only->front().scope,expected->scope);
     // A request for A never opens/parses B's state. Full enumeration still
     // refuses a missing B; a subset must not become full-library authority.
-    QVERIFY(QFile::remove(otherState));only=engine::readCurrentMainlineScrapeTargets(*lease,{},false,nullptr,engine::SavedTrackerPurpose::MainlineBackup,&*a.hash);QVERIFY(only);QCOMPARE(only->size(),std::size_t{1});QVERIFY(!engine::readSavedMainlineScrapeTargets(*lease));
+    QVERIFY(QFile::remove(otherState));only=engine::readCurrentMainlineScrapeTargets(*lease,{},false,nullptr,engine::SavedTrackerPurpose::MainlineBackup,&*a.hash,&memo);QVERIFY(only);QCOMPARE(only->size(),std::size_t{1});QVERIFY(!engine::readSavedMainlineScrapeTargets(*lease));
     auto state=core::Document::parse(test::read(a.stateFile).toStdString());QVERIFY(state);auto encodedAttrs=core::encodeValue(*state->find("attributes"));QVERIFY(encodedAttrs);auto attrs=core::Document::parse(*encodedAttrs);QVERIFY(attrs);QVERIFY(attrs->replaceValue("peersourcesdenied","l3:DHTe"));QVERIFY(state->replaceValue("attributes",attrs->serialize()));test::write(a.stateFile,bytes(state->serialize()));
-    only=engine::readCurrentMainlineScrapeTargets(*lease,{},false,nullptr,engine::SavedTrackerPurpose::MainlineBackup,&*a.hash);QVERIFY(only);QVERIFY(only->empty());
+    only=engine::readCurrentMainlineScrapeTargets(*lease,{},false,nullptr,engine::SavedTrackerPurpose::MainlineBackup,&*a.hash,&memo);QVERIFY(only);QVERIFY(only->empty());
     // Duplicate identities remain fatal even outside the requested subset.
     QVERIFY(inventory->replaceValue("downloads","l"+*firstRow+*secondRow+*secondRow+"e"));test::write(a.profile+"/downloads.config",bytes(inventory->serialize()));
-    QVERIFY(!engine::readCurrentMainlineScrapeTargets(*lease,{},false,nullptr,engine::SavedTrackerPurpose::MainlineBackup,&*a.hash));
+    QVERIFY(!engine::readCurrentMainlineScrapeTargets(*lease,{},false,nullptr,engine::SavedTrackerPurpose::MainlineBackup,&*a.hash,&memo));
   }
   void savedQueuedAuthorityReadsNoPayloadAndRefusesOtherConsumers(){
     test::OwnedEngineFixture fixture(false);auto held=storage::ProfileLease::acquire(fixture.native());QVERIFY(held);

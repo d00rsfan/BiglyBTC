@@ -147,13 +147,13 @@ std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularTrac
     const auto handle=managedByHandle.find(value.handle);if(handle==managedByHandle.end()||handle->second!=&value){continue;}
     active.push_back({&value.storage,value.status.admission,value.status.complete});
   }
-  auto targets=readCurrentMainlineScrapeTargets(*mainlineLease,active,true,inventory,purpose,onlyHash,onlyHash?nullptr:&savedTrackerMetadata,stoppedPublicationKnown);
+  auto targets=readCurrentMainlineScrapeTargets(*mainlineLease,active,true,inventory,purpose,onlyHash,&savedTrackerMetadata,stoppedPublicationKnown);
   if(!targets){return targets;}
   // The live Mainline path keeps its existing scope/producer. Only genuine
   // permission-excluded rows, or a policy with no Mainline service, enter this
   // independent regular path. An error cannot be interpreted as no owner.
   if(mainline&&network&&network->dht&&network->proxy.kind==NetworkProxyKind::None){
-    auto owned=readCurrentMainlineScrapeTargets(*mainlineLease,active,true,nullptr,SavedTrackerPurpose::MainlineBackup,onlyHash,onlyHash?nullptr:&savedTrackerMetadata);if(!owned){return std::unexpected(owned.error());}
+    auto owned=readCurrentMainlineScrapeTargets(*mainlineLease,active,true,nullptr,SavedTrackerPurpose::MainlineBackup,onlyHash,&savedTrackerMetadata);if(!owned){return std::unexpected(owned.error());}
     if(!owned->empty()&&!targets->empty()){
       std::set<std::pair<std::string,std::uint64_t>> owners;
       for(const auto& item:*owned){owners.emplace(item.hash.hex(),item.admission);}
@@ -342,7 +342,7 @@ bool libraryHttpAuthorise(const detail::LibraryHttpTracker::Request& request) no
     if(!mainlineLease||!networkBinding||!network||network->mode!=NetworkMode::Normal||!network->httpTrackers
         ||(request.regularAuthority?!libraryHttpRegularMode():(!mainline||!network->dht||network->proxy.kind!=NetworkProxyKind::None))||!networkBindingCurrent(*networkBinding)
         ||(!request.publishedStopped&&mainlineScrapes.revoked(request.hash))){return false;}
-    auto fresh=request.regularAuthority?regularHttpTargets(nullptr,true,&request.hash):readCurrentMainlineScrapeTargets(*mainlineLease,{},true,nullptr,SavedTrackerPurpose::MainlineBackup,&request.hash);if(!fresh){return false;}
+    auto fresh=request.regularAuthority?regularHttpTargets(nullptr,true,&request.hash):readCurrentMainlineScrapeTargets(*mainlineLease,{},true,nullptr,SavedTrackerPurpose::MainlineBackup,&request.hash,&savedTrackerMetadata);if(!fresh){return false;}
     const auto row=std::ranges::find(*fresh,request.hash,&SavedMainlineScrapeTarget::hash);
     const auto target=row==fresh->end()?std::nullopt:selectConfiguredMainlineTracker(*row,request.responseKey);
     if(!target||target->publishedStopped!=request.publishedStopped||!libraryHttpAdmissionCurrent(*target)||target->scope!=request.scope
@@ -395,7 +395,7 @@ std::expected<std::optional<QByteArray>,storage::Error> libraryHttpAuthenticate(
   const auto changed=[](){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Saved tracker authentication source changed"});};
   try{
     if(!libraryHttpAuthorise(request)){return changed();}
-    auto targets=request.regularAuthority?regularHttpTargets(nullptr,true,&request.hash):readCurrentMainlineScrapeTargets(*mainlineLease,{},true,nullptr,SavedTrackerPurpose::MainlineBackup,&request.hash);if(!targets){return changed();}
+    auto targets=request.regularAuthority?regularHttpTargets(nullptr,true,&request.hash):readCurrentMainlineScrapeTargets(*mainlineLease,{},true,nullptr,SavedTrackerPurpose::MainlineBackup,&request.hash,&savedTrackerMetadata);if(!targets){return changed();}
     const auto row=std::ranges::find(*targets,request.hash,&SavedMainlineScrapeTarget::hash);
     const auto target=row==targets->end()?std::nullopt:selectConfiguredMainlineTracker(*row,request.responseKey);
     if(!target||target->publishedStopped!=request.publishedStopped||!libraryHttpAdmissionCurrent(*target)||target->scope!=request.scope){return changed();}

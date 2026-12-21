@@ -503,7 +503,7 @@ std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> savedScrape
     if(const auto observed=currentMainlineScrapeObservation(*entry)){admitted.push_back(*observed);}
   }
   std::vector<std::string> inventoryHashes;
-  auto targets=readCurrentMainlineScrapeTargets(*mainlineLease,admitted,true,&inventoryHashes,SavedTrackerPurpose::MainlineBackup,onlyHash,onlyHash?nullptr:&savedTrackerMetadata);if(!targets){return targets;}
+  auto targets=readCurrentMainlineScrapeTargets(*mainlineLease,admitted,true,&inventoryHashes,SavedTrackerPurpose::MainlineBackup,onlyHash,&savedTrackerMetadata);if(!targets){return targets;}
   // A manager seed survives Stop, permission loss, admission and tier edits.
   // Only a successfully authenticated complete inventory can end that row's
   // lifetime. Failed reads and merely ineligible-target absence never prune it.

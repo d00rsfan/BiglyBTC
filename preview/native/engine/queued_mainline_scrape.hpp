@@ -10,7 +10,7 @@
 #include <span>
 #include <vector>
 
-namespace biglybtc::storage {struct LibrarySourceSnapshot;class ConfigFile;}
+namespace biglybtc::storage {struct LibrarySourceSnapshot;}
 namespace biglybtc::engine {
 inline constexpr std::size_t MaximumSavedScrapeTargets=8192;
 inline constexpr std::size_t MaximumSavedTrackerResponses=MaximumSavedScrapeTargets*8;
@@ -73,7 +73,8 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease&,
 // inventory authentication/CAS. It is sorted by hex hash and includes ineligible/stopped rows, allowing
 // RAM-only manager lifetime cleanup without treating lost permission as removal.
 // Pure metadata memo, bounded to five purposes per saved torrent. No lease,
-// storage handle or network permission is retained. Request validation bypasses it.
+// storage handle or network permission is retained. Requests bypass cached
+// targets and can reuse the inventory index only after fresh byte comparisons.
 class SavedTrackerMetadataCache final {
  struct Entry {
    std::string fingerprint;
@@ -85,18 +86,17 @@ class SavedTrackerMetadataCache final {
  std::map<std::string,Entry> entries_;std::optional<std::pair<std::uint64_t,std::uint64_t>> profile_;
  std::size_t hits_=0,misses_=0,maxColdReads_=256;
  std::chrono::milliseconds budget_{25};
- // Sorted inventory for an entirely stopped snapshot. Tracker publication
- // and managed observations are checked separately on each background poll.
- std::optional<std::vector<std::string>> stoppedHashes_;
+ struct InventoryIndex;
+ std::shared_ptr<const InventoryIndex> index_;
  std::string sourceStamp_;
  bool inventoryPruned_=false;
- std::shared_ptr<const storage::ConfigFile> inventory_;
- std::shared_ptr<const storage::LibrarySourceSnapshot> source_;
+ std::size_t indexHits_=0;
  friend std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> readCurrentMainlineScrapeTargets(const storage::ProfileLease&,std::span<const ManagedMainlineScrapeObservation>,bool,std::vector<std::string>*,SavedTrackerPurpose,const core::TorrentHash*,SavedTrackerMetadataCache*,bool*);
 public:
  explicit SavedTrackerMetadataCache(std::size_t reads=256,std::chrono::milliseconds budget=std::chrono::milliseconds{25}):maxColdReads_(std::max<std::size_t>(1,reads)),budget_(std::max(std::chrono::milliseconds{1},budget)){}
  std::size_t hits()const noexcept{return hits_;}std::size_t misses()const noexcept{return misses_;}
  std::size_t size()const noexcept{return entries_.size();}
+ std::size_t indexHits()const noexcept{return indexHits_;}
 };
 // Pure injected monotone clock/random-word scheduling. No sampler or timer.
 // Initial 60..119s, repeat 1200..1799s; check cadence10s, startup100s.
