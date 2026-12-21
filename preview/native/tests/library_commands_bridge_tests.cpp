@@ -111,6 +111,13 @@ public:
     if (reservePiece) {
       // Use a separate seed directory. The original fixture has a live
       // libtorrent session with its own file handles.
+      // appendMultifile also adds the second torrent's files to first.
+      const auto& single = first.files.front();
+      test::require(single.expected.size() == test::OwnedEngineFixture::PayloadBytes, "Expected one full generated file");
+      auto initial = single.expected;
+      reservedFirst_ = initial.mid(initial.size() - 2 * PieceBytes, PieceBytes);
+      std::fill(initial.end() - 2 * PieceBytes, initial.end(), '\0');
+      test::write(first.root.path() + "/mixed-seed/" + single.relative, initial);
       for (const auto& file : second.files) {
         auto data = file.expected;
         if (&file == &second.files.back()) {
@@ -128,7 +135,7 @@ public:
       test::require(!error, "Cannot parse generated mixed peer metadata");
       metadata->clear_trackers();
       lt::add_torrent_params options; options.ti = std::move(metadata);
-      const auto folder = reservePiece && fixture == &second ? "/mixed-seed" : "/seed";
+      const auto folder = reservePiece ? "/mixed-seed" : "/seed";
       options.save_path = (fixture->root.path() + folder).toStdString();
       options.flags &= ~(lt::torrent_flags::paused | lt::torrent_flags::auto_managed);
       options.flags |= lt::torrent_flags::disable_dht | lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_pex;
@@ -142,21 +149,31 @@ public:
       const auto status = handle.status();
       return status.state != lt::torrent_status::checking_files
           && status.state != lt::torrent_status::checking_resume_data
-          && status.num_pieces == Pieces - 1 - int(!reserved_.isEmpty() && &handle == &handles_.back())
+          && status.num_pieces == Pieces - 1 - int(!reserved_.isEmpty())
           && !status.is_seeding;
     });
   }
   unsigned short port() const { return session_.listen_port(); }
+  static QByteArray penultimate(const test::OwnedEngineFixture& owner,
+                                const test::OwnedEngineFixture& source, bool single) {
+    const auto& file = single ? source.files.front() : source.files.back();
+    const auto bytes = test::read(owner.payload + '/' + file.relative);
+    return bytes.mid(file.expected.size() - 2 * PieceBytes, PieceBytes);
+  }
   static constexpr int PieceBytes = 16384;
   static constexpr int Pieces = test::OwnedEngineFixture::PayloadBytes / PieceBytes;
   void releasePenultimate() {
     test::require(reserved_.size() == PieceBytes, "Missing reserved piece");
+    test::require(reservedFirst_.size() == PieceBytes, "Missing reserved single-file piece");
+    handles_.front().add_piece(lt::piece_index_t{Pieces - 2},
+        std::vector<char>(reservedFirst_.begin(), reservedFirst_.end()));
+    reservedFirst_.clear();
     handles_.back().add_piece(lt::piece_index_t{Pieces - 2},
         std::vector<char>(reserved_.begin(), reserved_.end()));
     reserved_.clear();
   }
 private:
-  QByteArray reserved_;
+  QByteArray reservedFirst_, reserved_;
   lt::session session_;
   std::vector<lt::torrent_handle> handles_;
 };
@@ -537,6 +554,7 @@ private slots:
     peer.releasePenultimate();
     QTRY_VERIFY_WITH_TIMEOUT(completed(telemetry, secondHash, pauseTelemetry) >= available, 20000);
     QVERIFY(item(latest(snapshots), secondHash).state != QStringLiteral("Stopped"));
+    QCOMPARE(MixedPartialPeer::penultimate(single, single, true), QByteArray(MixedPartialPeer::PieceBytes, '\0'));
     previous = latest(snapshots)->revision;
     if (route == 0) { QVERIFY(bridge.downloadAction({target(snapshots, *single.hash)}, Action::Resume)); }
     else { QVERIFY(clickCommand(window, window.incompleteTable(), firstHash, "classic-resume", route)); }
@@ -619,9 +637,26 @@ private slots:
       for (const auto& hash : {*single.hash, *multi.hash}) {
         QCOMPARE(row(intent, hash).startup, reopening ? core::StartupState::Queued : core::StartupState::Stopped);
       }
+      if (reopening) {
+        constexpr auto piece = MixedPartialPeer::PieceBytes;
+        constexpr auto available = test::OwnedEngineFixture::PayloadBytes - piece;
+        QCOMPARE(MixedPartialPeer::penultimate(single, single, true), QByteArray(piece, '\0'));
+        QCOMPARE(MixedPartialPeer::penultimate(single, multi, false), QByteArray(piece, '\0'));
+        const auto from = progress.size();
+        peer.releasePenultimate();
+        QTRY_VERIFY_WITH_TIMEOUT(completed(progress, first, from) >= available
+            && completed(progress, second, from) >= available, 30000);
+      }
       QVERIFY(bridge.closeSession());
       QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
       QVERIFY(closed.first().at(1).toBool() && closed.first().at(2).toBool());
+      if (reopening) {
+        constexpr auto piece = MixedPartialPeer::PieceBytes;
+        QCOMPARE(MixedPartialPeer::penultimate(single, single, true),
+            single.files.front().expected.last(2 * piece).first(piece));
+        QCOMPARE(MixedPartialPeer::penultimate(single, multi, false),
+            multi.files.back().expected.last(2 * piece).first(piece));
+      }
     }
   }
 
