@@ -2908,7 +2908,13 @@ void LibraryWindow::popup(QTableView* table, const QPoint& point) {
   menu->setObjectName(QStringLiteral("classic-torrent-context"));
   bindDownloadMenu(menu);
   menu->addAction(findChild<QAction*>(QStringLiteral("classic-launch")));
-  for (const auto& item : downloadActions_) { if (item) { menu->addAction(item.data()); } }
+  for (const auto& item : downloadActions_) {
+    if (!item) { continue; }
+    menu->addAction(item.data());
+    if (item == downloadActions_[static_cast<std::size_t>(core::DownloadAction::Stop)] && forceRecheck_) {
+      menu->addAction(forceRecheck_);
+    }
+  }
   menu->addSeparator();
   if(localRatingAction_){menu->addAction(localRatingAction_);}
   if(findSubscriptions_){menu->addAction(findSubscriptions_);}
