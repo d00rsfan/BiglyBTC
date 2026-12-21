@@ -684,6 +684,46 @@ private slots:
     QVERIFY(queued && queued->size() == 1);
     QCOMPARE(queued->front().hash, *fixture.hash);
   }
+  void savedTrackerMemoTracksModeAndPrunesRemovedHashes(){
+    test::OwnedEngineFixture a(false), b(true);
+    auto lease = storage::ProfileLease::acquire(a.native());
+    QVERIFY(lease && a.hash != b.hash);
+    auto inventory = core::Document::parse(test::read(a.profile + "/downloads.config").toStdString());
+    auto other = core::Document::parse(test::read(b.profile + "/downloads.config").toStdString());
+    QVERIFY(inventory && other);
+    auto first = core::encodeValue(inventory->find("downloads")->children[0]);
+    auto second = core::encodeValue(other->find("downloads")->children[0]);
+    QVERIFY(first && second);
+    test::write(a.profile + "/active/" + QString::fromStdString(b.hash->hex()) + ".dat", test::read(b.stateFile));
+    const auto both = a.hash->hex() > b.hash->hex() ? *first + *second : *second + *first;
+    const auto save = [&](const std::string& rows) {
+      QVERIFY(inventory->replaceValue("downloads", "l" + rows + "e"));
+      test::write(a.profile + "/downloads.config", bytes(inventory->serialize()));
+    };
+    engine::SavedTrackerMetadataCache memo(16, std::chrono::seconds(5));
+    std::vector<std::string> hashes;
+    const auto scan = [&](bool configured) {
+      return engine::readCurrentMainlineScrapeTargets(*lease, {}, configured, &hashes,
+          engine::SavedTrackerPurpose::MainlineBackup, nullptr, &memo);
+    };
+    save(both);
+    QVERIFY(scan(false));
+    QVERIFY(scan(false));
+    QCOMPARE(hashes.size(), std::size_t{2});
+    QVERIFY(hashes[0] < hashes[1]);
+    QCOMPARE(memo.hits(), std::size_t{2});
+    QVERIFY(scan(true));
+    QCOMPARE(memo.misses(), std::size_t{4});
+    save(*first);
+    QVERIFY(scan(true));
+    QCOMPARE(memo.size(), std::size_t{1});
+    QCOMPARE(hashes, std::vector<std::string>{a.hash->hex()});
+    save(both);
+    QVERIFY(scan(true));
+    QCOMPARE(memo.misses(), std::size_t{5});
+    save(*first + *first);
+    QVERIFY(!scan(true));
+  }
   void periodicMetadataMemoSkipsUnchangedFilesAndNeverAuthorisesRequests(){
     test::OwnedEngineFixture a(false),b(true);auto lease=storage::ProfileLease::acquire(a.native());QVERIFY(lease);
     auto inventory=core::Document::parse(test::read(a.profile+"/downloads.config").toStdString()),other=core::Document::parse(test::read(b.profile+"/downloads.config").toStdString());QVERIFY(inventory&&other);

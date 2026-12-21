@@ -70,12 +70,18 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease&,
 // Request-time validation may restrict metadata reads to one hash; the full
 // inventory is still checked for duplicate identities and concurrent changes.
 // The optional inventory output is assigned only after successful full saved
-// inventory authentication/CAS. It includes ineligible/stopped rows, allowing
+// inventory authentication/CAS. It is sorted by hex hash and includes ineligible/stopped rows, allowing
 // RAM-only manager lifetime cleanup without treating lost permission as removal.
 // Pure metadata memo, bounded to five purposes per saved torrent. No lease,
 // storage handle or network permission is retained. Request validation bypasses it.
 class SavedTrackerMetadataCache final {
- struct Entry {std::string fingerprint;std::optional<SavedMainlineScrapeTarget> target;};
+ struct Entry {
+   std::string fingerprint;
+   std::optional<SavedMainlineScrapeTarget> target;
+   // Only saved, non-published background targets have no live inputs.
+   std::weak_ptr<const storage::LibrarySourceSnapshot> savedSource;
+   std::string savedStamps;
+ };
  std::map<std::string,Entry> entries_;std::optional<std::pair<std::uint64_t,std::uint64_t>> profile_;
  std::size_t hits_=0,misses_=0,maxColdReads_=256;
  std::chrono::milliseconds budget_{25};
@@ -83,6 +89,7 @@ class SavedTrackerMetadataCache final {
  // and managed observations are checked separately on each background poll.
  std::optional<std::vector<std::string>> stoppedHashes_;
  std::string sourceStamp_;
+ bool inventoryPruned_=false;
  std::shared_ptr<const storage::ConfigFile> inventory_;
  std::shared_ptr<const storage::LibrarySourceSnapshot> source_;
  friend std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> readCurrentMainlineScrapeTargets(const storage::ProfileLease&,std::span<const ManagedMainlineScrapeObservation>,bool,std::vector<std::string>*,SavedTrackerPurpose,const core::TorrentHash*,SavedTrackerMetadataCache*,bool*);

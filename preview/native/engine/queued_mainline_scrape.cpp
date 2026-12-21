@@ -18,17 +18,13 @@
 #include <limits>
 #include <set>
 #include <QScopeGuard>
+#include "biglybtc/unique_dictionary.hpp"
 
 namespace biglybtc::engine {
 namespace {
 using Node=core::Node;using Code=storage::ErrorCode;
 std::unexpected<storage::Error> error(Code code,const char* text){return std::unexpected(storage::Error{code,text});}
-bool unique(const Node& dict){
-  if(dict.type!=Node::Type::Dictionary||dict.children.size()%2){return false;}
-  std::set<std::string_view> keys;
-  for(std::size_t i=0;i<dict.children.size();i+=2){if(dict.children[i].type!=Node::Type::Bytes||!keys.insert(dict.children[i].bytes).second){return false;}}
-  return true;
-}
+bool unique(const Node& dict){return core::hasUniqueDictionaryKeys(dict);}
 bool validList(const Node* value){
   return !value||(value->type==Node::Type::List&&value->children.size()<=16&&std::ranges::all_of(value->children,[](const auto& item){return item.type==Node::Type::Bytes&&item.bytes.size()<=128;}));
 }
@@ -271,7 +267,7 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       if(loaded->recoverySource()!=storage::RecoverySource::Primary){return error(Code::Conflict,"Recover saved inventory before Mainline scraping");}
       auto source=storage::readLibrarySource(lease);if(!source){return std::unexpected(source.error());}
       inventory=std::make_shared<const storage::ConfigFile>(std::move(*loaded));librarySource=std::make_shared<const storage::LibrarySourceSnapshot>(std::move(*source));
-      if(cache){cache->stoppedHashes_.reset();cache->inventory_=inventory;cache->source_=librarySource;cache->sourceStamp_=*currentSourceStamp;}
+      if(cache){cache->inventoryPruned_=false;cache->stoppedHashes_.reset();cache->inventory_=inventory;cache->source_=librarySource;cache->sourceStamp_=*currentSourceStamp;}
     }
     const auto* library=&librarySource->view;
     const bool monitorStopped = purpose == SavedTrackerPurpose::RegularHttp || purpose == SavedTrackerPurpose::RegularUdp;
@@ -308,17 +304,18 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
     if(cache){
       for(const auto* name:{"biglybt.config","biglybt.config.saving","biglybt.config.bak"}){const auto stamp=fileStamp(name,false);if(!stamp){cache=nullptr;break;}append(configStamp,*stamp);}
     }
-    struct Update {std::string key,fingerprint;std::optional<SavedMainlineScrapeTarget> target;};
+    struct Update {std::string key; SavedTrackerMetadataCache::Entry entry;};
     std::vector<Update> updates;bool memoFailed=false,pendingMetadata=false;std::size_t coldReads=0;std::chrono::steady_clock::duration spent{};
     for(const auto& row:library->items){
       if(!row.saved.hash){continue;}const auto& key=*row.saved.hash;
-      if(!seen.insert(key.hex()).second){return error(Code::Conflict,"Duplicate saved Mainline identity");}
+      const auto hex=key.hex();
+      if(!seen.insert(hex).second){return error(Code::Conflict,"Duplicate saved Mainline identity");}
       if(onlyHash&&key!=*onlyHash){continue;}
-      const auto admitted=active.find(key.hex());
+      const auto admitted=active.find(hex);
       const auto* observation=admitted==active.end()?nullptr:admitted->second;
-      const auto publishedRow = published.stoppedRows.find(key.hex());
+      const auto publishedRow = published.stoppedRows.find(hex);
       const bool publishedStopped = !observation && row.saved.originalState == 70 && publishedRow != published.stoppedRows.end();
-      if(!row.saved.persistent||(paused.contains(key.hex())&&!publishedStopped&&!history)||(purpose==SavedTrackerPurpose::RegularSavedTiers&&observation)
+      if(!row.saved.persistent||(paused.contains(hex)&&!publishedStopped&&!history)||(purpose==SavedTrackerPurpose::RegularSavedTiers&&observation)
           ||(purpose==SavedTrackerPurpose::ActiveSingleUdpTier&&!observation)){continue;}
       if(observation){
         // Current checked Downloading/Seeding comes from the owner, not this
@@ -339,9 +336,25 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       // Pending/released verification and allocation remain separate consumers.
       if(savedRow->find("BiglyBTC.verifiedSeeding")||savedRow->find("BiglyBTC.allocationMode")){continue;}
       const auto keyBytes=key.bytes();const auto cached=cachedAttributes.find(std::string_view(reinterpret_cast<const char*>(keyBytes.data()),keyBytes.size()));
-      std::optional<std::string> fingerprint;const auto memoKey=key.hex()+":"+std::to_string(static_cast<int>(purpose));
-      if(cache){if(const auto stamp=fileStamp("active/"+key.hex()+".dat",true)){
+      std::optional<std::string> fingerprint;
+      const auto memoKey=hex+":"+std::to_string(static_cast<int>(purpose));
+      std::string savedStamps;
+      if(cache){if(const auto stamp=fileStamp("active/"+hex+".dat",true)){
         std::string input;append(input,*stamp);append(input,configStamp);append(input,configuredCandidates?"configured":"trackerless");
+        // On the same immutable inventory/cache snapshot the remaining
+        // saved inputs below are unchanged. Still stat each primary and
+        // compare configuration and mode. Never shortcut live observations
+        // or rows dependent on publication in tracker.config.
+        if(!observation&&!publishedStopped){
+          const auto hit=cache->entries_.find(memoKey);
+          if(hit!=cache->entries_.end()&&hit->second.savedStamps==input
+              &&hit->second.savedSource.lock()==librarySource){
+            ++cache->hits_;
+            if(hit->second.target){result.push_back(*hit->second.target);}
+            continue;
+          }
+          savedStamps=input;
+        }
         // Statistics/queue positions do not alter scrape authority. Bind every
         // saved intent/path/selection field consumed by the classifier.
         append(input,row.saved.torrentFile);append(input,row.saved.saveDirectory);append(input,row.saved.saveFile?"file:"+*row.saved.saveFile:"no-file");append(input,row.saved.legacySavePath?"legacy":"current");append(input,std::to_string(row.saved.originalState));append(input,row.saved.completedBytes?std::to_string(*row.saved.completedBytes):"unknown");
@@ -354,10 +367,17 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
         if(observation){append(input,std::to_string(observation->admission));append(input,observation->wholeComplete?"complete":"partial");append(input,observation->storage->capturedQueueMappingScope());for(const auto& policy:observation->storage->capturedFilePolicy()){append(input,std::to_string(policy.priority));append(input,policy.skipped?"skipped":"selected");}}else{append(input,"saved");}
         fingerprint=digest(input);
       }}
-      if(cache&&fingerprint){const auto hit=cache->entries_.find(memoKey);if(hit!=cache->entries_.end()&&hit->second.fingerprint==*fingerprint){++cache->hits_;if(hit->second.target){result.push_back(*hit->second.target);}continue;}}
+      if(cache&&fingerprint){const auto hit=cache->entries_.find(memoKey);if(hit!=cache->entries_.end()&&hit->second.fingerprint==*fingerprint){++cache->hits_;if(hit->second.target){result.push_back(*hit->second.target);}
+        // A stats-only inventory edit can retain the fingerprint. Rebind
+        // the shortcut only after the normal end-of-scan source check.
+        if(!savedStamps.empty()&&!memoFailed){
+          try{updates.push_back({memoKey,{*fingerprint,hit->second.target,librarySource,std::move(savedStamps)}});}
+          catch(...){memoFailed=true;updates.clear();}
+        }
+        continue;}}
       if(cache&&(coldReads>=cache->maxColdReads_||spent>=cache->budget_)){pendingMetadata=true;continue;}
       if(cache){++coldReads;++cache->misses_;}const auto started=std::chrono::steady_clock::now();
-      const auto before=result.size();const auto record=qScopeGuard([&]()noexcept{if(cache){spent+=std::chrono::steady_clock::now()-started;}if(!cache||!fingerprint||memoFailed){return;}try{updates.push_back({memoKey,*fingerprint,result.size()>before?std::optional{result.back()}:std::nullopt});}catch(...){memoFailed=true;updates.clear();}});
+      const auto before=result.size();const auto record=qScopeGuard([&]()noexcept{if(cache){spent+=std::chrono::steady_clock::now()-started;}if(!cache||!fingerprint||memoFailed){return;}try{updates.push_back({memoKey,{*fingerprint,result.size()>before?std::optional{result.back()}:std::nullopt,librarySource,std::move(savedStamps)}});}catch(...){memoFailed=true;updates.clear();}});
       auto state=store->load(lease,key);if(!state){return std::unexpected(state.error());}
       if(state->recoveredBackup()){continue;}
       auto doc=state->document();
@@ -541,8 +561,11 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
     // Commit memo updates only after the complete inventory/CAS succeeds.
     // An error or partial traversal must never turn unreadable state into a cached skip.
     if(cache&&!memoFailed){
-      std::erase_if(cache->entries_,[&](const auto& entry){return !seen.contains(entry.first.substr(0,entry.first.find(':')));});
-      for(auto& update:updates){if(cache->entries_.contains(update.key)||cache->entries_.size()<MaximumSavedScrapeTargets*5){cache->entries_.insert_or_assign(std::move(update.key),SavedTrackerMetadataCache::Entry{std::move(update.fingerprint),std::move(update.target)});}}
+      if(!cache->inventoryPruned_){
+        std::erase_if(cache->entries_,[&](const auto& entry){return !seen.contains(entry.first.substr(0,entry.first.find(':')));});
+        cache->inventoryPruned_=true;
+      }
+      for(auto& update:updates){if(cache->entries_.contains(update.key)||cache->entries_.size()<MaximumSavedScrapeTargets*5){cache->entries_.insert_or_assign(std::move(update.key),std::move(update.entry));}}
     }
     if(pendingMetadata){return error(Code::Busy,"Background tracker metadata scan is pending");}
     if (cache && !cache->stoppedHashes_ && std::ranges::all_of(library->items, [](const auto& row) {

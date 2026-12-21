@@ -154,7 +154,13 @@ std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> regularTrac
   // independent regular path. An error cannot be interpreted as no owner.
   if(mainline&&network&&network->dht&&network->proxy.kind==NetworkProxyKind::None){
     auto owned=readCurrentMainlineScrapeTargets(*mainlineLease,active,true,nullptr,SavedTrackerPurpose::MainlineBackup,onlyHash,onlyHash?nullptr:&savedTrackerMetadata);if(!owned){return std::unexpected(owned.error());}
-    std::erase_if(*targets,[&](const auto& target){return std::ranges::any_of(*owned,[&](const auto& item){return item.hash==target.hash&&item.admission==target.admission;});});
+    if(!owned->empty()&&!targets->empty()){
+      std::set<std::pair<std::string,std::uint64_t>> owners;
+      for(const auto& item:*owned){owners.emplace(item.hash.hex(),item.admission);}
+      std::erase_if(*targets,[&](const auto& target){
+        return owners.contains({target.hash.hex(),target.admission});
+      });
+    }
   }
   return targets;
 }

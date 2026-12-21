@@ -507,7 +507,7 @@ std::expected<std::vector<SavedMainlineScrapeTarget>,storage::Error> savedScrape
   // A manager seed survives Stop, permission loss, admission and tier edits.
   // Only a successfully authenticated complete inventory can end that row's
   // lifetime. Failed reads and merely ineligible-target absence never prune it.
-  std::erase_if(trackerSelectionSeeds,[&](const auto& row){return std::ranges::find(inventoryHashes,row.first)==inventoryHashes.end();});
+  std::erase_if(trackerSelectionSeeds,[&](const auto& row){return !std::ranges::binary_search(inventoryHashes,row.first);});
   const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
   std::optional<std::expected<std::string,storage::Error>> udpConfiguration;
   std::erase_if(*targets,[&](auto& target){
@@ -654,7 +654,7 @@ void advanceRegularTrackers(Clock::time_point now)noexcept {
       cancelLibraryHttp(&hash);
     }
     if(const auto* request=libraryUdp.active();request&&!libraryUdpAuthorise(*request)){cancelLibraryUdp();}
-    std::erase_if(trackerSelectionSeeds,[&](const auto& row){return std::ranges::find(inventory,row.first)==inventory.end();});
+    std::erase_if(trackerSelectionSeeds,[&](const auto& row){return !std::ranges::binary_search(inventory,row.first);});
     std::erase_if(regularTrackerSequences,[&](const auto& row){return std::ranges::none_of(managed,[&](const auto& item){return item.second->status.admission==row.first;});});
     std::vector<LibraryTrackerResponse> next;
     dormantTrackerReceipts.clear();
