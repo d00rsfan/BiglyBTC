@@ -267,6 +267,11 @@ private slots:
    const auto empty=s::parseSubscriptionResults("d7:resultslee");
    QVERIFY(index&&empty);
    const std::pair<QString,qint64> samples[] = {
+     {"Fri 26 Sep 2008 00:00:00",QDateTime(QDate(2008,9,26),QTime(0,0)).toMSecsSinceEpoch()},
+     {"Fri,  26 Sep, 2008 00:00:00",QDateTime(QDate(2008,9,26),QTime(0,0)).toMSecsSinceEpoch()},
+     {"Mon 26 Sep 2008 00:00:00",QDateTime(QDate(2008,9,26),QTime(0,0)).toMSecsSinceEpoch()},
+     {"Fri 26 Sep 2008 00:00:00 EST",1222405200000},
+     {"Mon 26 May 2008 10:00:00",QDateTime(QDate(2008,5,26),QTime(10,0)).toMSecsSinceEpoch()},
      {"Fri, 06 Nov 2026 09:30:00 EST",1793975400000},
      {"Thu, 18 Jan 2024 06:00:00 GMT+05:30",1705537800000},
      {"Fri Nov 06 09:30 EST 2026",1793975400000},

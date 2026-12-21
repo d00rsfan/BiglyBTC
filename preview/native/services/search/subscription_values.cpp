@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocale>
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QStringConverter>
@@ -154,6 +155,15 @@ QDateTime rssPublicationDate(QString text) {
   }
   static const QRegularExpression offset(QStringLiteral("[+-][0-9]{4}$"));
   if (offset.match(text).hasMatch()) { return QDateTime::fromString(text, Qt::RFC2822Date); }
+  // RSSUtils also accepts an English weekday and a local time without a zone.
+  // Java uses the calendar date even when the weekday disagrees.
+  static const QRegularExpression localWeekday(QStringLiteral(
+      "^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([0-9]{1,2} [a-z]{3} [0-9]{4} [0-9]{1,2}:[0-9]{2}:[0-9]{2})$"),
+      QRegularExpression::CaseInsensitiveOption);
+  const auto weekdayDate = localWeekday.match(QString(original).replace(u',', u' ').simplified());
+  if (weekdayDate.hasMatch()) {
+    return QLocale::c().toDateTime(weekdayDate.captured(1), QStringLiteral("d MMM yyyy H:mm:ss"));
+  }
   const auto local = QDateTime::fromString(original, QStringLiteral("yyyy-MM-dd HH:mm:ss"));
   return local.isValid() ? local : QDateTime::fromString(original, QStringLiteral("yyyy-MM-dd"));
 }
