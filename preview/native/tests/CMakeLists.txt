@@ -5466,6 +5466,9 @@ if(TARGET biglybtc_desktop_host)
     target_compile_options(biglybtc-console-progress-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME owned-console-transfer-filter COMMAND biglybtc-console-progress-tests)
     set_tests_properties(owned-console-transfer-filter PROPERTIES TIMEOUT 15)
+    add_test(NAME owned-console-torrent-add COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/headless_rpc_case.py" "$<TARGET_FILE:BiglyBTC>" --console-add)
+    set_tests_properties(owned-console-torrent-add PROPERTIES TIMEOUT 60)
     add_test(NAME owned-xmwebui-rpc-headless-host COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/headless_rpc_case.py" "$<TARGET_FILE:BiglyBTC>")
     set_tests_properties(owned-xmwebui-rpc-headless-host PROPERTIES TIMEOUT 85)

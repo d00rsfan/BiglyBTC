@@ -188,7 +188,7 @@ jobs:
           if [[ $BIGLYBTC_PACKAGE_ARCH == amd64 && $BIGLYBTC_QT_VARIANT == bundled-qt ]]; then
             targets+=(biglybtc-console-progress-tests biglybtc-rpc-magnet-id-tests
               biglybtc-pairing-transport-tests biglybtc-pairing-registration-tests biglybtc-pairing-srp-tests)
-            rpc_tests+=(owned-xmwebui-rpc-headless-host owned-console-transfer-filter rpc-magnet-identity
+            rpc_tests+=(owned-xmwebui-rpc-headless-host owned-console-torrent-add owned-console-transfer-filter rpc-magnet-identity
               pairing-registration-transport pairing-registration-wire pairing-srp-java-verifier)
           fi
           nice -n 5 cmake --build "$BIGLYBTC_PACKAGE_BUILD" --parallel "$(nproc)" --target "${targets[@]}" \

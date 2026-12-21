@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "headless_console.hpp"
+#include "biglybtc/application_settings.hpp"
 
 #include "session_bridge.hpp"
 #include "../engine/local_session.hpp"
 #include "../engine/peer_snapshot.hpp"
 #include "../engine/torrent_inspection.hpp"
 
+#include <QDir>
+#include <QDirListing>
 #include <QFileInfo>
 #include <QPointer>
 
@@ -191,6 +194,15 @@ void HeadlessConsole::drain() {
       if (bridge_.refresh()) { return; }
       print(QStringLiteral("Library refresh unavailable after recheck."));
     }
+    if (!imports_.isEmpty()) {
+      const auto source = imports_.takeFirst();
+      if (!source.startsWith(QStringLiteral("magnet:?"), Qt::CaseInsensitive)) {
+        const QFileInfo file(source);
+        if (!file.isFile() || file.isSymLink()) { print(QStringLiteral("Torrent file unavailable.")); continue; }
+      }
+      if (!bridge_.consoleAdd(source, destination_)) { print(QStringLiteral("Torrent import unavailable.")); }
+      continue;
+    }
     auto newline = pending_.indexOf('\n');
     if (newline < 0) {
       if (eof_ && !pending_.isEmpty()) { newline = pending_.size(); }
@@ -214,8 +226,15 @@ void HeadlessConsole::execute(const QByteArray& line) {
   if (command.isEmpty()) { return; }
   const auto parts = command.split(u' ');
   const auto method = parts.first().toLower();
-  if (method == u"help" || method == u"?") {
-    print(QStringLiteral("show|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [dead|d [DAYS]] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER [peers] [pieces]\nstart|s|stop|h|queue|q|forcestart|check|c NUMBER|all|hash HASH\nquit"));
+  if (method == u"add" || method == u"a") {
+    if (checking_) { print(QStringLiteral("Wait for the recheck to finish.")); return; }
+    if (line.contains('\0') || !line.isValidUtf8()) { print(QStringLiteral("Invalid input.")); return; }
+    addFiles(QString::fromUtf8(line));
+  } else if ((method == u"show" || method == u"sh") && parts.size() == 2 &&
+      (parts[1].compare(u"files", Qt::CaseInsensitive) == 0 || parts[1].compare(u"f", Qt::CaseInsensitive) == 0)) {
+    listFiles();
+  } else if (method == u"help" || method == u"?") {
+    print(QStringLiteral("add|a [-o DIRECTORY] [-r] [-f] FILE|DIRECTORY|GLOB|ID|MAGNET ...\nadd -l | show files\nshow|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [dead|d [DAYS]] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER [peers] [pieces]\nstart|s|stop|h|queue|q|forcestart|check|c NUMBER|all|hash HASH\nquit"));
   } else if ((method == u"show" || method == u"sh") && parts.size() >= 2 &&
       (parts[1].compare(u"torrents", Qt::CaseInsensitive) == 0 || parts[1].compare(u"t", Qt::CaseInsensitive) == 0)) {
     showTorrents(parts);
@@ -248,6 +267,116 @@ void HeadlessConsole::execute(const QByteArray& line) {
     else { print(QStringLiteral("The profile is busy. Retry quit.")); }
   } else {
     print(QStringLiteral("Unknown command. Enter help for commands."));
+  }
+}
+
+void HeadlessConsole::listFiles() const {
+  if (found_.isEmpty()) {
+    print(QStringLiteral("No files found. Try \"add -f <path>\" first."));
+    return;
+  }
+  for (qsizetype i = 0; i < found_.size(); ++i) {
+    print(QStringLiteral(">\t%1:\t%2").arg(i).arg(terminalText(found_[i])));
+  }
+  print(QStringLiteral("To add, simply type 'add <id>'"));
+}
+
+void HeadlessConsole::addFiles(const QString& line) {
+  const auto usage = [] {
+    print(QStringLiteral("add|a [-o DIRECTORY] [-r] [-f] FILE|DIRECTORY|GLOB|ID|MAGNET ...\nadd -l | show files"));
+  };
+  // Keep whitespace within quoted paths, including consecutive spaces.
+  QStringList args;
+  QString word;
+  bool quoted = false;
+  for (const auto ch : line) {
+    if (ch == u'"') { quoted = !quoted; continue; }
+    if (ch.isSpace() && !quoted) {
+      if (!word.isEmpty()) { args.append(word); word.clear(); }
+    } else { word += ch; }
+  }
+  if (!word.isEmpty()) { args.append(word); }
+  if (quoted || args.size() < 2 || line.contains(QStringLiteral("\"\""))) { usage(); return; }
+  args.removeFirst();
+  if (args.size() == 1 && (args.first() == u"-l" || args.first() == u"--list")) { listFiles(); return; }
+  const auto expandHome = [](QString name) {
+    if (name == u"~" || name.startsWith(QStringLiteral("~/"))) { name.replace(0, 1, QDir::homePath()); }
+    return name;
+  };
+  bool find = false, recurse = false;
+  QString output;
+  while (!args.isEmpty() && args.first().startsWith(u'-')) {
+    const auto option = args.takeFirst();
+    if (option == u"--") { break; }
+    if (option == u"-f" || option == u"--find") { find = true; found_.clear(); }
+    else if (option == u"-r" || option == u"--recurse") { recurse = true; }
+    else if ((option == u"-o" || option == u"--output") && !args.isEmpty() && output.isEmpty()) {
+      const QFileInfo directory(expandHome(args.takeFirst()));
+      if (!directory.isDir()) { print(QStringLiteral("Download directory unavailable.")); return; }
+      output = directory.canonicalFilePath();
+      if (!core::validApplicationSettingValue(*core::applicationSetting(core::SettingId::DefaultSavePath), output.toStdString())) {
+        print(QStringLiteral("Invalid download directory."));
+        return;
+      }
+    } else { usage(); return; }
+  }
+  if (args.isEmpty()) { usage(); return; }
+
+  QStringList sources;
+  qsizetype visited = 0;
+  const auto append = [&](const QString& path) {
+    if (sources.size() >= 1024) { print(QStringLiteral("Too many torrent files.")); return false; }
+    sources.append(path);
+    return true;
+  };
+  for (auto arg : args) {
+    if (arg.startsWith(QStringLiteral("magnet:?"), Qt::CaseInsensitive)) {
+      if (find) { usage(); return; }
+      if (!append(arg)) { return; }
+      continue;
+    }
+    if (arg.contains(QStringLiteral("://"))) { print(QStringLiteral("Remote file URLs are unavailable.")); return; }
+    const QFileInfo input(expandHome(arg));
+    if (!find && QRegularExpression(QStringLiteral("^[0-9]+$")).match(arg).hasMatch()) {
+      bool ok = false;
+      const auto id = arg.toInt(&ok);
+      if (!ok || id >= found_.size()) { print(QStringLiteral("No such file id. Try add -l.")); return; }
+      if (!append(found_[id])) { return; }
+      continue;
+    }
+    if (input.isFile() && !input.isSymLink()) {
+      const auto parent = QFileInfo(input.absolutePath()).canonicalFilePath();
+      if (parent.isEmpty()) { print(QStringLiteral("Torrent directory unavailable.")); return; }
+      if (!append(QDir(parent).filePath(input.fileName()))) { return; }
+      continue;
+    }
+    if (input.isSymLink() && !input.isDir()) { print(QStringLiteral("Torrent file unavailable.")); return; }
+    const bool directory = input.isDir();
+    const auto root = directory ? input.canonicalFilePath() : QFileInfo(input.absolutePath()).canonicalFilePath();
+    if (root.isEmpty()) { print(QStringLiteral("Torrent directory unavailable.")); return; }
+    const auto pattern = directory ? QStringLiteral("*") : input.fileName();
+    using Flag = QDirListing::IteratorFlag;
+    QDirListing::IteratorFlags flags = Flag::IncludeHidden;
+    if (recurse) { flags |= Flag::Recursive; }
+    const auto glob = QRegularExpression::fromWildcard(pattern, Qt::CaseSensitive);
+    const auto before = sources.size();
+    for (const auto& entry : QDirListing(root, flags)) {
+      if (++visited > 50000) { print(QStringLiteral("Torrent search limit reached.")); return; }
+      if (entry.isSymLink() || !entry.isFile()) { continue; }
+      const auto name = entry.fileName();
+      if (!name.endsWith(QStringLiteral(".torrent")) && !name.endsWith(QStringLiteral(".tor"))) { continue; }
+      if (glob.match(name).hasMatch() && !append(entry.filePath())) { return; }
+    }
+    if (sources.size() == before) { print(QStringLiteral("No files found.")); return; }
+  }
+  if (find) {
+    sources.sort();
+    found_ = std::move(sources);
+    listFiles();
+  } else {
+    displayed_.clear();
+    imports_ = std::move(sources);
+    destination_ = std::move(output);
   }
 }
 

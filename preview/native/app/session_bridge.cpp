@@ -3568,8 +3568,46 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
       !failures.empty()};
 }
 
+namespace {
+QString consoleSavePath(const storage::ProfileLease& lease) {
+  // The settings reader distinguishes an empty profile from unreadable recovery files.
+  const auto settings = take(storage::readApplicationSettings(lease));
+  if (settings.missing()) { return QDir::currentPath(); }
+  if (settings.recoverySource != storage::RecoverySource::Primary) {
+    throw Failure{{storage::ErrorCode::Conflict, "Resolve configuration recovery before using the default directory"}};
+  }
+  const auto* path = settings.source->find("Default save path");
+  if (!path || (path->type == core::Node::Type::Bytes && path->bytes.empty())) { return QDir::currentPath(); }
+  const auto valid = [](const std::string& value) {
+    return core::validApplicationSettingValue(*core::applicationSetting(core::SettingId::DefaultSavePath), value);
+  };
+  const auto value = QString::fromUtf8(path->bytes.data(), static_cast<qsizetype>(path->bytes.size()));
+  if (path->type != core::Node::Type::Bytes || value.toStdString() != path->bytes || !valid(value.toStdString())) {
+    throw Failure{{storage::ErrorCode::InvalidFormat, "The saved download directory is invalid"}};
+  }
+  const QFileInfo directory(value);
+  const auto resolved = directory.canonicalFilePath();
+  if (!directory.isDir() || !valid(resolved.toStdString())) {
+    throw Failure{{storage::ErrorCode::UnsafePath, "The saved download directory is unavailable"}};
+  }
+  return resolved;
+}
+}
+
+bool SessionBridge::consoleAdd(QString source, QString destination) {
+  if (source.startsWith(QStringLiteral("magnet:?"), Qt::CaseInsensitive)) {
+    source.replace(0, 8, QStringLiteral("magnet:?"));
+    return queueMagnetImport(std::move(source), std::move(destination));
+  }
+  return queueTorrentImport(std::move(source), std::move(destination), true);
+}
+
 bool SessionBridge::torrentImport(QString metadata, QString destination, bool start) {
-  if (profileClosed_ || metadata.isEmpty() || destination.isEmpty()) { return false; }
+  return !destination.isEmpty() && queueTorrentImport(std::move(metadata), std::move(destination), start);
+}
+
+bool SessionBridge::queueTorrentImport(QString metadata, QString destination, bool start) {
+  if (profileClosed_ || metadata.isEmpty()) { return false; }
   return dispatch([this, metadata = std::move(metadata), destination = std::move(destination), start](std::stop_token stop) {
     if (!host_ || (!host_->i2pOptions && (!host_->engine || !host_->engine->managedAvailable()))) {
       throw Failure{{storage::ErrorCode::Unsupported, "No managed engine is available"}};
@@ -3577,13 +3615,14 @@ bool SessionBridge::torrentImport(QString metadata, QString destination, bool st
     checkpoint(stop);
     if (host_->fileRecoveryRequired || guardedLibraryRecovery(host_->lease) || storage::hasPendingOriginalCompaction(host_->lease)) { throw Failure{{storage::ErrorCode::Conflict, "Restart to recover the interrupted file operation before changing the profile"}}; }
     static_cast<void>(take(recoverTorrentIntakeAfterSubscription(*host_)));
+    const auto output = destination.isEmpty() ? consoleSavePath(host_->lease) : destination;
     const auto metadataPath=platform::pathFromUtf8(metadata.toUtf8().toStdString());
     const auto filenameContext=take(storage::readOriginalFilenameContext(host_->lease));
     const auto inspected=take(storage::inspectTorrentIntake(metadataPath,stop,filenameContext.conversions,filenameContext.decoderShowAll));
     const auto hash=inspected.hash();
     storage::IntakeHistoryOutcome history;QString historyWarning;
     const auto import=[&]()->std::expected<void,storage::Error>{auto imported=storage::importTorrent(host_->lease,
-        metadataPath, platform::pathFromUtf8(destination.toUtf8().toStdString()),
+        metadataPath, platform::pathFromUtf8(output.toUtf8().toStdString()),
         !start, nullptr, false,
         host_->privateOnly()?storage::TorrentIntakeNetwork::I2p:storage::TorrentIntakeNetwork::Public,host_->normalNetwork?&history:nullptr);if(!imported){return std::unexpected(imported.error());}if(*imported!=hash){return std::unexpected(storage::Error{storage::ErrorCode::Conflict,"Imported torrent identity changed"});}return {};};
     take(host_->publishTarget(hash,import));historyWarning=host_->consumeHistoryIntake(std::move(history),stop);host_->noteFreshIntake(hash);
@@ -3774,7 +3813,11 @@ bool SessionBridge::importTorrentFiles(ui::TorrentIntakeSubmission submission) {
 }
 
 bool SessionBridge::magnetImport(QString uri, QString destination) {
-  if (profileClosed_ || uri.isEmpty() || destination.isEmpty()) { return false; }
+  return !destination.isEmpty() && queueMagnetImport(std::move(uri), std::move(destination));
+}
+
+bool SessionBridge::queueMagnetImport(QString uri, QString destination) {
+  if (profileClosed_ || uri.isEmpty()) { return false; }
   return dispatch([this, uri = std::move(uri), destination = std::move(destination)](std::stop_token stop) {
     if (!host_ || ((!host_->engine||!host_->engine->managedAvailable())&&!host_->privateOnly())) {
       throw Failure{{storage::ErrorCode::Unsupported, "No managed engine is available"}};
@@ -3782,8 +3825,9 @@ bool SessionBridge::magnetImport(QString uri, QString destination) {
     checkpoint(stop);
     if (host_->fileRecoveryRequired || guardedLibraryRecovery(host_->lease) || storage::hasPendingOriginalCompaction(host_->lease)) { throw Failure{{storage::ErrorCode::Conflict, "Restart to recover the interrupted file operation before changing the profile"}}; }
     static_cast<void>(take(recoverTorrentIntakeAfterSubscription(*host_)));
+    const auto output = destination.isEmpty() ? consoleSavePath(host_->lease) : destination;
     const auto intent = take(engine::parseMagnetIntent(uri.toUtf8().toStdString(),
-        std::filesystem::path(destination.toUtf8().toStdString()), false, host_->networkPolicy,host_->magnetContext()));
+        std::filesystem::path(output.toUtf8().toStdString()), false, host_->networkPolicy,host_->magnetContext()));
     const auto library = take(storage::readLibraryView(host_->lease));
     for (const auto& item : library.items) {
       if (item.saved.hash && *item.saved.hash == intent.hash) {

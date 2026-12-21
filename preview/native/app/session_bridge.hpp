@@ -113,6 +113,7 @@ public:
   bool downloadAction(ui::DownloadTargets, core::DownloadAction);
   bool forceRecheck(ui::RecheckRequest);
   void cancelRecheck(ui::RecheckKey);
+  bool consoleAdd(QString source, QString destination);
   bool torrentImport(QString metadata, QString destination, bool start);
   bool createHybridCompanion(ui::Target source, bool selectV2);
   bool previewTorrentIntake(ui::TorrentIntakeRequest);
@@ -305,6 +306,8 @@ signals:
   void busyChanged(bool);
   void messageReady(QString);
 private:
+  bool queueTorrentImport(QString metadata, QString destination, bool start);
+  bool queueMagnetImport(QString uri, QString destination);
   struct Host;
   GeneralChatController* chatController_=nullptr;
   SwarmDiscoveryController* swarmController_=nullptr;

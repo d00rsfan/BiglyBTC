@@ -654,6 +654,65 @@ def check_idle_seeds(app, scratch, env, port, peer_port):
     print("Console dead filters use seeding uptime and upload idle time at exact day boundaries")
 
 
+def check_console_add(app, scratch, env, port, peer_port):
+    profile = scratch / "console-add-profile"
+    profile.mkdir(mode=0o700)
+    default = scratch / "console default"
+    override = scratch / "console  override"
+    source = scratch / "source  directory"
+    nested = source / "nested"
+    for directory in (default, override, source, nested, profile / "active"):
+        directory.mkdir()
+    settings = {key: value for key, value in profile_settings(port, peer_port).items() if "xmwebui" not in key}
+    alias = scratch / "default-link"
+    alias.symlink_to(default, target_is_directory=True)
+    settings["Default save path"] = str(alias)
+    env = dict(env, HOME=str(scratch))
+    (profile / "biglybt.config").write_bytes(bencode(settings))
+    inventory = profile / "downloads.config"
+    inventory.write_bytes(bencode({"downloads": []}))
+    for index, file in enumerate((source / "a.torrent", nested / "b.tor", nested / "c.torrent")):
+        data = bytes([index]) * 16384
+        info = {"name": f"added-{index}.bin", "length": len(data), "piece length": len(data),
+                "pieces": hashlib.sha1(data).digest()}
+        file.write_bytes(bencode({"info": info}))
+    (source / "ignored.txt").write_bytes(b"ignored")
+    (source / "loop").symlink_to(source, target_is_directory=True)
+    (source / "link.torrent").symlink_to(source / "a.torrent")
+    command = [app, "--console", str(profile)]
+
+    def run(commands):
+        result = subprocess.run(command, input=commands, cwd=scratch, env=env, capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0 and "storage_released=1" in (result.stdout + result.stderr), result
+        return result.stdout
+
+    found = run(f'add -f "{source}"\nshow files\na -r --find "{source}"\na -l\nsh f\n'
+                f'a -f "{source}/missing*"\nadd 0\nshow t\nquit\n')
+    assert found.count("a.torrent") == 5 and found.count("b.tor") == 3 and found.count("c.torrent") == 3, found
+    assert "link.torrent" not in found and "ignored.txt" not in found and "No such file id" in found, found
+    assert "No torrents." in found and b"added-" not in inventory.read_bytes(), found
+    added = run(f'a --find "{source}/loop/*.torrent"\na 0\nshow t\nadd --output "~/{override.name}" "{nested}"\n'
+                'show 1\nshow t\nquit\n')
+    saved = inventory.read_bytes()
+    assert "No matching torrent." in added and added.count("added-0.bin") == 2, added
+    assert added.count("added-1.bin") == 1 and added.count("added-2.bin") == 1, added
+    assert str(default).encode() in saved and str(override).encode() in saved, saved
+    uri = "magnet:?xt=urn:btih:" + "b" * 40
+    run(f'add -f {uri}\nadd -o "{override}" "unterminated\nquit\n')
+    assert uri.removeprefix("magnet:?").encode() not in (profile / "biglybt.config").read_bytes()
+    for invalid in ("relative", str(default) + "\n", str(default / "missing")):
+        settings["Default save path"] = invalid
+        (profile / "biglybt.config").write_bytes(bencode(settings))
+        run(f"add {uri}\nquit\n")
+        assert uri.removeprefix("magnet:?").encode() not in (profile / "biglybt.config").read_bytes()
+    settings["Default save path"] = str(alias)
+    (profile / "biglybt.config").write_bytes(bencode(settings))
+    run(f'add {uri.replace("magnet:", "MAGNET:")}\nquit\n')
+    config = (profile / "biglybt.config").read_bytes()
+    assert uri.removeprefix("magnet:?").encode() in config and str(default).encode() in config
+    print("Console found torrent files, added by number and imported local files and a magnet")
+
+
 def check_console(app, scratch, env, port, peer_port):
     profile = scratch / "console-profile"
     profile.mkdir(mode=0o700)
@@ -919,7 +978,7 @@ def running(command, env, log_path=None):
                     process.wait()
 
 
-def main(app):
+def main(app, *, console_add=False):
     with tempfile.TemporaryDirectory(prefix="biglybtc-headless-rpc-") as temporary:
         scratch = Path(temporary).resolve()
         profile = scratch / "profile"
@@ -931,6 +990,12 @@ def main(app):
             directory = scratch / key.lower()
             directory.mkdir(mode=0o700)
             env[key] = str(directory)
+        if console_add:
+            rpc_port, peer_port = reserve_port(), reserve_port()
+            while peer_port == rpc_port:
+                peer_port = reserve_port()
+            check_console_add(app, scratch, env, rpc_port, peer_port)
+            return
         for selector in (["-u", "telnet"], ["--ui", "telnet"], ["--ui=console,telnet"],
                          ["--ui", "telnet,console"], ["--ui", "none"]):
             refused = subprocess.run([app, *selector, "--profile", str(profile)], input="", env=env,
@@ -1009,4 +1074,6 @@ def main(app):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[2:] not in ([], ["--console-add"]):
+        raise SystemExit("Expected the application path and optionally --console-add")
+    main(sys.argv[1], console_add=len(sys.argv) == 3)
