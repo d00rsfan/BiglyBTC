@@ -1,4 +1,5 @@
 #include "session_bridge.hpp"
+#include "library_commands.hpp"
 #include "allocation_fixture.hpp"
 #include <QTcpServer>
 #include <QHostAddress>
@@ -229,6 +230,16 @@ private slots:
     const auto session=sessions[0][0].toULongLong();QVERIFY(bridge.previewTorrentIntake({session,1,fixture.metadata}));QTRY_COMPARE_WITH_TIMEOUT(reads.size(),1,10000);QTRY_VERIFY(!bridge.busy());
     const auto frame=preview(reads);QVERIFY(ui::validTorrentIntake(frame));ui::TorrentIntakeSubmission submission;submission.session=session;submission.request=1;submission.revision=frame->revision;submission.destination=fixture.payload;submission.start=false;submission.files={{false,0}};submission.verifyExisting=true;
     QVERIFY(bridge.importTorrentFiles(submission));QTRY_COMPARE_WITH_TIMEOUT(writes.size(),1,10000);QTRY_VERIFY(!bridge.busy());const auto imported=result(writes);QVERIFY(imported&&imported->imported&&imported->verificationPending&&!imported->started);
+    // Later deliveries may already report a released seed. Check the
+    // first publication containing the newly admitted torrent.
+    ui::Presentation checking;
+    for (const auto& delivery : rows) {
+      const auto packet = qvariant_cast<ui::Presentation>(delivery.at(0));
+      if (packet && !packet->items.empty()) { checking = packet; break; }
+    }
+    QVERIFY(checking);
+    QCOMPARE(checking->items.front().hash, frame->hash);
+    QVERIFY(!(checking->items.front().actionMask & ui::downloadActionBit(core::DownloadAction::Pause)));
     const auto statePath=fixture.profile+"/active/"+QString::fromStdString(fixture.hash.hex())+".dat";
     QTRY_VERIFY_WITH_TIMEOUT([&]{
       // ConfigFile rotates the primary to .bak before publishing .saving. This
@@ -242,7 +253,42 @@ private slots:
     }(),30000);
     if(corrupt){QTRY_VERIFY_WITH_TIMEOUT([&]{if(rows.empty()){return false;}const auto packet=qvariant_cast<ui::Presentation>(rows.last()[0]);return packet&&!packet->items.empty()&&packet->items[0].state==QStringLiteral("Error");}(),30000);}
     QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,10000);QTRY_VERIFY(!bridge.busy());QVERIFY(test::verifiedSeedBytesIntact(fixture,corrupt));
-    auto lease=storage::ProfileLease::acquire(fixture.profile.toStdString());QVERIFY(lease);const auto saved=storage::readVerifiedSeedIntent(*lease,fixture.hash);QVERIFY(saved&&*saved);QCOMPARE((*saved)->startup,corrupt?core::StartupState::Stopped:core::StartupState::Queued);QVERIFY(!(*saved)->forceStart);
+    {
+      auto lease=storage::ProfileLease::acquire(fixture.profile.toStdString());
+      QVERIFY(lease);
+      const auto saved=storage::readVerifiedSeedIntent(*lease,fixture.hash);
+      QVERIFY(saved&&*saved);
+      QCOMPARE((*saved)->startup,corrupt?core::StartupState::Stopped:core::StartupState::Queued);
+      QVERIFY(!(*saved)->forceStart);
+      if(!corrupt){QVERIFY(storage::applyLibraryCommand(*lease,fixture.hash,core::DownloadAction::Stop));}
+    }
+    if(!corrupt){
+      // A released verification marker survives Stop. It must not be
+      // mistaken for a live check when the stopped profile is reopened.
+      app::SessionBridge reopened;
+      QSignalSpy frames(&reopened,&app::SessionBridge::snapshotReady);
+      QSignalSpy done(&reopened,&app::SessionBridge::sessionClosed);
+      QVERIFY(reopened.open(fixture.profile.toStdString(),endpoint.port()));
+      QTRY_VERIFY_WITH_TIMEOUT(!reopened.busy()&&!frames.empty(),10000);
+      const auto before=frames.size();
+      QVERIFY(reopened.refresh());
+      QTRY_VERIFY_WITH_TIMEOUT(!reopened.busy()&&frames.size()>before,10000);
+      const auto packet=qvariant_cast<ui::Presentation>(frames.last()[0]);
+      QVERIFY(packet&&packet->items.size()==1);
+      const auto& row=packet->items.front();
+      QCOMPARE(row.state,QStringLiteral("Stopped"));
+      QVERIFY(row.actionMask&ui::downloadActionBit(core::DownloadAction::Pause));
+      QVERIFY(reopened.downloadAction({{row.hash,packet->revision}},core::DownloadAction::Pause));
+      QTRY_VERIFY_WITH_TIMEOUT(!reopened.busy(),10000);
+      QVERIFY(reopened.closeSession());
+      QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,10000);
+      QVERIFY(done.first()[1].toBool()&&done.first()[2].toBool());
+      auto lease=storage::ProfileLease::acquire(fixture.profile.toStdString());
+      QVERIFY(lease);
+      const auto saved=storage::readVerifiedSeedIntent(*lease,fixture.hash);
+      QVERIFY(saved&&*saved&&(*saved)->paused);
+      QCOMPARE((*saved)->state,storage::VerifiedSeedState::Released);
+    }
     const auto state=document(statePath);const auto flags=core::originalDownloadFlags(state.find("attributes"));QVERIFY(flags&&(*flags&8)&&!(*flags&1));
     QVERIFY(!rows.empty());
   }

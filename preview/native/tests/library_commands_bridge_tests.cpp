@@ -406,6 +406,7 @@ private slots:
     appendMultifile(single, multi);
     editRow(single, 0, {{"state", "i75e"}});
     if (invalid != 3) { editRow(single, 1, {{"state", "i75e"}}); }
+    else { editRow(single, 1, {{"errorType", "i1e"}}); }
     app::SessionBridge bridge;
     QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
     QSignalSpy messages(&bridge, &app::SessionBridge::messageReady);
@@ -584,6 +585,50 @@ private slots:
     QVERIFY(closed.first().at(1).toBool()); QVERIFY(closed.first().at(2).toBool());
     QVERIFY(single.accountingIntact(false));
     auto released = storage::ProfileLease::acquire(single.native()); QVERIFY(released);
+  }
+
+  void stoppedDownloadCanBePausedExplicitly_data() {
+    QTest::addColumn<int>("route");
+    QTest::addColumn<bool>("both");
+    QTest::newRow("torrent-stopped") << 1 << false;
+    QTest::newRow("context-stopped") << 2 << false;
+    QTest::newRow("torrent-stopped-and-queued") << 1 << true;
+    QTest::newRow("context-stopped-and-queued") << 2 << true;
+  }
+  void stoppedDownloadCanBePausedExplicitly() {
+    QFETCH(int, route);
+    QFETCH(bool, both);
+    test::OwnedEngineFixture single(false), multi(true);
+    appendMultifile(single, multi);
+    editRow(single, 1, {{"state", "i75e"}});
+    ui::LibraryWindow window;
+    app::SessionBridge bridge;
+    wire(window, bridge);
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    window.resize(1000, 900);
+    window.show();
+    QVERIFY(bridge.open(single.native(), single.port()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots), 30000);
+    const auto opened = latest(snapshots)->revision;
+    QVERIFY(bridge.refresh());
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots)->revision > opened, 5000);
+    const auto key = hashText(*single.hash);
+    QCOMPARE(item(latest(snapshots), key).state, QStringLiteral("Stopped"));
+    QVERIFY(item(latest(snapshots), key).actionMask & ui::downloadActionBit(Action::Pause));
+    auto& table = window.incompleteTable();
+    table.sortByColumn(0, Qt::AscendingOrder);
+    QVERIFY(clickCommand(window, table, key, "classic-pause", route, both ? &bridge : nullptr));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && item(latest(snapshots), key).state == QStringLiteral("Paused"), 5000);
+    QVERIFY(item(latest(snapshots), key).actionMask & ui::downloadActionBit(Action::Resume));
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+    QVERIFY(closed.first().at(1).toBool() && closed.first().at(2).toBool());
+    const auto intent = saved(single);
+    QCOMPARE(intent.paused.size(), both ? 2u : 1u);
+    QVERIFY(std::ranges::any_of(intent.paused, [&](const auto& pause) { return pause.hash == *single.hash; }));
+    QCOMPARE(row(intent, *single.hash).startup, core::StartupState::Stopped);
+    QCOMPARE(row(intent, *multi.hash).startup, both ? core::StartupState::Stopped : core::StartupState::Queued);
   }
 
   void multiplePausedDownloadsSurviveReopen_data() {

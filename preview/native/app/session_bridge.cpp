@@ -2341,13 +2341,20 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       }
       const bool restoredError = !retained && !magnetRetained && saved.restoredError;
       const bool managedError = active != live.end() && active->second.failure && !active->second.retiredFailureAcknowledged;
-      if (admissionFailures.contains(hash) || managedError || restoredError) {
+      const bool downloadError = admissionFailures.contains(hash) || managedError || restoredError;
+      // ManagerUtils.asyncPause calls pause(false). A manual pause can
+      // record intent even when the torrent is already stopped.
+      // Verified intake also persists Stopped until the check succeeds.
+      // Pausing it would cancel verification before the command runs.
+      const bool canPause = !paused && !retiring && !downloadError
+          && !(retained && active->second.verificationHeld);
+      if (downloadError) {
         state = SessionBridge::tr("Error");
       }
       if (engine && engine->managedAvailable() && unique && saved.persistent && !retiring && (selectedRoute==Route::Public||(selectedRoute==Route::Mixed&&mixedCapable()))) {
         if (!retained || paused || (selectedRoute==Route::Mixed&&(!mixedStatus.contains(hash)||!mixedStatus.at(hash).active))) { actions |= actionBit(core::DownloadAction::Start); }
         if (!stopped || retained || paused || restoredError || managedError) { actions |= actionBit(core::DownloadAction::Stop); }
-        if (!paused && !stopped) { actions |= actionBit(core::DownloadAction::Pause); }
+        if (canPause) { actions |= actionBit(core::DownloadAction::Pause); }
         if (paused) { actions |= actionBit(core::DownloadAction::Resume); }
         if (!saved.forceStart) { actions |= actionBit(core::DownloadAction::ForceStart); }
         else if(selectedRoute==Route::Public&&(active==live.end()||(!active->second.verificationHeld&&active->second.phase!=engine::ManagedPhase::Checking&&active->second.phase!=engine::ManagedPhase::Allocating))){actions|=actionBit(core::DownloadAction::CancelForceStart);}
@@ -2368,7 +2375,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
         actions=0;const bool activeI2p=i2p&&i2pPackets.contains(hash);
         if(!activeI2p||paused){actions|=actionBit(core::DownloadAction::Start);}
         if(!stopped||activeI2p||paused){actions|=actionBit(core::DownloadAction::Stop);}
-        if(!paused&&!stopped){actions|=actionBit(core::DownloadAction::Pause);}
+        if(canPause){actions|=actionBit(core::DownloadAction::Pause);}
         if(paused){actions|=actionBit(core::DownloadAction::Resume);}
         actions|=actionBit(core::DownloadAction::Queue);
         if(!saved.forceStart){actions|=actionBit(core::DownloadAction::ForceStart);}
@@ -2486,7 +2493,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       if (unique && saved.persistent && selectedRoute == Route::Public && !magnetRetained) {
         using State = core::QueueTorrentState;
         auto& activity = result->items.back().publicActivity;
-        if (admissionFailures.contains(hash) || managedError || restoredError) { activity = State::Failed; }
+        if (downloadError) { activity = State::Failed; }
         else if (retained) { activity = publicActivity(active->second); }
         else if (paused || stopped) { activity = State::Stopped; }
         else { activity = saved.startup == core::StartupState::Queued ? State::Queued : State::Waiting; }

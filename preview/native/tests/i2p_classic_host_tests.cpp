@@ -1048,16 +1048,32 @@ private slots:
     auto lease=storage::ProfileLease::acquire(f.path);QVERIFY(!lease);QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,10000);QVERIFY(closed.front()[1].toBool());QVERIFY(closed.front()[2].toBool());
     lease=storage::ProfileLease::acquire(f.path);QVERIFY(lease);
   }
-  void stoppedPureI2pRejectsUnadvertisedPause(){
+  void stoppedPureI2pRejectsResumeAndPersistsExplicitPause(){
     owned_i2p_test::Fixture f;auto inventory=owned_i2p_test::read(f.path/"downloads.config");auto pos=inventory.find("5:statei75e");QVERIFY(pos!=std::string::npos);inventory.replace(pos,11,"5:statei70e");owned_i2p_test::write(f.path/"downloads.config",inventory);f.lease.reset();
     app::SessionBridge bridge(nullptr,{},{},{},app::I2pServiceOptions{});QSignalSpy snapshots(&bridge,&app::SessionBridge::snapshotReady),closed(&bridge,&app::SessionBridge::sessionClosed);
     QVERIFY(bridge.openNormal(f.path));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&!snapshots.empty(),10000);
     auto packet=qvariant_cast<ui::Presentation>(snapshots.last()[0]);QVERIFY(packet);QCOMPARE(packet->items.front().state,QString("Stopped"));
-    const ui::Target target{packet->items.front().hash,packet->revision};QVERIFY(packet->items.front().actionMask&ui::downloadActionBit(core::DownloadAction::Start));
-    QVERIFY(bridge.downloadAction({target},core::DownloadAction::Pause));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(),10000);
-    // Pause was not advertised for a stopped row: stale/forged UI intent cannot mutate disk.
+    const auto hash=packet->items.front().hash;
+    QVERIFY(packet->items.front().actionMask&ui::downloadActionBit(core::DownloadAction::Pause));
+    QVERIFY(!(packet->items.front().actionMask&ui::downloadActionBit(core::DownloadAction::Resume)));
+    // Reject an unavailable command without changing the saved inventory.
+    QVERIFY(bridge.downloadAction({{hash,packet->revision}},core::DownloadAction::Resume));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(),10000);
     QCOMPARE(owned_i2p_test::read(f.path/"downloads.config"),inventory);
+    packet=qvariant_cast<ui::Presentation>(snapshots.last()[0]);
+    QVERIFY(packet);
+    QVERIFY(bridge.downloadAction({{hash,packet->revision}},core::DownloadAction::Pause));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(),10000);
     QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,10000);
+    QVERIFY(closed.front()[1].toBool()&&closed.front()[2].toBool());
+    const auto doc=core::Document::parse(owned_i2p_test::read(f.path/"downloads.config"));
+    QVERIFY(doc);
+    const auto library=core::readLibrary(*doc);
+    QVERIFY(library);
+    QCOMPARE(library->downloads.size(),1u);
+    QCOMPARE(library->downloads.front().startup,core::StartupState::Stopped);
+    QCOMPARE(library->paused.size(),1u);
+    QVERIFY(library->downloads.front().hash==library->paused.front().hash);
   }
 
   void mixedSavedNetworksNeverFallBackWithoutExplicitMode_data(){
