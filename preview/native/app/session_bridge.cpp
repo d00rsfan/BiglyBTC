@@ -947,7 +947,16 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     schedulerPrivatePauses.erase(key);
     if(scheduler){
       const auto revoked=scheduler->revokeForManual(lease,hash);
-      if(!revoked){failures.push_back(SessionBridge::tr("Scheduler ownership was revoked; cleanup needs attention: %1").arg(text(revoked.error().message)));}
+      if(!revoked){failures.push_back(SessionBridge::tr("Speed Scheduler cleanup failed. Reload and retry before reopening the profile. %1").arg(text(revoked.error().message)));}
+    }else{
+      // A module load failure does not invalidate the Java restart list.
+      // Leave the file untouched and report any unresolved manual override.
+      const auto saved=storage::SchedulerService::hasSavedOwnership(lease,hash);
+      if(!saved){
+        failures.push_back(SessionBridge::tr("Could not check Speed Scheduler restart settings. %1").arg(text(saved.error().message)));
+      }else if(*saved){
+        failures.push_back(SessionBridge::tr("Speed Scheduler is unavailable. It may resume this torrent when the profile reopens. Restore the scheduler and retry the command."));
+      }
     }
   }
   void i2pCommands(const ui::DownloadTargets& targets,core::DownloadAction action,std::stop_token stop,QStringList& failures){

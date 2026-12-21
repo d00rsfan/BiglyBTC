@@ -705,6 +705,48 @@ private slots:
     }
   }
 
+  void manualPauseWithoutScheduler_data() {
+    QTest::addColumn<bool>("listed");
+    QTest::newRow("unrelated") << false;
+    QTest::newRow("listed") << true;
+  }
+  void manualPauseWithoutScheduler() {
+    QFETCH(bool, listed);
+    test::OwnedEngineFixture fixture(false);
+    QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(), 30000);
+    editRow(fixture, 0, {{"state", "i70e"}});
+    const auto folder = fixture.profile + QStringLiteral("/plugins/SpeedScheduler");
+    QVERIFY(QDir().mkpath(folder));
+    test::write(folder + QStringLiteral("/plugin.properties"), "plugin.id=SpeedScheduler\nplugin.version=1.8\n");
+    const auto path = folder + QStringLiteral("/PausedTorrents.conf");
+    QByteArray grants("opaque survivor\r\n");
+    if (listed) {
+      auto key = hashText(*fixture.hash).toUpper().toLatin1();
+      for (int i = 32; i > 0; i -= 8) { key.insert(i, ' '); }
+      grants += key + "\n";
+    }
+    test::write(path, grants);
+    app::SessionBridge bridge;
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy messages(&bridge, &app::SessionBridge::messageReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.open(fixture.native(), fixture.port()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots), 30000);
+    messages.clear();
+    QVERIFY(bridge.downloadAction({target(snapshots, *fixture.hash)}, Action::Pause));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !messages.empty(), 10000);
+    const auto message = messages.last().first().toString();
+    if (listed) { QVERIFY2(message.contains(QStringLiteral("may resume this torrent")), qPrintable(message)); }
+    else { QCOMPARE(message, QStringLiteral("Download command applied")); }
+    QCOMPARE(item(latest(snapshots), hashText(*fixture.hash)).state, QStringLiteral("Paused"));
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+    QCOMPARE(test::read(path), grants);
+    const auto intent = saved(fixture);
+    QCOMPARE(intent.paused.size(), 1u);
+    QCOMPARE(intent.paused.front().hash, *fixture.hash);
+  }
+
   void stateCommandsThroughMenus_data() {
     QTest::addColumn<int>("route");
     QTest::newRow("torrent-menu") << 1;
