@@ -2908,11 +2908,21 @@ void LibraryWindow::popup(QTableView* table, const QPoint& point) {
   menu->setObjectName(QStringLiteral("classic-torrent-context"));
   bindDownloadMenu(menu);
   menu->addAction(findChild<QAction*>(QStringLiteral("classic-launch")));
-  for (const auto& item : downloadActions_) {
-    if (!item) { continue; }
-    menu->addAction(item.data());
-    if (item == downloadActions_[static_cast<std::size_t>(core::DownloadAction::Stop)] && forceRecheck_) {
-      menu->addAction(forceRecheck_);
+  using Action = core::DownloadAction;
+  const auto addCommand = [this](QMenu* group, Action command) {
+    if (auto* action = downloadActions_[static_cast<std::size_t>(command)].data()) {
+      group->addAction(action);
+    }
+  };
+  auto* advanced = menu->addMenu(tr("Advanced"));
+  advanced->setObjectName(QStringLiteral("classic-context-advanced"));
+  for (auto command : {Action::MoveTop, Action::MoveUp, Action::MoveDown, Action::MoveBottom}) {
+    addCommand(advanced, command);
+  }
+  advanced->addSeparator();
+  for (auto operation : {FileOperation::Relocate, FileOperation::Relink}) {
+    if (auto* action = fileOperationActions_[static_cast<std::size_t>(operation)].data()) {
+      advanced->addAction(action);
     }
   }
   menu->addSeparator();
@@ -2931,9 +2941,22 @@ void LibraryWindow::popup(QTableView* table, const QPoint& point) {
     const auto raw=QByteArray::fromHex(hashes.front().toLatin1());
     if (raw.size()==20) { emit swarmTagLookupRequested(raw); }
   });
+  auto* categories = menu->addMenu(tr("Assign Category"));
+  categories->setObjectName(QStringLiteral("classic-context-category"));
+  connect(categories, &QMenu::aboutToShow, this, [this, categories] { rebuildCategoryMenu(categories); });
   auto* tags=menu->addMenu(tr("Tags"));tags->setObjectName(QStringLiteral("classic-context-tags"));
   connect(tags,&QMenu::aboutToShow,this,[this,tags]{rebuildManualTagMenu(tags);});
-  for(const auto& action:fileOperationActions_){if(action){menu->addAction(action);}}
+  menu->addSeparator();
+  for (auto command : {Action::Start, Action::Queue, Action::ForceStart, Action::CancelForceStart,
+                       Action::Pause, Action::Resume, Action::Stop}) {
+    addCommand(menu, command);
+  }
+  if (forceRecheck_) { menu->addAction(forceRecheck_); }
+  for (auto operation : {FileOperation::RemoveKeepData, FileOperation::RemoveDeleteData}) {
+    if (auto* action = fileOperationActions_[static_cast<std::size_t>(operation)].data()) {
+      menu->addAction(action);
+    }
+  }
   menu->addSeparator();
   menu->addAction(continue_);
   menu->addAction(cancel_);

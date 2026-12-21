@@ -340,6 +340,50 @@ private slots:
     QVERIFY(qvariant_cast<ui::DownloadTargets>(requests.at(1).at(0)) == targets(window, {0, 1}));
   }
 
+  void ordinaryPopupGroupsCommandsAndNavigatesCategories() {
+    ui::LibraryWindow window;
+    window.beginColumnLayoutSession(1);
+    window.setPresentation(sample(1, {}));
+    window.resize(1000, 850);
+    window.show();
+    QVERIFY(selectRows(window, {0}));
+    bool ordered = false, navigated = false;
+    QTimer::singleShot(0, &window, [&] {
+      auto* menu = window.findChild<QMenu*>("classic-torrent-context");
+      if (!menu) { return; }
+      const auto close = qScopeGuard([&] { menu->close(); });
+      auto* advanced = menu->findChild<QMenu*>("classic-context-advanced");
+      auto* categories = menu->findChild<QMenu*>("classic-context-category");
+      auto* tags = menu->findChild<QMenu*>("classic-context-tags");
+      if (!advanced || !categories || !tags) { return; }
+      const auto items = menu->actions();
+      qsizetype previous = -1;
+      for (auto* item : {advanced->menuAction(), categories->menuAction(), tags->menuAction(),
+                         action(window, "classic-queue"), action(window, "classic-force-start"),
+                         action(window, "classic-pause"), action(window, "classic-stop"),
+                         action(window, "classic-force-recheck"), action(window, "classic-remove"),
+                         action(window, "classic-delete-data")}) {
+        const auto index = items.indexOf(item);
+        if (index <= previous || items.count(item) != 1) { return; }
+        previous = index;
+      }
+      for (const auto* id : {"classic-top", "classic-up", "classic-down", "classic-bottom",
+                             "classic-move-data", "classic-set-data-location"}) {
+        if (!advanced->actions().contains(action(window, id))) { return; }
+      }
+      ordered = true;
+      menu->setActiveAction(categories->menuAction());
+      QTest::keyClick(menu, Qt::Key_Right);
+      QCoreApplication::processEvents();
+      navigated = categories->isVisible() && categories->findChild<QAction*>("category-load-selection");
+      if (categories->isVisible()) { QTest::keyClick(categories, Qt::Key_Escape); }
+    });
+    auto& table = window.incompleteTable();
+    table.customContextMenuRequested(table.visualRect(table.currentIndex()).center());
+    QVERIFY(ordered);
+    QVERIFY(navigated);
+  }
+
   void contextCommandsSurviveFreshSnapshots_data() {
     QTest::addColumn<bool>("multiple");
     QTest::newRow("single-torrent") << false;
