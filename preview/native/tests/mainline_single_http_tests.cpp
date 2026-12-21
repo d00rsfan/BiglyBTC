@@ -538,6 +538,19 @@ private slots:
     QVERIFY(lease);
     const auto purpose = scenario == 1 ? engine::SavedTrackerPurpose::RegularUdp : engine::SavedTrackerPurpose::RegularHttp;
     const bool refused = scenario == 3 || scenario == 4 || scenario == 7;
+    // Only the hosting file changes. An unchanged stopped inventory must
+    // still pick up publication and the current stopped-scrape settings.
+    const auto hosting = test::read(trackerFile);
+    QVERIFY(QFile::remove(trackerFile));
+    engine::SavedTrackerMetadataCache memo;
+    const auto scan = [&] {
+      return engine::readCurrentMainlineScrapeTargets(*lease, {}, true, nullptr, purpose, nullptr, &memo);
+    };
+    auto unpublished = scan();
+    QVERIFY(unpublished && unpublished->empty());
+    test::write(trackerFile, hosting);
+    auto published = scan();
+    QVERIFY(published && published->size() == (refused ? 0U : 1U));
     const auto candidates = engine::readCurrentMainlineScrapeTargets(*lease, {}, true, nullptr, purpose);
     QVERIFY(candidates && candidates->size() == (refused ? 0U : 1U));
     if (!refused) { QVERIFY(candidates->front().publishedStopped && candidates->front().configuredTracker == url); }

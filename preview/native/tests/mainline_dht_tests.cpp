@@ -649,6 +649,41 @@ private slots:
     QSKIP("No tracker observer SDK");
 #endif
   }
+  void stoppedTrackerInventoryInvalidatesOnQueueAndDuplicate() {
+    test::OwnedEngineFixture fixture(false);
+    auto lease = storage::ProfileLease::acquire(fixture.native());
+    QVERIFY(lease);
+    const auto path = fixture.profile + "/downloads.config";
+    const auto original = test::read(path);
+    auto inventory = core::Document::parse(original.toStdString());
+    QVERIFY(inventory);
+    auto row = core::Document::parse(core::encodeValue(inventory->find("downloads")->children.front()).value());
+    QVERIFY(row && row->replaceValue("state", "i70e"));
+    const auto stopped = row->serialize();
+    QVERIFY(inventory->replaceValue("downloads", "l" + stopped + "e"));
+    test::write(path, bytes(inventory->serialize()));
+
+    engine::SavedTrackerMetadataCache memo;
+    std::vector<std::string> hashes;
+    const auto read = [&] {
+      return engine::readCurrentMainlineScrapeTargets(*lease, {}, false, &hashes,
+          engine::SavedTrackerPurpose::MainlineBackup, nullptr, &memo);
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+      hashes.clear();
+      auto result = read();
+      QVERIFY(result && result->empty());
+      QCOMPARE(hashes, std::vector<std::string>{fixture.hash->hex()});
+    }
+    QVERIFY(inventory->replaceValue("downloads", "l" + stopped + stopped + "e"));
+    test::write(path, bytes(inventory->serialize()));
+    QVERIFY(!read());
+    QVERIFY(!read());
+    test::write(path, original);
+    auto queued = read();
+    QVERIFY(queued && queued->size() == 1);
+    QCOMPARE(queued->front().hash, *fixture.hash);
+  }
   void periodicMetadataMemoSkipsUnchangedFilesAndNeverAuthorisesRequests(){
     test::OwnedEngineFixture a(false),b(true);auto lease=storage::ProfileLease::acquire(a.native());QVERIFY(lease);
     auto inventory=core::Document::parse(test::read(a.profile+"/downloads.config").toStdString()),other=core::Document::parse(test::read(b.profile+"/downloads.config").toStdString());QVERIFY(inventory&&other);

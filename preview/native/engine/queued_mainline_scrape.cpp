@@ -254,6 +254,7 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       const auto binding = std::pair{profile->device, profile->inode};
       if (cache->profile_ != binding) {
         cache->entries_.clear();
+        cache->stoppedHashes_.reset();
         cache->inventory_.reset();
         cache->source_.reset();
         cache->sourceStamp_.clear();
@@ -270,7 +271,7 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       if(loaded->recoverySource()!=storage::RecoverySource::Primary){return error(Code::Conflict,"Recover saved inventory before Mainline scraping");}
       auto source=storage::readLibrarySource(lease);if(!source){return std::unexpected(source.error());}
       inventory=std::make_shared<const storage::ConfigFile>(std::move(*loaded));librarySource=std::make_shared<const storage::LibrarySourceSnapshot>(std::move(*source));
-      if(cache){cache->inventory_=inventory;cache->source_=librarySource;cache->sourceStamp_=*currentSourceStamp;}
+      if(cache){cache->stoppedHashes_.reset();cache->inventory_=inventory;cache->source_=librarySource;cache->sourceStamp_=*currentSourceStamp;}
     }
     const auto* library=&librarySource->view;
     const bool monitorStopped = purpose == SavedTrackerPurpose::RegularHttp || purpose == SavedTrackerPurpose::RegularUdp;
@@ -278,6 +279,17 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       return item.saved.originalState == 70 && (!onlyHash || item.saved.hash == *onlyHash);
     }) ? publishedScrapes(lease) : PublishedScrapes{};
     if (stoppedPublicationKnown && !publication) { *stoppedPublicationKnown = false; }
+    // A stopped download may still be published. Always read tracker.config
+    // above and never use this shortcut for request validation or history.
+    if (cache && cache->stoppedHashes_ && active.empty() && publication && publication->stoppedRows.empty()) {
+      auto store = storage::TorrentStateStore::open(lease);
+      if (!store) { return std::unexpected(store.error()); }
+      if (sourceStamp() != currentSourceStamp) {
+        return error(Code::Conflict,"Saved tracker sources changed during background scan");
+      }
+      if (authenticatedInventoryHashes) { *authenticatedInventoryHashes = *cache->stoppedHashes_; }
+      return std::vector<SavedMainlineScrapeTarget>{};
+    }
     const auto published = publication.value_or(PublishedScrapes{});
     std::map<std::string_view,const Node*,std::less<>> cachedAttributes;
     if(librarySource->cacheDocument){
@@ -533,6 +545,11 @@ readCurrentMainlineScrapeTargets(const storage::ProfileLease& lease,
       for(auto& update:updates){if(cache->entries_.contains(update.key)||cache->entries_.size()<MaximumSavedScrapeTargets*5){cache->entries_.insert_or_assign(std::move(update.key),SavedTrackerMetadataCache::Entry{std::move(update.fingerprint),std::move(update.target)});}}
     }
     if(pendingMetadata){return error(Code::Busy,"Background tracker metadata scan is pending");}
+    if (cache && !cache->stoppedHashes_ && std::ranges::all_of(library->items, [](const auto& row) {
+          return row.saved.originalState == 70;
+        })) {
+      cache->stoppedHashes_.emplace(seen.begin(), seen.end());
+    }
     if(authenticatedInventoryHashes){authenticatedInventoryHashes->assign(seen.begin(),seen.end());}
     return result;
   }catch(...){return error(Code::Io,"Cannot read saved Mainline scrape authority");}

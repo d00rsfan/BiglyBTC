@@ -298,6 +298,7 @@ void refreshActiveUdpTrackerCounts(){
     const auto handle=managedByHandle.find(value.handle);if(handle==managedByHandle.end()||handle->second!=&value){continue;}
     active.push_back({&value.storage,value.status.admission,value.status.complete});
   }
+  if (active.empty()) { return; }
   auto targets=readCurrentMainlineScrapeTargets(*mainlineLease,active,true,nullptr,SavedTrackerPurpose::ActiveSingleUdpTier,nullptr,&savedTrackerMetadata);if(!targets){return;}
   for(const auto& target:*targets){
     if(!target.admission||mainlineScrapes.revoked(target.hash)

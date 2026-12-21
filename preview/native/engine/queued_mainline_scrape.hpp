@@ -79,6 +79,9 @@ class SavedTrackerMetadataCache final {
  std::map<std::string,Entry> entries_;std::optional<std::pair<std::uint64_t,std::uint64_t>> profile_;
  std::size_t hits_=0,misses_=0,maxColdReads_=256;
  std::chrono::milliseconds budget_{25};
+ // Sorted inventory for an entirely stopped snapshot. Tracker publication
+ // and managed observations are checked separately on each background poll.
+ std::optional<std::vector<std::string>> stoppedHashes_;
  std::string sourceStamp_;
  std::shared_ptr<const storage::ConfigFile> inventory_;
  std::shared_ptr<const storage::LibrarySourceSnapshot> source_;

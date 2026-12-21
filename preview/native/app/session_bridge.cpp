@@ -8022,7 +8022,7 @@ void SessionBridge::connectChats(ui::LibraryWindow* window){
 
 void biglybtc::app::SessionBridge::publishFileMerge(){
  if(!host_||!host_->engine){return;}const auto status=host_->engine->fileMergeStatus();auto packet=std::make_shared<ui::FileMergePacket>();packet->session=host_->columnLayoutSession;packet->enabled=status.settings.enabled;packet->state=text(status.state);packet->candidates=status.candidates;packet->pending=status.pending;packet->reservedBytes=status.reservedBytes;packet->submitted=status.submittedBytes;packet->verified=status.verifiedPieces;packet->rejected=status.rejectedPieces;packet->truncated=status.truncated;
- std::map<std::string,QString> names;if(host_->lastSnapshot){for(const auto& item:host_->lastSnapshot->items){names[item.hash.toStdString()]=item.name;}}
+ std::map<std::string,QString> names;if(!status.rows.empty() && host_->lastSnapshot){for(const auto& item:host_->lastSnapshot->items){names[item.hash.toStdString()]=item.name;}}
  for(const auto& r:status.rows){packet->rows.push_back({names.contains(r.source)?names.at(r.source):tr("Retired source"),names.contains(r.target)?names.at(r.target):tr("Retired target"),text(r.state),r.sourceFile,r.targetFile,r.submitted,r.verified,r.failures});}
  if(host_->engine->fileMergeNeedsTick()){mergeWake_->store(true,std::memory_order_release);}QMetaObject::invokeMethod(this,[this,packet]{if(!profileClosed_&&packet->session==publishedColumnLayoutSession_){emit fileMergeReady(packet);}},Qt::QueuedConnection);
 }
