@@ -160,9 +160,24 @@ HeadlessConsole::HeadlessConsole(SessionBridge& bridge, std::function<bool()> cl
     session_ = session;
   });
   connect(&bridge_, &SessionBridge::downloadArchiveLoaded, this, [this](const ui::DownloadArchivePresentation& packet) {
-    if (!archiveIndex_ || !packet || packet->session != session_ || closing_) { return; }
-    printArchive(*packet, *archiveIndex_);
-    archiveIndex_.reset();
+    if (!archive_ || !packet || packet->session != archive_->session || closing_) { return; }
+    const auto index = archive_->index;
+    if (archive_->command == ArchiveCommand::List || archive_->command == ArchiveCommand::Show ||
+        !packet->error.isEmpty() || static_cast<std::size_t>(index) > packet->rows.size()) {
+      printArchive(*packet, index);
+      archive_.reset();
+      return;
+    }
+    const auto& target = packet->rows[static_cast<std::size_t>(index - 1)].hash;
+    if (!packet->writable || !target || target->bytes().size() != 20 ||
+        std::ranges::count(packet->rows, target, &core::ArchivedDownload::hash) != 1) {
+      print(QStringLiteral("Archive entry unavailable for changes."));
+      archive_.reset();
+      return;
+    }
+    // loadDownloadArchive emits the packet while the profile worker is still
+    // busy. Resume the operation by hash before draining another input line.
+    archive_->hash = QString::fromStdString(target->hex());
   });
   connect(&bridge_, &SessionBridge::recheckReady, this, [this](const ui::RecheckPresentation& packet) {
     if (!checking_ || !packet || packet->key.session != session_ || packet->key.request != checkRequest_) { return; }
@@ -195,8 +210,8 @@ HeadlessConsole::HeadlessConsole(SessionBridge& bridge, std::function<bool()> cl
   });
   connect(&bridge_, &SessionBridge::busyChanged, this, [this](bool busy) {
     if (!ready_) { return; }
-    if (!busy && archiveIndex_) {
-      archiveIndex_.reset();
+    if (!busy && archive_ && archive_->hash.isEmpty()) {
+      archive_.reset();
       print(QStringLiteral("Archive unavailable."));
     }
     if (busy) { input_->setEnabled(false); }
@@ -241,6 +256,19 @@ void HeadlessConsole::drain() {
       if (bridge_.refresh()) { return; }
       print(QStringLiteral("Library refresh unavailable after recheck."));
     }
+    if (archive_) {
+      const auto request = std::move(*archive_);
+      archive_.reset();
+      // Java Archive.delete removes the stub only. Never request removal
+      // of the original metainfo or downloaded files.
+      const bool accepted = request.session == session_ && !request.hash.isEmpty() &&
+          (request.command == ArchiveCommand::Restore
+              ? bridge_.restoreArchivedDownloads(session_, {request.hash}, false)
+              : request.command == ArchiveCommand::Delete &&
+                  bridge_.removeArchivedDownloads(session_, {request.hash}, false, false));
+      if (!accepted) { print(QStringLiteral("Archive change unavailable.")); }
+      continue;
+    }
     if (!imports_.isEmpty()) {
       const auto source = imports_.takeFirst();
       if (!source.startsWith(QStringLiteral("magnet:?"), Qt::CaseInsensitive)) {
@@ -282,22 +310,31 @@ void HeadlessConsole::execute(const QByteArray& line) {
     listFiles();
   } else if (method == u"archive" || method == u"ar") {
     const auto action = parts.value(1).toLower();
+    auto operation = ArchiveCommand::List;
     qsizetype index = 0;
-    if ((action == u"show" || action == u"s") && parts.size() == 3) {
+    if (action == u"show" || action == u"s") { operation = ArchiveCommand::Show; }
+    else if (action == u"restore" || action == u"res") { operation = ArchiveCommand::Restore; }
+    else if (action == u"delete" || action == u"del") { operation = ArchiveCommand::Delete; }
+    else if (action != u"list" && action != u"l") {
+      print(QStringLiteral("Unsupported archive command."));
+      return;
+    }
+    if (parts.size() != (operation == ArchiveCommand::List ? 2 : 3)) {
+      print(QStringLiteral("archive|ar list|l or archive|ar show|s|restore|res|delete|del NUMBER"));
+      return;
+    }
+    if (operation != ArchiveCommand::List) {
       bool valid = false;
       index = parts[2].toInt(&valid);
       if (!valid || index < 1) {
         print(QStringLiteral("Invalid archive index: ") + terminalText(parts[2]));
         return;
       }
-    } else if ((action != u"list" && action != u"l") || parts.size() != 2) {
-      print(QStringLiteral("archive|ar list|l or archive|ar show|s NUMBER"));
-      return;
     }
     if (checking_ || !bridge_.loadDownloadArchive(session_)) { print(QStringLiteral("Archive unavailable.")); }
-    else { archiveIndex_ = index; }
+    else { archive_ = ArchiveRequest{operation, index, session_, {}}; }
   } else if (method == u"help" || method == u"?") {
-    print(QStringLiteral("add|a [-o DIRECTORY] [-r] [-f] FILE|DIRECTORY|GLOB|ID|MAGNET ...\nadd -l | show files\narchive|ar list|l or archive|ar show|s NUMBER\nshow|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [dead|d [DAYS]] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER [peers] [pieces]\nstart|s|stop|h|queue|q|forcestart|check|c NUMBER|all|hash HASH\nquit"));
+    print(QStringLiteral("add|a [-o DIRECTORY] [-r] [-f] FILE|DIRECTORY|GLOB|ID|MAGNET ...\nadd -l | show files\narchive|ar list|l or archive|ar show|s|restore|res|delete|del NUMBER\nshow|sh torrents|t [active|a] [transferring|x] [error|e] [complete|c] [incomplete|i] [dead|d [DAYS]] [NUMBER|FIRST-LAST|FIRST-|GLOB] ...\nshow|sh NUMBER [peers] [pieces]\nstart|s|stop|h|queue|q|forcestart|check|c NUMBER|all|hash HASH\nquit"));
   } else if ((method == u"show" || method == u"sh") && parts.size() >= 2 &&
       (parts[1].compare(u"torrents", Qt::CaseInsensitive) == 0 || parts[1].compare(u"t", Qt::CaseInsensitive) == 0)) {
     showTorrents(parts);

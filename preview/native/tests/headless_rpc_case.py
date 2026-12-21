@@ -654,6 +654,60 @@ def check_idle_seeds(app, scratch, env, port, peer_port):
     print("Console dead filters use seeding uptime and upload idle time at exact day boundaries")
 
 
+def check_console_archive_changes(app, scratch, env, port, peer_port):
+    profile = scratch / "archive-change-profile"
+    profile.mkdir(mode=0o700)
+    (profile / "active").mkdir()
+    default = scratch / "archive files"
+    default.mkdir()
+    settings = {key: value for key, value in profile_settings(port, peer_port).items() if "xmwebui" not in key}
+    (profile / "biglybt.config").write_bytes(bencode(settings))
+    archive = profile / "dlarchive.config"
+    inventory = profile / "downloads.config"
+    inventory.write_bytes(bencode({"downloads": []}))
+
+    def run(commands):
+        result = subprocess.run([app, "--console", str(profile)], input=commands, cwd=scratch, env=env,
+                                capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0 and "storage_released=1" in (result.stdout + result.stderr), result
+        return result.stdout + result.stderr
+
+    archive_dir = profile / "dlarchive"
+    archive_dir.mkdir()
+    stubs = []
+    originals = {}
+    for name in ("restore.bin", "remove.bin"):
+        data = name.encode()
+        payload = default / name
+        metainfo = default / (name + ".torrent")
+        info = {"name": name, "length": len(data), "piece length": 16384, "pieces": hashlib.sha1(data).digest()}
+        identity = hashlib.sha1(bencode(info)).digest()
+        originals[payload] = data
+        originals[metainfo] = bencode({"info": info})
+        (archive_dir / (identity.hex().upper() + ".dat")).write_bytes(bencode({
+            "info": info, "attributes": {"networks": ["Public"]},
+        }))
+        downloads_row = {"save_dir": str(default), "save_file": name, "state": 70,
+                         "torrent": str(metainfo), "torrent_hash": identity, "persistent": 1}
+        stubs.append({"gm": downloads_row, "hash": identity, "name": name,
+                      "l": str(payload), "s": len(data), "dt": 5000})
+    for path, contents in originals.items():
+        path.write_bytes(contents)
+    archive.write_bytes(bencode({"stubs": [stubs[0], stubs[0]]}))
+    ambiguous = run("archive delete 1\narchive restore 2\nquit\n")
+    assert ambiguous.count("Archive entry unavailable for changes.") == 2, ambiguous
+    assert archive.read_bytes() == bencode({"stubs": [stubs[0], stubs[0]]})
+    archive.write_bytes(bencode({"stubs": stubs}))
+    invalid = run("ar del 3\nar res 0\narchive delete 1 extra\nquit\n")
+    assert invalid.count("Invalid archive index") == 2 and archive.read_bytes() == bencode({"stubs": stubs}), invalid
+    changed = run("ar del 2\nar l\narchive restore 1\nshow torrents\nar l\nquit\n")
+    assert "1\trestore.bin" in changed and "1  restore.bin  Stopped" in changed and "remove.bin" not in changed, changed
+    assert stubs[0]["hash"] in inventory.read_bytes() and stubs[1]["hash"] not in inventory.read_bytes()
+    assert not archive.exists() or all(stub["hash"] not in archive.read_bytes() for stub in stubs)
+    assert all(path.read_bytes() == contents for path, contents in originals.items())
+    print("Console restored a stopped download and removed only the selected archive stub")
+
+
 def check_console_add(app, scratch, env, port, peer_port):
     profile = scratch / "console-add-profile"
     profile.mkdir(mode=0o700)
@@ -1009,6 +1063,7 @@ def main(app, *, console_add=False):
             rpc_port, peer_port = reserve_port(), reserve_port()
             while peer_port == rpc_port:
                 peer_port = reserve_port()
+            check_console_archive_changes(app, scratch, env, rpc_port, peer_port)
             check_console_add(app, scratch, env, rpc_port, peer_port)
             return
         for selector in (["-u", "telnet"], ["--ui", "telnet"], ["--ui=console,telnet"],

@@ -33,7 +33,14 @@ private:
   void listFiles() const;
   QStringList found_, imports_;
   QString destination_;
-  std::optional<qsizetype> archiveIndex_;
+  enum class ArchiveCommand { List, Show, Restore, Delete };
+  struct ArchiveRequest {
+    ArchiveCommand command;
+    qsizetype index;
+    quint64 session;
+    QString hash;
+  };
+  std::optional<ArchiveRequest> archive_;
   void showTorrent(const QString&, const QStringList& sections);
   void showTorrents(const QStringList&, const QSet<QString>* idleSeeds = nullptr);
   void changeTorrents(const QStringList&, std::optional<core::DownloadAction>);
