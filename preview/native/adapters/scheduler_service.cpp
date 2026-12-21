@@ -516,7 +516,12 @@ std::expected<void,Error> SchedulerService::revokeForManual(const ProfileLease& 
   return guarded([&]()->std::expected<void,Error>{
     p.held(lease);if(p.importedRevocationLost){p.warning();fail(ErrorCode::Io,"Manual Scheduler revocation could not be retained; automatic actions are suspended");}
     if(hash.bytes().size()!=20&&hash.bytes().size()!=32){fail(ErrorCode::InvalidFormat,"Invalid manual scheduler revocation hash");}
-    if(p.data.get()==InvalidStateHandle){return {};}
+    if(p.data.get()==InvalidStateHandle){
+      const auto saved=hasSavedOwnership(lease,hash);
+      if(!saved){return std::unexpected(saved.error());}
+      if(*saved){fail(ErrorCode::Conflict,"Scheduler ownership appeared after load; reload and retry");}
+      return {};
+    }
     auto file=scheduler::OwnershipFile::read(p.snapshot.ownershipBytes);if(!file){fail(ErrorCode::InvalidFormat,"Invalid scheduler ownership file");}
     auto canonical=scheduler::originalOwnershipHash(hashBytes(hash));if(!canonical){fail(ErrorCode::InvalidFormat,"Invalid manual revocation hash");}
     // A manual command revokes all duplicate legacy grants in one bounded pass.
@@ -529,7 +534,14 @@ std::expected<void,Error> SchedulerService::revokeForManual(const ProfileLease& 
       while(last>first&&static_cast<unsigned char>(source[last-1])<=32){--last;}
       if(std::string_view(source).substr(first,last-first)!=*canonical){bytes.append(source,pos,after-pos);}pos=after;
     }
-    if(bytes!=p.snapshot.ownershipBytes){p.ownership=replace(p.data.get(),OwnershipName,p.ownership,bytes,scheduler::OwnershipFile::MaximumBytes);p.snapshot.ownershipBytes=std::move(bytes);}
+    if(bytes!=p.snapshot.ownershipBytes){
+      p.ownership=replace(p.data.get(),OwnershipName,p.ownership,bytes,scheduler::OwnershipFile::MaximumBytes);
+      p.snapshot.ownershipBytes=std::move(bytes);
+    }else{
+      // A grant added since load can override a manual pause after reopen.
+      // Even a no-op cleanup must check the original ownership snapshot.
+      unchanged(p.data.get(),OwnershipName,p.ownership,scheduler::OwnershipFile::MaximumBytes);
+    }
     if(p.intent.bytes&&intentFor(*p.intent.bytes,hash)){
       remove(p.data.get(),IntentName,p.intent,IntentMaximum);p.intent={};p.pending.reset();p.importedPending.reset();
       // Explicit user override settles this intent only. A previous unrelated IO

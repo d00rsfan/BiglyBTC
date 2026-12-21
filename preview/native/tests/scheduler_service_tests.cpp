@@ -1,4 +1,5 @@
 #include "scheduler_service.hpp"
+#include "library_commands.hpp"
 #include "scheduler_io.hpp"
 #include "ownership_file.hpp"
 #include <algorithm>
@@ -139,6 +140,47 @@ void interruptionAndManualPriority(const fs::path& module){
   check(!service->revokeForManual(f.lease,item.hash),"external CAS prevents destructive revoke rewrite");
   auto after=take(service->evaluate({0,5},std::span(&item,1),17,19));check(after.actions.empty(),"manual authority revoked even when durable save fails");
 }
+void manualPauseAcrossSchedulerReopen(const fs::path& module,bool versioned){
+  Fixture f(module);
+  const std::string leaf=versioned?"SpeedScheduler_1.8":"SpeedScheduler";
+  f.original(leaf,!versioned);
+  // Java can keep its descriptor inside the jar. This directory becomes
+  // discoverable only when the first ownership file appears.
+  if(versioned){fs::remove(f.profile/"plugins"/leaf/"SavedSchedules.xml");}
+  write(f.profile/"biglybt.config",config(leaf,false));
+  const auto item=torrent();
+  const auto raw=item.hash.bytes();
+  const auto key=policy::originalOwnershipHash({reinterpret_cast<const std::uint8_t*>(raw.data()),raw.size()});
+  check(bool(key),"manual pause ownership format");
+  const auto owner=f.profile/"plugins"/leaf/"PausedTorrents.conf";
+  const auto inventory=f.profile/"downloads.config";
+  write(inventory,"d9:downloadsld12:torrent_hash"+bstring({reinterpret_cast<const char*>(raw.data()),raw.size()})+
+      "7:torrent9:/unopened8:save_dir8:/payload5:statei70e8:positioni1eeee");
+  auto service=f.open();
+  const auto external=*key+"\r\nopaque survivor\r\n "+*key+" \n";
+  write(owner,external);
+  const auto changed=service->revokeForManual(f.lease,item.hash);
+  check(!changed&&changed.error().code==st::ErrorCode::Conflict,"new scheduler grant requires reload");
+  check(read(owner)==external,"external scheduler grants preserved on conflict");
+  // The manual action still runs when stale ownership prevents cleanup.
+  const auto pause=take(st::applyLibraryCommand(f.lease,item.hash,core::DownloadAction::Pause));
+  check(pause.changed&&pause.pauseAfter&&pause.pauseAfter->hash==item.hash,"manual stopped-row pause saved");
+  const auto paused=read(inventory);
+  st::ImportedSchedulerTarget target;target.hash=item.hash;target.libraryRevision=1;target.paused=true;target.complete=false;
+  done(service->reload(f.lease));
+  check(take(service->evaluateImported(f.lease,{0,1},std::span(&target,1))).actions.empty(),
+      "revocation survives reload in the current service");
+  service.reset();service=f.open();
+  const auto inherited=take(service->evaluateImported(f.lease,{0,1},std::span(&target,1)));
+  check(inherited.actions.size()==1&&inherited.actions.front().kind==policy::ActionKind::Resume,
+      "unresolved external grant can resume after reopen");
+  done(service->revokeForManual(f.lease,item.hash));
+  check(read(owner)=="opaque survivor\r\n","manual override removes all duplicate grants");
+  check(!service->beginImportedAction(f.lease,inherited.actions.front(),target),"manual override invalidates pending resume");
+  service.reset();service=f.open();
+  const auto plan=take(service->evaluateImported(f.lease,{0,1},std::span(&target,1)));
+  check(plan.actions.empty()&&read(inventory)==paused,"disabled scheduler leaves manual pause on reopen");
+}
 void pausedAdmissionRebind(const fs::path& module){
   Fixture f(module);f.original();auto service=f.open();auto item=torrent();
   const auto owner=f.profile/"plugins"/"SpeedScheduler"/"PausedTorrents.conf";
@@ -273,7 +315,7 @@ int wmain(int argc, wchar_t** argv) {
 int main(int argc, char** argv) {
 #endif
   try{check(argc==2,"usage: scheduler-service-tests approved-module.so");const auto module=fs::absolute(argv[1]);
-    losslessXml();resolutionAndSparseConfig(module);creationAndCancellation(module);actualModuleAndOwnership(module);interruptionAndManualPriority(module);pausedAdmissionRebind(module);reviewedInterruptionKeepsStateAndRevokesDuplicates(module);importedAndUnknownJournalReview(module);permissionFirstRecoveryCanBeReviewedAgain(module);unsafeAndAuthentication(module);
-    std::cout<<"scheduler service: ten owned-fixture families passed\n";return 0;
+    losslessXml();resolutionAndSparseConfig(module);creationAndCancellation(module);actualModuleAndOwnership(module);interruptionAndManualPriority(module);manualPauseAcrossSchedulerReopen(module,false);manualPauseAcrossSchedulerReopen(module,true);pausedAdmissionRebind(module);reviewedInterruptionKeepsStateAndRevokesDuplicates(module);importedAndUnknownJournalReview(module);permissionFirstRecoveryCanBeReviewedAgain(module);unsafeAndAuthentication(module);
+    std::cout<<"scheduler service: twelve owned-fixture families passed\n";return 0;
   }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }
