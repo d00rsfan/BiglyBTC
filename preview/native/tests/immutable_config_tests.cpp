@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "profile.hpp"
+#include "biglybtc/unique_dictionary.hpp"
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -36,6 +37,23 @@ storage::EncodedDocument decoded(Area& area,std::string key,std::string bytes,co
 template<class F>void family(const char* name,F&& body){body();++families;std::cout<<"PASS "<<name<<'\n';}
 }
 int main(){try{
+ family("configuration dictionary order and duplicate keys",[]{
+  // Document::parse rejects duplicates before this helper could see them.
+  const auto valid=[](std::initializer_list<std::string_view> keys){
+   core::Node root(core::Node::Type::Dictionary);
+   for(auto key:keys){
+    root.children.emplace_back(core::Node::Type::Bytes).bytes=key;
+    root.children.emplace_back(core::Node::Type::Integer);
+   }
+   return core::hasUniqueDictionaryKeys(root);
+  };
+  check(valid({})&&valid({"","a"}),"Sorted keys including empty key");
+  check(valid({"z","a"}),"Unsorted distinct keys remain supported");
+  check(!valid({"a","a"}),"Adjacent duplicate");
+  check(!valid({"a","z","a"}),"Duplicate across a sorted prefix");
+  check(!valid({"z","a","b","a"}),"Duplicate after an inversion");
+  check(!core::hasUniqueDictionaryKeys(document("le").root()),"A list is not a dictionary");
+ });
  family("copy isolation, no-op and failed edit preserve borrowed trees",[]{
   auto original=document(raw());auto copy=original;const auto* root=&original.root();const auto* borrowed=copy.find("opaque");check(&copy.root()==root,"Cheap immutable snapshot");check(copy.setInteger("n",1)&&&copy.root()==root,"No-op does not detach");check(!copy.replaceValue("opaque","broken")&&&copy.root()==root&&copy.find("opaque")==borrowed,"Rejected edit preserves borrowed pointer");check(copy.setInteger("n",2),"Edit detached copy");check(integer(original)==1&&integer(copy)==2&&&copy.root()!=root,"Copy does not change original");auto branch=copy;check(bool(branch.replaceValue("opaque","d1:xi9ee")),"Replace nested value");check(copy.find("opaque")->find("raw")&&branch.find("opaque")->find("x"),"Nested replacement stays isolated");check(original.serialize()==raw(),"Original bytes remain exact");check(integer(document(copy.serialize()))==2,"Modified snapshot round trip");
  });

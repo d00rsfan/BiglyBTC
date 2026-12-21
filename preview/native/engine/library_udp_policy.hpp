@@ -1,7 +1,7 @@
 #pragma once
 #include "library_udp_tracker.hpp"
 #include "state_file_io.hpp"
-#include <set>
+#include "biglybtc/unique_dictionary.hpp"
 #include <openssl/evp.h>
 namespace biglybtc::engine::detail {
 inline std::expected<std::optional<storage::ConfigFile>,storage::Error> udpTrackerConfig(const storage::ProfileLease& lease,const char* name){
@@ -19,8 +19,7 @@ inline std::expected<std::optional<storage::ConfigFile>,storage::Error> udpTrack
   return std::optional<storage::ConfigFile>{std::move(*result)};
 }
 inline bool udpUnique(const core::Node& root){
-  if(root.type!=core::Node::Type::Dictionary||root.children.size()%2){return false;}std::set<std::string_view> keys;
-  for(std::size_t i=0;i<root.children.size();i+=2){if(root.children[i].type!=core::Node::Type::Bytes||!keys.insert(root.children[i].bytes).second){return false;}}return true;
+  return core::hasUniqueDictionaryKeys(root);
 }
 // Actual original VERSION2 and enabled default scheduler subset. Nondefault
 // per-tracker overrides stay explicitly unavailable rather than guessed from
