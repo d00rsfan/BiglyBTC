@@ -37,6 +37,8 @@ if(WIN32)
     ../../adapters/durable_removal_receipt.cpp ../../adapters/profile_transaction_pending.cpp
     ../../adapters/download_history_store.cpp ../../adapters/profile_file_snapshot.cpp
     ../../adapters/category_store.cpp
+    ../../adapters/download_archive.cpp ../../adapters/plugin_attributes.cpp
+    ../../adapters/rpc_profile.cpp ../../adapters/rpc_identity_store.cpp
     ../../adapters/history_view.cpp ../../adapters/history_week_view.cpp
     ../../adapters/history_month_view.cpp ../../adapters/history_range_view.cpp
     ../../adapters/minute_history_writer.cpp
@@ -62,6 +64,7 @@ if(WIN32)
   target_include_directories(biglybtc_windows_torrent_state PRIVATE ../../services/search)
   include(../../adapters/mainline_storage.cmake)
   biglybtc_add_mainline_storage(biglybtc_windows_torrent_state)
+  target_link_libraries(biglybtc_windows_torrent_state PRIVATE biglybtc_plugin_settings)
   add_library(biglybtc_windows_network_policy STATIC
     ../../engine/network_binding.cpp ../../engine/network_policy.cpp
     ../../engine/network_proxy_capability.cpp ../../engine/live_settings.cpp ../../engine/mainline_bind_plan.cpp

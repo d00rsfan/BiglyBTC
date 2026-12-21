@@ -1792,7 +1792,9 @@ private slots:
     QVERIFY(QDir().mkpath(destination));
     const auto settingsPath = profile.path + "/biglybt.config";
     auto settings = core::Document::parse(test::read(settingsPath).toStdString());
+    // Preseed the reminder so its asynchronous first-add write cannot race the session-set snapshot.
     QVERIFY(settings && settings->replaceValue("TCP.Listen.Port.Enable", "i1e") &&
+        settings->replaceValue("donations.nextAskHours", "i48e") &&
         settings->replaceValue("Default Start Torrents Stopped Auto Pause", "i1e") &&
         settings->replaceValue("Default save path", existing_controls_fixture::b(destination.toUtf8().toStdString())));
     QVERIFY(settings->replaceValue("locale", "5:de_DE"));
