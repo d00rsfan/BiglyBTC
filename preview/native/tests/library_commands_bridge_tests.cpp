@@ -224,19 +224,32 @@ void menuCases() {
 }
 
 bool clickCommand(ui::LibraryWindow& window, QTableView& table, const QString& hash,
-                  const char* name, int route) {
+                  const char* name, int route, app::SessionBridge* refreshBoth = nullptr) {
   auto* proxy = qobject_cast<QSortFilterProxyModel*>(table.model());
   auto* action = window.findChild<QAction*>(name);
   if (!proxy || !action) { return false; }
   const auto index = proxy->mapFromSource(window.model().index(window.model().rowFor(hash), 0));
   if (!index.isValid()) { return false; }
   table.setFocus();
-  table.selectRow(index.row());
+  if (refreshBoth) { table.selectAll(); }
+  else { table.selectRow(index.row()); }
   table.scrollTo(index);
   QCoreApplication::processEvents();
   QSignalSpy triggered(action, &QAction::triggered);
-  auto click = [action](QMenu* menu) {
+  auto click = [action, refreshBoth, &table, &window](QMenu* menu) {
     if (!menu || !menu->isVisible()) { return; }
+    if (refreshBoth) {
+      const auto revision = window.model().revision();
+      const auto top = table.model()->index(0, 0).data(ui::LibraryModel::HashRole);
+      table.sortByColumn(0, Qt::DescendingOrder);
+      if (!refreshBoth->refresh() || !QTest::qWaitFor([&] {
+            return !refreshBoth->busy() && window.model().revision() > revision && action->isEnabled();
+          }, 2000) || table.selectionModel()->selectedRows().size() != 2 || !menu->isVisible()
+          || table.model()->index(1, 0).data(ui::LibraryModel::HashRole) != top) {
+        menu->close();
+        return;
+      }
+    }
     const auto rect = menu->actionGeometry(action);
     if (action->isEnabled() && rect.isValid() && menu->rect().contains(rect.center())) {
       QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, rect.center());
@@ -553,6 +566,63 @@ private slots:
     QVERIFY(closed.first().at(1).toBool()); QVERIFY(closed.first().at(2).toBool());
     QVERIFY(single.accountingIntact(false));
     auto released = storage::ProfileLease::acquire(single.native()); QVERIFY(released);
+  }
+
+  void multiplePausedDownloadsSurviveReopen_data() {
+    QTest::addColumn<int>("route");
+    QTest::newRow("torrent-menu") << 1;
+    QTest::newRow("context-menu") << 2;
+  }
+  void multiplePausedDownloadsSurviveReopen() {
+    QFETCH(int, route);
+    test::OwnedEngineFixture single(false, true), multi(true, true);
+    appendMultifile(single, multi);
+    MixedPartialPeer peer(single, multi, true);
+    QTRY_VERIFY_WITH_TIMEOUT(peer.ready(), 30000);
+    const auto first = hashText(*single.hash), second = hashText(*multi.hash);
+    for (const bool reopening : {false, true}) {
+      ui::LibraryWindow window;
+      app::SessionBridge bridge;
+      wire(window, bridge);
+      QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+      QSignalSpy progress(&bridge, &app::SessionBridge::progressReady);
+      QSignalSpy requests(&window, &ui::LibraryWindow::downloadActionRequested);
+      QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+      window.resize(1000, 900);
+      window.show();
+      QVERIFY(bridge.open(single.native(), peer.port()));
+      QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots), 30000);
+      if (!reopening) {
+        QVERIFY(bridge.downloadAction({target(snapshots, *single.hash), target(snapshots, *multi.hash)}, Action::Start));
+        QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && bothInOneDelivery(progress, first, second), 30000);
+      } else {
+        for (const auto& hash : {first, second}) {
+          QCOMPARE(item(latest(snapshots), hash).state, QStringLiteral("Paused"));
+        }
+      }
+      auto& table = window.incompleteTable();
+      table.sortByColumn(0, Qt::AscendingOrder);
+      QCOMPARE(table.model()->rowCount(), 2);
+      const auto before = window.model().revision();
+      QVERIFY(clickCommand(window, table, first, reopening ? "classic-resume" : "classic-pause", route, &bridge));
+      QCOMPARE(requests.size(), 1);
+      QCOMPARE(qvariant_cast<Action>(requests.first().at(1)), reopening ? Action::Resume : Action::Pause);
+      const auto submitted = qvariant_cast<ui::DownloadTargets>(requests.first().at(0));
+      QCOMPARE(submitted.size(), 2u);
+      QVERIFY(submitted[0].generation > before);
+      QCOMPARE(submitted[1].generation, submitted[0].generation);
+      QVERIFY((submitted[0].hash == first && submitted[1].hash == second)
+          || (submitted[1].hash == first && submitted[0].hash == second));
+      QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots)->revision > submitted[0].generation, 10000);
+      const auto intent = saved(single);
+      QCOMPARE(intent.paused.size(), reopening ? 0u : 2u);
+      for (const auto& hash : {*single.hash, *multi.hash}) {
+        QCOMPARE(row(intent, hash).startup, reopening ? core::StartupState::Queued : core::StartupState::Stopped);
+      }
+      QVERIFY(bridge.closeSession());
+      QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+      QVERIFY(closed.first().at(1).toBool() && closed.first().at(2).toBool());
+    }
   }
 
   void forceSeedCanPauseResumeAndStopThroughActualWindowActions_data() { menuCases(); }
