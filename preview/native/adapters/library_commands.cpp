@@ -68,6 +68,10 @@ std::expected<void,Error> replace(core::Document& document, std::string_view key
   if (!document.replaceValue(key,std::move(value))) { return failure(ErrorCode::InvalidFormat,"Saved command exceeds structured-edit limits"); }
   return {};
 }
+std::string encodedPause(const core::SavedPause& pause) {
+  return "d4:hash" + bytes(hashBytes(pause.hash)) + "5:force" + integer(pause.forceStart ? 1 : 0)
+      + "5:owner" + integer(pause.owner) + "e";
+}
 std::string pauseDataAfter(const core::Document& document, const core::TorrentHash& hash,
     const std::optional<core::SavedPause>& replacement) {
   std::string encoded = "l";
@@ -79,8 +83,7 @@ std::string pauseDataAfter(const core::Document& document, const core::TorrentHa
     }
   }
   if (replacement) {
-    encoded += "d4:hash" + bytes(key) + "5:force" + integer(replacement->forceStart ? 1 : 0)
-        + "5:owner" + integer(replacement->owner) + "e";
+    encoded += encodedPause(*replacement);
   }
   return encoded + 'e';
 }
@@ -277,7 +280,7 @@ struct ControllerStopRequest {LibraryControllerStopTarget target;LibraryControll
 static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const ProfileLease& lease,
     const core::TorrentHash& hash, Action action, std::span<const LibraryCompletionPool> pools, bool clearForceOnly,std::optional<ControllerStopRequest> controllerStop={},bool controllerQueue=false,
     std::span<const core::TorrentHash> queueTargets={}, std::vector<LibraryPositionChange>* finalOrder=nullptr,
-    bool* saveAttempted=nullptr, const QueuePositionSourceCheck& sourceCheck={}) {
+    bool* saveAttempted=nullptr, const QueuePositionSourceCheck& sourceCheck={}, bool requirePrimary=false) {
   bool saving = false;
   try {
     auto allowed=requireNoPendingSubscriptionAcquisition(lease);if(!allowed){return std::unexpected(allowed.error());}
@@ -286,6 +289,9 @@ static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const P
     }
     auto file = ConfigFile::load(lease,"downloads.config");
     if (!file) { return std::unexpected(file.error()); }
+    if (requirePrimary && file->recoverySource() != RecoverySource::Primary) {
+      return failure(ErrorCode::Conflict,"Review the primary inventory before changing a timed pause");
+    }
     if (file->recoverySource() == RecoverySource::Saving) { return failure(ErrorCode::Conflict,"Resolve the existing recovery file before a library command"); }
     auto saved = inventory(file->document());
     if (!saved) { return std::unexpected(saved.error()); }
@@ -417,8 +423,29 @@ static std::expected<LibraryCommandResult,Error> applyLibraryCommandImpl(const P
   }
 }
 std::expected<LibraryCommandResult,Error> applyLibraryCommand(const ProfileLease& lease,
-    const core::TorrentHash& hash, Action action, std::span<const LibraryCompletionPool> pools) {
-  return applyLibraryCommandImpl(lease,hash,action,pools,false);
+    const core::TorrentHash& hash, Action action, std::span<const LibraryCompletionPool> pools,
+    const std::optional<core::SavedPause>* expectedPause) {
+  if (!expectedPause) { return applyLibraryCommandImpl(lease,hash,action,pools,false); }
+  return applyLibraryCommandImpl(lease,hash,action,pools,false,{},false,{},nullptr,nullptr,
+      [&](const core::Document& document, const core::LibrarySnapshot& saved) -> std::expected<void,Error> {
+        const auto row = std::ranges::find_if(saved.downloads, [&](const auto& item) { return item.hash == hash; });
+        if (row == saved.downloads.end() || !row->persistent || row->restoredError ||
+            (action == Action::Resume && (row->startup != State::Stopped || row->originalState != 70))) {
+          return failure(ErrorCode::Conflict,"Saved state changed. Review the torrent before resuming.");
+        }
+        if (action == Action::Resume) {
+          const auto* pauses = document.find("pause_data");
+          if (!*expectedPause || !pauses) { return failure(ErrorCode::Conflict,"Timed pause no longer exists"); }
+          const auto expected = encodedPause(**expectedPause);
+          if (std::ranges::none_of(pauses->children, [&](const auto& entry) { return raw(document, entry) == expected; })) {
+            return failure(ErrorCode::Conflict,"The timed pause was replaced");
+          }
+        }
+        if (!samePause(pauseFor(saved,hash), *expectedPause)) {
+          return failure(ErrorCode::Conflict,"Saved pause changed. Review the torrent before resuming.");
+        }
+        return {};
+      }, /*requirePrimary=*/true);
 }
 std::expected<LibraryQueueMove,Error> moveLibraryQueue(const ProfileLease& lease,
     std::span<const core::TorrentHash> targets, Action action, std::span<const LibraryCompletionPool> pools,

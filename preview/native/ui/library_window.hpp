@@ -373,6 +373,8 @@ signals:
   void columnLayoutsRequested(quint64 session, quint64 request);
   void columnLayoutSaveRequested(biglybtc::ui::ColumnLayoutSaveSubmission);
   void continueRequested(biglybtc::ui::Target);
+  void torrentDiscoveryRequested(biglybtc::ui::Target, bool networks, QStringList selection);
+  void timedPauseRequested(biglybtc::ui::DownloadTargets, int seconds);
   void downloadActionRequested(biglybtc::ui::DownloadTargets, biglybtc::core::DownloadAction);
   void hybridCompanionRequested(biglybtc::ui::Target source, bool selectV2);
   void localMediaRequested(bool running);
@@ -402,6 +404,7 @@ private:
   std::optional<DownloadTargets> selectedDownloadTargets() const;
   std::optional<DownloadTargets> downloadTargets(core::DownloadAction, bool all) const;
   void dispatchDownload(core::DownloadAction, bool all = false);
+  QList<QAction*> addTorrentControls(QMenu*);
   void dispatchDownloadAlias(bool pauseResume);
   void requestRecheck();
   std::optional<DownloadTargets> recheckTargets()const;

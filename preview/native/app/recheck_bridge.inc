@@ -50,7 +50,11 @@ void SessionBridge::pollRecheck(){
  if(!host_||!host_->recheckWork){return;}auto& job=*host_->recheckWork;const auto& target=job.targets.at(job.index);auto packet=std::make_shared<ui::RecheckPacket>();packet->key=job.request.key;packet->target=target.displayed;packet->targetIndex=job.index+1;packet->totalTargets=job.targets.size();packet->sequence=++job.sequence;
  const bool showProgress = job.request.key.request != 0;
  const auto publishProgress = [&] { if (showProgress) { postRecheck(packet); } };
- const auto finish=[&]{host_->recheckTargets.clear();host_->recheckWork.reset();try{publishProgress();const auto session=host_->columnLayoutSession;auto snapshot=host_->query({});const auto message=packet->message;QMetaObject::invokeMethod(this,[this,snapshot=std::move(snapshot),session,message]{if(!profileClosed_&&session==publishedColumnLayoutSession_){QPointer<SessionBridge> guard(this);emit snapshotReady(snapshot);if(guard){emit messageReady(message);}}},Qt::QueuedConnection);}catch(...){}};
+ const auto finish=[&]{
+  if (job.index < job.targets.size() && host_->timedPauses.erase(target.hash.hex())) {
+    packet->message += tr(" Timed resume cancelled. Review the torrent before resuming.");
+  }
+  host_->recheckTargets.clear();host_->recheckWork.reset();try{publishProgress();const auto session=host_->columnLayoutSession;auto snapshot=host_->query({});const auto message=packet->message;QMetaObject::invokeMethod(this,[this,snapshot=std::move(snapshot),session,message]{if(!profileClosed_&&session==publishedColumnLayoutSession_){QPointer<SessionBridge> guard(this);emit snapshotReady(snapshot);if(guard){emit messageReady(message);}}},Qt::QueuedConnection);}catch(...){}};
  try{
   job.cancelled=job.cancelled||job.request.receiver->stop_requested();auto states=host_->engine->managedDownloads();const auto live=std::ranges::find(states,target.hash,&engine::ManagedDownloadStatus::hash);
   if(!job.scanStarted&&job.cancelled&&!job.retirementRequested){packet->stage=ui::RecheckStage::Cancelled;packet->terminal=true;packet->message=tr("Recheck cancelled before transfer retirement; no scan or resume-map save was started. Saved startup intent is unchanged.");finish();return;}

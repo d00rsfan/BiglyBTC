@@ -953,7 +953,22 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
     require(p.files.empty(),ErrorCode::Unsupported,"Storage snapshot cannot authorize a DND move");
   }
   const auto& selectedRow=inventoryRow(inventory,*saved);auto updatedRow=parse(encoded(selectedRow));std::string selection;
-  for(const auto* key:{"file_priorities","file_priorities_c"}){if(const auto* priorities=selectedRow.find(key)){selection+=b(key)+encoded(*priorities);}}for(const auto* key:{"storetypes","filelinks2","incompfilesuffix","dnd_pfx","dnd_sf","dnd_al","flags"}){if(const auto* n=attrs.find(key)){selection+=b(key)+encoded(*n);}}
+  for(const auto* key:{"file_priorities","file_priorities_c"}){if(const auto* priorities=selectedRow.find(key)){selection+=b(key)+encoded(*priorities);}}
+  for (const auto* key : {"storetypes","filelinks2","incompfilesuffix","dnd_pfx","dnd_sf","dnd_al","flags"}) {
+    const auto* n = attrs.find(key);
+    if (!n) { continue; }
+    if (request.kind == FileOperationKind::RemoveKeepData && !request.deleteTorrentFile &&
+        std::string_view(key) == "flags" && n->type == Node::Type::Integer) {
+      // Retirement can record ONLY_EVER_SEEDED. This accounting bit does
+      // not change which files are kept. The full state remains in the
+      // execution preimage, and all other flags still bind approval.
+      constexpr std::int64_t onlyEverSeeded = 1;
+      const auto remaining = n->integer & ~onlyEverSeeded;
+      if (remaining) { selection += b(key) + number(remaining); }
+    } else {
+      selection += b(key) + encoded(*n);
+    }
+  }
   // Include priority/skip and actual path maps in the stable scope, while
   // excluding force/startup/pause/counters changed by legitimate retirement.
   selection+=b("BiglyBTC.requested.storetypes")+encoded(*wanted.find("storetypes"));

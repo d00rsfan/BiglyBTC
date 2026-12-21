@@ -101,6 +101,26 @@ private slots:
   auto removed=host.change(1,false);QVERIFY(removed);QVERIFY2(removed->status==ui::ManualTagCommandStatus::Saved,qPrintable(removed->failure));QVERIFY2(removed->constraintStatus.isEmpty(),qPrintable(removed->constraintStatus));QVERIFY(!member(fixture,1));QCOMPARE(host.rows->items.front().providerAdmission,admission);QVERIFY(saved(fixture).forceStart);QVERIFY(host.close());
  }
 
+ void tagPauseSupersedesTimedResume() {
+  test::OwnedEngineFixture fixture(false);
+  prepare(fixture,false);
+  Harness host;
+  QVERIFY(host.open(fixture,true));
+  QVERIFY(host.change(1,true));
+  QVERIFY(waitFor([&] {
+    const auto& row = host.rows->items.front();
+    return row.providerAdmission && (row.actionMask & ui::downloadActionBit(core::DownloadAction::Pause));
+  }));
+  QVERIFY(host.bridge.pauseFor({{host.rows->items.front().hash,host.rows->revision}}, 6));
+  QVERIFY(waitFor([&] { return !host.bridge.busy() && host.rows->items.front().state.startsWith("Paused"); }));
+  auto resumed=host.change(4,true);
+  QVERIFY(resumed && resumed->constraintStatus.isEmpty());
+  auto paused=host.change(3,true);
+  QVERIFY(paused && paused->constraintStatus.isEmpty());
+  QTest::qWait(7500);
+  QVERIFY(host.rows->items.front().state.startsWith("Paused"));
+  QVERIFY(host.close());
+ }
  void actualNormalOwnerDispatchesCommands(){
   test::OwnedEngineFixture fixture(false);prepare(fixture,false);const auto payload=test::read(fixture.payload+"/sample.bin");Harness host;QVERIFY(host.open(fixture,true));
   auto forced=host.change(1,true);QVERIFY(forced);QCOMPARE(forced->status,ui::ManualTagCommandStatus::Saved);QVERIFY2(forced->constraintStatus.isEmpty(),qPrintable(forced->constraintStatus));

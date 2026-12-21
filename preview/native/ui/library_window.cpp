@@ -583,7 +583,8 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
   connect(openMagnet_.data(), &QAction::triggered, this, [this] { openImportDialog(true); });
   metasearchAction_=tools->addAction(style()->standardIcon(QStyle::SP_FileDialogContentsView),tr("Search"));metasearchAction_->setObjectName(QStringLiteral("classic-search"));metasearchAction_->setEnabled(false);metasearchAction_->setToolTip(tr("Search the enabled engines saved in this profile."));connect(metasearchAction_,&QAction::triggered,this,&LibraryWindow::showMetasearch);toolbar->addAction(metasearchAction_);view->addAction(metasearchAction_);
   toolbar->addSeparator();
-  toolbar->addAction(unavailable(torrent, tr("Launch"), QStringLiteral("launch"), QStyle::SP_MediaPlay));
+  const bool torrentRu = QLocale().language() == QLocale::Russian;
+  toolbar->addAction(unavailable(torrent, torrentRu ? QStringLiteral("Запустить файл") : tr("Launch"), QStringLiteral("launch"), QStyle::SP_MediaPlay));
   torrent->setObjectName(QStringLiteral("classic-torrent-menu"));
   transfers->setObjectName(QStringLiteral("classic-transfers-menu"));
   auto command = [this, torrent](core::DownloadAction action, const QString& label,
@@ -591,24 +592,25 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
     auto* item = torrent->addAction(style()->standardIcon(icon), label);
     item->setObjectName(QStringLiteral("classic-") + id);
     item->setEnabled(false);
-    item->setToolTip(tr("Apply %1 to every selected torrent when permitted by the current session.").arg(label));
+    item->setToolTip(QLocale().language() == QLocale::Russian ? label
+        : tr("Apply %1 to every selected torrent when permitted by the current session.").arg(label));
     downloadActions_[static_cast<std::size_t>(action)] = item;
     connect(item, &QAction::triggered, this, [this, action] { dispatchDownload(action); });
     return item;
   };
-  toolbar->addAction(command(core::DownloadAction::MoveTop, tr("Top"), QStringLiteral("top"), QStyle::SP_ArrowUp));
-  toolbar->addAction(command(core::DownloadAction::MoveUp, tr("Up"), QStringLiteral("up"), QStyle::SP_ArrowUp));
-  toolbar->addAction(command(core::DownloadAction::MoveDown, tr("Down"), QStringLiteral("down"), QStyle::SP_ArrowDown));
-  toolbar->addAction(command(core::DownloadAction::MoveBottom, tr("Bottom"), QStringLiteral("bottom"), QStyle::SP_ArrowDown));
+  toolbar->addAction(command(core::DownloadAction::MoveTop, torrentRu ? QStringLiteral("В начало") : tr("Top"), QStringLiteral("top"), QStyle::SP_ArrowUp));
+  toolbar->addAction(command(core::DownloadAction::MoveUp, torrentRu ? QStringLiteral("Вверх") : tr("Up"), QStringLiteral("up"), QStyle::SP_ArrowUp));
+  toolbar->addAction(command(core::DownloadAction::MoveDown, torrentRu ? QStringLiteral("Вниз") : tr("Down"), QStringLiteral("down"), QStyle::SP_ArrowDown));
+  toolbar->addAction(command(core::DownloadAction::MoveBottom, torrentRu ? QStringLiteral("В конец") : tr("Bottom"), QStringLiteral("bottom"), QStyle::SP_ArrowDown));
   torrent->addSeparator();
-  command(core::DownloadAction::Start, tr("Start"), QStringLiteral("start"), QStyle::SP_MediaPlay);
-  command(core::DownloadAction::Stop, tr("Stop"), QStringLiteral("stop"), QStyle::SP_MediaStop);
-  command(core::DownloadAction::Pause, tr("Pause"), QStringLiteral("pause"), QStyle::SP_MediaPause);
-  command(core::DownloadAction::Resume, tr("Resume"), QStringLiteral("resume"), QStyle::SP_MediaPlay);
-  command(core::DownloadAction::Queue, tr("Queue"), QStringLiteral("queue"), QStyle::SP_ArrowDown);
-  command(core::DownloadAction::ForceStart, tr("Force Start"), QStringLiteral("force-start"), QStyle::SP_MediaPlay);
-  command(core::DownloadAction::CancelForceStart, tr("Cancel Force Start"), QStringLiteral("cancel-force-start"), QStyle::SP_MediaStop);
-  forceRecheck_=torrent->addAction(style()->standardIcon(QStyle::SP_BrowserReload),tr("Force Recheck"));forceRecheck_->setObjectName("classic-force-recheck");forceRecheck_->setEnabled(false);connect(forceRecheck_,&QAction::triggered,this,&LibraryWindow::requestRecheck);
+  command(core::DownloadAction::Start, torrentRu ? QStringLiteral("Запустить") : tr("Start"), QStringLiteral("start"), QStyle::SP_MediaPlay);
+  command(core::DownloadAction::Stop, torrentRu ? QStringLiteral("Остановить") : tr("Stop"), QStringLiteral("stop"), QStyle::SP_MediaStop);
+  command(core::DownloadAction::Pause, torrentRu ? QStringLiteral("Приостановить") : tr("Pause"), QStringLiteral("pause"), QStyle::SP_MediaPause);
+  command(core::DownloadAction::Resume, torrentRu ? QStringLiteral("Возобновить") : tr("Resume"), QStringLiteral("resume"), QStyle::SP_MediaPlay);
+  command(core::DownloadAction::Queue, torrentRu ? QStringLiteral("В очередь") : tr("Queue"), QStringLiteral("queue"), QStyle::SP_ArrowDown);
+  command(core::DownloadAction::ForceStart, torrentRu ? QStringLiteral("Принудительный запуск") : tr("Force Start"), QStringLiteral("force-start"), QStyle::SP_MediaPlay);
+  command(core::DownloadAction::CancelForceStart, torrentRu ? QStringLiteral("Отменить принудительный запуск") : tr("Cancel Force Start"), QStringLiteral("cancel-force-start"), QStyle::SP_MediaStop);
+  forceRecheck_=torrent->addAction(style()->standardIcon(QStyle::SP_BrowserReload),torrentRu ? QStringLiteral("Перепроверить") : tr("Force Recheck"));forceRecheck_->setObjectName("classic-force-recheck");forceRecheck_->setEnabled(false);connect(forceRecheck_,&QAction::triggered,this,&LibraryWindow::requestRecheck);
   toolbar->addSeparator();
   startStop_ = toolbar->addAction(style()->standardIcon(QStyle::SP_MediaPlay), tr("Start / Stop"));
   startStop_->setObjectName(QStringLiteral("classic-start-stop"));
@@ -620,7 +622,7 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
   pauseResume_->setEnabled(false);
   pauseResume_->setToolTip(tr("Pause or resume every selected torrent when all permit the same action."));
   connect(pauseResume_.data(), &QAction::triggered, this, [this] { dispatchDownloadAlias(true); });
-  const std::array<QString,4> operationNames{tr("Remove Torrent…"),tr("Remove and Delete Data…"),tr("Move Data…"),tr("Set Data Location…")};
+  const std::array<QString,4> operationNames{torrentRu ? QStringLiteral("Удалить торрент…") : tr("Remove Torrent…"),torrentRu ? QStringLiteral("Удалить вместе с данными…") : tr("Remove and Delete Data…"),torrentRu ? QStringLiteral("Переместить данные…") : tr("Move Data…"),torrentRu ? QStringLiteral("Указать расположение данных…") : tr("Set Data Location…")};
   const std::array<QString,4> operationIds{QStringLiteral("classic-remove"),QStringLiteral("classic-delete-data"),QStringLiteral("classic-move-data"),QStringLiteral("classic-set-data-location")};
   for(std::size_t index=0;index<operationNames.size();++index){
     auto* item=torrent->addAction(operationNames[index]);item->setObjectName(operationIds[index]);item->setEnabled(false);
@@ -640,17 +642,17 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
   reviewReplacement_=torrent->addAction(tr("Review interrupted file replacement…"));
   reviewReplacement_->setObjectName(QStringLiteral("classic-review-replacement"));reviewReplacement_->setEnabled(false);
   connect(reviewReplacement_,&QAction::triggered,this,[this]{openFileOperation(FileOperation::ReviewReplacement);});
-  findSubscriptions_=torrent->addAction(tr("Find Subscriptions…"));
+  findSubscriptions_=torrent->addAction(torrentRu ? QStringLiteral("Найти подписки…") : tr("Find Subscriptions…"));
   findSubscriptions_->setObjectName(QStringLiteral("classic-find-subscriptions"));
   findSubscriptions_->setEnabled(false);
   connect(findSubscriptions_,&QAction::triggered,this,&LibraryWindow::showSubscriptionDiscovery);
-  localRatingAction_=torrent->addAction(tr("My rating…"));
+  localRatingAction_=torrent->addAction(torrentRu ? QStringLiteral("Моя оценка…") : tr("My rating…"));
   localRatingAction_->setObjectName(QStringLiteral("classic-my-rating"));
   localRatingAction_->setEnabled(false);
   connect(localRatingAction_,&QAction::triggered,this,&LibraryWindow::openLocalRating);
-  auto* categoryMenu=torrent->addMenu(tr("Category"));categoryMenu->setObjectName(QStringLiteral("classic-torrent-category"));
+  auto* categoryMenu=torrent->addMenu(torrentRu ? QStringLiteral("Категория") : tr("Category"));categoryMenu->setObjectName(QStringLiteral("classic-torrent-category"));
   connect(categoryMenu,&QMenu::aboutToShow,this,[this,categoryMenu]{rebuildCategoryMenu(categoryMenu);});
-  auto* tagMenu=torrent->addMenu(tr("Tags"));tagMenu->setObjectName(QStringLiteral("classic-torrent-tags"));
+  auto* tagMenu=torrent->addMenu(torrentRu ? QStringLiteral("Метки") : tr("Tags"));tagMenu->setObjectName(QStringLiteral("classic-torrent-tags"));
   connect(tagMenu,&QMenu::aboutToShow,this,[this,tagMenu]{rebuildManualTagMenu(tagMenu);});
   auto* hybridMenu=torrent->addMenu(tr("Add hybrid companion (stopped)"));
   hybridMenu->setObjectName(QStringLiteral("classic-hybrid-companion"));
@@ -678,6 +680,7 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
   startAll_ = allCommand(core::DownloadAction::Start, tr("Start All"), QStringLiteral("start-all"), QStyle::SP_MediaPlay);
   stopAll_ = allCommand(core::DownloadAction::Stop, tr("Stop All"), QStringLiteral("stop-all"), QStyle::SP_MediaStop);
   bindDownloadMenu(torrent);
+  addTorrentControls(torrent);
   bindDownloadMenu(transfers);
   auto* statistics = tools->addAction(style()->standardIcon(QStyle::SP_FileDialogDetailedView), tr("&Statistics"));
   statistics->setObjectName(QStringLiteral("classic-statistics"));
@@ -751,7 +754,7 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
   saveColumns_->setObjectName(QStringLiteral("classic-save-column-layout"));
   connect(saveColumns_, &QAction::triggered, this, &LibraryWindow::saveColumnLayout);
   view->addSeparator();
-  refresh_ = view->addAction(style()->standardIcon(QStyle::SP_BrowserReload), tr("&Refresh"));
+  refresh_ = view->addAction(style()->standardIcon(QStyle::SP_BrowserReload), torrentRu ? QStringLiteral("Обновить") : tr("&Refresh"));
   refresh_->setObjectName(QStringLiteral("classic-refresh"));
   refresh_->setShortcut(QKeySequence(Qt::Key_F5));
   connect(refresh_, &QAction::triggered, this, [this] {
@@ -793,14 +796,14 @@ LibraryWindow::LibraryWindow() : model_(new LibraryModel(this)),
     if (guard) { filter_->selectAll(); }
   });
   torrent->addSeparator();
-  continue_ = torrent->addAction(tr("&Continue"));
+  continue_ = torrent->addAction(torrentRu ? QStringLiteral("Продолжить") : tr("&Continue"));
   continue_->setObjectName(QStringLiteral("classic-continue"));
   continue_->setShortcut(QKeySequence(QStringLiteral("Ctrl+R")));
   continue_->setToolTip(tr("Continue a generated transfer using its local test peer."));
-  cancel_ = torrent->addAction(tr("&Cancel"));
+  cancel_ = torrent->addAction(torrentRu ? QStringLiteral("Отмена") : tr("&Cancel"));
   cancel_->setObjectName(QStringLiteral("classic-cancel"));
   cancel_->setShortcut(QKeySequence(Qt::Key_Escape));
-  files_ = view->addAction(tr("&Files"));
+  files_ = view->addAction(torrentRu ? QStringLiteral("Файлы") : tr("&Files"));
   files_->setObjectName(QStringLiteral("classic-files"));
   files_->setShortcut(QKeySequence(QStringLiteral("Ctrl+I")));
   toolbar->addSeparator();
@@ -2903,14 +2906,36 @@ public:
   void expand(const QStringList& labels, std::array<QList<QAction*>, 4> pages) {
     pages_ = std::move(pages);
     for (auto* action : actions()) { removeAction(action); }
-    tabs_ = new QTabBar(this);
+    auto* panel = new QWidget(this);
+    auto* layout = new QVBoxLayout(panel);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    tabs_ = new QTabBar(panel);
+    layout->addWidget(tabs_);
     tabs_->setObjectName(QStringLiteral("torrent-menu-tabs"));
     tabs_->setExpanding(false);
     tabs_->setUsesScrollButtons(false);
     tabs_->setFocusPolicy(Qt::NoFocus);
     for (const auto& label : labels) { tabs_->addTab(label); }
     header_ = new QWidgetAction(this);
-    header_->setDefaultWidget(tabs_);
+    auto* icons = new QHBoxLayout;
+    layout->addLayout(icons);
+    for (const auto* id : {"classic-start", "classic-queue", "classic-pause", "classic-resume",
+                           "classic-stop", "classic-force-recheck"}) {
+      const auto found = std::ranges::find_if(pages_.front(), [id](QAction* action) {
+        return action && action->objectName() == QLatin1String(id);
+      });
+      if (found == pages_.front().end()) { continue; }
+      auto* command = *found;
+      auto* button = new QToolButton(panel);
+      button->setDefaultAction(command);
+      button->setAutoRaise(true);
+      button->setFocusPolicy(Qt::NoFocus);
+      button->setAccessibleName(command->text());
+      icons->addWidget(button);
+      connect(button, &QToolButton::clicked, this, &QMenu::close);
+    }
+    header_->setDefaultWidget(panel);
     addAction(header_);
     connect(tabs_, &QTabBar::currentChanged, this, [this](int index) { showPage(index); });
     showPage(0);
@@ -2957,6 +2982,101 @@ private:
 };
 } // namespace
 
+QList<QAction*> LibraryWindow::addTorrentControls(QMenu* menu) {
+  const bool ru = QLocale().language() == QLocale::Russian;
+  auto* pause = menu->addMenu(style()->standardIcon(QStyle::SP_MediaPause),
+                              ru ? QStringLiteral("Приостановить на") : tr("Pause for"));
+  pause->setObjectName("classic-pause-for");
+  auto* rates = menu->addMenu(style()->standardIcon(QStyle::SP_ArrowUp),
+                              ru ? QStringLiteral("Ограничения скорости") : tr("Speed limits"));
+  rates->setObjectName("classic-speed-limits");
+  auto* network = menu->addMenu(style()->standardIcon(QStyle::SP_DriveNetIcon),
+                                ru ? QStringLiteral("Сеть") : tr("Network"));
+  network->setObjectName("classic-network");
+  connect(menu, &QMenu::aboutToShow, this, [this, pause, rates, network] {
+    const bool one = downloadMenuTargets_ && downloadMenuTargets_->size() == 1;
+    pause->menuAction()->setEnabled(one && downloadTargets(core::DownloadAction::Pause, false).has_value());
+    rates->menuAction()->setEnabled(one && !offlinePreview_ && !busy_);
+    network->menuAction()->setEnabled(one && !offlinePreview_ && !busy_);
+  });
+  for (const int minutes : {5, 15, 30, 60, 120}) {
+    auto* item = pause->addAction((ru ? QStringLiteral("%1 мин") : tr("%1 min")).arg(minutes));
+    item->setObjectName(QStringLiteral("classic-pause-%1").arg(minutes));
+    connect(item, &QAction::triggered, this, [this, minutes] {
+      const auto targets = downloadTargets(core::DownloadAction::Pause, false);
+      if (downloadMenuOpen_ && targets && targets->size() == 1) {
+        emit timedPauseRequested(*targets, minutes * 60);
+      }
+    });
+  }
+  using Section = engine::InspectionSection;
+  const auto link = [this](QMenu* parent, QString label, Section section, QString field = {}) {
+    auto* item = parent->addAction(label);
+    connect(item, &QAction::triggered, this, [this, section, field] {
+      const auto targets = selectedDownloadTargets();
+      if (!downloadMenuOpen_ || busy_ || closing_ || offlinePreview_ || updating_ ||
+          columnSession_ != downloadMenuSession_ || !downloadMenuTargets_ || !targets ||
+          targets->size() != 1 || !sameTorrentSet(*targets, *downloadMenuTargets_)) { return; }
+      for (int i = 0; i < detailTabs_->count(); ++i) {
+        if (detailTabs_->widget(i)->property("inspection-section").toInt() != int(section)) { continue; }
+        QPointer<LibraryWindow> guard(this);
+        openTorrentDetails(targets->front(), i);
+        if (guard && !field.isEmpty()) {
+          if (auto* editor = detailTabs_->findChild<QSpinBox*>(field)) {
+            editor->setFocus();
+            editor->selectAll();
+          }
+        }
+        return;
+      }
+    });
+  };
+  link(rates, ru ? QStringLiteral("Загрузка…") : tr("Download…"), Section::Options, "torrent-download-limit");
+  link(rates, ru ? QStringLiteral("Отдача…") : tr("Upload…"), Section::Options, "torrent-upload-limit");
+  link(network, ru ? QStringLiteral("Источники пиров и приватность…") : tr("Peer sources and privacy…"), Section::Privacy);
+  link(network, ru ? QStringLiteral("Трекеры…") : tr("Trackers…"), Section::Trackers);
+  link(network, ru ? QStringLiteral("Пиры…") : tr("Peers…"), Section::Peers);
+  link(network, ru ? QStringLiteral("Рой…") : tr("Swarm…"), Section::Swarm);
+  link(network, ru ? QStringLiteral("Соединения…") : tr("Connection limits…"), Section::Options, "torrent-connection-limit");
+  auto* routes = network->addMenu(ru ? QStringLiteral("Сети") : tr("Networks"));
+  auto* sources = network->addMenu(ru ? QStringLiteral("Источники пиров") : tr("Peer sources"));
+  const auto preset = [this, ru, routes](QMenu* group, QStringList selection) {
+    const bool networks = group == routes;
+    const auto label = selection.join(QStringLiteral(" + "));
+    auto* action = group->addAction(label + QStringLiteral("…"));
+    connect(action, &QAction::triggered, this, [this, ru, networks, selection, label] {
+      const auto targets = selectedDownloadTargets();
+      if (!downloadMenuOpen_ || !downloadMenuTargets_ || !targets || targets->size() != 1 ||
+          downloadMenuSession_ != columnSession_ || !sameTorrentSet(*targets, *downloadMenuTargets_) ||
+          busy_ || closing_ || updating_ || offlinePreview_) { return; }
+      const auto session = columnSession_;
+      const auto title = networks ? (ru ? QStringLiteral("Заменить сети") : tr("Replace networks"))
+                                  : (ru ? QStringLiteral("Заменить источники пиров") : tr("Replace peer sources"));
+      const auto prompt = !networks ? (ru
+          ? QStringLiteral("Для %1 оставить из Tracker, PeerExchange и DHT только %2? Другие источники сохранятся.")
+          : tr("For %1, enable only %2 among Tracker, PeerExchange and DHT? Other sources are preserved."))
+          : ru
+          ? QStringLiteral("Заменить весь список для остановленного торрента %1 на %2? Это изменит доступность торрента в сети. I2P требует поддержки в клиенте.")
+          : tr("Replace the entire list for stopped torrent %1 with %2? This changes who can discover this torrent. I2P requires client support.");
+      QPointer<LibraryWindow> guard(this);
+      const auto answer = QMessageBox::question(this, title, prompt.arg(targets->front().hash, label),
+                                                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+      if (!guard || answer != QMessageBox::Yes || busy_ || closing_ || updating_ || offlinePreview_ ||
+          columnSession_ != session) { return; }
+      const auto fresh = selectedDownloadTargets();
+      if (fresh && sameTorrentSet(*targets, *fresh)) {
+        emit torrentDiscoveryRequested(fresh->front(), networks, selection);
+      }
+    });
+  };
+  preset(routes, {"Public"});
+  preset(routes, {"Public", "I2P"});
+  preset(sources, {"Tracker"});
+  preset(sources, {"Tracker", "PeerExchange"});
+  preset(sources, {"Tracker", "PeerExchange", "DHT"});
+  return {pause->menuAction(), rates->menuAction(), network->menuAction()};
+}
+
 void LibraryWindow::popup(QTableView* table, const QPoint& point) {
   activate(table);
   const auto index = table->indexAt(point);
@@ -2979,7 +3099,8 @@ void LibraryWindow::popup(QTableView* table, const QPoint& point) {
       group->addAction(action);
     }
   };
-  auto* advanced = menu->addMenu(tr("Advanced"));
+  const bool torrentRu = QLocale().language() == QLocale::Russian;
+  auto* advanced = menu->addMenu(torrentRu ? QStringLiteral("Дополнительно") : tr("Advanced"));
   advanced->setObjectName(QStringLiteral("classic-context-advanced"));
   for (auto command : {Action::MoveTop, Action::MoveUp, Action::MoveDown, Action::MoveBottom}) {
     addCommand(advanced, command);
@@ -2993,8 +3114,8 @@ void LibraryWindow::popup(QTableView* table, const QPoint& point) {
   menu->addSeparator();
   if(localRatingAction_){menu->addAction(localRatingAction_);}
   if(findSubscriptions_){menu->addAction(findSubscriptions_);}
-  auto* related=menu->addAction(tr("Discover related torrents"));related->setObjectName("classic-discover-related");related->setEnabled(swarmSnapshot_.profile&&swarmSnapshot_.profile->settings.enabled&&selectedHashes().size()==1);connect(related,&QAction::triggered,this,[this]{const auto hashes=selectedHashes();if(hashes.size()!=1){return;}const auto hash=QByteArray::fromHex(hashes.front().toLatin1()).first(20);if(hash.size()!=20){return;}showSwarmDiscoveries();swarmPage_->filterRelated(hash);emit swarmLookupRequested(hash);});
-  auto* findSwarmTags=menu->addAction(tr("Find Swarm Tags"));
+  auto* related=menu->addAction(torrentRu ? QStringLiteral("Найти похожие торренты") : tr("Discover related torrents"));related->setObjectName("classic-discover-related");related->setEnabled(swarmSnapshot_.profile&&swarmSnapshot_.profile->settings.enabled&&selectedHashes().size()==1);connect(related,&QAction::triggered,this,[this]{const auto hashes=selectedHashes();if(hashes.size()!=1){return;}const auto hash=QByteArray::fromHex(hashes.front().toLatin1()).first(20);if(hash.size()!=20){return;}showSwarmDiscoveries();swarmPage_->filterRelated(hash);emit swarmLookupRequested(hash);});
+  auto* findSwarmTags=menu->addAction(torrentRu ? QStringLiteral("Найти метки роя") : tr("Find Swarm Tags"));
   findSwarmTags->setObjectName(QStringLiteral("classic-find-swarm-tags"));
   const auto selectedForTags=selectedHashes();
   findSwarmTags->setEnabled(swarmSnapshot_.profile&&swarmSnapshot_.profile->settings.enabled&&
@@ -3006,10 +3127,10 @@ void LibraryWindow::popup(QTableView* table, const QPoint& point) {
     const auto raw=QByteArray::fromHex(hashes.front().toLatin1());
     if (raw.size()==20) { emit swarmTagLookupRequested(raw); }
   });
-  auto* categories = menu->addMenu(tr("Assign Category"));
+  auto* categories = menu->addMenu(torrentRu ? QStringLiteral("Назначить категорию") : tr("Assign Category"));
   categories->setObjectName(QStringLiteral("classic-context-category"));
   connect(categories, &QMenu::aboutToShow, this, [this, categories] { rebuildCategoryMenu(categories); });
-  auto* tags=menu->addMenu(tr("Tags"));tags->setObjectName(QStringLiteral("classic-context-tags"));
+  auto* tags=menu->addMenu(torrentRu ? QStringLiteral("Метки") : tr("Tags"));tags->setObjectName(QStringLiteral("classic-context-tags"));
   connect(tags,&QMenu::aboutToShow,this,[this,tags]{rebuildManualTagMenu(tags);});
   menu->addSeparator();
   for (auto command : {Action::Start, Action::Queue, Action::ForceStart, Action::CancelForceStart,
@@ -3028,20 +3149,25 @@ void LibraryWindow::popup(QTableView* table, const QPoint& point) {
   menu->addAction(files_);
   menu->addSeparator();
   menu->addAction(refresh_);
+  const auto extra = addTorrentControls(menu);
   if (expandedTorrentMenu_ && !selectedHashes().isEmpty()) {
     QList<QAction*> controls;
     for (auto command : {Action::Start, Action::Queue, Action::ForceStart, Action::CancelForceStart,
                          Action::Pause, Action::Resume, Action::Stop}) {
       controls.append(downloadActions_[static_cast<std::size_t>(command)].data());
     }
-    controls << forceRecheck_ << advanced->menuAction() << continue_ << cancel_ << refresh_;
+    controls << forceRecheck_ << extra << advanced->menuAction() << continue_ << cancel_ << refresh_;
     QList<QAction*> content{findChild<QAction*>(QStringLiteral("classic-launch")), files_};
     for (auto operation : {FileOperation::RemoveKeepData, FileOperation::RemoveDeleteData}) {
       content.append(fileOperationActions_[static_cast<std::size_t>(operation)].data());
     }
     const QList<QAction*> organize{categories->menuAction(), tags->menuAction()};
     const QList<QAction*> social{localRatingAction_, findSubscriptions_, related, findSwarmTags};
-    menu->expand({tr("Control"), tr("Content"), tr("Organize"), tr("Social")},
+    const QStringList labels = QLocale().language() == QLocale::Russian
+        ? QStringList{QStringLiteral("Управление"), QStringLiteral("Содержимое"),
+                      QStringLiteral("Организация"), QStringLiteral("Общение")}
+        : QStringList{tr("Control"), tr("Content"), tr("Organize"), tr("Social")};
+    menu->expand(labels,
                  {controls, content, organize, social});
   }
   menu->exec(table->viewport()->mapToGlobal(point));

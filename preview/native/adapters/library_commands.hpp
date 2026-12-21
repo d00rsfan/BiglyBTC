@@ -41,7 +41,8 @@ struct LibraryCommandResult {
 // ForceStart sets true (not a toggle). No completion pool => moves Unsupported.
 std::expected<LibraryCommandResult, Error> applyLibraryCommand(const ProfileLease&,
     const core::TorrentHash&, core::DownloadAction,
-    std::span<const LibraryCompletionPool> completionPools = {});
+    std::span<const LibraryCompletionPool> completionPools = {},
+    const std::optional<core::SavedPause>* expectedPause = nullptr);
 
 struct LibraryQueueMove {
   std::vector<LibraryPositionChange> order;

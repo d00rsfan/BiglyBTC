@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Included inside the actual serialized Host;no separate timer or source owner.
-  std::expected<void,storage::Error> executePublicLibraryCommand(const core::TorrentHash& hash,core::DownloadAction action,bool controllerQueue=false){
+  std::expected<void,storage::Error> executePublicLibraryCommand(const core::TorrentHash& hash,core::DownloadAction action,bool controllerQueue=false,std::optional<core::SavedPause>* timedPause=nullptr){
     if (pendingIntents.contains(hash.hex())) {
       return std::unexpected(storage::Error{storage::ErrorCode::Conflict, "Pending magnet recovery is incomplete"});
     }
@@ -13,7 +13,11 @@
       auto done=publishTarget(hash,[&]()->std::expected<void,storage::Error>{auto value=storage::applyLibraryControllerQueue(lease,hash);if(!value){return std::unexpected(value.error());}result=std::move(*value);return {};});
       if(!done){return std::unexpected(done.error());}return std::move(*result);
     };
-    auto changed=controllerQueue?queued():libraryCommand(hash,action,movePools);if(!changed){return std::unexpected(changed.error());}
+    auto changed=controllerQueue?queued():libraryCommand(hash,action,movePools,timedPause);if(!changed){return std::unexpected(changed.error());}
+    if (timedPause && action == core::DownloadAction::Pause) { *timedPause = changed->pauseAfter; }
+    if (action <= core::DownloadAction::ForceStart || action == core::DownloadAction::CancelForceStart) {
+      timedPauses.erase(hash.hex());
+    }
     admissionFailures.erase(hash.hex());
     std::expected<void,storage::Error> controlled;
     auto states=engine->managedDownloads();
@@ -225,6 +229,7 @@
               }
               const auto target=effect==E::QueueAfterStop?storage::LibraryControllerStopTarget::Queued:storage::LibraryControllerStopTarget::Stopped;
               take(publishTarget(hash,[&]()->std::expected<void,storage::Error>{auto saved=storage::applyLibraryControllerStop(lease,hash,target,observed);if(!saved){return std::unexpected(saved.error());}return {};}));
+              timedPauses.erase(hash.hex());
               admissionFailures.erase(hash.hex());
               work.requeue=effect==E::QueueAfterStop&&observed.state!=65;
               if(live){

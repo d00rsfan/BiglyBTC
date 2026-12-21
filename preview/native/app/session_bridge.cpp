@@ -4,6 +4,7 @@
 #include "sdk_network_rates.hpp"
 #include "managed_file_details.hpp"
 #include "torrent_options.hpp"
+#include "original_torrent_identity_lt.hpp"
 #include "runtime_console.hpp"
 #include "original_tag_names.hpp"
 #include "plugin_attributes.hpp"
@@ -775,9 +776,9 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
     }
     return result;
   }
-  std::expected<storage::LibraryCommandResult,storage::Error> libraryCommand(const core::TorrentHash& hash,core::DownloadAction action,std::span<const storage::LibraryCompletionPool> pools={}){
+  std::expected<storage::LibraryCommandResult,storage::Error> libraryCommand(const core::TorrentHash& hash,core::DownloadAction action,std::span<const storage::LibraryCompletionPool> pools={}, const std::optional<core::SavedPause>* expectedPause=nullptr){
     std::optional<storage::LibraryCommandResult> result;
-    const auto write=[&]()->std::expected<void,storage::Error>{auto v=storage::applyLibraryCommand(lease,hash,action,pools);if(!v){return std::unexpected(v.error());}result=std::move(*v);return {};};
+    const auto write=[&]()->std::expected<void,storage::Error>{auto v=storage::applyLibraryCommand(lease,hash,action,pools,expectedPause);if(!v){return std::unexpected(v.error());}result=std::move(*v);return {};};
     const bool moving=action==core::DownloadAction::MoveTop||action==core::DownloadAction::MoveUp||action==core::DownloadAction::MoveDown||action==core::DownloadAction::MoveBottom;
     const auto done=moving?publishPositions(write):publishTarget(hash,write);
     if(!done){return std::unexpected(done.error());}return std::move(*result);
@@ -943,6 +944,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       throw Failure{{storage::ErrorCode::Conflict,"Manual action revision exhausted"}};
     }
     ++manual;
+    timedPauses.erase(key);
     schedulerPaused.erase(key);
     schedulerPrivatePauses.erase(key);
     if(scheduler){
@@ -1494,6 +1496,10 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
   bool schedulerAttempted=false, schedulerTagsLoaded=false, schedulerTagsAvailable=false;
   std::optional<std::chrono::steady_clock::time_point> schedulerLastTick;
   QString schedulerFailure, schedulerPublishedFailure;
+  // Only the session that paused a torrent may automatically resume it.
+  struct TimedPause { std::chrono::steady_clock::time_point deadline; core::SavedPause pause; };
+  std::map<std::string,TimedPause> timedPauses;
+  bool timerPollFailed = false;
   std::map<std::string,std::uint64_t> manualRevisions;
   std::set<std::string> schedulerPaused;
   // I2P retires a paused torrent's payload handle. Keep the exact checked
@@ -2360,6 +2366,7 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       const bool canPause = !paused && !retiring && !downloadError
           && !(retained && active->second.verificationHeld);
       if (downloadError) {
+        timedPauses.erase(hash);
         state = SessionBridge::tr("Error");
       }
       if (engine && engine->managedAvailable() && unique && saved.persistent && !retiring && (selectedRoute==Route::Public||(selectedRoute==Route::Mixed&&mixedCapable()))) {
@@ -2670,6 +2677,12 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
       }
     }
     finishTagStrip(result,stripTags,stripSourceFailure,stop);
+    if (!timedPauses.empty()) {
+      std::erase_if(timedPauses, [&](const auto& timer) {
+        // Recheck temporarily hides Resume while preserving the saved pause.
+        return !pauses.contains(timer.first) || !currentHashes.contains(timer.first);
+      });
+    }
     lastSnapshot = result;
     if(collectMissingLowNoise){
       std::erase_if(missingLowNoiseCandidates,[&](const auto& item){return !currentRemovalSubjects.contains(item.first);});
@@ -2924,6 +2937,41 @@ SessionBridge::SessionBridge(QObject* parent, CountryProviderFactory factory, Az
             trackerEngine->observeTrackerAnnounces(false);
             stepUnauthorisedTrackerRemoval(std::move(trackerAnnounces),stop);
           }else{host_->clearTrackerRemovalReceipts();}
+          host_->timerPollFailed = !polled;
+          if (!polled && !host_->timedPauses.empty()) {
+            host_->timedPauses.clear();
+            reportIdlePollFailure(session, tr("Timed resumes cancelled. Check the engine and resume manually."));
+          }
+          // Run on the owner thread. Consume the timer before Resume, which
+          // also invalidates timers through the manual command path.
+          const auto due = std::ranges::find_if(host_->timedPauses, [this](const auto& timer) {
+            return timer.second.deadline <= std::chrono::steady_clock::now() &&
+                !host_->recheckTargets.contains(timer.first);
+          });
+          if (polled && due != host_->timedPauses.end()) {
+            const ui::Target target{text(due->first), host_->revision};
+            std::optional expected = due->second.pause;
+            host_->timedPauses.erase(due);
+            const auto hash = identity(target);
+            const auto owners = host_->engine->managedDownloads();
+            const auto failedOwner = std::ranges::any_of(owners, [&](const auto& owner) {
+              return owner.hash == hash && owner.failure;
+            });
+            if (failedOwner || host_->admissionFailures.contains(hash.hex()) ||
+                host_->verifiedSeedPending.contains(hash.hex()) || take(storage::readVerifiedSeedIntent(host_->lease, hash)) ||
+                host_->incompleteRpcImport(hash) || host_->pendingTargets.contains(hash.hex()) ||
+                host_->route(hash) != Host::Route::Public) {
+              throw Failure{{storage::ErrorCode::Conflict, "Timed pause expired. Review the torrent before resuming."}};
+            }
+            auto result = applyDownloadAction({target}, core::DownloadAction::Resume, stop, &expected);
+            const auto session = host_->columnLayoutSession;
+            QMetaObject::invokeMethod(this, [this, result = std::move(result), session] {
+              if (profileClosed_ || session != publishedColumnLayoutSession_) { return; }
+              QPointer<SessionBridge> guard(this);
+              emit snapshotReady(result.presentation);
+              if (guard && !result.message.isEmpty()) { emit messageReady(result.message); }
+            }, Qt::QueuedConnection);
+          }
           publishFileMerge();
 #ifdef BIGLYBTC_HOST_GENERAL_CHATS
           stepAutoSpeed();
@@ -3419,6 +3467,79 @@ bool SessionBridge::openNormal(std::filesystem::path profile, StartupListener li
     publishI2p();
   });
 }
+bool SessionBridge::setTorrentDiscovery(ui::Target target, bool networks, QStringList selection) {
+  if (profileClosed_ || busy_ || closingSession_) { return false; }
+  return dispatch([this, target, networks, selection = std::move(selection)](std::stop_token stop) {
+    const auto hash = identity(target);
+    if (!host_ || !host_->engine || !host_->targetDetached(hash, true) ||
+        storage::hasPendingOriginalCompaction(host_->lease)) {
+      throw Failure{{storage::ErrorCode::Busy, "Stop the torrent and wait for all owners to retire first"}};
+    }
+    host_->accepts(target);
+    checkpoint(stop);
+    const auto rows = host_->engine->managedDownloads();
+    if (std::ranges::find(rows, hash, &engine::ManagedDownloadStatus::hash) != rows.end()) {
+      take(host_->engine->forgetManaged(hash));
+    }
+    take(host_->subscriptionTargetAvailable(hash));
+    std::vector<std::string> names;
+    for (const auto& value : selection) { names.push_back(value.toStdString()); }
+    take(host_->publishTarget(hash, [&] {
+      // Bind the exact document being edited to this selection, including
+      // the original hybrid key policy. Let the engine choose tracker tiers.
+      return storage::saveTorrentDiscovery(host_->lease, hash, networks, names,
+          [&](const core::Document& document, bool requiresTracker) {
+        const auto raw = document.serialize();
+        libtorrent::error_code error;
+        libtorrent::add_torrent_params params;
+        params.ti = std::make_shared<libtorrent::torrent_info>(
+            libtorrent::span<const char>(raw.data(), raw.size()), error, libtorrent::from_span);
+        if (error || params.ti->priv()) { return false; }
+        const auto id = storage::originalTorrentIdentityFromLibtorrent(document, *params.ti);
+        if (!id || !storage::validateOriginalTorrentKey(*id, hash, true)) { return false; }
+        if (!requiresTracker) { return true; }
+        const auto* announce = document.find("announce");
+        if (announce && (announce->type != core::Node::Type::Bytes || announce->bytes.starts_with("dht:"))) {
+          return false;
+        }
+        return engine::applyExistingTorrentNetworkPolicy(host_->networkPolicy, {}, params) &&
+            !params.trackers.empty();
+      });
+    }));
+    host_->detailMetadataHash.clear();
+    ready(host_->query(stop), tr("Saved torrent discovery settings."));
+  });
+}
+
+bool SessionBridge::pauseFor(ui::DownloadTargets targets, int seconds) {
+  if (profileClosed_ || targets.size() != 1 || seconds < 1 || seconds > 7 * 86400) { return false; }
+  return dispatch([this, targets = std::move(targets), seconds](std::stop_token stop) {
+    const auto hash = identity(targets.front());
+    if (host_ && host_->timerPollFailed) {
+      throw Failure{{storage::ErrorCode::Busy, "Wait for the engine to recover before using timed pause"}};
+    }
+    if (!host_ || !host_->engine || host_->pendingTargets.contains(hash.hex()) ||
+        host_->incompleteRpcImport(hash) || host_->route(hash) != Host::Route::Public ||
+        host_->verifiedSeedPending.contains(hash.hex()) || take(storage::readVerifiedSeedIntent(host_->lease, hash))) {
+      throw Failure{{storage::ErrorCode::Unsupported, "Timed pause requires an ordinary Public torrent"}};
+    }
+    // Stop can acknowledge a retired failure without clearing the engine
+    // record. Never schedule a timer that would refuse that owner at expiry.
+    if (std::ranges::any_of(host_->engine->managedDownloads(), [&](const auto& owner) {
+          return owner.hash == hash && owner.failure;
+        })) {
+      throw Failure{{storage::ErrorCode::Conflict, "Review the failed transfer before using a timed pause"}};
+    }
+    std::optional<core::SavedPause> created;
+    auto result = applyDownloadAction(targets, core::DownloadAction::Pause, stop, &created);
+    if (!result.failed && created) {
+      host_->timedPauses.insert_or_assign(hash.hex(), Host::TimedPause{
+          std::chrono::steady_clock::now() + std::chrono::seconds(seconds), *created});
+    }
+    ready(std::move(result.presentation), std::move(result.message));
+  });
+}
+
 bool SessionBridge::downloadAction(ui::DownloadTargets targets, core::DownloadAction action) {
   if (profileClosed_ || targets.empty()) { return false; }
   return dispatch([this, targets = std::move(targets), action](std::stop_token stop) {
@@ -3428,7 +3549,8 @@ bool SessionBridge::downloadAction(ui::DownloadTargets targets, core::DownloadAc
 }
 
 SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui::DownloadTargets& targets,
-    core::DownloadAction action, std::stop_token stop) {
+    core::DownloadAction action, std::stop_token stop, std::optional<core::SavedPause>* timedPause) {
+  const bool automatic = timedPause && action == core::DownloadAction::Resume;
   std::optional<storage::ProfileControlPriority> controlPriority;if(host_){controlPriority.emplace(take(host_->lease.prioritizeControls()));}
   if(host_){take(storage::requireNoPendingSubscriptionAcquisition(host_->lease));}
   if(host_&&host_->privateOnly()&&host_->lastSnapshot&&std::ranges::none_of(targets,[&](const auto& target){return host_->pendingTargets.contains(target.hash.toStdString());})){
@@ -3531,7 +3653,7 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
     const bool starting = action == core::DownloadAction::Start || action == core::DownloadAction::Resume ||
         action == core::DownloadAction::ForceStart || action == core::DownloadAction::Queue;
     const bool held = starting && host_->incompleteRpcImport(hash);
-    if (held && targets.size() != 1) {
+    if (held && (automatic || targets.size() != 1)) {
       failures.push_back(tr("Review and start the incomplete RPC import individually."));
       continue;
     }
@@ -3561,7 +3683,7 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
     if(seedIntent&&!releasedActive&&manual&&(action==core::DownloadAction::Start||action==core::DownloadAction::Resume
         ||action==core::DownloadAction::Queue||action==core::DownloadAction::ForceStart)){
       host_->verifiedSeedPending.insert(hash.hex());
-      if(wasChecking||action==core::DownloadAction::Queue||action==core::DownloadAction::ForceStart){
+      if(automatic||wasChecking||action==core::DownloadAction::Queue||action==core::DownloadAction::ForceStart){
         failures.push_back(tr("Verification was kept stopped. Use Start after retirement to verify existing data again."));continue;
       }
       const auto live=std::ranges::find_if(beforeControl,[&](const auto& item){return item.hash==hash&&item.retained;});
@@ -3573,7 +3695,7 @@ SessionBridge::DownloadCommandResult SessionBridge::applyDownloadAction(const ui
         continue;
       }
     }
-    const auto controlled=host_->executePublicLibraryCommand(hash,action);
+    const auto controlled=host_->executePublicLibraryCommand(hash,action,false,timedPause);
     if(!controlled){failures.push_back(text(hash.hex())+QStringLiteral(": ")+text(controlled.error().message));}
     else if(action==core::DownloadAction::Start||action==core::DownloadAction::Resume
         ||action==core::DownloadAction::ForceStart||action==core::DownloadAction::Queue){
@@ -7628,7 +7750,7 @@ bool SessionBridge::saveScheduler(ui::SchedulerSubmission value) {
         const auto hash=current.interrupted->hash;
         auto& manual=host_->manualRevisions[hash.hex()];
         if(manual==std::numeric_limits<std::uint64_t>::max()){throw Failure{{storage::ErrorCode::Conflict,"Manual action revision exhausted"}};}
-        ++manual;host_->schedulerPaused.erase(hash.hex());host_->schedulerPrivatePauses.erase(hash.hex());
+        ++manual;host_->timedPauses.erase(hash.hex());host_->schedulerPaused.erase(hash.hex());host_->schedulerPrivatePauses.erase(hash.hex());
         static_cast<void>(take(host_->scheduler->settleInterrupted(host_->lease,value.revision,hash,value.settleInterruptedIdentity.toStdString(),stop)));
         result->settlement=ui::SchedulerSettlementResult{*value.settleInterruptedHash,true,{}};
         result->saved=true;host_->schedulerLastTick.reset();

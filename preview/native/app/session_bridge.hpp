@@ -1,6 +1,7 @@
 #pragma once
 
 #include "biglybtc/atomic_shared_ptr.hpp"
+#include "biglybtc/library.hpp"
 #include "local_media_controls.hpp"
 #include "biglybtc/move_only_function.hpp"
 #include "plugin_inventory.hpp"
@@ -110,6 +111,8 @@ public:
   void setTorrentDetailInterest(ui::TorrentDetailInterest);
   bool torrentOptions(ui::TorrentOptionsCommand);
   bool torrentTracker(ui::TorrentTrackerCommand);
+  bool setTorrentDiscovery(ui::Target, bool networks, QStringList selection);
+  bool pauseFor(ui::DownloadTargets, int seconds);
   bool downloadAction(ui::DownloadTargets, core::DownloadAction);
   bool forceRecheck(ui::RecheckRequest);
   void cancelRecheck(ui::RecheckKey);
@@ -437,7 +440,7 @@ private:
     QString message;
     bool failed;
   };
-  DownloadCommandResult applyDownloadAction(const ui::DownloadTargets&, core::DownloadAction, std::stop_token);
+  DownloadCommandResult applyDownloadAction(const ui::DownloadTargets&, core::DownloadAction, std::stop_token, std::optional<core::SavedPause>* timedPause = nullptr);
   std::expected<void, storage::Error> controlLocalRpcDownloads(ui::DownloadTargets, core::DownloadAction, bool all);
   std::expected<void, storage::Error> moveLocalRpcQueue(const ui::DownloadTargets&, core::DownloadAction);
   std::expected<void, storage::Error> recheckLocalRpcDownloads(ui::DownloadTargets);

@@ -491,6 +491,26 @@ void lowNoiseDeletingAuthorityRequiresItsAcceptedSource(){
   }
 }
 void keepAndDelete(){
+  {
+    Fixture f;
+    const auto first = f.plan(st::FileOperationKind::RemoveKeepData);
+    auto state = doc(read(f.selected.state));
+    auto attrs = doc(*core::encodeValue(*state.find("attributes")));
+    put(attrs,"flags","i1e");
+    put(state,"attributes",attrs.serialize());
+    write(f.selected.state,state.serialize());
+    const auto retired = f.plan(st::FileOperationKind::RemoveKeepData);
+    check(first.preview().approvalScopeDigest == retired.preview().approvalScopeDigest,
+          "only-ever-seeded accounting preserves keep-data approval");
+    check(first.preview().executionCasDigest != retired.preview().executionCasDigest,
+          "retirement still requires the fresh execution preimage");
+    put(attrs,"flags","i17e");
+    put(state,"attributes",attrs.serialize());
+    write(f.selected.state,state.serialize());
+    const auto changed = f.plan(st::FileOperationKind::RemoveKeepData);
+    check(first.preview().approvalScopeDigest != changed.preview().approvalScopeDigest,
+          "unrelated flags still bind the approval");
+  }
   {Fixture f;const auto bytes=read(f.selected.files[0]),archive=read(f.selected.archive);auto p=f.plan(st::FileOperationKind::RemoveKeepData);check(p.preview().presentFiles==1&&p.preview().presentBytes==5,"keep preview facts");auto confirmation=take(st::confirmFileOperation(p,p.preview().approvalScopeDigest,false));auto result=take(st::applyFileOperation(f.lease,std::move(p),confirmation));check(result.filesDeleted==0&&read(f.selected.files[0])==bytes&&read(f.selected.archive)==archive,"keep preserves bytes/archive");check(!fs::exists(f.selected.state)&&!st::hasPendingFileOperation(f.lease),"active state removed last and journal gone");auto inventory=doc(read(f.profile/"downloads.config"));check(inventory.find("downloads")->children.empty()&&inventory.find("opaque")->bytes=="raw","selected row removed unknown preserved");}
   {Fixture f(true);write(f.source/"bundle/foreign.txt","foreign");auto p=f.plan(st::FileOperationKind::RemoveDeleteData);check(p.preview().presentFiles==2,"delete plan exact leaf count");check(!st::confirmFileOperation(p,p.preview().approvalScopeDigest,false),"delete requires explicit confirmation");check(fs::exists(f.selected.files[0]),"rejection no mutation");auto c=take(st::confirmFileOperation(p,p.preview().approvalScopeDigest,true));auto r=take(st::applyFileOperation(f.lease,std::move(p),c));check(r.filesDeleted==2&&!fs::exists(f.selected.files[0])&&!fs::exists(f.selected.files[1])&&read(f.source/"bundle/foreign.txt")=="foreign"&&fs::exists(f.selected.archive),"delete touches only owned listed leaves");}
   // Mixed original pause encodings: remove only this torrent's dictionary and

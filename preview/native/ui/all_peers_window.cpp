@@ -20,15 +20,16 @@ void LibraryWindow::updateTorrentDetailInterest(){
 void LibraryWindow::setTorrentDetailSnapshot(TorrentDetailPresentation packet){
  if(closing_||!packet||packet->interest!=torrentDetailInterest_||packet->interest.session!=columnSession_||!model_->targetAt(model_->rowFor(packet->interest.hash))){return;}
  if(packet->interest.section==engine::InspectionSection::Files){if(packet->layout&&detailFilesLayoutSession_!=columnSession_){applyTorrentTableLayout(filesTable_,*packet->layout,{"name","size","priority","native.download","native.type","done","%","remaining"});detailFilesLayoutSession_=columnSession_;}const TableViewportGuard guard(filesTable_);filesModel_->setLiveProgress(packet->interest.hash,packet->actual.fileCompleted);}
- latestTorrentDetail_=packet;torrentDetailPages_->setOptionsWritable(packet->optionsKnown&&packet->optionsWritable&&!busy_&&!torrentOptionsPending_);
+ if(!torrentDetailPages_->apply(packet)){return;}
+ latestTorrentDetail_=packet;torrentDetailPages_->setOptionsWritable(packet->interest.section==engine::InspectionSection::Options&&packet->optionsKnown&&packet->optionsWritable&&!busy_&&!torrentOptionsPending_);
  QStringList tags;
  if(latestManualTags_&&latestManualTags_->session==columnSession_&&latestManualTags_->membership){for(const auto& row:latestManualTags_->membership->rows()){if(std::ranges::any_of(row.resolvedHashes,[&](const auto& hash){return QString::fromStdString(hash.hex())==packet->interest.hash;})){tags.push_back(row.rawName?QString::fromUtf8(*row.rawName):tr("Unnamed tag"));}}}
- torrentDetailPages_->setTags(tags);torrentDetailPages_->apply(std::move(packet));
+ torrentDetailPages_->setTags(tags);
 }
 
 void LibraryWindow::setTorrentOptionsFinished(quint64 session,quint64 request,QString failure){
  if(session!=columnSession_||request!=torrentOptionsPending_){return;}torrentOptionsPending_=0;torrentDetailPages_->optionsFinished(failure);
- if(latestTorrentDetail_){torrentDetailPages_->setOptionsWritable(latestTorrentDetail_->optionsWritable&&!busy_);}
+ if(latestTorrentDetail_){torrentDetailPages_->setOptionsWritable(latestTorrentDetail_->interest.section==engine::InspectionSection::Options&&latestTorrentDetail_->optionsKnown&&latestTorrentDetail_->optionsWritable&&!busy_);}
 }
 
 void LibraryWindow::setTorrentTrackerFinished(quint64 session,quint64 request,QString failure){if(session!=columnSession_||request!=torrentTrackerPending_){return;}torrentTrackerPending_=0;torrentDetailPages_->trackerFinished(failure);}

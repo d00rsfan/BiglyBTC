@@ -569,6 +569,19 @@ std::expected<core::Document, Error> TorrentStateStore::readCachedView(
       trackerFields->unavailable = true;
       return std::move(view);
     };
+    // An attribute-only writer retires the complete cached record. A
+    // primary URL can be present independently of the tier list.
+    if (state.attributesOnly_) {
+      if (state.attributeCache_ != *raw) { return unavailable(); }
+      for (const auto& [cached, primary] : {std::pair{"au", "announce"}, {"ag", "announce-list"}}) {
+        const auto* field = selected->find(cached);
+        if (!field) { continue; }
+        const auto* current = state.document().find(primary);
+        if (!current) { return unavailable(); }
+        const auto value = core::encodeValue(*current, compatibleConfigLimits());
+        if (!value || *value != bytes.substr(field->begin, field->end - field->begin)) { return unavailable(); }
+      }
+    }
     const auto* groups = selected->find("ag");
     const auto cacheUrl = [](const core::Node& value) {
       return value.type == core::Node::Type::Bytes && core::savedTrackerUrl(value.bytes, false, validSavedTrackerIpv6).has_value();

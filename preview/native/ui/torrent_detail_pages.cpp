@@ -131,7 +131,11 @@ engine::InspectionSection TorrentDetailPages::section()const {return static_cast
 int TorrentDetailPages::firstPiece()const{return section()==engine::InspectionSection::Map?first_->value():0;}
 void TorrentDetailPages::beginInterest(const TorrentDetailInterest& interest){const bool changed=interest.hash!=interest_.hash||interest.session!=interest_.session;interest_=interest;sequence_=0;peers_->beginSession(interest.session);status_->setText(interest.hash.isEmpty()?QString{}:tr("Reading current torrent…"));reannounce_->setEnabled(false);scrape_->setEnabled(false);if(changed){peers_->invalidateSession();peers_->beginSession(interest.session);swarm_->apply({});admission_=0;optionsDirty_=false;observedHash_.clear();activity_->clear();for(auto* model:{general_,trackers_,pieces_,blocks_,information_,privacy_,transfers_,console_,tagsModel_}){model->apply({});}map_->apply({});}}
 void TorrentDetailPages::setTags(const QStringList& tags){Rows rows;for(const auto& tag:tags){rows.push_back({tag});}tagsModel_->apply(std::move(rows));}
-void TorrentDetailPages::setOptionsWritable(bool value){applyOptions_->setEnabled(value);applyConnections_->setEnabled(value);}
+void TorrentDetailPages::setOptionsWritable(bool value) {
+  for (auto* editor : {download_, upload_, connections_, slots_}) { editor->setReadOnly(!value); }
+  applyOptions_->setEnabled(value);
+  applyConnections_->setEnabled(value);
+}
 void TorrentDetailPages::trackerFinished(QString failure){status_->setText(failure.isEmpty()?tr("Tracker request queued; awaiting a real response"):failure);}
 void TorrentDetailPages::optionsFinished(QString failure){if(failure.isEmpty()){optionsDirty_=false;}status_->setText(failure.isEmpty()?tr("Original torrent options saved"):failure);}
 bool TorrentDetailPages::apply(TorrentDetailPresentation packet){

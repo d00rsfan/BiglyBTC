@@ -761,7 +761,11 @@ private slots:
       :qvariant_cast<ui::RecheckPresentation>(rechecked.last()[0]);};
   QTRY_VERIFY_WITH_TIMEOUT(lastRecheck()&&lastRecheck()->terminal,15000);
   QVERIFY2(lastRecheck()->pieceMapSaved,qPrintable(lastRecheck()->message));
-  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(),5000);
+  // The terminal progress event can arrive before the final library
+  // snapshot. Capture targets only after both rows leave recheck.
+  QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(rows)->revision > selected.generation &&
+      item(rows,*f.hash) && item(rows,*f.hash)->canRecheck &&
+      (!second || (item(rows,*second->hash) && item(rows,*second->hash)->canRecheck)),5000);
   QVERIFY(refusals==0&&item(rows,*f.hash)&&QFile::exists(f.stateFile));
   ui::DownloadTargets starting{target(rows,*f.hash)};
   if(second){starting.push_back(target(rows,*second->hash));}

@@ -159,6 +159,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
       }
       if(manualRevision&&!trackerRemovalReceipt){
         ++*manualRevision;
+        host_->timedPauses.erase(stored.hash.hex());
         host_->schedulerPaused.erase(stored.hash.hex());if(host_->scheduler){take(host_->scheduler->revokeForManual(host_->lease,stored.hash));}
       }
       const bool deleting = request.operation == ui::FileOperation::RemoveKeepData
@@ -218,7 +219,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
           take(stopped);
           // The stop request only starts retirement. The managed tag subject
           // remains retained until the owner processes flush and removal.
-          if(manualRevision){++*manualRevision;}
+          if(manualRevision){++*manualRevision;host_->timedPauses.erase(stored.hash.hex());}
           if(deleting){publishDeleting(nullptr);}
         }else{
           take(host_->engine->stopManaged(stored.hash));

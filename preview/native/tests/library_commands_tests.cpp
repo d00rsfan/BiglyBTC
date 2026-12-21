@@ -321,6 +321,17 @@ int main() {
       const auto* future = target->find("future"); require(future&&target->originalBytes().substr(future->begin,future->end-future->begin)=="li7e3:rawe","changed row unknown value exact");
       require(!std::filesystem::exists(area.root/"active"),"no torrent/cache/payload activation");
     });
+    test("timed-resume-refuses-recovery",[] {
+      Area area;
+      const auto backup=inventory(entry('a'),"l"+pause('a')+"e");
+      area.write("downloads.config.bak",backup);
+      area.write("downloads.config","damaged");
+      area.acquire();
+      const std::optional expected=core::SavedPause{hash('a'),false,1};
+      const auto result=storage::applyLibraryCommand(*area.lease,hash('a'),Action::Resume,{},&expected);
+      require(!result && result.error().code==storage::ErrorCode::Conflict,"timer requires primary inventory");
+      require(area.read()=="damaged" && area.read("downloads.config.bak")==backup,"timer preserves both files");
+    });
     test("force-pause-resume",[] {
       Area area; area.write("downloads.config",inventory(entry('a',0,1))); area.acquire();
       auto paused = area.command('a',Action::Pause); require(paused.after.originalState==70&&!paused.after.forceStart,"active pause stops/clears force");

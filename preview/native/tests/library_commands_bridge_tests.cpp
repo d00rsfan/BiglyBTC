@@ -3,11 +3,13 @@
 #include "owned_engine_fixture.hpp"
 #include "persistent_api_faults.hpp"
 #include "profile.hpp"
+#include "torrent_options.hpp"
 #include "biglybtc/file_policy.hpp"
 #include "file_policy_commands.hpp"
 #include "original_file_io.hpp"
 
 #include <QApplication>
+#include <zlib.h>
 #include <QCryptographicHash>
 #include <QFile>
 #include <array>
@@ -232,6 +234,8 @@ void wire(ui::LibraryWindow& window, app::SessionBridge& bridge) {
   QObject::connect(&bridge, &app::SessionBridge::busyChanged, &window, &ui::LibraryWindow::setBusy);
   QObject::connect(&bridge, &app::SessionBridge::progressBatchReady, &window, &ui::LibraryWindow::setTelemetryBatch);
   QObject::connect(&window, &ui::LibraryWindow::downloadActionRequested, &bridge, &app::SessionBridge::downloadAction);
+  QObject::connect(&window, &ui::LibraryWindow::timedPauseRequested, &bridge, &app::SessionBridge::pauseFor);
+  QObject::connect(&window, &ui::LibraryWindow::torrentDiscoveryRequested, &bridge, &app::SessionBridge::setTorrentDiscovery);
 }
 void menuCases() {
   QTest::addColumn<int>("route");
@@ -298,6 +302,19 @@ bool clickCommand(ui::LibraryWindow& window, QTableView& table, const QString& h
     QApplication::sendEvent(table.viewport(), &event);
   }
   return triggered.size() == 1;
+}
+void configureMenuFixture(test::OwnedEngineFixture& fixture) {
+    lt::entry settings(lt::entry::dictionary_type{});
+    settings["Bind IP"] = "127.0.0.1";
+    settings["Enforce Bind IP"] = 1;
+    for (const auto* name : {"TCP.Listen.Port.Enable", "peercontrol.udp.public.enable", "Server Enable UDP",
+        "IPV6 Enable Support", "Peer Source Selection Default.DHT", "Peer Source Selection Default.PeerExchange",
+        "Plugin.DHT.dht.enabled", "Plugin.mldht.enable", "PluginInfo.mldht.enabled", "Plugin.UPnP.upnp.enable",
+        "Plugin.UPnP.natpmp.enable"}) { settings[name] = 0; }
+    settings["Tracker Client Enable TCP"] = 1;
+    settings["Tracker Client Enable UDP"] = 0;
+    settings["Peer Source Selection Default.Tracker"] = 1;
+    test::write(fixture.profile + "/biglybt.config", QByteArray::fromStdString(test::encoded(settings)));
 }
 } // namespace
 
@@ -585,6 +602,278 @@ private slots:
     QVERIFY(closed.first().at(1).toBool()); QVERIFY(closed.first().at(2).toBool());
     QVERIFY(single.accountingIntact(false));
     auto released = storage::ProfileLease::acquire(single.native()); QVERIFY(released);
+  }
+
+  void unsupportedDiscoveryIsPreserved_data() {
+    QTest::addColumn<bool>("networks");
+    QTest::addColumn<QByteArray>("announce");
+    QTest::newRow("implicit-networks") << true << QByteArray{};
+    QTest::newRow("decentralized") << false << QByteArray("6:dht://");
+    const QByteArray overlay("http://actual.i2p/announce");
+    QTest::newRow("overlay-only") << false << (QByteArray::number(overlay.size()) + ':' + overlay);
+    QTest::newRow("cached-primary-only") << true << QByteArray("cache-primary");
+    QTest::newRow("cached-tiers") << true << QByteArray("cache");
+    QTest::newRow("inventory-backup") << true << QByteArray(".bak");
+    QTest::newRow("inventory-saving") << true << QByteArray(".saving");
+    QTest::newRow("wrong-metadata") << true << QByteArray("wrong");
+    QTest::newRow("inactive-tier") << false << QByteArray("tier");
+    QTest::newRow("duplicate-sources") << false << QByteArray("duplicate");
+    QTest::newRow("trackerless") << false << QByteArray{};
+    QTest::newRow("empty-announce") << false << QByteArray("0:");
+  }
+  void unsupportedDiscoveryIsPreserved() {
+    QFETCH(bool, networks);
+    QFETCH(QByteArray, announce);
+    test::OwnedEngineFixture fixture(false);
+    editRow(fixture, 0, {{"state", "i70e"}});
+    auto state = parse(test::read(fixture.stateFile));
+    const auto backup = fixture.stateFile + ".bak";
+    const auto original = test::read(fixture.stateFile);
+    if (announce == "wrong") {
+      test::write(backup, original);
+      auto info = core::Document::parse(encoded(*state.find("info")));
+      QVERIFY(info && info->replaceValue("name", "9:other.bin"));
+      QVERIFY(state.replaceValue("info", info->serialize()));
+    } else if (networks && announce.isEmpty()) {
+      auto attrs = core::Document::parse(encoded(*state.find("attributes")));
+      QVERIFY(attrs && attrs->eraseValue("networks"));
+      QVERIFY(state.replaceValue("attributes", attrs->serialize()));
+    } else if (announce == "tier" || announce == "duplicate") {
+      const std::string url = "http://127.0.0.1:1/announce";
+      QVERIFY(state.replaceValue("announce", std::to_string(url.size()) + ":" + url));
+      if (announce == "tier") {
+        const std::string udp = "udp://127.0.0.1:1/announce";
+        QVERIFY(state.replaceValue("announce-list", "ll" + std::to_string(udp.size()) + ":" + udp + "ee"));
+      } else {
+        auto attrs = core::Document::parse(encoded(*state.find("attributes")));
+        QVERIFY(attrs && attrs->replaceValue("peersources", "l8:Incoming8:Incominge"));
+        QVERIFY(state.replaceValue("attributes", attrs->serialize()));
+      }
+    } else if (!networks && !announce.isEmpty()) {
+      QVERIFY(state.replaceValue("announce", announce.toStdString()));
+    }
+    test::write(fixture.stateFile, QByteArray::fromStdString(state.serialize()));
+    configureMenuFixture(fixture);
+    app::SessionBridge bridge;
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.openNormal(fixture.native()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots), 30000);
+    const auto before = test::read(fixture.stateFile);
+    const auto cache = fixture.profile + "/active/cache.dat";
+    if (announce.startsWith("cache")) {
+      const auto hash = fixture.hash->bytes();
+      const auto key = std::string(reinterpret_cast<const char*>(hash.data()), hash.size());
+      const std::string url = "http://127.0.0.1:1/cached";
+      const auto tracker = std::to_string(url.size()) + ":" + url;
+      const auto tiers = announce == "cache" ? "2:agll" + tracker + "ee" : std::string{};
+      const auto data = "d5:stateld" + tiers + "2:au" + tracker + "4:hash20:" + key + "eee";
+      auto file = gzopen(cache.toUtf8().constData(), "wb");
+      QVERIFY(file);
+      const auto written = gzwrite(file, data.data(), static_cast<unsigned>(data.size()));
+      QCOMPARE(gzclose(file), Z_OK);
+      QCOMPARE(written, int(data.size()));
+    }
+    const auto cacheBefore = QFile::exists(cache) ? test::read(cache) : QByteArray{};
+    const auto config = inventoryPath(fixture);
+    const auto initial = test::read(config);
+    if (announce.startsWith('.')) {
+      test::write(config + QString::fromLatin1(announce), initial);
+      test::write(config, "damaged");
+    }
+    QSignalSpy messages(&bridge, &app::SessionBridge::messageReady);
+    QVERIFY(bridge.setTorrentDiscovery(target(snapshots, *fixture.hash), networks,
+                                      networks ? QStringList{"Public"} : QStringList{"Tracker"}));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !messages.empty(), 10000);
+    QCOMPARE(test::read(fixture.stateFile), before);
+    if (announce == "wrong") { QCOMPARE(test::read(backup), original); }
+    if (announce.startsWith("cache")) {
+      QCOMPARE(test::read(cache), cacheBefore);
+      QVERIFY(bridge.closeSession());
+      QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+      auto lease = storage::ProfileLease::acquire(fixture.native());
+      QVERIFY(lease);
+      QVERIFY(!storage::saveOriginalTorrentOptions(*lease, *fixture.hash, false, {0,4}, {12,4}));
+      QCOMPARE(test::read(cache), cacheBefore);
+      QCOMPARE(test::read(fixture.stateFile), before);
+      return;
+    }
+    if (announce.startsWith('.')) {
+      QCOMPARE(QFile::exists(cache) ? test::read(cache) : QByteArray{}, cacheBefore);
+      QCOMPARE(test::read(config), QByteArray("damaged"));
+      test::write(config, initial);
+    }
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+  }
+
+  void stoppedTorrentDiscoveryPreservesOtherAttributes() {
+    test::OwnedEngineFixture fixture(false);
+    editRow(fixture, 0, {{"state", "i70e"}});
+    auto state = parse(test::read(fixture.stateFile));
+    const std::string url = "http://127.0.0.1:1/announce";
+    QVERIFY(state.replaceValue("announce", std::to_string(url.size()) + ":" + url));
+    auto attributes = core::Document::parse(encoded(*state.find("attributes")));
+    QVERIFY(attributes && attributes->replaceValue("peersources", "l3:DHT8:Incominge"));
+    QVERIFY(state.replaceValue("attributes", attributes->serialize()));
+    test::write(fixture.stateFile, QByteArray::fromStdString(state.serialize()));
+    configureMenuFixture(fixture);
+    app::SessionBridge bridge;
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.openNormal(fixture.native()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots), 30000);
+    const auto before = parse(test::read(fixture.stateFile));
+    const auto change = [&](bool networks, QStringList selection) {
+      const auto current = target(snapshots, *fixture.hash);
+      QVERIFY(bridge.setTorrentDiscovery(current, networks, selection));
+      QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots)->revision > current.generation, 10000);
+    };
+    change(false, {"Tracker"});
+    change(true, {"Public", "I2P"});
+    const auto after = parse(test::read(fixture.stateFile));
+    QCOMPARE(encoded(*after.find("info")), encoded(*before.find("info")));
+    const auto* attrs = after.find("attributes");
+    QVERIFY(attrs && attrs->find("networks") && attrs->find("peersources"));
+    QCOMPARE(encoded(*attrs->find("peersources")), std::string("l7:Tracker8:Incominge"));
+    QCOMPARE(encoded(*attrs->find("networks")), std::string("l6:Public3:I2Pe"));
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+  }
+
+  void failedRecheckKeepsTimedPause() {
+    test::OwnedEngineFixture fixture(false);
+    editRow(fixture, 0, {{"state", "i70e"}});
+    configureMenuFixture(fixture);
+    app::SessionBridge bridge;
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy sessions(&bridge, &app::SessionBridge::columnLayoutSessionReady);
+    QSignalSpy checked(&bridge, &app::SessionBridge::recheckReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.openNormal(fixture.native()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !sessions.empty() && latest(snapshots), 30000);
+    QVERIFY(bridge.pauseFor({target(snapshots, *fixture.hash)}, 3));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !saved(fixture).paused.empty(), 5000);
+    const auto paused = target(snapshots, *fixture.hash);
+    const ui::RecheckKey key{sessions.last()[0].toULongLong(), 1, paused.generation};
+    auto state = parse(test::read(fixture.stateFile));
+    auto attrs = core::Document::parse(encoded(*state.find("attributes")));
+    QVERIFY(attrs && attrs->replaceValue("storetypes", "l1:Xe"));
+    QVERIFY(state.replaceValue("attributes", attrs->serialize()));
+    test::write(fixture.stateFile, QByteArray::fromStdString(state.serialize()));
+    QVERIFY(bridge.forceRecheck({key, {paused}, std::make_shared<std::stop_source>()}));
+    const auto terminal = [&] { return checked.empty() ? ui::RecheckPresentation{}
+        : qvariant_cast<ui::RecheckPresentation>(checked.last()[0]); };
+    QTRY_VERIFY_WITH_TIMEOUT(terminal() && terminal()->terminal, 15000);
+    QVERIFY2(terminal()->message.contains("Timed resume cancelled"), qPrintable(terminal()->message));
+    QTest::qWait(4000);
+    QCOMPARE(saved(fixture).paused.size(), 1u);
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+  }
+
+  void timedResumePreservesReplacementPause_data() {
+    QTest::addColumn<int>("replacement");
+    QTest::newRow("changed-owner") << 0;
+    QTest::newRow("missing-owner") << 1;
+    QTest::newRow("legacy") << 2;
+    QTest::newRow("saved-error") << 3;
+  }
+  void timedResumePreservesReplacementPause() {
+    QFETCH(int, replacement);
+    test::OwnedEngineFixture fixture(false);
+    app::SessionBridge bridge;
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.open(fixture.native(), fixture.port()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots), 30000);
+    QVERIFY(bridge.pauseFor({target(snapshots, *fixture.hash)}, 2));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && saved(fixture).paused.size() == 1, 5000);
+    auto inventory = parse(test::read(inventoryPath(fixture)));
+    auto pause = core::Document::parse(encoded(inventory.find("pause_data")->children.front()));
+    QVERIFY(pause);
+    if (replacement == 3) {
+      editRow(fixture, 0, {{"errorType", "i1e"}});
+    } else {
+      if (replacement == 0) { QVERIFY(pause->replaceValue("owner", "i29e")); }
+      if (replacement == 1) { QVERIFY(pause->eraseValue("owner")); }
+      const auto entry = replacement == 2 ? encoded(*pause->find("hash")) : pause->serialize();
+      QVERIFY(inventory.replaceValue("pause_data", "l" + entry + "e"));
+      test::write(inventoryPath(fixture), QByteArray::fromStdString(inventory.serialize()));
+    }
+    QTest::qWait(4000);
+    const auto after = saved(fixture);
+    QCOMPARE(after.paused.size(), 1u);
+    if (replacement == 0) { QCOMPARE(after.paused.front().owner, 29); }
+    if (replacement == 3) { QVERIFY(row(after, *fixture.hash).restoredError); }
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+  }
+
+  void timedPauseRejectsPendingVerification() {
+    test::OwnedEngineFixture fixture(false);
+    editRow(fixture, 0, {{"state", "i70e"}, {"BiglyBTC.verifiedSeeding", "i1e"}});
+    app::SessionBridge bridge;
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.open(fixture.native(), fixture.port()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots), 30000);
+    QSignalSpy messages(&bridge, &app::SessionBridge::messageReady);
+    QVERIFY(bridge.pauseFor({target(snapshots, *fixture.hash)}, 1));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !messages.empty(), 5000);
+    QVERIFY(saved(fixture).paused.empty());
+    QCOMPARE(row(saved(fixture), *fixture.hash).startup, core::StartupState::Stopped);
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+  }
+
+  void timedPauseCannotReleaseImportHold() {
+    test::OwnedEngineFixture fixture(false);
+    app::SessionBridge bridge;
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.open(fixture.native(), fixture.port()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots), 30000);
+    const auto key = hashText(*fixture.hash);
+    QVERIFY(bridge.pauseFor({target(snapshots, *fixture.hash)}, 2));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && item(latest(snapshots), key).state == QStringLiteral("Paused"), 5000);
+    const auto hold = fixture.profile + "/BiglyBTC.rpc-intake." + key + ".config";
+    const auto bytes = QByteArray("d4:hash40:") + key.toLatin1() + "e";
+    test::write(hold, bytes);
+    QTest::qWait(3500);
+    QCOMPARE(test::read(hold), bytes);
+    QCOMPARE(saved(fixture).paused.size(), 1u);
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+  }
+
+  void timedPauseRespectsNewManualIntent() {
+    test::OwnedEngineFixture fixture(false);
+    app::SessionBridge bridge;
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    QVERIFY(bridge.open(fixture.native(), fixture.port()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots), 30000);
+    const auto key = hashText(*fixture.hash);
+    const auto paused = [&] { return item(latest(snapshots), key).state == QStringLiteral("Paused"); };
+    const auto selection = [&] { return ui::DownloadTargets{target(snapshots, *fixture.hash)}; };
+    QVERIFY(!bridge.pauseFor(selection(), 0));
+    QVERIFY(bridge.pauseFor(selection(), 1));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && paused(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!paused(), 10000);
+    QVERIFY(saved(fixture).paused.empty());
+    QTRY_VERIFY_WITH_TIMEOUT(item(latest(snapshots), key).actionMask & ui::downloadActionBit(Action::Pause), 10000);
+    QVERIFY(bridge.pauseFor(selection(), 3));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && paused(), 5000);
+    QVERIFY(bridge.downloadAction(selection(), Action::Resume));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && !paused(), 5000);
+    QVERIFY(bridge.downloadAction(selection(), Action::Pause));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && paused(), 5000);
+    QTest::qWait(3500);
+    QVERIFY(paused());
+    QCOMPARE(saved(fixture).paused.size(), 1u);
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
   }
 
   void stoppedDownloadCanBePausedExplicitly_data() {

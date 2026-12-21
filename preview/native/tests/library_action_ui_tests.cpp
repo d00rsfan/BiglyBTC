@@ -12,6 +12,8 @@
 #include <QSortFilterProxyModel>
 #include <QTableView>
 #include <QTabBar>
+#include <QTabWidget>
+#include <QSpinBox>
 #include <QToolBar>
 #include <QToolButton>
 #include <QTimer>
@@ -350,6 +352,50 @@ private slots:
     QVERIFY(qvariant_cast<ui::DownloadTargets>(requests.at(1).at(0)) == targets(window, {0, 1}));
   }
 
+  void torrentSubmenusKeepSelection() {
+    const auto original = QLocale();
+    const auto restore = qScopeGuard([original] { QLocale::setDefault(original); });
+    QLocale::setDefault(QLocale(QLocale::Russian));
+    ui::LibraryWindow window;
+    window.beginColumnLayoutSession(1);
+    const auto pause = ui::downloadActionBit(Action::Pause);
+    window.setPresentation(sample(1, {pause, pause, 0, 0}));
+    window.show();
+    QVERIFY(selectRows(window, {0}));
+    auto* menu = window.findChild<QMenu*>("classic-torrent-menu");
+    QVERIFY(menu);
+    auto* timed = menu->findChild<QAction*>("classic-pause-15");
+    auto* rates = menu->findChild<QMenu*>("classic-speed-limits");
+    auto* network = menu->findChild<QMenu*>("classic-network");
+    QVERIFY(timed && rates && network);
+    QCOMPARE(network->title(), QStringLiteral("Сеть"));
+    QSignalSpy requests(&window, &ui::LibraryWindow::timedPauseRequested);
+    menu->popup(window.pos());
+    timed->trigger();
+    QCOMPARE(requests.size(), 1);
+    QCOMPARE(requests.first().at(1).toInt(), 900);
+    QCOMPARE(qvariant_cast<ui::DownloadTargets>(requests.first().at(0)), targets(window, {0}));
+    QVERIFY(selectRows(window, {1}));
+    timed->trigger();
+    QCOMPARE(requests.size(), 1);
+    const int before = window.detailTabs().currentIndex();
+    network->actions().first()->trigger();
+    QCOMPARE(window.detailTabs().currentIndex(), before);
+    menu->close();
+    menu->popup(window.pos());
+    network->actions().first()->trigger();
+    QCOMPARE(window.detailTabs().currentWidget()->property("inspection-section").toInt(),
+             int(engine::InspectionSection::Privacy));
+    menu->close();
+    menu->popup(window.pos());
+    rates->actions().last()->trigger();
+    QCOMPARE(window.detailTabs().currentWidget()->property("inspection-section").toInt(),
+             int(engine::InspectionSection::Options));
+    auto* upload = window.findChild<QSpinBox*>("torrent-upload-limit");
+    QVERIFY(upload && upload->isReadOnly());
+    menu->close();
+  }
+
   void expandedPopupKeepsSharedCommandsAndSelection_data() {
     QTest::addColumn<bool>("rtl");
     QTest::newRow("left-to-right") << false;
@@ -385,6 +431,11 @@ private slots:
       QCOMPARE(tabs->count(), 4);
       QCOMPARE(tabs->currentIndex(), 0);
       QCOMPARE(menu->actions().count(command), 1);
+      const auto buttons = menu->findChildren<QToolButton*>();
+      QVERIFY(std::ranges::any_of(buttons, [command](auto* button) {
+        return button->defaultAction() == command && !button->icon().isNull();
+      }));
+      QVERIFY(!menu->findChild<QMenu*>("classic-pause-for")->menuAction()->isEnabled());
       const auto capture = qEnvironmentVariable("BIGLYBTC_EXPANDED_MENU_CAPTURE");
       if (!rtl && !capture.isEmpty()) { QVERIFY(menu->grab().save(capture)); }
       QTest::mouseClick(tabs, Qt::LeftButton, Qt::NoModifier, tabs->tabRect(1).center());
@@ -411,7 +462,12 @@ private slots:
       QVERIFY(menu->isVisible() && command->isEnabled());
       const auto rect = menu->actionGeometry(command);
       QVERIFY(rect.isValid() && menu->rect().contains(rect.center()));
-      QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, rect.center());
+      if (rtl) {
+        const auto button = std::ranges::find_if(buttons, [command](auto* b) { return b->defaultAction() == command; });
+        QTest::mouseClick(*button, Qt::LeftButton);
+      } else {
+        QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, rect.center());
+      }
     });
     table.customContextMenuRequested(table.visualRect(table.currentIndex()).center());
     QCOMPARE(requests.size(), 1);
