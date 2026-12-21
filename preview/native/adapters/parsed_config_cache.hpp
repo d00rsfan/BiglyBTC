@@ -4,6 +4,7 @@
 #include "profile.hpp"
 
 #include <algorithm>
+#include <type_traits>
 #include <variant>
 
 namespace biglybtc::storage {
@@ -13,7 +14,20 @@ namespace biglybtc::storage {
 // This cache never supplies a write permit, mtime certificate or CAS bypass.
 struct ParsedConfigCache {
   static constexpr std::size_t MaximumEntries=8,MaximumBytes=64*1024*1024;
-  struct Entry {std::string name;core::Limits limits;std::variant<core::Document,EncodedDocument> document;std::size_t bytes;};
+  // One of the eight entries can hold Java's library-wide state cache.
+  // Its decoded tree can exceed 100 MiB even for a 2 MiB gzip. Keep it
+  // separate from the ordinary budget so downloads.config stays hot too.
+  static constexpr std::size_t MaximumStateBytes=128*1024*1024;
+  static constexpr std::string_view StateName="active/cache.dat";
+  struct Entry {
+    std::string name;
+    core::Limits limits;
+    std::variant<core::Document,EncodedDocument> document;
+    std::size_t bytes;
+    bool stateCache() const {
+      return name==StateName&&std::holds_alternative<EncodedDocument>(document);
+    }
+  };
   std::vector<Entry> entries;
   ConfigReadCacheStatistics statistics;
   static void increment(std::uint64_t& value)noexcept {if(value!=std::numeric_limits<std::uint64_t>::max()){++value;}}
@@ -28,10 +42,33 @@ struct ParsedConfigCache {
     }return {};
   }
   template<class Document> void remember(std::string_view name,core::Limits limits,const Document& document) {
-    const auto payload=document.storageBytes();const auto overhead=sizeof(Entry)+name.size()+64;if(name.size()>512||overhead>MaximumBytes||payload>MaximumBytes-overhead){return;}const auto bytes=payload+overhead;
-    for(auto it=entries.begin();it!=entries.end();){if(it->name==name&&same(it->limits,limits)&&std::holds_alternative<Document>(it->document)){statistics.retainedBytes-=it->bytes;it=entries.erase(it);}else{++it;}}
-    while(!entries.empty()&&(entries.size()>=MaximumEntries||bytes>MaximumBytes-statistics.retainedBytes)){
-      statistics.retainedBytes-=entries.front().bytes;entries.erase(entries.begin());increment(statistics.evictions);
+    const bool state=std::is_same_v<Document,EncodedDocument>&&name==StateName;
+    const auto limit=state?MaximumStateBytes:MaximumBytes;
+    if(name.size()>512){return;}
+    const auto payload=document.storageBytes();
+    const auto overhead=sizeof(Entry)+name.size()+64;
+    if(overhead>limit||payload>limit-overhead){return;}
+    const auto bytes=payload+overhead;
+
+    // Only one state snapshot, even across different decode limits. A
+    // lookup still requires identical limits and fresh, byte-equal input.
+    std::size_t ordinaryBytes=0;
+    for(auto it=entries.begin();it!=entries.end();){
+      if(it->name==name&&std::holds_alternative<Document>(it->document)
+          &&(state||same(it->limits,limits))){
+        statistics.retainedBytes-=it->bytes;
+        it=entries.erase(it);
+      }else{
+        if(!it->stateCache()){ordinaryBytes+=it->bytes;}
+        ++it;
+      }
+    }
+    while(entries.size()>=MaximumEntries||(!state&&bytes>MaximumBytes-ordinaryBytes)){
+      const auto oldest=std::ranges::find_if_not(entries,&Entry::stateCache);
+      ordinaryBytes-=oldest->bytes;
+      statistics.retainedBytes-=oldest->bytes;
+      entries.erase(oldest);
+      increment(statistics.evictions);
     }
     entries.push_back({std::string(name),limits,document,bytes});statistics.retainedBytes+=bytes;statistics.entries=entries.size();
   }

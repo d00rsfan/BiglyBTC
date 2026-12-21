@@ -50,6 +50,39 @@ int main(){try{
  family("capacity budget evicts large parsed trees",[]{Area a;const auto large="d1:ni1e4:blob"+b(std::string(9*1024*1024,'p'))+'e';for(int n=0;n<8;++n){const auto name="large"+std::to_string(n)+".config";a.write(name,large);auto loaded=a.load(name);check(integer(loaded.document())==1,"Large generated document intact");}const auto stats=a.lease.configReadCacheStatistics();check(stats.evictions>0&&stats.entries<8&&stats.retainedBytes<=64*1024*1024,"Byte capacity independently bounded");});
  family("symlink and nonregular primary cannot use cached bytes",[]{Area a;a.write("sample.config",raw());auto first=a.load();a.write("other.config",raw());fs::remove(a.root/"sample.config");fs::create_symlink("other.config",a.root/"sample.config");check(!storage::ConfigFile::load(a.lease,"sample.config"),"Cache does not bypass no-follow");});
  family("gzip snapshots reuse decoded tree and preserve compressed bytes",[]{Area a;const auto compressed=gzip(raw());auto first=decoded(a,"active/cache.dat",compressed);check(first.compressed()&&first.originalBytes()==compressed,"Exact gzip backing retained");for(int n=0;n<127;++n){auto copy=decoded(a,"active/cache.dat",compressed);check(&copy.document().root()==&first.document().root(),"Decoded immutable tree shared");}const auto stats=a.lease.configReadCacheStatistics();check(stats.parses==1&&stats.hits==127,"One gzip decode across repeated snapshots");auto copy=first;check(copy.setInteger("n",4),"Detach encoded snapshot");check(integer(first.document())==1&&integer(copy.document())==4,"Encoded snapshot edit isolation");auto unchanged=first.serialize(),changed=copy.serialize();check(unchanged&&*unchanged==compressed&&changed&&*changed!=compressed,"Exact original gzip survives independent edit");auto reparsed=storage::EncodedDocument::parse(*changed,storage::compatibleConfigLimits());check(reparsed&&integer(reparsed->document())==4,"Modified gzip round trip");});
+ family("large Java state cache survives repeated startup reads",[]{
+  Area a;
+  // Many small nodes, like a large library's state dictionaries. A tiny
+  // gzip stream can occupy more than the ordinary 64 MiB after parsing.
+  std::string plain="d1:ni1e5:statel";
+  for(int i=0;i<750000;++i){plain+="i0e";}
+  plain+="ee";
+  const auto compressed=gzip(plain);
+  const auto first=decoded(a,"active/cache.dat",compressed);
+  constexpr std::size_t mib=1024*1024;
+  check(first.storageBytes()>64*mib&&first.storageBytes()<128*mib,"Exercise large decoded tree");
+  a.write("downloads.config",raw());
+  const auto inventory=a.load("downloads.config");
+  for(int n=0;n<12;++n){
+   const auto current=decoded(a,"active/cache.dat",compressed);
+   check(&first.document().root()==&current.document().root(),"Repeated restore must reuse the decoded state tree");
+   check(&inventory.document().root()==&a.load("downloads.config").document().root(),"Inventory stays cached");
+  }
+  auto stats=a.lease.configReadCacheStatistics();
+  check(stats.parses==2&&stats.hits==24&&stats.entries==2&&stats.retainedBytes<=192*mib,"Bounded shared snapshots");
+  for(int n=0;n<10;++n){
+   const auto name="extra"+std::to_string(n)+".config";
+   a.write(name,raw(n));
+   a.load(name);
+  }
+  const auto retained=decoded(a,"active/cache.dat",compressed);
+  check(&first.document().root()==&retained.document().root(),"Ordinary churn must not evict the state cache");
+  stats=a.lease.configReadCacheStatistics();
+  check(stats.entries==8&&stats.evictions==4,"The state cache occupies one of eight entries");
+  const auto updated=decoded(a,"active/cache.dat",gzip(raw(2)));
+  check(integer(updated.document())==2&&integer(first.document())==1,"Changed cache replaces only the retained snapshot");
+  check(a.lease.configReadCacheStatistics().retainedBytes<64*mib,"Release large tree from cache after replacement");
+ });
  family("gzip cache still enforces CRC and decoding quotas",[]{Area a;const auto plain="d1:ni1e4:blob"+b(std::string(4096,'p'))+'e';const auto compressed=gzip(plain);auto first=decoded(a,"active/cache.dat",compressed);auto corrupt=compressed;corrupt.back()^=1;check(!a.lease.decodeMetadataSnapshot("active/cache.dat",corrupt,storage::compatibleConfigLimits()),"Corrupt current gzip cannot borrow cached content");auto limits=storage::compatibleConfigLimits();limits.inputBytes=300;check(compressed.size()<300,"Generated compression bomb control");auto limited=a.lease.decodeMetadataSnapshot("active/cache.dat",compressed,limits);check(!limited&&limited.error()==storage::CodecError::Limit,"Decoded-byte limit still applies");limits=storage::compatibleConfigLimits();limits.nodes=2;check(!a.lease.decodeMetadataSnapshot("active/cache.dat",compressed,limits),"Cached decoded tree cannot bypass strict node limit");check(integer(decoded(a,"active/cache.dat",compressed).document())==1,"Valid snapshot remains readable after failures");});
  family("plain and encoded snapshot domains do not collide",[]{Area a;a.write("sample.config",raw());auto plain=a.load();auto encoded=decoded(a,"sample.config",raw());check(!encoded.compressed()&&encoded.originalBytes()==raw(),"Plain encoded-document backing");check(integer(a.load().document())==1&&integer(decoded(a,"sample.config",raw()).document())==1,"Both cache domains retain content");const auto stats=a.lease.configReadCacheStatistics();check(stats.entries==2&&stats.hits==2,"Independent typed entries share one budget");});
  family("gzip concatenation and all snapshot types share bounds",[]{Area a;const auto concatenated=gzip("d1:n")+gzip("i1ee");auto doc=decoded(a,"active/cache.dat",concatenated);check(doc.compressed()&&integer(doc.document())==1&&doc.originalBytes()==concatenated,"Original multi-member gzip semantics");for(int n=0;n<12;++n){auto value=decoded(a,"generated/"+std::to_string(n),gzip(raw(n)));check(integer(value.document())==n,"Typed LRU result");}const auto stats=a.lease.configReadCacheStatistics();check(stats.entries==8&&stats.evictions>0&&stats.retainedBytes<=64*1024*1024,"Shared metadata/config memory and entry bounds");const auto before=stats.entries;auto longKey=decoded(a,std::string(1024,'k'),gzip(raw(9)));check(integer(longKey.document())==9&&a.lease.configReadCacheStatistics().entries==before,"Oversized labels remain uncached");});
