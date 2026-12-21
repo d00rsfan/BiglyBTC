@@ -705,6 +705,64 @@ private slots:
     }
   }
 
+  void stateCommandsThroughMenus_data() {
+    QTest::addColumn<int>("route");
+    QTest::newRow("torrent-menu") << 1;
+    QTest::newRow("context-menu") << 2;
+  }
+  void stateCommandsThroughMenus() {
+    QFETCH(int, route);
+    test::OwnedEngineFixture fixture(false, true);
+    QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(), 30000);
+    editRow(fixture, 0, {{"state", "i70e"}});
+    ui::LibraryWindow window;
+    app::SessionBridge bridge;
+    wire(window, bridge);
+    QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
+    QSignalSpy requests(&window, &ui::LibraryWindow::downloadActionRequested);
+    QSignalSpy closed(&bridge, &app::SessionBridge::sessionClosed);
+    window.resize(1000, 900);
+    window.show();
+    QVERIFY(bridge.open(fixture.native(), fixture.port()));
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots), 30000);
+    const auto key = hashText(*fixture.hash);
+    using State = core::StartupState;
+    struct Step { const char* name; Action action; State state; bool forced; };
+    for (const auto& step : {
+        Step{"classic-start", Action::Start, State::Waiting, false},
+        Step{"classic-stop", Action::Stop, State::Stopped, false},
+        Step{"classic-queue", Action::Queue, State::Queued, false},
+        Step{"classic-stop", Action::Stop, State::Stopped, false},
+        Step{"classic-force-start", Action::ForceStart, State::Waiting, true},
+        Step{"classic-cancel-force-start", Action::CancelForceStart, State::Waiting, false},
+        Step{"classic-stop", Action::Stop, State::Stopped, false}}) {
+      // A saved Stop can precede retirement of the live handle. Wait for
+      // the row to offer the next command before opening the menu.
+      auto& table = window.incompleteTable();
+      table.setFocus();
+      table.selectRow(0);
+      auto* command = window.findChild<QAction*>(step.name);
+      QVERIFY2(command, step.name);
+      QTRY_VERIFY_WITH_TIMEOUT(command->isEnabled(), 15000);
+      requests.clear();
+      QVERIFY2(clickCommand(window, table, key, step.name, route), step.name);
+      QCOMPARE(requests.size(), 1);
+      QCOMPARE(qvariant_cast<Action>(requests.first().at(1)), step.action);
+      const auto targets = qvariant_cast<ui::DownloadTargets>(requests.first().at(0));
+      QCOMPARE(targets.size(), 1u);
+      QCOMPARE(targets.front().hash, key);
+      QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots)->revision > targets.front().generation, 15000);
+      const auto intent = saved(fixture);
+      QCOMPARE(row(intent, *fixture.hash).startup, step.state);
+      QCOMPARE(row(intent, *fixture.hash).forceStart, step.forced);
+      QVERIFY(intent.paused.empty());
+    }
+    QVERIFY(bridge.closeSession());
+    QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 15000);
+    QVERIFY(closed.first().at(1).toBool());
+    QVERIFY(closed.first().at(2).toBool());
+  }
+
   void forceSeedCanPauseResumeAndStopThroughActualWindowActions_data() { menuCases(); }
   void forceSeedCanPauseResumeAndStopThroughActualWindowActions(){
     QFETCH(int, route);
