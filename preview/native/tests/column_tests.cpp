@@ -134,6 +134,38 @@ bool containsMenu(const QMenu& root, const QMenu* wanted, int remaining = 8) {
 class ColumnTests final : public QObject {
   Q_OBJECT
 private slots:
+  void nameSortingMatchesQtForCaseTiesAndAccents() {
+    auto rows = sample();
+    rows->items[0].name = QStringLiteral("zeta");
+    rows->items[1].name = QStringLiteral("ZETA");
+    rows->items[2].name = QStringLiteral("Éclair");
+    rows->items[3].name = QStringLiteral("alpha");
+    rows->items[3].completed = 2;
+    ui::LibraryModel model;
+    QVERIFY(model.apply(rows));
+    ui::ClassicFilter actual(false);
+    QSortFilterProxyModel reference;
+    actual.setSourceModel(&model);
+    reference.setSourceModel(&model);
+    for (auto* sorter : {static_cast<QSortFilterProxyModel*>(&actual), &reference}) {
+      sorter->setSortRole(Qt::UserRole);
+    }
+    for (auto sensitivity : {Qt::CaseSensitive, Qt::CaseInsensitive}) {
+      for (bool localized : {false, true}) {
+        for (auto order : {Qt::AscendingOrder, Qt::DescendingOrder}) {
+          for (auto* sorter : {static_cast<QSortFilterProxyModel*>(&actual), &reference}) {
+            sorter->setSortCaseSensitivity(sensitivity);
+            sorter->setSortLocaleAware(localized);
+            sorter->sort(0, order);
+          }
+          QCOMPARE(actual.rowCount(), 4);
+          for (int i = 0; i < 4; ++i) {
+            QCOMPARE(actual.mapToSource(actual.index(i, 0)), reference.mapToSource(reference.index(i, 0)));
+          }
+        }
+      }
+    }
+  }
   void exitConfirmationCancelKeepsTransfersAndAcceptRequestsOneShutdown(){
     ui::LibraryWindow window;window.enableSessionCloseHandshake();auto rows=sample();rows->activeChecks=2;window.setPresentation(rows);window.show();
     QSignalSpy shutdown(&window,&ui::LibraryWindow::sessionCloseRequested);QSignalSpy cancel(&window,&ui::LibraryWindow::cancelRequested);

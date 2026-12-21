@@ -14,6 +14,7 @@ public:
   void setTags(TagStripPresentation,QSet<QString>,bool inclusive);
 
 protected:
+  bool lessThan(const QModelIndex& left, const QModelIndex& right) const override;
   bool filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const override;
 
 private:

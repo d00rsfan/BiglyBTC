@@ -157,6 +157,10 @@ public:
   bool apply(const Details& details);
   std::optional<bool> completionAt(int row) const;
   std::optional<Target> targetAt(int row) const;
+  int compareNames(int left, int right, Qt::CaseSensitivity sensitivity) const {
+    return QString::compare(rows_.at(static_cast<std::size_t>(left)).item.name,
+        rows_.at(static_cast<std::size_t>(right)).item.name, sensitivity);
+  }
   int rowFor(const QString& hash) const;
   bool accepts(const Target& target) const;
   bool canContinue(const Target& target) const;

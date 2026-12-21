@@ -17,6 +17,17 @@ ClassicFilter::ClassicFilter(bool completed, QObject* parent)
   setFilterKeyColumn(-1);
 }
 
+bool ClassicFilter::lessThan(const QModelIndex& left, const QModelIndex& right) const {
+  // Default library name sorts compare the stored strings directly. Going through
+  // data() would construct two temporary variants for every comparison.
+  if (left.column() == 0 && right.column() == 0 && sortRole() == Qt::UserRole && !isSortLocaleAware()) {
+    if (const auto* model = qobject_cast<const LibraryModel*>(left.model())) {
+      return model->compareNames(left.row(), right.row(), sortCaseSensitivity()) < 0;
+    }
+  }
+  return QSortFilterProxyModel::lessThan(left, right);
+}
+
 void ClassicFilter::setQuery(QString query) {
   if (query_ == query) { return; }
   beginFilterChange();
