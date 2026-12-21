@@ -12,6 +12,11 @@
 #include <QFile>
 #include <array>
 #include <QAction>
+#include <QContextMenuEvent>
+#include <QMenu>
+#include <QMenuBar>
+#include <QSortFilterProxyModel>
+#include <QTimer>
 #include <QTableView>
 #include <QPointer>
 #include <QSignalSpy>
@@ -100,8 +105,22 @@ void appendMultifile(test::OwnedEngineFixture& first, const test::OwnedEngineFix
 // one owned peer port, so two unrelated seed ports would not prove hash routing.
 class MixedPartialPeer final {
 public:
-  MixedPartialPeer(const test::OwnedEngineFixture& first, const test::OwnedEngineFixture& second)
+  MixedPartialPeer(const test::OwnedEngineFixture& first, const test::OwnedEngineFixture& second,
+                   bool reservePiece = false)
       : session_(test::localSettings()) {
+    if (reservePiece) {
+      // Use a separate seed directory. The original fixture has a live
+      // libtorrent session with its own file handles.
+      for (const auto& file : second.files) {
+        auto data = file.expected;
+        if (&file == &second.files.back()) {
+          test::require(data.size() >= 2 * PieceBytes, "Need two final pieces in second fixture");
+          reserved_ = data.mid(data.size() - 2 * PieceBytes, PieceBytes);
+          std::fill(data.end() - 2 * PieceBytes, data.end(), '\0');
+        }
+        test::write(second.root.path() + "/mixed-seed/" + file.relative, data);
+      }
+    }
     for (const auto* fixture : {&first, &second}) {
       const auto raw = test::read(fixture->stateFile); lt::error_code error;
       auto metadata = std::make_shared<lt::torrent_info>(
@@ -109,7 +128,8 @@ public:
       test::require(!error, "Cannot parse generated mixed peer metadata");
       metadata->clear_trackers();
       lt::add_torrent_params options; options.ti = std::move(metadata);
-      options.save_path = (fixture->root.path() + QStringLiteral("/seed")).toStdString();
+      const auto folder = reservePiece && fixture == &second ? "/mixed-seed" : "/seed";
+      options.save_path = (fixture->root.path() + folder).toStdString();
       options.flags &= ~(lt::torrent_flags::paused | lt::torrent_flags::auto_managed);
       options.flags |= lt::torrent_flags::disable_dht | lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_pex;
       auto handle = session_.add_torrent(std::move(options), error);
@@ -118,15 +138,25 @@ public:
     }
   }
   bool ready() const {
-    return session_.listen_port() != 0 && std::ranges::all_of(handles_, [](const auto& handle) {
+    return session_.listen_port() != 0 && std::ranges::all_of(handles_, [this](const auto& handle) {
       const auto status = handle.status();
       return status.state != lt::torrent_status::checking_files
           && status.state != lt::torrent_status::checking_resume_data
-          && status.num_pieces == test::OwnedEngineFixture::PayloadBytes / 16384 - 1 && !status.is_seeding;
+          && status.num_pieces == Pieces - 1 - int(!reserved_.isEmpty() && &handle == &handles_.back())
+          && !status.is_seeding;
     });
   }
   unsigned short port() const { return session_.listen_port(); }
+  static constexpr int PieceBytes = 16384;
+  static constexpr int Pieces = test::OwnedEngineFixture::PayloadBytes / PieceBytes;
+  void releasePenultimate() {
+    test::require(reserved_.size() == PieceBytes, "Missing reserved piece");
+    handles_.back().add_piece(lt::piece_index_t{Pieces - 2},
+        std::vector<char>(reserved_.begin(), reserved_.end()));
+    reserved_.clear();
+  }
 private:
+  QByteArray reserved_;
   lt::session session_;
   std::vector<lt::torrent_handle> handles_;
 };
@@ -185,6 +215,59 @@ void wire(ui::LibraryWindow& window, app::SessionBridge& bridge) {
   QObject::connect(&bridge, &app::SessionBridge::busyChanged, &window, &ui::LibraryWindow::setBusy);
   QObject::connect(&bridge, &app::SessionBridge::progressReady, &window, &ui::LibraryWindow::setTelemetry);
   QObject::connect(&window, &ui::LibraryWindow::downloadActionRequested, &bridge, &app::SessionBridge::downloadAction);
+}
+void menuCases() {
+  QTest::addColumn<int>("route");
+  QTest::newRow("direct") << 0;
+  QTest::newRow("torrent-menu") << 1;
+  QTest::newRow("context-menu") << 2;
+}
+
+bool clickCommand(ui::LibraryWindow& window, QTableView& table, const QString& hash,
+                  const char* name, int route) {
+  auto* proxy = qobject_cast<QSortFilterProxyModel*>(table.model());
+  auto* action = window.findChild<QAction*>(name);
+  if (!proxy || !action) { return false; }
+  const auto index = proxy->mapFromSource(window.model().index(window.model().rowFor(hash), 0));
+  if (!index.isValid()) { return false; }
+  table.setFocus();
+  table.selectRow(index.row());
+  table.scrollTo(index);
+  QCoreApplication::processEvents();
+  QSignalSpy triggered(action, &QAction::triggered);
+  auto click = [action](QMenu* menu) {
+    if (!menu || !menu->isVisible()) { return; }
+    const auto rect = menu->actionGeometry(action);
+    if (action->isEnabled() && rect.isValid() && menu->rect().contains(rect.center())) {
+      QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, rect.center());
+    }
+    if (menu->isVisible()) { menu->close(); }
+  };
+  if (route == 1) {
+    auto* bar = window.menuBar();
+    auto* menu = window.findChild<QMenu*>("classic-torrent-menu");
+    if (!menu) { return false; }
+    QTest::mouseClick(bar, Qt::LeftButton, Qt::NoModifier, bar->actionGeometry(menu->menuAction()).center());
+    QCoreApplication::processEvents();
+    click(menu);
+  } else {
+    const auto point = table.visualRect(index).center();
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &window, [&window] {
+      for (auto* menu : window.findChildren<QMenu*>("classic-torrent-context")) { menu->close(); }
+    });
+    timeout.start(3000);
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &window, [click] {
+      click(qobject_cast<QMenu*>(QApplication::activePopupWidget()));
+    });
+    timer.start(50);
+    QContextMenuEvent event(QContextMenuEvent::Mouse, point, table.viewport()->mapToGlobal(point));
+    QApplication::sendEvent(table.viewport(), &event);
+  }
+  return triggered.size() == 1;
 }
 } // namespace
 
@@ -272,7 +355,9 @@ private slots:
   }
 
   void initTestCase() {
-    QCOMPARE(QGuiApplication::platformName(), QStringLiteral("offscreen"));
+    const auto expected = qEnvironmentVariableIsSet("BIGLYBTC_TEST_XVFB")
+        ? QStringLiteral("xcb") : QStringLiteral("offscreen");
+    QCOMPARE(QGuiApplication::platformName(), expected);
     QApplication::setQuitOnLastWindowClosed(false);
   }
 
@@ -390,10 +475,12 @@ private slots:
     auto lease=storage::ProfileLease::acquire(single.native());QVERIFY(lease);
   }
 
+  void mixedTargetsRouteSavedIntentAndActualProgressIndependently_data() { menuCases(); }
   void mixedTargetsRouteSavedIntentAndActualProgressIndependently() {
+    QFETCH(int, route);
     test::OwnedEngineFixture single(false, true), multi(true, true);
     QVERIFY(*single.hash != *multi.hash);
-    appendMultifile(single, multi); MixedPartialPeer peer(single, multi);
+    appendMultifile(single, multi); MixedPartialPeer peer(single, multi, true);
     QTRY_VERIFY_WITH_TIMEOUT(peer.ready(), 30000);
     ui::LibraryWindow window; app::SessionBridge bridge; wire(window, bridge);
     QSignalSpy snapshots(&bridge, &app::SessionBridge::snapshotReady);
@@ -418,19 +505,28 @@ private slots:
     QVERIFY(completed(telemetry, firstHash) < test::OwnedEngineFixture::PayloadBytes);
     QVERIFY(completed(telemetry, secondHash) < test::OwnedEngineFixture::PayloadBytes);
     QVERIFY(window.model().rowFor(firstHash) >= 0 && window.model().rowFor(secondHash) >= 0);
-    const auto beforePause = completed(telemetry, secondHash);
-    const auto pauseTelemetry = telemetry.size(); previous = latest(snapshots)->revision;
-    QVERIFY(bridge.downloadAction({target(snapshots, *single.hash)}, Action::Pause));
+    previous = latest(snapshots)->revision;
+    if (route == 0) { QVERIFY(bridge.downloadAction({target(snapshots, *single.hash)}, Action::Pause)); }
+    else { QVERIFY(clickCommand(window, window.incompleteTable(), firstHash, "classic-pause", route)); }
     QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots)->revision > previous, 5000);
     intent = saved(single);
     QCOMPARE(intent.paused.size(), std::size_t{1}); QCOMPARE(intent.paused.front().hash, *single.hash);
     QCOMPARE(row(intent, *single.hash).startup, core::StartupState::Stopped);
     QCOMPARE(row(intent, *multi.hash).startup, core::StartupState::Waiting);
     QTRY_VERIFY_WITH_TIMEOUT(item(latest(snapshots), firstHash).state == QStringLiteral("Paused"), 5000);
-    QTRY_VERIFY_WITH_TIMEOUT(completed(telemetry, secondHash, pauseTelemetry) > beforePause, 15000);
+    // Ignore any progress delivered while the menu was open or Pause was pending.
+    const auto snapshotBytes = item(latest(snapshots), secondHash).completed;
+    QVERIFY(snapshotBytes.has_value());
+    const auto atPause = std::max(*snapshotBytes, completed(telemetry, secondHash));
+    const auto pauseTelemetry = telemetry.size();
+    constexpr auto available = test::OwnedEngineFixture::PayloadBytes - MixedPartialPeer::PieceBytes;
+    QVERIFY(atPause < available);
+    peer.releasePenultimate();
+    QTRY_VERIFY_WITH_TIMEOUT(completed(telemetry, secondHash, pauseTelemetry) >= available, 20000);
     QVERIFY(item(latest(snapshots), secondHash).state != QStringLiteral("Stopped"));
     previous = latest(snapshots)->revision;
-    QVERIFY(bridge.downloadAction({target(snapshots, *single.hash)}, Action::Resume));
+    if (route == 0) { QVERIFY(bridge.downloadAction({target(snapshots, *single.hash)}, Action::Resume)); }
+    else { QVERIFY(clickCommand(window, window.incompleteTable(), firstHash, "classic-resume", route)); }
     QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(snapshots)->revision > previous, 5000);
     intent = saved(single); QVERIFY(intent.paused.empty());
     QCOMPARE(row(intent, *single.hash).startup, core::StartupState::Queued);
@@ -459,13 +555,19 @@ private slots:
     auto released = storage::ProfileLease::acquire(single.native()); QVERIFY(released);
   }
 
+  void forceSeedCanPauseResumeAndStopThroughActualWindowActions_data() { menuCases(); }
   void forceSeedCanPauseResumeAndStopThroughActualWindowActions(){
+    QFETCH(int, route);
     test::OwnedEngineFixture fixture(false);for(const auto& file:fixture.files){test::write(fixture.payload+'/'+file.relative,file.expected);}editRow(fixture,0,{{"state","i70e"},{"position","i1e"},{"completedbytes","i131072e"}});
     app::SessionBridge bridge;ui::LibraryWindow window;wire(window,bridge);window.resize(1000,800);window.show();QSignalSpy snapshots(&bridge,&app::SessionBridge::snapshotReady),requests(&window,&ui::LibraryWindow::downloadActionRequested),closed(&bridge,&app::SessionBridge::sessionClosed);
     QVERIFY(bridge.open(fixture.native(),fixture.port()));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&latest(snapshots),30000);QVERIFY(bridge.downloadAction({target(snapshots,*fixture.hash)},Action::ForceStart));QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy(),10000);const auto key=hashText(*fixture.hash);
     QTRY_VERIFY_WITH_TIMEOUT(item(latest(snapshots),key).state.startsWith(QStringLiteral("Forced Seeding")),15000);
-    auto& table=window.completeTable();QVERIFY(table.model()->rowCount()==1);table.setFocus();table.selectRow(0);auto* pause=window.findChild<QAction*>("classic-pause");auto* resume=window.findChild<QAction*>("classic-resume");auto* stop=window.findChild<QAction*>("classic-stop");QVERIFY(pause&&resume&&stop);QTRY_VERIFY(pause->isEnabled());pause->trigger();QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&item(latest(snapshots),key).state==QStringLiteral("Paused"),10000);
-    QTRY_VERIFY(resume->isEnabled());resume->trigger();QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&item(latest(snapshots),key).state.startsWith(QStringLiteral("Forced Seeding")),10000);QTRY_VERIFY(stop->isEnabled());stop->trigger();QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&item(latest(snapshots),key).state==QStringLiteral("Stopped"),10000);QCOMPARE(requests.size(),3);
+    auto& table=window.completeTable();QVERIFY(table.model()->rowCount()==1);table.setFocus();table.selectRow(0);auto* pause=window.findChild<QAction*>("classic-pause");auto* resume=window.findChild<QAction*>("classic-resume");auto* stop=window.findChild<QAction*>("classic-stop");QVERIFY(pause&&resume&&stop);QTRY_VERIFY(pause->isEnabled());if (route == 0) { pause->trigger(); }
+    else { QVERIFY(clickCommand(window, table, key, "classic-pause", route)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&item(latest(snapshots),key).state==QStringLiteral("Paused"),10000);
+    QTRY_VERIFY(resume->isEnabled());if (route == 0) { resume->trigger(); }
+    else { QVERIFY(clickCommand(window, table, key, "classic-resume", route)); }
+    QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&item(latest(snapshots),key).state.startsWith(QStringLiteral("Forced Seeding")),10000);QTRY_VERIFY(stop->isEnabled());stop->trigger();QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&item(latest(snapshots),key).state==QStringLiteral("Stopped"),10000);QCOMPARE(requests.size(),3);
     QVERIFY(bridge.closeSession());QTRY_COMPARE_WITH_TIMEOUT(closed.size(),1,15000);auto lease=storage::ProfileLease::acquire(fixture.native());QVERIFY(lease);const auto intent=saved(fixture);const auto& final=row(intent,*fixture.hash);QCOMPARE(final.startup,core::StartupState::Stopped);QVERIFY(!final.forceStart);for(const auto& file:fixture.files){QCOMPARE(test::read(fixture.payload+'/'+file.relative),file.expected);}
   }
   void passivePhaseSnapshotCannotReleaseQueuedCommandBusyOwnership() {
