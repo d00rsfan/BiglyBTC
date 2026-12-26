@@ -53,6 +53,9 @@ class QPushButton;
 #include "metasearch_presentation.hpp"
 #include "subscriptions_presentation.hpp"
 #include <QMainWindow>
+#include <QHash>
+#include <QIcon>
+#include <QStyle>
 #include <QPointer>
 
 #include <array>
@@ -394,6 +397,7 @@ signals:
   void sessionCloseWithoutCheckpointRequested(quint64 session);
   void markRequested(quint64 session, bool clear);
 protected:
+  bool event(QEvent*) override;
   void closeEvent(QCloseEvent*) override;
   bool eventFilter(QObject*, QEvent*) override;
 private:
@@ -404,6 +408,8 @@ private:
   std::optional<DownloadTargets> selectedDownloadTargets() const;
   std::optional<DownloadTargets> downloadTargets(core::DownloadAction, bool all) const;
   void dispatchDownload(core::DownloadAction, bool all = false);
+  QIcon torrentIcon(QStyle::StandardPixmap);
+  QHash<QStyle::StandardPixmap, QIcon> torrentIcons_;
   QList<QAction*> addTorrentControls(QMenu*);
   void dispatchDownloadAlias(bool pauseResume);
   void requestRecheck();

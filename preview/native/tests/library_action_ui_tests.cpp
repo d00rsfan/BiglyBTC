@@ -7,6 +7,7 @@
 #include <QLocale>
 #include <QMenu>
 #include <QPointer>
+#include <QProxyStyle>
 #include <QSignalSpy>
 #include <QScopeGuard>
 #include <QSortFilterProxyModel>
@@ -82,6 +83,42 @@ ui::DownloadTargets targets(ui::LibraryWindow& window, std::initializer_list<int
 class LibraryActionUiTests final : public QObject {
   Q_OBJECT
 private slots:
+  void repeatedToolbarUpdatesReuseIconsUntilStyleChanges() {
+    struct Style final : QProxyStyle {
+      QIcon standardIcon(StandardPixmap which, const QStyleOption* option,
+                         const QWidget* widget) const override {
+        if (which == SP_MediaPlay || which == SP_MediaStop || which == SP_MediaPause) {
+          QPixmap image(16, 16);
+          image.fill(which == SP_MediaPlay ? Qt::green : which == SP_MediaStop ? Qt::red : Qt::yellow);
+          return QIcon(image);
+        }
+        return QProxyStyle::standardIcon(which, option, widget);
+      }
+    } first, second;
+    ui::LibraryWindow window;
+    window.setStyle(&first);
+    window.setPresentation(sample(1, {ui::downloadActionBit(Action::Start),
+        ui::downloadActionBit(Action::Stop), 0, 0}));
+    window.show();
+    auto* alias = action(window, "classic-start-stop");
+    auto* pause = action(window, "classic-pause-resume");
+    QVERIFY(alias && pause);
+    QVERIFY(selectRows(window, {0}));
+    QTRY_VERIFY(alias->isEnabled());
+    const auto playKey = alias->icon().cacheKey();
+    const auto pauseKey = pause->icon().cacheKey();
+    QVERIFY(playKey && pauseKey);
+    QVERIFY(selectRows(window, {1}));
+    QTRY_VERIFY(alias->icon().cacheKey() != playKey);
+    QCOMPARE(pause->icon().cacheKey(), pauseKey);
+    QVERIFY(selectRows(window, {0}));
+    QTRY_COMPARE(alias->icon().cacheKey(), playKey);
+    window.setStyle(&second);
+    QVERIFY(selectRows(window, {0}));
+    QTRY_VERIFY(alias->icon().cacheKey() != playKey);
+    QVERIFY(pause->icon().cacheKey() != pauseKey);
+  }
+
   void progressBatchFollowsMultipleCompletedDownloads() {
     ui::LibraryWindow window;
     window.setPresentation(sample(7, {}));

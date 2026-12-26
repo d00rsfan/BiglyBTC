@@ -1832,6 +1832,31 @@ void LibraryWindow::setOfflinePreview(bool offline) {
   previewStatus_->setText(offline ? tr("Offline preview") : tr("Local test"));
   if (guard) { queueDownloadActions(); }
 }
+bool LibraryWindow::event(QEvent* event) {
+  switch (event->type()) {
+    case QEvent::StyleChange:
+    case QEvent::ThemeChange:
+    case QEvent::PaletteChange:
+    case QEvent::ApplicationPaletteChange:
+    case QEvent::LayoutDirectionChange:
+    case QEvent::DevicePixelRatioChange:
+      torrentIcons_.clear();
+      break;
+    default: break;
+  }
+  return QMainWindow::event(event);
+}
+
+// Some styles return a new icon with a distinct pixmap cache key on every
+// request. Share the five recurring icons across toolbar updates and popups.
+QIcon LibraryWindow::torrentIcon(QStyle::StandardPixmap which) {
+  const auto found = torrentIcons_.constFind(which);
+  if (found != torrentIcons_.cend()) { return found.value(); }
+  auto icon = style()->standardIcon(which);
+  torrentIcons_.insert(which, icon);
+  return icon;
+}
+
 bool LibraryWindow::eventFilter(QObject* watched, QEvent* event) {
   if (watched == azureusIndicator_ && event->type() == QEvent::ToolTip) {
     const auto* help = static_cast<QHelpEvent*>(event);
@@ -2137,7 +2162,7 @@ void LibraryWindow::updateDownloadActions() {
   if (startStop_) { startStop_->setText(startStop == core::DownloadAction::Stop ? tr("Stop")
       : startStop == core::DownloadAction::Start ? tr("Start") : tr("Start / Stop")); }
   if (!current()) { return; }
-  if(startStop_){startStop_->setIcon(style()->standardIcon(startStop==core::DownloadAction::Stop?QStyle::SP_MediaStop:QStyle::SP_MediaPlay));}
+  if(startStop_){startStop_->setIcon(torrentIcon(startStop==core::DownloadAction::Stop?QStyle::SP_MediaStop:QStyle::SP_MediaPlay));}
   if (!current()) { return; }
   if (pauseResume_) { pauseResume_->setEnabled(pauseResume.has_value()); }
   if (!current()) { return; }
@@ -2155,7 +2180,7 @@ void LibraryWindow::updateDownloadActions() {
   if (!current()) { return; }
   if (openMagnet_) { openMagnet_->setEnabled(importsAllowed); }
   if (!current()) { return; }
-  if(pauseResume_){pauseResume_->setIcon(style()->standardIcon(pauseResume==core::DownloadAction::Resume?QStyle::SP_MediaPlay:QStyle::SP_MediaPause));}
+  if(pauseResume_){pauseResume_->setIcon(torrentIcon(pauseResume==core::DownloadAction::Resume?QStyle::SP_MediaPlay:QStyle::SP_MediaPause));}
   if (!current()) { return; }
   startStopChoice_ = startStop;
   pauseResumeChoice_ = pauseResume;
@@ -2984,13 +3009,13 @@ private:
 
 QList<QAction*> LibraryWindow::addTorrentControls(QMenu* menu) {
   const bool ru = QLocale().language() == QLocale::Russian;
-  auto* pause = menu->addMenu(style()->standardIcon(QStyle::SP_MediaPause),
+  auto* pause = menu->addMenu(torrentIcon(QStyle::SP_MediaPause),
                               ru ? QStringLiteral("Приостановить на") : tr("Pause for"));
   pause->setObjectName("classic-pause-for");
-  auto* rates = menu->addMenu(style()->standardIcon(QStyle::SP_ArrowUp),
+  auto* rates = menu->addMenu(torrentIcon(QStyle::SP_ArrowUp),
                               ru ? QStringLiteral("Ограничения скорости") : tr("Speed limits"));
   rates->setObjectName("classic-speed-limits");
-  auto* network = menu->addMenu(style()->standardIcon(QStyle::SP_DriveNetIcon),
+  auto* network = menu->addMenu(torrentIcon(QStyle::SP_DriveNetIcon),
                                 ru ? QStringLiteral("Сеть") : tr("Network"));
   network->setObjectName("classic-network");
   connect(menu, &QMenu::aboutToShow, this, [this, pause, rates, network] {
