@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "session_bridge.hpp"
 #include "../app/new_download_events.hpp"
+#include "../app/constraint_inventory.hpp"
 #include "biglybtc/saved_download_tags.hpp"
 #include <libtorrent/entry.hpp>
 #include <libtorrent/bencode.hpp>
@@ -56,16 +57,44 @@ struct Fixture {
 ui::ManualTagCommandPresentation latest(const QSignalSpy& s){return s.empty()?ui::ManualTagCommandPresentation{}:qvariant_cast<ui::ManualTagCommandPresentation>(s.last()[0]);}
 std::size_t members(const QString& path){auto t=core::readSavedDownloadTags(read(path).toStdString());if(!t||t->tags.empty()){return 999;}return t->tags.front().uniqueHashes.size();}
 std::atomic_bool watched=false,held=false,entered=false;std::atomic<std::uintmax_t> device=0,inode=0;std::mutex mutex;std::condition_variable wake;
-void release(){held=false;wake.notify_all();}
+void release(){
+  {std::lock_guard lock(mutex);held=false;}
+  wake.notify_all();
 }
-extern "C" ssize_t __real_read(int,void*,size_t);
-extern "C" ssize_t __wrap_read(int fd,void* out,size_t size){
-  if(watched){struct stat s{};if(::fstat(fd,&s)==0&&static_cast<std::uintmax_t>(s.st_dev)==device&&static_cast<std::uintmax_t>(s.st_ino)==inode){entered=true;std::unique_lock lock(mutex);wake.wait_for(lock,std::chrono::seconds(10),[]{return !held.load();});}}
-  return __real_read(fd,out,size);
+}
+extern "C" ssize_t __real_pread(int,void*,size_t,off_t);
+extern "C" ssize_t __wrap_pread(int fd,void* out,size_t size,off_t offset){
+  if(watched){struct stat s{};if(::fstat(fd,&s)==0&&static_cast<std::uintmax_t>(s.st_dev)==device&&static_cast<std::uintmax_t>(s.st_ino)==inode){std::unique_lock lock(mutex);entered=true;wake.wait_for(lock,std::chrono::seconds(10),[]{return !held.load();});}}
+  return __real_pread(fd,out,size,offset);
 }
 class ConstraintNewDownloadTests final:public QObject {
   Q_OBJECT
 private slots:
+  void inventoryReuseRequiresTheSameImmutableRoot(){
+    Fixture f;
+    auto doc=core::Document::parse(read(f.profile+"/downloads.config").toStdString());
+    QVERIFY(doc);
+    app::detail::ConstraintInventory inventory;
+    auto first=inventory.read(*doc);
+    QVERIFY(first);
+    QCOMPARE(first->downloads.size(),std::size_t{1});
+    auto edited=*doc;
+    QCOMPARE(inventory.read(edited).get(),first.get());
+    QVERIFY(edited.replaceValue("downloads","le"));
+    auto empty=inventory.read(edited);
+    QVERIFY(empty);
+    QVERIFY(empty->downloads.empty());
+    QCOMPARE(first->downloads.size(),std::size_t{1});
+    QVERIFY(edited.replaceValue("downloads","ldee"));
+    QVERIFY(!inventory.read(edited));
+    QVERIFY(edited.replaceValue("downloads","i1e"));
+    QVERIFY(!inventory.read(edited));
+    auto restored=inventory.read(*doc);
+    QVERIFY(restored);
+    QCOMPARE(restored->downloads.front().hash,first->downloads.front().hash);
+    inventory.clear();
+    QVERIFY(inventory.read(*doc).get()!=restored.get());
+  }
   void boundedAgeDuplicateExpiryAndFairProgressAreValuesNotAuthority(){
     using Events=app::detail::NewDownloadEvents;using Added=Events::Added;using Clock=Events::Clock;
     const auto now=Clock::time_point{};const auto one=hash("one"),two=hash("two");Events events;

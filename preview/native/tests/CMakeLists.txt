@@ -2659,7 +2659,7 @@ if(TARGET biglybtc_desktop_host AND TARGET Qt6::Test AND NOT BIGLYBTC_PERSISTENT
   set_target_properties(biglybtc-constraint-new-download-tests PROPERTIES AUTOMOC ON)
   target_link_libraries(biglybtc-constraint-new-download-tests PRIVATE biglybtc_desktop_host biglybtc_local_engine LibtorrentRasterbar::torrent-rasterbar Qt6::Test)
   target_compile_options(biglybtc-constraint-new-download-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
-  target_link_options(biglybtc-constraint-new-download-tests PRIVATE LINKER:--wrap=read)
+  target_link_options(biglybtc-constraint-new-download-tests PRIVATE LINKER:--wrap=pread)
   add_test(NAME constraint-new-download-events COMMAND biglybtc-constraint-new-download-tests)
   set_tests_properties(constraint-new-download-events PROPERTIES TIMEOUT 120 ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS "unit;tags;owned-profile;no-peer")
 endif()

@@ -7,6 +7,7 @@
 #include "new_download_events.hpp"
 #include "tracker_tag_births.hpp"
 #include "constraint_cadence.hpp"
+#include "constraint_inventory.hpp"
 #include "library_view.hpp"
 #include "category_store.hpp"
 #include "original_identity_digest.hpp"
@@ -237,6 +238,7 @@ const core::SavedDownloadTag* tag(const core::SavedDownloadTags& tags,std::int32
 }
 }
 struct TagConstraintWorker::Impl {
+  detail::ConstraintInventory savedInventory;
   struct Rule {
     std::int32_t id = 0;
     std::string configuration;
@@ -550,7 +552,7 @@ std::expected<std::unique_ptr<TagConstraintWorker>,storage::Error> TagConstraint
     return std::unique_ptr<TagConstraintWorker>(new TagConstraintWorker(std::move(impl)));
   }catch(const std::bad_alloc&){return std::unexpected(error(storage::ErrorCode::Io,"Insufficient memory activating constraint worker"));}
 }
-void TagConstraintWorker::close() noexcept{if(impl_){impl_->closed=true;impl_->untaggedPending.clear();impl_->untaggedUncertain.clear();impl_->untaggedFlags.clear();impl_->untaggedEnabled.clear();impl_->untaggedDisabled.clear();impl_->untaggedSource.reset();impl_->trackerBirths.clear();impl_->trackerBirthUncertain.clear();impl_->trackerWork.clear();impl_->trackerProperties.clear();impl_->trackerUncertain.clear();impl_->trackerSource.reset();impl_->newDownloads.clear();impl_->dispatchRules.reset();impl_->ruleVersions.clear();impl_->lastInternalNamespace.reset();impl_->lease.reset();}}
+void TagConstraintWorker::close() noexcept{if(impl_){impl_->closed=true;impl_->savedInventory.clear();impl_->untaggedPending.clear();impl_->untaggedUncertain.clear();impl_->untaggedFlags.clear();impl_->untaggedEnabled.clear();impl_->untaggedDisabled.clear();impl_->untaggedSource.reset();impl_->trackerBirths.clear();impl_->trackerBirthUncertain.clear();impl_->trackerWork.clear();impl_->trackerProperties.clear();impl_->trackerUncertain.clear();impl_->trackerSource.reset();impl_->newDownloads.clear();impl_->dispatchRules.reset();impl_->ruleVersions.clear();impl_->lastInternalNamespace.reset();impl_->lease.reset();}}
 void TagConstraintWorker::recordCategoryDefinitionChange(const core::SavedCategories& before,
     const core::SavedCategories& after, std::string_view name, bool added) noexcept {
   auto& self = *impl_;
@@ -774,7 +776,7 @@ std::expected<ConstraintWorkerUpdate,storage::Error> TagConstraintWorker::step(
     if(!acceptedRemoval&&!normalWork&&!pendingTimer&&!self.peerTickFull&&self.newDownloads.empty()){return result;}
     auto inventory=storage::ConfigFile::load(*self.lease,"downloads.config");if(!inventory){return std::unexpected(inventory.error());}
     if(inventory->recoverySource()!=storage::RecoverySource::Primary){return std::unexpected(error(storage::ErrorCode::Conflict,"Constraint inventory recovery requires explicit review"));}
-    const auto library=core::readLibrary(inventory->document());if(!library||!library->issues.empty()){return std::unexpected(error(storage::ErrorCode::Conflict,"Constraint inventory is ambiguous"));}
+    const auto library=self.savedInventory.read(inventory->document());if(!library){return std::unexpected(error(storage::ErrorCode::Conflict,"Constraint inventory is ambiguous"));}
     std::optional<CategoryFactSource> categorySource;
     std::optional<core::SavedCategories> currentCategories;
     if(auto source=categoryFactSource(*self.lease);source){
