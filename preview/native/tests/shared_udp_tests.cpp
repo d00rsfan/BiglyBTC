@@ -190,11 +190,19 @@ private slots:
   auto policy=storage::AzureusPublicPolicy::openOwnedShared(*lease,*versions,bind,actor.provider->witness());QVERIFY(policy);QVERIFY((*policy)->validate());
   const auto firstKey=app::ChatProfile::configKey(first->settings.key),secondKey=app::ChatProfile::configKey(second->settings.key);
   QVERIFY((*policy)->validateChatIdentity(firstKey,first->sourceStamp));
+  auto wrong=first->sourceStamp;
+  wrong[0]^=1;
+  QVERIFY(!(*policy)->validateChatIdentity(firstKey,wrong));
+  QVERIFY((*policy)->validateChatIdentity(firstKey,first->sourceStamp));
+  QVERIFY((*policy)->validateChatIdentity(secondKey,second->sourceStamp));
+  QVERIFY(!(*policy)->validateChatIdentity("missing",first->sourceStamp));
   auto updated=storage::ConfigFile::load(*lease,"biglybt.config");QVERIFY(updated);QVERIFY(updated->document().replaceValue("Generated unrelated statistics","i123e"));QVERIFY(updated->document().replaceValue("azbuddy.chat.shared_nick","7:Changed"));QVERIFY(updated->save(*lease));
   QVERIFY((*policy)->validate());QVERIFY((*policy)->validateChatIdentity(firstKey,first->sourceStamp));
-  updated=storage::ConfigFile::load(*lease,"biglybt.config");QVERIFY(updated);auto identity=core::Document::parse(core::encodeValue(*updated->document().find(firstKey)).value());QVERIFY(identity);auto changed=services::msgsync::Uid{};changed[0]=0x7e;const std::string uid(reinterpret_cast<const char*>(changed.data()),changed.size());QVERIFY(identity->replaceValue("uid",std::to_string(uid.size())+":"+uid));QVERIFY(updated->document().replaceValue(firstKey,identity->serialize()));QVERIFY(updated->save(*lease));
+  updated=storage::ConfigFile::load(*lease,"biglybt.config");QVERIFY(updated);auto identity=core::Document::parse(core::encodeValue(*updated->document().find(firstKey)).value());QVERIFY(identity);auto changed=first->uid;changed[0]^=1;const std::string uid(reinterpret_cast<const char*>(changed.data()),changed.size());QVERIFY(identity->replaceValue("uid",std::to_string(uid.size())+":"+uid));QVERIFY(updated->document().replaceValue(firstKey,identity->serialize()));QVERIFY(updated->save(*lease));
   QVERIFY((*policy)->validate());QVERIFY(!(*policy)->validateChatIdentity(firstKey,first->sourceStamp));QVERIFY((*policy)->current());QVERIFY((*policy)->validateChatIdentity(secondKey,second->sourceStamp));
-  updated=storage::ConfigFile::load(*lease,"biglybt.config");QVERIFY(updated);const auto otherPort=bind.port==65535?65534:bind.port+1;QVERIFY(updated->document().replaceValue("UDP.Listen.Port","i"+std::to_string(otherPort)+"e"));QVERIFY(updated->save(*lease));QVERIFY(!(*policy)->validate());QVERIFY(!(*policy)->current());
+  updated=storage::ConfigFile::load(*lease,"biglybt.config");QVERIFY(updated);const auto otherPort=bind.port==65535?65534:bind.port+1;QVERIFY(updated->document().replaceValue("UDP.Listen.Port","i"+std::to_string(otherPort)+"e"));QVERIFY(updated->save(*lease));
+  QVERIFY(!(*policy)->validateChatIdentity(secondKey,second->sourceStamp));
+  QVERIFY(!(*policy)->validate());QVERIFY(!(*policy)->current());
   updated=storage::ConfigFile::load(*lease,"biglybt.config");QVERIFY(updated);QVERIFY(updated->document().replaceValue("UDP.Listen.Port","i"+std::to_string(bind.port)+"e"));QVERIFY(updated->save(*lease));QVERIFY(!(*policy)->validate());
   auto fresh=storage::AzureusPublicPolicy::openOwnedShared(*lease,*versions,bind,actor.provider->witness());QVERIFY(fresh);QVERIFY((*fresh)->current());actor.provider->close();QVERIFY(!(*fresh)->current());QVERIFY(!(*fresh)->validate());
  }

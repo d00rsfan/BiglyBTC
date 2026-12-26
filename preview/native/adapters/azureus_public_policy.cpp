@@ -9,6 +9,7 @@
 #include <atomic>
 #include <algorithm>
 #include <bit>
+#include <map>
 namespace biglybtc::storage {
 namespace {
 std::unexpected<Error> error(ErrorCode code,const char* text){return std::unexpected(Error{code,text});}
@@ -114,6 +115,18 @@ struct AzureusPublicPolicy::Impl {
   std::shared_ptr<const ProfileLease> lease;std::shared_ptr<AzureusValueVersions> versions;AzureusPublicBind bind;std::string bytes;StateStamp stamp{};Interface local;
   std::shared_ptr<const core::SharedUdpWitness> witness;core::SharedUdpEndpoint socket;
   std::string fingerprint;mutable std::shared_ptr<core::Document> cached;mutable StateStamp cachedStamp{};
+  // Access under the profile source lock. Cache only derived stamps for
+  // the current document, never the caller's expectation or a permit.
+  mutable std::map<std::string, ChatIdentityStamp, std::less<>> identities;
+  std::expected<ChatIdentityStamp,Error> identity(std::string_view key) const {
+    const auto found = identities.find(key);
+    if (found != identities.end()) { return found->second; }
+    auto stamp = chatIdentityStamp(*cached, key);
+    if (stamp && key.size() <= 1024 && identities.size() < 64) {
+      identities.emplace(std::string(key), *stamp);
+    }
+    return stamp;
+  }
   std::expected<void,Error> refreshShared()const{
     if(!witness->current(socket,endpoint(bind))){return error(ErrorCode::Conflict,"Shared messaging listener was withdrawn");}
     const auto now = primaryStamp(*lease, true);
@@ -122,6 +135,7 @@ struct AzureusPublicPolicy::Impl {
     auto value=config(*lease,true);if(!value){return std::unexpected(value.error());}auto selected=relevant(value->document);if(!selected){return std::unexpected(selected.error());}
     if(*selected!=fingerprint){return error(ErrorCode::Conflict,"Saved messaging network policy changed; recreate the service");}
     auto allowed=sharedPermitted(value->document,bind,socket);if(!allowed){return allowed;}
+    identities.clear();
     cached=std::make_shared<core::Document>(std::move(value->document));cachedStamp=value->stamp;return {};
   }
   mutable std::atomic<bool> rejected{false};
@@ -165,7 +179,7 @@ std::expected<std::shared_ptr<AzureusPublicPolicy>,Error> AzureusPublicPolicy::o
 }
 std::expected<void,Error> AzureusPublicPolicy::validateChatIdentity(std::string_view key,const ChatIdentityStamp& expected)const{
  try{auto gate=impl_->lease->sourceAccess();if(!gate){return std::unexpected(gate.error());}auto valid=validate();if(!valid){return valid;}if(!impl_->witness||!impl_->cached){return error(ErrorCode::Unsupported,"Shared messaging source scope required");}
-  auto stamp=chatIdentityStamp(*impl_->cached,key);if(!stamp){return std::unexpected(stamp.error());}if(*stamp!=expected){return error(ErrorCode::Conflict,"Saved messaging identity changed");}return {};
+  auto stamp=impl_->identity(key);if(!stamp){return std::unexpected(stamp.error());}if(*stamp!=expected){return error(ErrorCode::Conflict,"Saved messaging identity changed");}return {};
  }catch(...){return error(ErrorCode::Io,"Cannot validate messaging identity");}
 }
 
