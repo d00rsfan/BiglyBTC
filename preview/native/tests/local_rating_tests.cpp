@@ -109,6 +109,85 @@ public:
 class LocalRatingTests:public QObject {
   Q_OBJECT
 private slots:
+  void repeatedSourceChecks_data() {
+    QTest::addColumn<bool>("chat");
+    QTest::addColumn<int>("reads");
+    QTest::newRow("chat") << true << 1;
+    QTest::newRow("completed-rating") << false << 1;
+    QTest::newRow("active-rating-burst") << false << 32;
+  }
+
+  // Set BIGLYBTC_BENCH_SOURCE_CHECKS=1 and pass -iterations 100 -median 5.
+  // Routine unit runs check reuse once. Model the source read
+  // in ratingGate only. The burst size is synthetic, independent of peers.
+  void repeatedSourceChecks() {
+    QFETCH(bool, chat);
+    QFETCH(int, reads);
+    Profile p;
+    // Only the final cached row permits Public access.
+    write(p.statePath(), dictionary({{"info", p.info}, {"attributes", "de"}}));
+    static const auto fixture = [](const core::TorrentHash& target) {
+      const auto attrs = dictionary({{"networks", "l6:Publice"}});
+      std::string downloads = "l", states = "l";
+      for (int i = 0; i < 4615; ++i) {
+        const auto id = i == 4614 ? target : hash(std::to_string(i));
+        const auto bytes = id.bytes();
+        const auto key = b(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        downloads += dictionary({{"save_dir", b("/owned/payload")}, {"state", "i70e"},
+                                 {"torrent", b("fixture.torrent")}, {"torrent_hash", key}});
+        if (i >= 260) {
+          states += dictionary({{"attributes", i == 4614 ? attrs : "de"}, {"hash", key}});
+        }
+      }
+      return std::pair{dictionary({{"downloads", downloads + "e"}}),
+                       gzip(dictionary({{"state", states + "e"}}))};
+    }(p.identity);
+    write(p.path()/"downloads.config", fixture.first);
+    write(p.path()/"active/cache.dat", fixture.second);
+    const bool benchmark = qEnvironmentVariableIntValue("BIGLYBTC_BENCH_SOURCE_CHECKS") == 1;
+
+    if (chat) {
+      auto cache = storage::DownloadChatSources::create(*p.lease);
+      QVERIFY(cache);
+      auto initial = (*cache)->read(p.identity);
+      QVERIFY(initial);
+      const auto check = [&] {
+        auto current = (*cache)->read(p.identity);
+        return current && current->sourceRevision == initial->sourceRevision;
+      };
+      if (benchmark) {
+        QBENCHMARK { QVERIFY(check()); }
+      } else {
+        QVERIFY(check());
+      }
+      QCOMPARE((*cache)->statistics().fullReads, quint64{1});
+    } else {
+      auto initial = storage::readSharedDistributedRating(*p.lease, p.identity);
+      QVERIFY(initial);
+      const auto cold = p.lease->configReadCacheStatistics();
+      const auto validations = p.lease->librarySubjectIndexStatistics().validations;
+      // The first cache hit builds the state row index lazily.
+      auto warm = storage::readSharedDistributedRating(*p.lease, p.identity);
+      QVERIFY(warm);
+      QCOMPARE(warm->sourceRevision, initial->sourceRevision);
+      QVERIFY(p.lease->configReadCacheStatistics().retainedBytes > cold.retainedBytes);
+      const auto check = [&] {
+        for (int i = 0; i < reads; ++i) {
+          auto current = storage::readSharedDistributedRating(*p.lease, p.identity);
+          if (!current || current->sourceRevision != initial->sourceRevision) { return false; }
+        }
+        return true;
+      };
+      if (benchmark) {
+        QBENCHMARK { QVERIFY(check()); }
+      } else {
+        QVERIFY(check());
+      }
+      QCOMPARE(p.lease->configReadCacheStatistics().parses, cold.parses);
+      QCOMPARE(p.lease->librarySubjectIndexStatistics().validations, validations);
+    }
+  }
+
   void inventoryValidationReusesExactImmutableTreeAndRejectsEdits(){
     Profile p;auto source=storage::ConfigFile::load(*p.lease,"downloads.config");QVERIFY(source);QVERIFY(p.lease->validateLibrarySubject(source->document(),p.identity.hex()));const auto baseline=p.lease->librarySubjectIndexStatistics();
     for(unsigned i=0;i<500;++i){auto fresh=storage::ConfigFile::load(*p.lease,"downloads.config");QVERIFY(fresh);QVERIFY(p.lease->validateLibrarySubject(fresh->document(),p.identity.hex()));}
