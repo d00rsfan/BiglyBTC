@@ -121,11 +121,11 @@ struct AzureusPublicPolicy::Impl {
   std::expected<ChatIdentityStamp,Error> identity(std::string_view key) const {
     const auto found = identities.find(key);
     if (found != identities.end()) { return found->second; }
-    auto stamp = chatIdentityStamp(*cached, key);
-    if (stamp && key.size() <= 1024 && identities.size() < 64) {
-      identities.emplace(std::string(key), *stamp);
+    auto identityStamp = chatIdentityStamp(*cached, key);
+    if (identityStamp && key.size() <= 1024 && identities.size() < 64) {
+      identities.emplace(std::string(key), *identityStamp);
     }
-    return stamp;
+    return identityStamp;
   }
   std::expected<void,Error> refreshShared()const{
     if(!witness->current(socket,endpoint(bind))){return error(ErrorCode::Conflict,"Shared messaging listener was withdrawn");}
