@@ -48,13 +48,21 @@ struct ParsedConfigCache {
       Document result=*document;increment(statistics.hits);std::rotate(it,it+1,entries.end());return result;
     }return {};
   }
-  template<class Document> void remember(std::string_view name,core::Limits limits,const Document& document) {
+  template<class Document> void remember(std::string_view name,core::Limits limits,Document& document) {
     const bool state=std::is_same_v<Document,EncodedDocument>&&name==StateName;
     const auto limit=state?MaximumStateBytes:MaximumBytes;
     if(name.size()>512){return;}
-    const auto payload=document.storageBytes();
     const auto overhead=sizeof(Entry)+name.size()+64;
-    if(overhead>limit||payload>limit-overhead){return;}
+    if(overhead>limit){return;}
+    auto payload=document.storageBytes();
+    // Thousands of growing child vectors can push the initial Java
+    // cache over budget until restoration has removed enough rows.
+    // Compact only a fresh oversized state tree, before indexing it.
+    if(state&&payload>limit-overhead){
+      document.compactUnsharedTree();
+      payload=document.storageBytes();
+    }
+    if(payload>limit-overhead){return;}
     const auto bytes=payload+overhead;
 
     // Only one state snapshot, even across different decode limits. A

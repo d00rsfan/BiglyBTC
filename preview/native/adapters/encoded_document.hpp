@@ -18,6 +18,7 @@ public:
   std::expected<void, core::EditError> replaceValue(std::string_view key, std::string encoded) {
     return document_.replaceValue(key, std::move(encoded));
   }
+  void compactUnsharedTree() { document_.compactUnsharedTree(); }
   bool compressed() const { return compressed_; }
   const std::string& originalBytes() const { return compressed_ ? *original_ : document_.originalBytes(); }
   // Fresh parsed snapshots only: count decoded tree plus compressed backing.

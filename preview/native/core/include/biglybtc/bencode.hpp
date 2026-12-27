@@ -57,6 +57,8 @@ public:
   // Parsed snapshots share immutable nodes. Edits detach before mutation;
   // borrowed strings continue to own their original immutable backing bytes.
   std::size_t storageBytes() const noexcept;
+  // Before publishing a freshly parsed tree. Invalidates child pointers.
+  void compactUnsharedTree();
 private:
   Document(std::shared_ptr<const std::string> original, Node root, Limits limits)
       : original_(std::move(original)), root_(std::make_shared<Node>(std::move(root))), limits_(limits) {}

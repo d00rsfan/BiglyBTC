@@ -229,6 +229,21 @@ void Document::detachRoot() {
   if (root_.use_count() != 1) { root_ = std::make_shared<Node>(*root_); }
 }
 
+void Document::compactUnsharedTree() {
+  if (root_.use_count() != 1) { return; }
+  const auto compact = [](const auto& self, Node& node) -> void {
+    // Leave small vectors alone. Moving a large list can temporarily
+    // require both allocations, so release nested slack first.
+    for (auto& child : node.children) {
+      if (!child.children.empty()) { self(self, child); }
+    }
+    if (node.children.capacity() - node.children.size() >= 8) {
+      node.children.shrink_to_fit();
+    }
+  };
+  compact(compact, *root_);
+}
+
 std::size_t Document::storageBytes() const noexcept {
   const auto add = [](std::size_t a, std::size_t b) {
     const auto maximum = std::numeric_limits<std::size_t>::max();
