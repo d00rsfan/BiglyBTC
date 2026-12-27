@@ -1,4 +1,4 @@
-"""Recover a single unassigned hosted release job, as observed in preview-91."""
+"""Retry releases blocked solely by hosted runner allocation failures."""
 
 import json
 import os
@@ -28,20 +28,24 @@ def retry(run):
     if len(jobs) != page["total_count"]:
         return "Incomplete job list."
     candidates = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
-    if len(candidates) != 1:
-        return "Expected exactly one unsuccessful job."
-    job = candidates[0]
-    if (job["conclusion"] != "cancelled" or job["runner_id"] != 0
-            or job["runner_name"] != "" or job["steps"] != []):
-        return "Job ran or was not cancelled before allocation."
+    if not candidates:
+        return "No unsuccessful jobs."
+    # A partial rerun can omit failures from earlier attempts. Only the
+    # first attempt can authorize a run-wide retry from this job list.
+    if len(candidates) > 1 and attempt != 1:
+        return "Cannot retry multiple jobs after a partial rerun."
+    for job in candidates:
+        if (job["conclusion"] != "cancelled" or job["runner_id"] != 0
+                or job["runner_name"] != "" or job["steps"] != []):
+            return "Job ran or was not cancelled before allocation."
 
-    job_id = job["id"]
-    annotations = api(f"check-runs/{job_id}/annotations")
-    if len(annotations) != 1 or not all(
-        annotations[0].get(key) == value for key, value in
-        (("annotation_level", "failure"), ("path", ".github"), ("message", MESSAGE))
-    ):
-        return "No unambiguous hosted runner acquisition error."
+        job_id = job["id"]
+        annotations = api(f"check-runs/{job_id}/annotations")
+        if len(annotations) != 1 or not all(
+            annotations[0].get(key) == value for key, value in
+            (("annotation_level", "failure"), ("path", ".github"), ("message", MESSAGE))
+        ):
+            return "No unambiguous hosted runner acquisition error."
 
     delay = DELAYS[attempt]
     time.sleep(delay)
@@ -50,8 +54,12 @@ def retry(run):
             or latest["conclusion"] != "failure"
             or api("git/ref/heads/master")["object"]["sha"] != run["head_sha"]):
         return "Release already retried or superseded."
-    api(f"actions/jobs/{job_id}/rerun", "POST")
-    return f"Requested retry {attempt}/2 for job {job_id} after {delay}s. {MESSAGE}"
+    # One request also reruns shared downstream jobs such as publication.
+    endpoint = (f"actions/jobs/{candidates[0]['id']}/rerun" if len(candidates) == 1
+                else f"{path}/rerun-failed-jobs")
+    api(endpoint, "POST")
+    ids = ", ".join(str(job["id"]) for job in candidates)
+    return f"Requested retry {attempt}/2 for {ids} after {delay}s. {MESSAGE}"
 
 
 if __name__ == "__main__":
