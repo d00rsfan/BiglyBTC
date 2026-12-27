@@ -31,7 +31,7 @@ enum class SettingId {
   AutomaticBackupEnabled, AutomaticBackupDirectory, BackupPlugins, AutomaticBackupDays,
   AutomaticBackupHours, AutomaticBackupStartupDelay, AutomaticBackupNotify, AutomaticBackupRetain, PauseRestoredDownloads, PauseDownloadsDuringBackup,
   RemoveUnauthorised, RemoveUnauthorisedSeedingOnly, RemoveUnauthorisedData,
-  RssPublishingEnabled, RssPublishingPort, RssPublishSubscriptions, IgnoreTemporaryIPv6, Count
+  RssPublishingEnabled, RssPublishingPort, RssPublishSubscriptions, IgnoreTemporaryIPv6, AllowAutomaticTrackerDeletion, Count
 };
 using SettingValue = std::variant<bool, std::int64_t, std::string>;
 using SettingDefault = std::variant<bool, std::int64_t, std::string_view>;
@@ -199,15 +199,18 @@ inline constexpr std::array Catalog{
   boolean(RemoveUnauthorisedSeedingOnly,Queue,"Plugin..download.removerules.unauthorised.seedingonly",
       "Only remove completed torrents",true,A::Live),
   boolean(RemoveUnauthorisedData,Queue,"Plugin..download.removerules.unauthorised.data",
-      "Also delete the downloaded files",false,A::OriginalOnly,
-      "With this option enabled, the native rule leaves the torrent in the library."),
+      "Also delete the downloaded files",false,A::Live,
+      "BiglyBTC keeps the torrent and its files unless you also allow automatic deletion below."),
   boolean(RssPublishingEnabled,Rss,"Plugin.azintrss.Enable","Enable local RSS publishing",false,A::Live,
       "Serve feeds over HTTP on this computer."),
   integer(RssPublishingPort,Rss,"Plugin.azintrss.Port","Local RSS port",6905,1,65535,A::Live,
       "Open http://127.0.0.1 followed by this port to see available feeds."),
   boolean(RssPublishSubscriptions,Rss,"subscriptions.config.rss_enable","Publish subscription results",false,A::Live),
   boolean(IgnoreTemporaryIPv6,Advanced,"Ignore Bind for IPv6 Temporary","Ignore IPv6 Temporary/Privacy addresses",true,A::Restart,
-      "Filters interface-based binds and keeps at least one IPv6 address per interface.")
+      "Filters interface-based binds and keeps at least one IPv6 address per interface."),
+  boolean(AllowAutomaticTrackerDeletion,Queue,"BiglyBTC.tracker.removal.allow.data",
+      "Allow BiglyBTC to delete files automatically on tracker refusal",false,A::Live,
+      "Applies without further confirmation. Files are permanently deleted if recycling is disabled.")
 };
 static_assert(Catalog.size() == static_cast<std::size_t>(SettingId::Count));
 } // namespace settings_detail

@@ -183,7 +183,7 @@ void saveJournal(Plan& p){const auto path=p.profile/JournalName;auto old=read(pa
   if(old.bytes){auto outer=parse(*old.bytes,MaximumJournal);const auto body=text(outer.find("payload"));require(digest(body)==text(outer.find("sha256")),ErrorCode::Conflict,"Existing operation journal changed");auto prior=parse(body,MaximumJournal);require(text(prior.find("scope"))==p.preview.approvalScopeDigest&&text(prior.find("cas"))==p.preview.executionCasDigest,ErrorCode::Conflict,"Existing journal belongs to another operation");}
   auto encoded=journal(p);
   const auto published=publish(path,old,encoded,MaximumJournal);p.journalCreated=true;
-  if(p.preview.kind==FileOperationKind::RemoveKeepData){
+  if(p.removalBeforeSaved.has_value()){
     Raw witness{std::move(encoded),published};
     check(path,witness,MaximumJournal);
     p.ownedRemovalJournal=std::move(witness);
@@ -725,11 +725,13 @@ MissingLowNoisePayload captureMissingLowNoisePayload(const core::SavedDownload& 
   }
   return {original,suffix};
 }
-bool journalIsKeepData(const Raw& raw){
+bool journalNeedsLiveRemovalReview(const Raw& raw){
   require(raw.bytes.has_value(),ErrorCode::Missing,"Removal journal is absent");
   const auto outer=parse(*raw.bytes,MaximumJournal);require(integer(outer.find("version"))==1,ErrorCode::Unsupported,"Unknown operation journal");
   const auto body=text(outer.find("payload"));require(digest(body)==text(outer.find("sha256")),ErrorCode::InvalidFormat,"Operation journal checksum mismatch");
-  const auto value=parse(body,MaximumJournal);return integer(value.find("kind"))==static_cast<int>(FileOperationKind::RemoveKeepData);
+  const auto value=parse(body,MaximumJournal);
+  // The full info witness identifies a removal that requires a live owner.
+  return value.find("fullInfoSha256")||integer(value.find("kind"))==static_cast<int>(FileOperationKind::RemoveKeepData);
 }
 fs::path temporaryPath(const Plan&,const Payload&);
 #include "file_selection_effects.inc"
@@ -739,7 +741,11 @@ std::vector<compat::FilePolicy> selectionMovementBefore(std::span<const compat::
 Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::stop_token stop,
     bool storageSnapshot=false,bool requireMissingLowNoiseFile=false){
   checkpoint(stop);Plan p;
-  if(request.kind==FileOperationKind::RemoveKeepData){p.preparedLease=expectedValue(lease.retain());p.preparedWorker=std::this_thread::get_id();}
+  require(!request.trackerRemoval||(!request.deleteTorrentFile&&
+      (deleting(request.kind)||request.kind==FileOperationKind::RemoveKeepData)),
+      ErrorCode::InvalidFormat,"Invalid tracker removal scope");
+  const bool guardedRemoval=request.kind==FileOperationKind::RemoveKeepData||request.trackerRemoval;
+  if(guardedRemoval){p.preparedLease=expectedValue(lease.retain());p.preparedWorker=std::this_thread::get_id();}
   p.profile=pathFromUtf8(profilePath(lease));p.preview.kind=request.kind;p.preview.hash=request.hash;const auto profile=heldFileStamp(lease.directoryHandle());p.profileDevice=profile.device;p.profileInode=profile.inode;
   require(request.kind>=FileOperationKind::RemoveKeepData&&request.kind<=FileOperationKind::ReplaceFile&&(request.hash.bytes().size()==20||request.hash.bytes().size()==32),ErrorCode::InvalidFormat,"Invalid file-operation request");
   require(storageSnapshot||(!inspect(p.profile/JournalName)&&!inspect(p.profile/(std::string(JournalName)+".BiglyBTC.fileop-saving"))),ErrorCode::Conflict,"File operation recovery is required before preparing another operation");
@@ -752,11 +758,11 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
   const auto statePath=p.profile/"active"/(request.hash.hex()+".dat");const auto stateRaw=read(statePath,MaximumDocument);auto state=envelope(stateRaw);
   require(!inspect(pathFromUtf8(pathToUtf8(statePath)+".saving"))&&!inspect(pathFromUtf8(pathToUtf8(statePath)+".bak.saving")),ErrorCode::Conflict,"Active state has unresolved temporary data");
   const auto cachePath=p.profile/"active/cache.dat";const auto cacheRaw=read(cachePath,MaximumDocument);auto cache=cacheDocument(cacheRaw);
-  const auto* cached=cacheEntry(cache?&*cache:nullptr,request.hash,request.kind==FileOperationKind::RemoveKeepData);
+  const auto* cached=cacheEntry(cache?&*cache:nullptr,request.hash,guardedRemoval);
   if(requireMissingLowNoiseFile){checkLowNoiseSimpleLayout(state.document(),cached);}
   hydrate(state,cached);hashMatches(state,request.hash);
   if(requireMissingLowNoiseFile){checkLowNoiseSimpleLayout(state.document());}
-  if(request.kind==FileOperationKind::RemoveKeepData){
+  if(guardedRemoval){
     p.removalInfoSha256=digest(expectedValue(originalTorrentInfoSubject(state.document())));
     p.removalBeforeState=serialize(state);p.removalBeforeSaved=rawSaved;
     auto active=directory(p.profile/"active");const auto activeStamp=heldFileStamp(active.get());p.removalActiveDirectory={static_cast<std::uint64_t>(activeStamp.device),static_cast<std::uint64_t>(activeStamp.inode)};
@@ -781,7 +787,9 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
   }
   const auto filenameContext=expectedValue(readOriginalFilenameContext(lease,requireMissingLowNoiseFile));p.filenameConversions=filenameContext.conversions;p.decoderShowAll=filenameContext.decoderShowAll;auto layout=compat::originalLayout(state.document(),MaximumFiles,*p.filenameConversions,*p.decoderShowAll);require(layout.has_value(),ErrorCode::Unsupported,"Unsupported original payload layout");auto attrs=section(state.document().find("attributes"));const auto originalAttributes=attrs;
   if(requireMissingLowNoiseFile){checkLowNoiseFilenameSource(*saved,*layout);}
-  if(request.kind==FileOperationKind::RemoveKeepData&&!requireMissingLowNoiseFile){
+  if(request.trackerRemoval){
+    checkExplicitPublicRemovalNetwork(attrs.find("networks"));
+  }else if(request.kind==FileOperationKind::RemoveKeepData&&!requireMissingLowNoiseFile){
     if(const auto* networks=attrs.find("networks")){checkExplicitPublicRemovalNetwork(networks);}
   }
   auto root=resolveOriginalSaveRoot(*saved,*layout);require(root.has_value(),root?ErrorCode::Io:root.error().code,root?"Original root resolution":root.error().message.c_str());saved=std::move(*root);
@@ -957,10 +965,10 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
   for (const auto* key : {"storetypes","filelinks2","incompfilesuffix","dnd_pfx","dnd_sf","dnd_al","flags"}) {
     const auto* n = attrs.find(key);
     if (!n) { continue; }
-    if (request.kind == FileOperationKind::RemoveKeepData && !request.deleteTorrentFile &&
+    if (guardedRemoval && !request.deleteTorrentFile &&
         std::string_view(key) == "flags" && n->type == Node::Type::Integer) {
       // Retirement can record ONLY_EVER_SEEDED. This accounting bit does
-      // not change which files are kept. The full state remains in the
+      // not change the selected files. The full state remains in the
       // execution preimage, and all other flags still bind approval.
       constexpr std::int64_t onlyEverSeeded = 1;
       const auto remaining = n->integer & ~onlyEverSeeded;
@@ -978,7 +986,7 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
   if(request.postSkipIntentEncoding){require(fileSelection,ErrorCode::InvalidFormat,"Post-skip intent outside selection");selection+=b("BiglyBTC.postSkip.intent")+*request.postSkipIntentEncoding;}
   p.scopeSelection=selection;
   if(cache){const auto* entries=cache->document().find("state");if(entries){require(cache->replaceValue("state",withoutSelected(entries,request.hash,false,std::nullopt,"hash")).has_value(),ErrorCode::InvalidFormat,"Cannot remove selected state cache entry");const auto after=serialize(*cache);if(after!=*cacheRaw.bytes){p.edits.push_back({cachePath,cacheRaw,after,FileOperationStage::CachePublished});}}}
-  if(request.kind==FileOperationKind::RemoveKeepData){
+  if(guardedRemoval){
     if(std::ranges::none_of(p.edits,[&](const Edit& e){return e.path==cachePath;})){p.removalGuards.push_back({cachePath,cacheRaw});}
     const auto path=p.profile/"active/cache.dat.bak";auto raw=read(path,MaximumDocument);auto backup=cacheDocument(raw);
     if(backup){static_cast<void>(cacheEntry(&*backup,request.hash,true));if(const auto* rows=backup->document().find("state")){require(backup->replaceValue("state",withoutSelected(rows,request.hash,false,std::nullopt,"hash")).has_value(),ErrorCode::InvalidFormat,"Cannot remove selected backup-cache entry");}const auto after=serialize(*backup);if(after!=*raw.bytes){p.edits.push_back({path,raw,after,FileOperationStage::CachePublished});}else{p.removalGuards.push_back({path,std::move(raw)});}}
@@ -1029,8 +1037,8 @@ Plan prepare(const ProfileLease& lease,const FileOperationRequest& request,std::
     editInventory(inventory,request.hash);if(const auto* pauses=inventory.find("pause_data")){put(inventory,"pause_data",withoutSelected(pauses,request.hash,true));}
   }
   p.edits.push_back({p.profile/"downloads.config",inventoryRaw,inventory.serialize(),FileOperationStage::InventoryPublished});
-  if(!moving(request.kind)){p.edits.push_back({statePath,stateRaw,std::nullopt,FileOperationStage::StateRemoved});const auto backup=pathFromUtf8(pathToUtf8(statePath)+".bak");auto raw=read(backup,MaximumDocument);if(raw.bytes){if(request.kind==FileOperationKind::RemoveKeepData){auto prior=envelope(raw);hashMatches(prior,request.hash);require(expectedValue(originalTorrentInfoSubject(prior.document()))==expectedValue(originalTorrentInfoSubject(state.document())),ErrorCode::Conflict,"State backup differs from selected full info");}p.edits.push_back({backup,std::move(raw),std::nullopt,FileOperationStage::StateRemoved});}else if(request.kind==FileOperationKind::RemoveKeepData){p.removalGuards.push_back({backup,std::move(raw)});}}
-  for(const auto& path:controlPaths(p.profile,request.hash,layout->files.size())){require(!inspect(pathFromUtf8(pathToUtf8(path)+".saving")),ErrorCode::Conflict,"Original control recovery is pending");p.controls.push_back({path,read(path,MaximumDocument)});if(request.kind==FileOperationKind::RemoveKeepData){const auto saving=pathFromUtf8(pathToUtf8(path)+".saving");p.removalGuards.push_back({saving,read(saving,MaximumDocument)});}}
+  if(!moving(request.kind)){p.edits.push_back({statePath,stateRaw,std::nullopt,FileOperationStage::StateRemoved});const auto backup=pathFromUtf8(pathToUtf8(statePath)+".bak");auto raw=read(backup,MaximumDocument);if(raw.bytes){if(guardedRemoval){auto prior=envelope(raw);hashMatches(prior,request.hash);require(expectedValue(originalTorrentInfoSubject(prior.document()))==expectedValue(originalTorrentInfoSubject(state.document())),ErrorCode::Conflict,"State backup differs from selected full info");}p.edits.push_back({backup,std::move(raw),std::nullopt,FileOperationStage::StateRemoved});}else if(guardedRemoval){p.removalGuards.push_back({backup,std::move(raw)});}}
+  for(const auto& path:controlPaths(p.profile,request.hash,layout->files.size())){require(!inspect(pathFromUtf8(pathToUtf8(path)+".saving")),ErrorCode::Conflict,"Original control recovery is pending");p.controls.push_back({path,read(path,MaximumDocument)});if(guardedRemoval){const auto saving=pathFromUtf8(pathToUtf8(path)+".saving");p.removalGuards.push_back({saving,read(saving,MaximumDocument)});}}
   if(explicitIntent){validateSelectionStorageBoundary(p,*explicitIntent,*saved,*layout,inventoryRow(inventory,*saved),paths,suffix);}
   captureControlGeometry(p,*layout);validateCompletionControls(p.controls,p.controlGeometry);
   auto checkedDefaults=resolveOriginalStorageTypes(lease,request.hash,*layout,originalAttributes.root());require(checkedDefaults&&*checkedDefaults==*defaults,ErrorCode::Conflict,"Storage controls/defaults changed during file-operation preparation");
@@ -1131,8 +1139,8 @@ FileOperationResult execute(const ProfileLease& lease,Plan& p,bool recovered,voi
   acquisitionAvailable(lease);
   if(p.decoderShowAll){const auto current=expectedValue(readOriginalFilenameContext(lease,p.missingLowNoisePayload.has_value()));require(p.filenameConversions&&current.conversions==*p.filenameConversions&&current.decoderShowAll==*p.decoderShowAll,ErrorCode::Conflict,"Filename context changed before file-operation effects");}
   profileIdentity(lease,p);targetIdentity(p);checkControls(p,recovered);const auto notify=[&](FileOperationStage stage){if(observer){observer(stage);}acquisitionAvailable(lease);};
-  if(p.preview.kind==FileOperationKind::RemoveKeepData){
-    require(!recovered&&p.preparedLease&&p.ownedRemovalJournal,ErrorCode::Conflict,"Interrupted Keep Data removal requires explicit review");
+  if(p.removalBeforeSaved.has_value()){
+    require(!recovered&&p.preparedLease&&p.ownedRemovalJournal,ErrorCode::Conflict,"Interrupted removal requires explicit review");
     checkAcceptedRemoval(lease,p);
   }
   if(p.archive&&!p.archive->internalState){checkArchive(*p.archive,recovered);}
@@ -1144,7 +1152,7 @@ FileOperationResult execute(const ProfileLease& lease,Plan& p,bool recovered,voi
   for(const auto& e:p.edits){
     if(!e.after){continue;}
     acquisitionAvailable(lease);
-    if(p.preview.kind==FileOperationKind::RemoveKeepData){
+    if(p.removalBeforeSaved.has_value()){
       checkRemovalSafety(lease,p);
       const auto stamp=publish(e.path,e.before,*e.after,MaximumDocument);
       Raw committed{*e.after,stamp};
@@ -1181,6 +1189,11 @@ FileOperationResult execute(const ProfileLease& lease,Plan& p,bool recovered,voi
           require(identity(*original,*f.source)&&p.payloadDigests.digest(f.view.source,*f.source)==f.sha256,
               ErrorCode::Conflict,"Source changed before final removal");
           acquisitionAvailable(lease);
+          if(p.removalBeforeSaved){
+            checkRemovalSafety(lease,p);
+            checkControls(p);
+            for(const auto& edit:p.edits){if(!edit.after){check(edit.path,edit.before,MaximumDocument);}}
+          }
           erase(f.view.source,*original);
         }
       }
@@ -1193,7 +1206,7 @@ FileOperationResult execute(const ProfileLease& lease,Plan& p,bool recovered,voi
   for(const auto& e:p.edits){
     if(e.after){continue;}
     acquisitionAvailable(lease);
-    const bool freshRemoval=p.preview.kind==FileOperationKind::RemoveKeepData;
+    const bool freshRemoval=p.removalBeforeSaved.has_value();
     const auto current=read(e.path,MaximumDocument);
     if(current.bytes){
       require(current.bytes==e.before.bytes&&current.stamp&&e.before.stamp&&unchanged(*current.stamp,*e.before.stamp),
@@ -1208,14 +1221,14 @@ FileOperationResult execute(const ProfileLease& lease,Plan& p,bool recovered,voi
     }
     notify(FileOperationStage::StateRemoved);
   }
-  if(!moving(p.preview.kind)){for(const auto& c:p.controls){acquisitionAvailable(lease);if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalSafety(lease,p);check(c.path,c.before,MaximumDocument);}const auto current=read(c.path,MaximumDocument);if(current.bytes){require(current.bytes==c.before.bytes&&current.stamp&&c.before.stamp&&unchanged(*current.stamp,*c.before.stamp),ErrorCode::Conflict,"Original control changed before removal");erase(c.path,*current.stamp);}notify(FileOperationStage::StateRemoved);}}
+  if(!moving(p.preview.kind)){for(const auto& c:p.controls){acquisitionAvailable(lease);if(p.removalBeforeSaved.has_value()){checkRemovalSafety(lease,p);check(c.path,c.before,MaximumDocument);}const auto current=read(c.path,MaximumDocument);if(current.bytes){require(current.bytes==c.before.bytes&&current.stamp&&c.before.stamp&&unchanged(*current.stamp,*c.before.stamp),ErrorCode::Conflict,"Original control changed before removal");erase(c.path,*current.stamp);}notify(FileOperationStage::StateRemoved);}}
   const auto checkRetiredControls=[&]{
     for(const auto& c:p.controls){require(!inspect(c.path),ErrorCode::Conflict,"Retired storage control reappeared");}
   };
   if(p.archive){const auto& a=*p.archive;if(!a.internalState){const auto remove=[&](const fs::path& path,const Raw& before){const auto current=read(path,MaximumDocument);if(current.bytes){check(path,before,MaximumDocument);acquisitionAvailable(lease);if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalSafety(lease,p);checkRetiredControls();}erase(path,*current.stamp);result.torrentArchiveDeleted=true;notify(FileOperationStage::ArchiveFileRemoved);}};remove(a.path,a.before);remove(pathFromUtf8(pathToUtf8(a.path)+".bak"),a.backup);}notify(FileOperationStage::ArchiveRemoved);}
   if(p.replacement){validatePreimage(p);result.retainedPreimage=p.replacement->root/"data";}
   acquisitionAvailable(lease);
-  if(p.preview.kind==FileOperationKind::RemoveKeepData){
+  if(p.removalBeforeSaved.has_value()){
     checkRemovalSafety(lease,p);checkRetiredControls();
     erase(p.profile/JournalName,*p.ownedRemovalJournal->stamp,/*requirePresent=*/true);
     p.removalEventMillis=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1464,7 +1477,7 @@ std::optional<core::Document> PreparedFileOperation::acceptedMissingLowNoiseStat
 }
 std::expected<OriginalTorrentIdentity,Error> PreparedFileOperation::historyRemovalIdentity(const ProfileLease& lease)const{
   return guarded([&]()->std::expected<OriginalTorrentIdentity,Error>{
-    require(impl_&&impl_->plan.preview.kind==FileOperationKind::RemoveKeepData,ErrorCode::Conflict,"Tag capture needs an actual prepared Keep Data removal");const auto& p=impl_->plan;
+    require(impl_&&impl_->plan.removalBeforeSaved,ErrorCode::Conflict,"Tag capture needs a prepared removal witness");const auto& p=impl_->plan;
     require(p.preparedLease&&p.preparedLease->sharesOwnership(lease)&&p.preparedWorker==std::this_thread::get_id(),ErrorCode::Conflict,"Tag identity needs the prepared worker/SAME OFD");
     auto access=expectedValue(lease.sourceAccess());checkRemovalGuards(p);for(const auto& edit:p.edits){check(edit.path,edit.before,MaximumDocument);}
     auto state=EncodedDocument::parse(p.removalBeforeState,limits());require(state.has_value(),ErrorCode::InvalidFormat,"Prepared removal identity source is unavailable");
@@ -1584,7 +1597,7 @@ std::expected<FileOperationResult,Error> applyFileOperation(const ProfileLease& 
     const auto currentContext=expectedValue(readOriginalFilenameContext(lease,p.missingLowNoisePayload.has_value()));
     if(p.filenameConversions){require(currentContext.conversions==*p.filenameConversions,ErrorCode::Conflict,"Original filename policy changed after preparation");}
     if(p.decoderShowAll){require(currentContext.decoderShowAll==*p.decoderShowAll,ErrorCode::Conflict,"Original decoder context changed after preparation");}
-    if(p.preview.kind==FileOperationKind::RemoveKeepData){checkRemovalRecovery(lease);}
+    if(p.removalBeforeSaved.has_value()){checkRemovalRecovery(lease);}
     checkRemovalGuards(p);if(p.archive){checkArchive(*p.archive,false);}checkControls(p);for(const auto& e:p.edits){check(e.path,e.before,MaximumDocument);}for(auto it=p.files.rbegin();it!=p.files.rend();++it){auto& f=*it;checkpoint(stop);const auto& expected=retargeting(p.preview.kind)?f.destination:f.source;const auto& path=retargeting(p.preview.kind)?f.view.destination:f.view.source;const auto now=inspect(path);require(bool(now)==bool(expected)&&(!now||unchanged(*now,*expected)),ErrorCode::Conflict,"Payload changed after preparation");if(expected&&p.preview.kind!=FileOperationKind::RemoveKeepData&&(!p.postSkip||effectMoves(f)||f.selectionRemove)){f.sha256=p.payloadDigests.digest(path,*expected,stop);}}
     if(p.postSkip){for(const auto& f:p.files){if(f.selectionRemove||f.selectionAllocate){checkSelectionAnchor(f);}}}
     if(p.replacement){checkReplacementBeforeJournal(p,stop);}
@@ -1618,10 +1631,9 @@ std::expected<FileOperationResult,Error> applyFileOperation(const ProfileLease& 
     auto result=execute(lease,p,false,observer);
     // No receipt exists until this exact fresh apply has completed and removed
     // its own journal. Errors here are auxiliary to the already durable removal.
-    if(history&&p.preview.kind==FileOperationKind::RemoveKeepData){
+    if(history&&p.removalBeforeSaved.has_value()){
       try{
         checkRemovalRecovery(lease);
-        require(p.removalBeforeSaved.has_value(),ErrorCode::Conflict,"Prepared removal history source absent");
         std::vector<DurableRemovalReceipt::Postimage> postimages;
         const auto add=[&](const Control& source){DurableRemovalReceipt::Postimage out;out.name=source.path.lexically_relative(p.profile).generic_string();if(source.before.bytes){out.bytes=*source.before.bytes;}if(source.before.stamp){const auto& v=*source.before.stamp;out.metadata=std::array<std::uint64_t,11>{static_cast<std::uint64_t>(v.device),static_cast<std::uint64_t>(v.inode),static_cast<std::uint64_t>(v.mode),static_cast<std::uint64_t>(v.owner),static_cast<std::uint64_t>(v.group),static_cast<std::uint64_t>(v.links),static_cast<std::uint64_t>(v.size),static_cast<std::uint64_t>(v.modified.tv_sec),static_cast<std::uint64_t>(v.modified.tv_nsec),static_cast<std::uint64_t>(v.changed.tv_sec),static_cast<std::uint64_t>(v.changed.tv_nsec)};}postimages.push_back(std::move(out));};
         for(const auto& source:p.removalPublished){add(source);}
@@ -1664,7 +1676,7 @@ bool keepDataRemovalNeedsReview(const ProfileLease& lease) noexcept {
   try{
     const auto profile=pathFromUtf8(profilePath(lease));
     if(inspect(profile/(std::string(JournalName)+".BiglyBTC.fileop-saving"))){return true;}
-    const auto raw=read(profile/JournalName,MaximumJournal);return raw.bytes&&journalIsKeepData(raw);
+    const auto raw=read(profile/JournalName,MaximumJournal);return raw.bytes&&journalNeedsLiveRemovalReview(raw);
   }catch(...){return true;}
 }
 namespace {
@@ -1677,7 +1689,7 @@ std::expected<std::optional<FileOperationResult>,Error> recoverFileOperationImpl
     void(*observer)(FileOperationStage),const core::TorrentHash* archiveHash=nullptr,
     const fs::path* archiveDestination=nullptr, const detail::ArchiveFileSelection* archiveSelection=nullptr,
     const ArchiveFileMapping* archiveMapping=nullptr,const fs::path* archiveSaveRootName=nullptr){
-  return guarded([&]()->std::expected<std::optional<FileOperationResult>,Error>{acquisitionAvailable(lease);require(!hasPendingOriginalCompaction(lease),ErrorCode::Conflict,"Recover pending explicit compaction before file-operation recovery");const auto profile=pathFromUtf8(profilePath(lease));auto raw=read(profile/JournalName,MaximumJournal);if(!raw.bytes){require(!hasPendingFileOperation(lease),ErrorCode::Conflict,"Unpublished file-operation journal requires explicit review");return std::nullopt;}require(!journalIsKeepData(raw),ErrorCode::Conflict,"Interrupted Keep Data removal requires explicit review; no files were replayed");auto p=decode(raw,profile);profileIdentity(lease,p);validateLegacyNaming(lease,p);validateCurrentIndependence(lease,p);
+  return guarded([&]()->std::expected<std::optional<FileOperationResult>,Error>{acquisitionAvailable(lease);require(!hasPendingOriginalCompaction(lease),ErrorCode::Conflict,"Recover pending explicit compaction before file-operation recovery");const auto profile=pathFromUtf8(profilePath(lease));auto raw=read(profile/JournalName,MaximumJournal);if(!raw.bytes){require(!hasPendingFileOperation(lease),ErrorCode::Conflict,"Unpublished file-operation journal requires explicit review");return std::nullopt;}require(!journalNeedsLiveRemovalReview(raw),ErrorCode::Conflict,"Interrupted removal requires explicit review; no files were replayed");auto p=decode(raw,profile);profileIdentity(lease,p);validateLegacyNaming(lease,p);validateCurrentIndependence(lease,p);
     if (archiveSelection) {
       require(p.postSkip && p.preview.kind == FileOperationKind::SetFilePolicies && p.preview.hash == *archiveHash,
           ErrorCode::Conflict, "File operation does not belong to the pending archive file selection");

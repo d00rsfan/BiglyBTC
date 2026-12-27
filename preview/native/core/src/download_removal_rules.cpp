@@ -33,6 +33,21 @@ UnauthorisedRemoval unauthorisedTrackerRemoval(const Document& config,bool persi
   return *deleteData?UnauthorisedRemoval::DeleteData:UnauthorisedRemoval::KeepData;
 }
 
+UnauthorisedRemoval nativeTrackerRemoval(const Document& config,bool complete,
+    std::string_view loweredTrackerMessage) noexcept {
+  using Action=UnauthorisedRemoval;
+  const auto action=unauthorisedTrackerRemoval(config,true,complete,loweredTrackerMessage);
+  if(action!=Action::DeleteData){return action;}
+  if(!ruleSetting(config,SettingId::AllowAutomaticTrackerDeletion).value_or(false)){
+    return Action::Keep;
+  }
+  const auto* recycle=config.find("Move Deleted Data To Recycle Bin");
+  if(!recycle){return Action::RecycleData;}
+  if(recycle->type!=Node::Type::Integer){return Action::Keep;}
+  if(recycle->integer==1){return Action::RecycleData;}
+  return recycle->integer==0?Action::DeleteData:Action::Keep;
+}
+
 std::optional<std::int64_t> readLowNoiseRemovalDownloaded(const Node* attributes) noexcept {
   const auto flags=originalDownloadFlags(attributes);
   if(!flags||(*flags&OriginalLowNoiseDownloadFlag)==0){return std::nullopt;}

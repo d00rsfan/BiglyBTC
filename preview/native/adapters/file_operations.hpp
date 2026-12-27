@@ -48,6 +48,9 @@ struct FileOperationRequest {
   bool updateSingleFileSaveRoot = false;
   // Requested original save name, before applying the incomplete-file suffix.
   std::optional<std::filesystem::path> saveRootName{};
+  // Tracker retirement requires the same live profile and history witnesses
+  // as Keep Data. An interrupted automatic deletion must never be replayed.
+  bool trackerRemoval=false;
 };
 struct FileOperationEntry {
   std::size_t index = 0;
@@ -163,7 +166,7 @@ std::expected<bool,Error> torrentArchiveDeletionPreference(const ProfileLease&,s
 std::expected<bool,Error> payloadRecyclePreference(const ProfileLease&,std::stop_token = {});
 std::expected<std::filesystem::path,Error> linuxHomeTrashRoot();
 bool hasPendingFileOperation(const ProfileLease&) noexcept;
-// Read-only restriction only: Keep Data journals, malformed journals and uncertain
+// Read-only restriction only: Keep Data and tracker journals, malformed journals and uncertain
 // publication candidates need human review. Does not authorize any recovery.
 bool keepDataRemovalNeedsReview(const ProfileLease&) noexcept;
 std::expected<std::optional<FileOperationResult>,Error> recoverFileOperation(

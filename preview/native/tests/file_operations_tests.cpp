@@ -1372,6 +1372,43 @@ std::string removalHistoryFixture(Fixture& f){
 }
 void changeRemovedPostimage(st::FileOperationStage stage){if(stage==st::FileOperationStage::Completed){auto value=doc(read(mutationPath));put(value,"opaque.external","i9e");write(mutationPath,value.serialize());}}
 void actualRemovalHistoryIsSingleUseAndSourceBound(){
+  for(const bool interrupted:{false,true}){
+    Fixture f;
+    removalHistoryFixture(f);
+    auto state=doc(read(f.selected.state));
+    auto attrs=doc(*core::encodeValue(*state.find("attributes")));
+    put(attrs,"networks","l6:Publice");
+    put(state,"attributes",attrs.serialize());
+    write(f.selected.state,state.serialize());
+    write(f.profile/"downloads.config.bak",read(f.profile/"downloads.config"));
+    auto store=take(st::DownloadHistoryStore::open(f.lease));
+    auto snapshot=take(store->snapshot());
+    st::FileOperationRequest request{f.selected.hash,st::FileOperationKind::RemoveDeleteData};
+    request.trackerRemoval=true;
+    const auto scope=take(st::prepareFileOperation(f.lease,request)).preview().approvalScopeDigest;
+    put(attrs,"flags","i1e");
+    put(state,"attributes",attrs.serialize());
+    write(f.selected.state,state.serialize());
+    auto plan=take(st::prepareFileOperation(f.lease,request));
+    check(!st::confirmFileOperation(plan,scope,false),"Automatic deletion still requires consent");
+    auto confirmed=take(st::confirmFileOperation(plan,scope,true));
+    st::RemovalHistoryOutcome history;
+    interruptAt=st::FileOperationStage::JournalSynced;
+    interruptArmed=interrupted;
+    auto removed=st::applyFileOperation(f.lease,std::move(plan),confirmed,interrupt,{},&history);
+    if(interrupted){
+      check(!removed&&!history.receipt&&st::keepDataRemovalNeedsReview(f.lease)
+          &&!st::recoverFileOperation(f.lease)&&read(f.selected.files.front())=="hello",
+          "Interrupted tracker deletion must not replay on startup");
+    }else{
+      check(removed&&history.receipt&&!history.warning&&!fs::exists(f.selected.files.front())
+          &&fs::exists(f.selected.archive),"Tracker deletion preserves the archive and issues history");
+      auto moved=take(store->remove(snapshot,std::move(*history.receipt)));
+      check(moved.changed&&moved.snapshot.history(st::DownloadHistorySide::Active)->records.empty()
+          &&moved.snapshot.history(st::DownloadHistorySide::Dead)->records.size()==1,
+          "Tracker removal updates download history");
+    }
+  }
   static_assert(!std::is_default_constructible_v<st::DurableRemovalReceipt>);
   static_assert(!std::is_default_constructible_v<st::CapturedRemovalTags>);
   static_assert(!std::is_copy_constructible_v<st::CapturedRemovalTags>);

@@ -632,6 +632,7 @@ private slots:
   QSignalSpy rows(&bridge,&app::SessionBridge::snapshotReady),traffic(&bridge,&app::SessionBridge::progressReady),results(&bridge,&app::SessionBridge::fileOperationFinished),closed(&bridge,&app::SessionBridge::sessionClosed);
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady);
   QSignalSpy rechecked(&bridge,&app::SessionBridge::recheckReady);
+  QSignalSpy messages(&bridge,&app::SessionBridge::messageReady);
   const auto terminalRecheck = [&] {
    return rechecked.empty() ? ui::RecheckPresentation{}
        : qvariant_cast<ui::RecheckPresentation>(rechecked.last()[0]);
@@ -647,6 +648,10 @@ private slots:
   const auto scan = terminalRecheck();
   QVERIFY2(scan->stage == ui::RecheckStage::Finished, qPrintable(scan->message));
   QVERIFY(scan->pieceMapSaved && !scan->resumed && !scan->saveUncertain);
+  // Start must target the final snapshot emitted just before this message.
+  QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(messages,[&](const auto& args){
+    return args.front().toString()==scan->message;
+  }),5000);
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&latest(rows)->revision>checkTarget.generation,10000);
   QVERIFY(bridge.downloadAction({target(rows,*f.hash)},core::DownloadAction::Start));
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy()&&completed(traffic,*f.hash)>0,30000);
@@ -665,12 +670,31 @@ private slots:
 
  void trackerRefusalUsesTheSavedPublicRoute_data(){
   QTest::addColumn<bool>("explicitPublic");
-  QTest::newRow("two-explicit-public-torrents-keep-payloads")<<true;
-  QTest::newRow("implicit-route-keeps-torrent")<<false;
+  QTest::addColumn<bool>("deleteData");
+  QTest::addColumn<bool>("consent");
+  QTest::addColumn<bool>("recycle");
+  QTest::addColumn<bool>("revoke");
+  QTest::newRow("two-explicit-public-torrents-keep-payloads")<<true<<false<<false<<true<<false;
+  QTest::newRow("implicit-route-keeps-torrent")<<false<<true<<true<<false<<false;
+  QTest::newRow("imported-setting-keeps-files-and-torrents")<<true<<true<<false<<false<<false;
+  QTest::newRow("native-opt-in-recycles")<<true<<true<<true<<true<<false;
+  QTest::newRow("native-opt-in-deletes")<<true<<true<<true<<false<<false;
+  QTest::newRow("revoked-consent-discards-queued-refusals")<<true<<true<<true<<false<<true;
  }
  void trackerRefusalUsesTheSavedPublicRoute() {
   QFETCH(bool,explicitPublic);
+  QFETCH(bool,deleteData);
+  QFETCH(bool,consent);
+  QFETCH(bool,recycle);
+  QFETCH(bool,revoke);
   test::OwnedEngineFixture f(false);
+  const auto data=f.root.path()+QStringLiteral("/tracker-trash-test");
+  QVERIFY(QDir().mkpath(data));
+  const auto previous=qgetenv("XDG_DATA_HOME");
+  const auto restore=qScopeGuard([&]{
+    if(previous.isNull()){qunsetenv("XDG_DATA_HOME");}else{qputenv("XDG_DATA_HOME",previous);}
+  });
+  QVERIFY(qputenv("XDG_DATA_HOME",data.toUtf8()));
   QTcpServer tracker;
   QVERIFY(tracker.listen(QHostAddress::LocalHost,0));
   int refusals=0;
@@ -742,12 +766,16 @@ private slots:
   settings["Peer Source Selection Default.Tracker"]=1;
   settings["Tracker Client Enable TCP"]=1;
   settings["Plugin..download.removerules.unauthorised"]=1;
+  if(deleteData){settings["Plugin..download.removerules.unauthorised.data"]=1;}
+  if(consent){settings["BiglyBTC.tracker.removal.allow.data"]=1;}
+  if(!recycle){settings["Move Deleted Data To Recycle Bin"]=0;}
   test::write(f.profile+"/biglybt.config",QByteArray::fromStdString(test::encoded(settings)));
 
   app::SessionBridge bridge;
   QSignalSpy rows(&bridge,&app::SessionBridge::snapshotReady),closed(&bridge,&app::SessionBridge::sessionClosed);
   QSignalSpy sessions(&bridge,&app::SessionBridge::columnLayoutSessionReady);
   QSignalSpy rechecked(&bridge,&app::SessionBridge::recheckReady);
+  QSignalSpy messages(&bridge,&app::SessionBridge::messageReady);
   QElapsedTimer elapsed;
   elapsed.start();
   QVERIFY(bridge.openNormal(f.native()));
@@ -761,8 +789,12 @@ private slots:
       :qvariant_cast<ui::RecheckPresentation>(rechecked.last()[0]);};
   QTRY_VERIFY_WITH_TIMEOUT(lastRecheck()&&lastRecheck()->terminal,15000);
   QVERIFY2(lastRecheck()->pieceMapSaved,qPrintable(lastRecheck()->message));
-  // The terminal progress event can arrive before the final library
-  // snapshot. Capture targets only after both rows leave recheck.
+  // The terminal progress event precedes the final snapshot. Earlier
+  // snapshots can also have a newer revision than the initial selection.
+  // The bridge posts the terminal message immediately after the final rows.
+  QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(messages,[&](const auto& args){
+    return args.front().toString()==lastRecheck()->message;
+  }),5000);
   QTRY_VERIFY_WITH_TIMEOUT(!bridge.busy() && latest(rows)->revision > selected.generation &&
       item(rows,*f.hash) && item(rows,*f.hash)->canRecheck &&
       (!second || (item(rows,*second->hash) && item(rows,*second->hash)->canRecheck)),5000);
@@ -772,20 +804,57 @@ private slots:
   QVERIFY(bridge.downloadAction(starting,core::DownloadAction::ForceStart));
   QTRY_COMPARE_WITH_TIMEOUT(announced.size(),starting.size(),20000);
   QVERIFY(elapsed.elapsed()<60000&&item(rows,*f.hash));
-  if(explicitPublic){
+  if(revoke){
+    tracker.close();
+    QTest::qWait(1500);
+    QSignalSpy reads(&bridge,&app::SessionBridge::optionsReady),writes(&bridge,&app::SessionBridge::optionsSaved);
+    const auto session=sessions.last()[0].toULongLong();
+    QTRY_VERIFY(!bridge.busy());
+    QVERIFY(bridge.loadOptions({session,1}));
+    QTRY_VERIFY(!reads.empty()&&!bridge.busy());
+    auto version=qvariant_cast<ui::OptionsPresentation>(reads.last()[0])->revision;
+    quint64 requestId=1;
+    for(bool allow:{false,true}){
+      QVERIFY(bridge.saveOptions({session,++requestId,version,{{core::SettingId::AllowAutomaticTrackerDeletion,allow}}}));
+      QTRY_VERIFY(!writes.empty()&&!bridge.busy());
+      const auto saved=qvariant_cast<ui::OptionsSavePresentation>(writes.takeLast()[0]);
+      QVERIFY2(saved&&saved->saved&&saved->snapshot,"Save deletion consent");
+      version=saved->snapshot->revision;
+    }
+    QVERIFY(elapsed.elapsed()<60000);
+  }
+  const bool remove=explicitPublic&&(!deleteData||consent)&&!revoke;
+  if(remove){
     QTRY_VERIFY_WITH_TIMEOUT(!item(rows,*f.hash)&&!QFile::exists(f.stateFile)
         &&!item(rows,*second->hash)&&!QFile::exists(secondState),65000);
     QVERIFY(elapsed.elapsed()>=60000);
     QVERIFY(inventory(f).downloads.empty());
-    QCOMPARE(test::read(secondPayload),second->files.front().expected);
-    sameInode(secondPayload,second->files.front().before);
   }else{
     QTRY_VERIFY_WITH_TIMEOUT(elapsed.elapsed()>=64000,65000);
     QVERIFY(item(rows,*f.hash)&&QFile::exists(f.stateFile));
-    QCOMPARE(inventory(f).downloads.size(),std::size_t{1});
+    if(second){QVERIFY(item(rows,*second->hash)&&QFile::exists(secondState));}
+    QCOMPARE(inventory(f).downloads.size(),starting.size());
   }
-  QCOMPARE(test::read(payload),f.files.front().expected);
-  sameInode(payload,f.files.front().before);
+  const QDir trash(data+QStringLiteral("/Trash/files"));
+  if(remove&&deleteData){
+    QVERIFY(!QFile::exists(payload)&&!QFile::exists(secondPayload));
+    if(recycle){
+      const auto files=trash.entryList(QDir::Files);
+      QCOMPARE(files.size(),2);
+      QList<QByteArray> contents;
+      for(const auto& file:files){contents.append(test::read(trash.filePath(file)));}
+      QVERIFY(contents.contains(f.files.front().expected));
+      QVERIFY(contents.contains(second->files.front().expected));
+    }else{QVERIFY(!trash.exists());}
+  }else{
+    QVERIFY(!trash.exists());
+    QCOMPARE(test::read(payload),f.files.front().expected);
+    sameInode(payload,f.files.front().before);
+    if(second){
+      QCOMPARE(test::read(secondPayload),second->files.front().expected);
+      sameInode(secondPayload,second->files.front().before);
+    }
+  }
   QVERIFY(!QFile::exists(f.profile+"/BiglyBTC.file-operation"));
   QVERIFY(bridge.closeSession());
   QTRY_COMPARE_WITH_TIMEOUT(closed.count(),1,10000);

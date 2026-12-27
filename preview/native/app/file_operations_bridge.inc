@@ -113,7 +113,8 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
       host_->requireI2pIdle();
       if(host_->fileRecoveryRequired||storage::hasPendingFileOperation(host_->lease)){throw Failure{{storage::ErrorCode::Conflict,"Interrupted file-operation files require explicit review"}};}
       host_->accepts(request.target);
-      const auto stored=storageRequest(request,value.plan->deleteTorrentFile,value.plan->recyclePayload);
+      auto stored=storageRequest(request,value.plan->deleteTorrentFile,value.plan->recyclePayload);
+      stored.trackerRemoval=trackerRemovalReceipt!=nullptr;
       const auto prepareCurrent=[&](bool beforeRetirement){
         if(revalidateTrackerRemoval){revalidateTrackerRemoval(beforeRetirement);}
         return take(requireMissingLowNoiseFile?host_->prepareObservedLowNoiseRemoval(stored.hash,stop)
@@ -131,7 +132,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
         throw Failure{{storage::ErrorCode::Busy,"Low-noise removal is waiting for the torrent owner to detach"}};
       }
       std::optional<storage::CapturedRemovalTags> removalTags;std::optional<storage::Error> removalTagWarning;
-      if(request.operation==ui::FileOperation::RemoveKeepData&&host_->normalNetwork){
+      if((request.operation==ui::FileOperation::RemoveKeepData||trackerRemovalReceipt)&&host_->normalNetwork){
         // Original will-remove captures before stop destroys the taggable.
         // This returns with NO source gate held across any SDK/Qt stop wait.
         auto captured=host_->captureHistoryRemovalTags(before,stop);
@@ -162,7 +163,7 @@ std::shared_ptr<ui::FileOperationResultPacket> SessionBridge::applyPreparedFileO
         host_->timedPauses.erase(stored.hash.hex());
         host_->schedulerPaused.erase(stored.hash.hex());if(host_->scheduler){take(host_->scheduler->revokeForManual(host_->lease,stored.hash));}
       }
-      const bool deleting = request.operation == ui::FileOperation::RemoveKeepData
+      const bool deleting = (request.operation == ui::FileOperation::RemoveKeepData || trackerRemovalReceipt)
           && host_->normalNetwork && stored.hash.bytes().size() == 20
           && host_->tagManagerAtOpen && host_->tagManagerAtOpen->enabled();
       bool removed=false,deletingPublished=false;
@@ -529,37 +530,41 @@ void SessionBridge::stepUnauthorisedTrackerRemoval(engine::TrackerAnnounceObserv
       locale=QLocale(text(std::string(name->bytes)));
     }
     const auto reason=locale.toLower(text(trackerMessage)).toUtf8();
-    return core::unauthorisedTrackerRemoval(config,true,complete,reason.toStdString());
+    return core::nativeTrackerRemoval(config,complete,reason.toStdString());
   };
   const auto currentAction=[&](const std::string& message,bool complete){return actionFor(settings->document(),message,complete);};
   constexpr std::size_t MaximumPendingTrackerRemovals=4096;
-  const auto enqueue=[&](std::string key,engine::TrackerAnnounceObservation receipt,bool atEnrollment){
-    if(owner.pendingTrackerRemovals.size()>=MaximumPendingTrackerRemovals
-        ||currentAction(receipt.trackerMessage,atEnrollment||receipt.completed)!=Action::KeepData){return;}
+  const auto enqueue=[&](std::string key,Host::TrackerRemoval pending,bool atEnrollment){
+    auto& receipt=pending.receipt;
+    if(owner.pendingTrackerRemovals.size()>=MaximumPendingTrackerRemovals){return;}
     const auto* found=selected(receipt,key);
     if(!found){return;}
     receipt.completed=(atEnrollment||receipt.completed)&&found->checked&&found->selectedComplete;
-    if(currentAction(receipt.trackerMessage,receipt.completed)==Action::KeepData){
-      owner.pendingTrackerRemovals.insert_or_assign(std::move(key),std::move(receipt));
+    if(pending.requireComplete&&!receipt.completed){return;}
+    if(currentAction(receipt.trackerMessage,receipt.completed)==pending.action){
+      owner.pendingTrackerRemovals.insert_or_assign(std::move(key),std::move(pending));
     }
   };
   for(auto& receipt:observations.results){
     checkpoint(stop);
     auto key=receipt.hash.hex();
+    // A later preference change must never upgrade an earlier refusal to deletion.
+    const auto action=currentAction(receipt.trackerMessage,!owner.trackerRemovalEnrolled||receipt.completed);
+    const bool requireComplete=currentAction(receipt.trackerMessage,false)==Action::Keep;
     if(owner.trackerRemovalEnrolled){
       owner.pendingTrackerRemovals.erase(key);
-      enqueue(std::move(key),std::move(receipt),false);
+      if(action!=Action::Keep){enqueue(std::move(key),{std::move(receipt),action,requireComplete},false);}
     }else{
       owner.startupTrackerRefusals.erase(key);
       if(owner.startupTrackerRefusals.size()<MaximumPendingTrackerRemovals
-          &&currentAction(receipt.trackerMessage,true)==Action::KeepData&&selected(receipt,key)){
-        owner.startupTrackerRefusals.emplace(std::move(key),std::move(receipt));
+          &&action!=Action::Keep&&selected(receipt,key)){
+        owner.startupTrackerRefusals.emplace(std::move(key),Host::TrackerRemoval{std::move(receipt),action,requireComplete});
       }
     }
   }
   if(enrolling){
     owner.trackerRemovalEnrolled=true;
-    for(auto& [key,receipt]:owner.startupTrackerRefusals){enqueue(key,std::move(receipt),true);}
+    for(auto& [key,pending]:owner.startupTrackerRefusals){enqueue(key,std::move(pending),true);}
     owner.startupTrackerRefusals.clear();
   }
   discard.dismiss();
@@ -568,17 +573,21 @@ void SessionBridge::stepUnauthorisedTrackerRemoval(engine::TrackerAnnounceObserv
     checkpoint(stop);
     auto next=owner.pendingTrackerRemovals.extract(owner.pendingTrackerRemovals.begin());
     const auto& key=next.key();
-    const auto& receipt=next.mapped();
+    const auto& [receipt,action,requireComplete]=next.mapped();
     const auto* found=selected(receipt,key);
     if(!found){continue;}
     const bool complete=receipt.completed&&found->checked&&found->selectedComplete;
-    if(currentAction(receipt.trackerMessage,complete)!=Action::KeepData){continue;}
+    if((requireComplete&&!complete)||currentAction(receipt.trackerMessage,complete)!=action){continue;}
+    const bool deleteData=action==Action::DeleteData||action==Action::RecycleData;
+    const bool recycle=action==Action::RecycleData;
     QString notice;
     bool removed=false;
     try{
       const ui::FileOperationRequest request{owner.columnLayoutSession,0,owner.revision,{text(key),owner.revision},
-          ui::FileOperation::RemoveKeepData,{},false};
-      auto prepared=take(storage::prepareFileOperation(owner.lease,storageRequest(request),stop));
+          deleteData?ui::FileOperation::RemoveDeleteData:ui::FileOperation::RemoveKeepData,{},false,-1,recycle};
+      auto stored=storageRequest(request,false,recycle);
+      stored.trackerRemoval=true;
+      auto prepared=take(storage::prepareFileOperation(owner.lease,stored,stop));
       const auto plan=filePlanPacket(request,prepared.preview());
       const auto clear=qScopeGuard([&]{owner.filePlan.reset();owner.filePlanPacket.reset();});
       owner.filePlan.emplace(std::move(prepared));owner.filePlanPacket=plan;
@@ -586,16 +595,20 @@ void SessionBridge::stepUnauthorisedTrackerRemoval(engine::TrackerAnnounceObserv
         const auto current=storage::ConfigFile::load(owner.lease,"biglybt.config");
         if(!current||current->recoverySource()!=storage::RecoverySource::Primary
             ||!storage::missingLowNoiseRemovalModeAtOpen(owner.lease,stop).value_or(false)
-            ||actionFor(current->document(),receipt.trackerMessage,complete)!=Action::KeepData
+            ||actionFor(current->document(),receipt.trackerMessage,complete)!=action
             ||(beforeRetirement&&!owner.engine->trackerRemovalObservationCurrent(receipt))
             ||owner.route(receipt.hash,/*requireExactPublic=*/true)!=Host::Route::Public){
           throw Failure{{storage::ErrorCode::Conflict,"Tracker removal settings or saved route changed"}};
         }
       };
-      const auto result=applyPreparedFileOperation({plan,false,false},stop,false,revalidate,&receipt);
+      const auto result=applyPreparedFileOperation({plan,deleteData,false},stop,false,revalidate,&receipt);
       notice=result->failure;
       removed=result->completed;
-      if(removed&&notice.isEmpty()){notice=tr("The tracker reported that a torrent was unauthorised. The torrent was removed.");}
+      if(removed&&notice.isEmpty()){
+        if(recycle){notice=tr("Tracker refusal. The torrent was removed and its files were moved to the trash.");}
+        else if(deleteData){notice=tr("Tracker refusal. The torrent and its files were deleted.");}
+        else{notice=tr("The tracker reported that a torrent was unauthorised. The torrent was removed.");}
+      }
     }catch(const Failure& error){notice=tr("Automatic tracker removal could not finish. %1").arg(text(error.error.message));}
     const auto session=owner.columnLayoutSession;
     if(!notice.isEmpty()){

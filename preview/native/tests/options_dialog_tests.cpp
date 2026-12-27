@@ -189,6 +189,31 @@ private slots:
     QVERIFY(std::get<bool>(h.saves.front().changes[2].value));
     QVERIFY(h.dialog.pending() && !browse->isEnabled());
   }
+  void staleOrMalformedTrackerConsent() {
+    using enum core::SettingId;
+    for (const bool malformed : {false,true}) {
+      Harness h;
+      h.show();
+      QTRY_COMPARE(h.loads.size(), std::size_t{1});
+      auto values = defaults();
+      values->fields[static_cast<std::size_t>(RemoveUnauthorised)] =
+          {RemoveUnauthorised,OptionsFieldState::Stored,malformed};
+      values->fields[static_cast<std::size_t>(RemoveUnauthorisedData)] =
+          {RemoveUnauthorisedData,OptionsFieldState::Stored,true};
+      auto& field = values->fields[static_cast<std::size_t>(AllowAutomaticTrackerDeletion)];
+      if (malformed) { field = {AllowAutomaticTrackerDeletion,OptionsFieldState::InvalidType,{}}; }
+      else { field = {AllowAutomaticTrackerDeletion,OptionsFieldState::Stored,true}; }
+      QVERIFY(h.dialog.setSnapshot(snapshot(h.loads.front(),10,values)));
+      auto* consent = h.dialog.findChild<QCheckBox*>(id(AllowAutomaticTrackerDeletion));
+      auto* enabled = h.dialog.findChild<QCheckBox*>(id(RemoveUnauthorised));
+      QVERIFY(consent && enabled && consent->isEnabled());
+      enabled->setChecked(!malformed);
+      QCOMPARE(consent->checkState(),malformed ? Qt::PartiallyChecked : Qt::Unchecked);
+      h.button("options-apply")->click();
+      QCOMPARE(h.saves.size(),std::size_t{1});
+      QCOMPARE(h.saves.front().changes.size(),malformed ? std::size_t{1} : std::size_t{2});
+    }
+  }
   void trackerRemovalRequiresAnExplicitOptIn() {
     Harness h;
     h.show();
@@ -209,6 +234,17 @@ private slots:
     QVERIFY(!data->isEnabled() && !data->isChecked());
     enabled->setChecked(true);
     QVERIFY(completed->isEnabled() && data->isEnabled());
+    auto* consent = h.dialog.findChild<QCheckBox*>(id(AllowAutomaticTrackerDeletion));
+    QVERIFY(consent && !consent->isEnabled() && !consent->isChecked());
+    data->setChecked(true);
+    QVERIFY(consent->isEnabled() && !consent->isChecked());
+    consent->setChecked(true);
+    enabled->setChecked(false);
+    QVERIFY(!consent->isEnabled() && !consent->isChecked());
+    enabled->setChecked(true);
+    consent->setChecked(true);
+    data->setChecked(false);
+    QVERIFY(!consent->isEnabled() && !consent->isChecked());
     h.button("options-apply")->click();
     QCOMPARE(h.saves.size(), std::size_t{1});
     QCOMPARE(h.saves.front().changes.size(), std::size_t{1});

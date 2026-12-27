@@ -9,8 +9,12 @@
 
 namespace biglybtc::core {
 
-enum class UnauthorisedRemoval { Keep, KeepData, DeleteData };
+enum class UnauthorisedRemoval { Keep, KeepData, DeleteData, RecycleData };
 UnauthorisedRemoval unauthorisedTrackerRemoval(const Document&,bool persistent,bool complete,
+    std::string_view loweredTrackerMessage) noexcept;
+
+// A Java preference alone cannot authorize unattended deletion in BiglyBTC.
+UnauthorisedRemoval nativeTrackerRemoval(const Document&,bool complete,
     std::string_view loweredTrackerMessage) noexcept;
 
 inline constexpr std::chrono::seconds DownloadRemovalRulesStartupDelay{60};

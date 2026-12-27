@@ -100,13 +100,18 @@ struct OptionsDialog::Impl {
     }
     const auto* removal = qobject_cast<QCheckBox*>(editors[static_cast<std::size_t>(core::SettingId::RemoveUnauthorised)].input.data());
     const bool removalEnabled = removal && removal->checkState() == Qt::Checked;
+    const auto* data = qobject_cast<QCheckBox*>(editors[static_cast<std::size_t>(core::SettingId::RemoveUnauthorisedData)].input.data());
+    const auto* consent = qobject_cast<QCheckBox*>(editors[static_cast<std::size_t>(core::SettingId::AllowAutomaticTrackerDeletion)].input.data());
+    const bool deletionEnabled = (removalEnabled && data && data->checkState() == Qt::Checked)
+        || (consent && consent->checkState() == Qt::Checked);
     for (std::size_t index = 0; index < editors.size(); ++index) {
       const auto& editor = editors[index];
       const auto target = editor.input;
       if (!target) { continue; }
       const auto id = static_cast<core::SettingId>(index);
       const bool removalChoice = id == core::SettingId::RemoveUnauthorisedSeedingOnly || id == core::SettingId::RemoveUnauthorisedData;
-      target->setEnabled(ready && (!removalChoice || removalEnabled));
+      target->setEnabled(ready && (!removalChoice || removalEnabled)
+          && (id != core::SettingId::AllowAutomaticTrackerDeletion || deletionEnabled));
       if (!current(self, token)) { return false; }
       if (const auto browse = editor.browse) {
         browse->setEnabled(ready);
@@ -145,6 +150,14 @@ struct OptionsDialog::Impl {
   void edited(core::SettingId id) {
     if (rendering || !baseline || !session || loading || saving || busy) { return; }
     ++serial; touched.insert(id);
+    if (id == core::SettingId::RemoveUnauthorised || id == core::SettingId::RemoveUnauthorisedData) {
+      // Changing either parent also disarms stale consent imported from a shared profile.
+      auto* consent = qobject_cast<QCheckBox*>(editors[static_cast<std::size_t>(core::SettingId::AllowAutomaticTrackerDeletion)].input.data());
+      if (consent && consent->checkState() == Qt::Checked) {
+        consent->setChecked(false);
+        return; // The nested edit updates the dialog and may destroy it.
+      }
+    }
     const auto value = changes(); dirty = !value.values.empty() || !value.error.isEmpty();
     if (!message(value.error.isEmpty() ? (dirty ? QStringLiteral("Unsaved changes") : QStringLiteral("No changes")) : value.error)) { return; }
     static_cast<void>(actions());

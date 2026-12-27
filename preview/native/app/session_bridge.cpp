@@ -1281,7 +1281,12 @@ if(recheckWork&&recheckWork->request.receiver){recheckWork->request.receiver->re
   std::map<std::string,std::chrono::steady_clock::time_point> missingLowNoiseRetry;
   std::string missingLowNoiseCursor;
   bool trackerRemovalEnrolled=false;
-  std::map<std::string,engine::TrackerAnnounceObservation> startupTrackerRefusals,pendingTrackerRemovals;
+  struct TrackerRemoval {
+    engine::TrackerAnnounceObservation receipt;
+    core::UnauthorisedRemoval action;
+    bool requireComplete;
+  };
+  std::map<std::string,TrackerRemoval> startupTrackerRefusals,pendingTrackerRemovals;
   void clearTrackerRemovalReceipts() noexcept {
     startupTrackerRefusals.clear();
     pendingTrackerRemovals.clear();
@@ -3300,7 +3305,7 @@ bool SessionBridge::open(std::filesystem::path profile, unsigned short ownedPeer
     if(storage::keepDataRemovalNeedsReview(lease)){
       host_=std::make_unique<Host>(profile,0,std::move(lease),reserveColumnLayoutSession());
       host_->normalNetwork=false;host_->i2pOptions=i2pOptions_;host_->fileRecoveryRequired=true;
-      ready(host_->query(stop),tr("Interrupted Keep Data removal requires review. Profile files and payloads were preserved; no removal was replayed. Close this read-only session before external review."));return;
+      ready(host_->query(stop),tr("Interrupted removal requires review. No further files were removed. Close this read-only session before external review."));return;
     }
     static_cast<void>(take(storage::recoverArchiveRestore(lease,recycleArchivedPayload)));
     static_cast<void>(take(storage::recoverOriginalCompaction(lease)));
@@ -3368,7 +3373,7 @@ bool SessionBridge::openNormal(std::filesystem::path profile, StartupListener li
     if(storage::keepDataRemovalNeedsReview(lease)){
       host_=std::make_unique<Host>(profile,0,std::move(lease),reserveColumnLayoutSession());
       host_->normalNetwork=false;host_->i2pOptions=i2pOptions_;host_->fileRecoveryRequired=true;
-      ready(host_->query(stop),tr("Interrupted Keep Data removal requires review. Profile files and payloads were preserved; no removal was replayed. Close this read-only session before external review."));return;
+      ready(host_->query(stop),tr("Interrupted removal requires review. No further files were removed. Close this read-only session before external review."));return;
     }
     static_cast<void>(take(storage::recoverArchiveRestore(lease,recycleArchivedPayload)));
     static_cast<void>(take(storage::recoverOriginalCompaction(lease)));
@@ -7595,6 +7600,15 @@ bool SessionBridge::saveOptions(ui::OptionsSubmission submission) {
           auto planned = engine::prepareLiveSettings(host_->networkPolicy, *policy, queues);
           if (!planned) { packet->failure = text(planned.error().message); }
           else {
+            // Discard old tracker decisions even if publication later reports
+            // an uncertain save. Re-enabling a rule requires a new outcome.
+            if (std::ranges::any_of(edits, [](const core::SettingChange& change) {
+                  using enum core::SettingId;
+                  return change.id == RemoveUnauthorised || change.id == RemoveUnauthorisedSeedingOnly
+                      || change.id == RemoveUnauthorisedData || change.id == AllowAutomaticTrackerDeletion;
+                })) {
+              host_->clearTrackerRemovalReceipts();
+            }
             auto saved = storage::saveApplicationSettings(host_->lease, *host_->optionsBaseline, *prepared, stop);
             // Once committed, never replace the actual write result with cancellation.
             if (!saved) { packet->failure = text(saved.error().message); }
